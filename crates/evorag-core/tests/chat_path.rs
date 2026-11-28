@@ -119,7 +119,17 @@ async fn tokens_arrive_in_order_and_the_reply_is_saved_with_the_model_key() {
         })
         .collect();
     assert_eq!(tokens, ["こん", "にち", "は"]);
-    assert!(matches!(events[0], Event::UserTurnSaved { .. }));
+    // 起動の後の裏の処理の知らせが先に届くことがあるので、先頭ではなく、発話の保存が最初のトークンより
+    // 前に来ることを確かめる。
+    let saved = events
+        .iter()
+        .position(|e| matches!(e, Event::UserTurnSaved { .. }))
+        .expect("the user turn is saved");
+    let first_token = events
+        .iter()
+        .position(|e| matches!(e, Event::Token { .. }))
+        .expect("tokens arrive");
+    assert!(saved < first_token, "{events:?}");
     let Some(Event::ResponseFinished { turn, notice }) = events.last() else {
         panic!()
     };
