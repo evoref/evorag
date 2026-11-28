@@ -225,6 +225,7 @@ pub(crate) fn conversation_kinds() -> Vec<KindSpec> {
         derived_lookups: lookups,
         monotonic: None,
         ids: RecordIds::Generated,
+        fingerprinted: false,
     };
     vec![
         append(KIND_SESSION, derive_session, &[], &[LOOKUP_UPDATED_AT]),
@@ -306,8 +307,11 @@ pub fn kinds_v05() -> Vec<KindSpec> {
             derived_lookups: crate::ledger::LEDGER_LOOKUPS,
             ..KindSpec::new(crate::ledger::KIND_PROPOSAL, crate::ledger::PROPOSAL_V)
         },
-        // 単位は導出で作り直す派生 (ジャーナル・退避・書き出しに写さない)。ID は中身から作る (04 §5.1)。
+        // 単位は導出で作り直す派生 (ジャーナル・退避・書き出しに写さない)。ID は中身から作る (04 §5.1)。新しい版の
+        // 単位があっても導き直して置き換え、壊れた単位は消して導出の指紋を消す (03 §4.2 の規則 6、§8)。
         KindSpec {
+            create_when_newer_present: true,
+            fingerprinted: true,
             derive: Some(crate::unit::derive_unit),
             derived_rels: crate::unit::UNIT_RELS,
             derived_lookups: crate::unit::UNIT_LOOKUPS,

@@ -108,8 +108,12 @@ pub(crate) enum Step {
     /// 区切りを決め、区切りごとの 1 回の呼び出し (B2) で台帳を書く (04 §4 の手順 2・3、v0.5 の根)。埋め込みの後に
     /// 置く。利用者が操作したら、この手順は自分で要求を止め、止めたところまでを書く (`ledgers.rs`)。
     Ledgers,
-    /// 使う台帳の `keys` から区切りの鍵を作り、索引に合わせる (04 §5.5、04 §4 の手順 5、v0.5 の根)。台帳の後に置く。
-    /// 鍵の埋め込みは、次の回の埋め込みの手順が作る。
+    /// 台帳・指示・選択が変わったか、導出の指紋が合わないときに、全件の導出 (B3 → B4) で単位と指紋を書く (04 §4 の
+    /// 手順 4・§5.3、v0.5 の根)。台帳の後、区切りの鍵の前に置く。LLM を使わない。利用者が操作したら、この手順は
+    /// 段の間で自分で止める (`ledgers/derive.rs`)。
+    Derive,
+    /// 使う台帳の `keys` から区切りの鍵を作り、索引に合わせる (04 §5.5、04 §4 の手順 5、v0.5 の根)。導出の後に
+    /// 置く (導出で private の印を付けた単位の値をふるう)。鍵の埋め込みは、次の回の埋め込みの手順が作る。
     SegmentKeys,
 }
 
@@ -152,6 +156,9 @@ fn next_sleep(inner: &Inner, skip: &HashMap<Step, Instant>) -> Option<Step> {
     }
     if !waiting(Step::Ledgers) && crate::ledgers::needed(inner) {
         return Some(Step::Ledgers);
+    }
+    if !waiting(Step::Derive) && crate::ledgers::derive::needed(inner) {
+        return Some(Step::Derive);
     }
     if !waiting(Step::SegmentKeys) && crate::ledgers::keys::needed(inner) {
         return Some(Step::SegmentKeys);
@@ -264,6 +271,7 @@ pub(crate) fn remaining_steps(inner: &Inner) -> Vec<String> {
         (Step::Forget, crate::forgets::needed(inner)),
         (Step::Embed, crate::embedding::needed(inner)),
         (Step::Ledgers, crate::ledgers::needed(inner)),
+        (Step::Derive, crate::ledgers::derive::needed(inner)),
         (Step::SegmentKeys, crate::ledgers::keys::needed(inner)),
         (Step::Notes, crate::notes::needed(inner)),
         (Step::Extract, crate::extraction::needed(inner)),
@@ -361,11 +369,15 @@ pub(crate) async fn run(inner: Arc<Inner>) {
 /// 手順を 1 つ動かす。利用者が操作したら future を落として止め、`None` を返す。終えたら、進んだか
 /// (埋め込みは 1 件でも足せたか飛ばしたか。ほかの手順は「進まなかった」として、まだ要れば待たせる)。
 async fn run_step(inner: &Arc<Inner>, step: Step, generation: u64) -> Option<bool> {
-    if step == Step::Ledgers {
-        // 落とすと止めたところまでを書けないので、手順が自分で操作を見て止める (04 §5.2.1 の「止められたとき」)。
-        // 世代は、手順が待つ準備をした後に確かめる。
+    if matches!(step, Step::Ledgers | Step::Derive) {
+        // 落とすと止めたところまでを書けない (台帳) か、関門の結果の覚えを失う (導出) ので、手順が自分で操作を
+        // 見て止める (04 §5.2.1 の「止められたとき」、04 §4 の「譲る」)。世代は、手順が待つ準備をした後に確かめる。
         inner.working.store(true, Ordering::SeqCst);
-        let done = crate::ledgers::run(inner, generation).await;
+        let done = if step == Step::Ledgers {
+            crate::ledgers::run(inner, generation).await
+        } else {
+            crate::ledgers::derive::run(inner, generation).await
+        };
         inner.working.store(false, Ordering::SeqCst);
         return done;
     }
@@ -397,7 +409,7 @@ async fn run_step(inner: &Arc<Inner>, step: Step, generation: u64) -> Option<boo
                 crate::forgets::recheck(inner).await;
                 false
             }
-            Step::Ledgers => false,
+            Step::Ledgers | Step::Derive => false,
             Step::SegmentKeys => crate::ledgers::keys::sync(inner).await,
             Step::Backup => {
                 // ファイルの写しは落とせないので、待つ (LLM の要求は出さない)。

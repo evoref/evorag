@@ -13,7 +13,8 @@ use evorag_memory::{
     KIND_CHUNK, KIND_CORRECTION, KIND_NOTE, KIND_PROPOSAL, KIND_RECALL_FEEDBACK, KIND_SEGMENT,
     KIND_SESSION, KIND_TURN, LedgerRead, NoteBody, RecallFeedbackBody, SegmentBody, read_ledger,
 };
-use evorag_store::{Read, Store, WriteOp};
+use evorag_store::key::OwnedPart;
+use evorag_store::{LookupRange, Read, Store, WriteOp};
 use evorag_types::{Id, IdGen, Timestamp};
 
 use crate::Inner;
@@ -30,7 +31,15 @@ struct Plan {
     ledgers: Vec<evorag_store::Envelope>,
     /// 事実の書き込み (出典を外す・消す)。何も変えなければ `None`。
     facts: Option<evorag_memory::SourcesDropped>,
+    /// 根拠のターンが無い単位がある (v0.5 の根)。単位は 1 件ずつ消さず、導出の指紋を消して全件を導き直す
+    /// (03 §4.2 の規則 12)。単位の副索引を読めなかったときも、導き直す側に倒す。
+    units: bool,
+    /// 記録の無い単位を指す副索引の項目 (項目, 値, 単位の ID)。消す。
+    unit_lookups: Vec<StaleLookup>,
 }
+
+/// 記録の無い単位を指す副索引の項目 (項目, 値, 単位の ID)。
+type StaleLookup = (&'static str, OwnedPart, Id);
 
 fn ids_of(r: &evorag_store::ReadTxn<'_>, kind: &str) -> Option<HashSet<Id>> {
     let mut out = HashSet::new();
@@ -112,6 +121,18 @@ fn plan(store: &Store, ids: &dyn IdGen, now: Timestamp) -> Option<Plan> {
             p.embeddings.push(id);
         }
     }
+    // 単位は根拠のターン (副索引 `src`) で見る。区切りか台帳を消すときも、単位を導き直す。記録の無い単位を指す
+    // 副索引の項目は消す (読めない単位を消したときの残り。残すと、出典の判定が毎回当たる)。
+    if store.is_v05_root() {
+        p.units = !segments.is_empty() || !ledgers.is_empty();
+        match unit_lookups(&r, &turns) {
+            Some((missing_turn, stale)) => {
+                p.units |= missing_turn;
+                p.unit_lookups = stale;
+            }
+            None => p.units = true,
+        }
+    }
     p.segments = segments;
     p.ledgers = ledgers;
     // 事実は、出典のターンの記録が DB に無ければ、その出典を外す (03 §4.2 の規則 12 の「見つけ方」)。
@@ -122,6 +143,41 @@ fn plan(store: &Store, ids: &dyn IdGen, now: Timestamp) -> Option<Plan> {
         p.facts = Some(facts);
     }
     Some(p)
+}
+
+/// 単位の副索引を見る: 記録のある単位が DB に無いターンを根拠に持つか (1 つ目) と、記録の無い単位を指す項目
+/// (2 つ目)。読めなければ `None`。
+fn unit_lookups(
+    r: &evorag_store::ReadTxn<'_>,
+    turns: &HashSet<Id>,
+) -> Option<(bool, Vec<StaleLookup>)> {
+    let units = ids_of(r, evorag_memory::KIND_UNIT)?;
+    let all = LookupRange::Between {
+        from: None,
+        to: None,
+    };
+    let mut missing_turn = false;
+    let mut stale = Vec::new();
+    for field in [
+        evorag_memory::LOOKUP_UNIT_SRC,
+        evorag_memory::LOOKUP_UNIT_EA,
+        evorag_memory::LOOKUP_UNIT_VK,
+        evorag_memory::LOOKUP_UNIT_DATE,
+    ] {
+        for e in r
+            .lookup(evorag_memory::KIND_UNIT, field, &all, false, None)
+            .ok()?
+        {
+            if !units.contains(&e.id) {
+                stale.push((field, e.value, e.id));
+            } else if field == evorag_memory::LOOKUP_UNIT_SRC
+                && matches!(e.value, OwnedPart::Id(t) if !turns.contains(&t))
+            {
+                missing_turn = true;
+            }
+        }
+    }
+    Some((missing_turn, stale))
 }
 
 /// 出典の無い区切りと台帳。
@@ -184,6 +240,8 @@ pub(crate) async fn reconcile(inner: &Arc<Inner>, gone_chunks: Vec<Id>) {
         && p.segments.is_empty()
         && p.ledgers.is_empty()
         && p.facts.is_none()
+        && !p.units
+        && p.unit_lookups.is_empty()
     {
         return;
     }
@@ -212,6 +270,17 @@ pub(crate) async fn reconcile(inner: &Arc<Inner>, gone_chunks: Vec<Id>) {
     for e in p.segments.iter().chain(&p.ledgers) {
         ops.extend(evorag_memory::delete_segment_or_ledger(e));
     }
+    if p.units {
+        ops.push(WriteOp::SetDeriveFingerprint(None));
+    }
+    for (field, value, id) in &p.unit_lookups {
+        ops.push(WriteOp::DeleteLookup {
+            kind: evorag_memory::KIND_UNIT.into(),
+            field: (*field).into(),
+            value: value.clone(),
+            id: *id,
+        });
+    }
     for f in &p.feedback {
         // 想起への操作はジャーナルにも書く種類なので、消したこともジャーナルに残る。
         ops.extend(w.delete_feedback(*f));
@@ -236,10 +305,12 @@ pub(crate) async fn reconcile(inner: &Arc<Inner>, gone_chunks: Vec<Id>) {
             .chain(&gone_facts),
     );
     let purge_ids = purge.clone();
-    let Ok((_, job)) = evorag_memory::purge_job(&w, purge) else {
-        return;
-    };
-    ops.push(job);
+    if !purge.is_empty() {
+        let Ok((_, job)) = evorag_memory::purge_job(&w, purge) else {
+            return;
+        };
+        ops.push(job);
+    }
     tracing::info!(
         chunks = gone_chunks.len(),
         notes = p.notes.len(),
@@ -250,6 +321,8 @@ pub(crate) async fn reconcile(inner: &Arc<Inner>, gone_chunks: Vec<Id>) {
         ledgers = p.ledgers.len(),
         facts_deleted = gone_facts.len(),
         facts_trimmed = facts.dropped.trimmed,
+        units_rederived = p.units,
+        unit_lookups = p.unit_lookups.len(),
         "orphaned derived records removed"
     );
     if crate::write(inner, ops).await.is_err() {

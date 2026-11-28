@@ -19,7 +19,7 @@ use crate::derived::{Record, RecordError, link, lookup};
 /// 単位 (04 §5.1、v0.5)。導出で作り直す派生の記録。ジャーナル・退避・書き出しに写さない。
 pub const KIND_UNIT: &str = "unit";
 /// `unit` の本体の版。
-pub(crate) const UNIT_V: u32 = 1;
+pub const UNIT_V: u32 = 1;
 /// 関係: 単位 → 根拠のターン。
 pub const REL_UNIT_ANCHOR: &str = "unit_anchor";
 /// 副索引: (entity, aspect) を U+0000 でつないだ文字列。

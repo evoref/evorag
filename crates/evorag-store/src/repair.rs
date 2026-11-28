@@ -127,6 +127,9 @@ impl Store {
         if !read.partial.is_empty() {
             tx.add_ids_meta(crate::meta::JOURNAL_PARTIAL_GROUPS, &read.partial)?;
         }
+        // 戻した記録 (ターン・指示) と作り直した関係で、単位の入力が変わりうる。導出の指紋を消して、次の起動の後に
+        // 全件を導き直す (v0.5 の根、03 §4.2 の規則 12 の (4)・§10)。
+        tx.set_derive_fingerprint(None)?;
         tx.commit()?;
         // 戻した記録の ID を、新しい ID の下限に入れる (03 §3.3)。
         if let Some(max) = max_restored {
