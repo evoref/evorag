@@ -51,7 +51,7 @@ pub use fingerprint::{
 pub use import::{NewEnd, import_ends, unmatched_imported_privates};
 
 use crate::apply::{DirectiveSet, PrivateHit, UnitProbe};
-use crate::b3::{self, Aspect, CacheKey, Env, Evidence, Note, Passed, Reason, Utterance};
+use crate::b3::{self, Aspect, CacheKey, Env, Evidence, Note, Outcome, Passed, Reason, Utterance};
 use crate::ledger_select::Selected;
 use crate::prefilter::Prefiltered;
 use crate::rules::Cardinality;
@@ -109,7 +109,7 @@ pub struct Inputs<'a> {
 /// [`derive()`] は、その回に使った鍵だけを残す (覚えが増え続けないため)。
 #[derive(Debug, Clone, Default)]
 pub struct GateCache {
-    map: HashMap<CacheKey, Result<Passed, Reason>>,
+    map: HashMap<CacheKey, Outcome>,
 }
 
 impl GateCache {
@@ -190,9 +190,10 @@ impl fmt::Display for FoldNote {
 /// 導出で数えた件数 (値は持たない、04 §5.3 の「数えた理由」)。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Counts {
-    /// 関門で捨てた候補 (理由ごと。関門 8 を含む)。
+    /// 関門で捨てた候補 (理由ごと。関門 8 を含む。手がかりを待つ候補 (04 §5.2 の関門 3a) は、単位にならなかった
+    /// ときに畳みの中で `no_cue` として数える)。
     pub gates: BTreeMap<Reason, usize>,
-    /// 関門を通ったが別に数える候補 (関門 1〜7 を通ったもの)。
+    /// 関門を通ったが別に数える候補 (関門 1〜7 を通ったもの。手がかりを待つ候補は単位になったときだけ)。
     pub notes: BTreeMap<Note, usize>,
     /// 訂正の関門と効き方。
     pub corrections: BTreeMap<CorrectionReason, usize>,
@@ -287,6 +288,9 @@ struct Cand {
     pub was_free: Option<String>,
     /// 入力の順の鍵 (04 §5.3)。
     pub order: fold::Order,
+    /// 関門 3a だけに外れた、手がかりを待つ候補 (04 §5.2 の関門 3a の「訂正の新しい値」)。検証済みの訂正の許しを
+    /// 使うときだけ単位にする。
+    pub cueless: bool,
 }
 
 impl Cand {
@@ -383,6 +387,7 @@ fn cand_of(inputs: &Inputs<'_>, passed: Passed) -> Cand {
         card,
         was_free,
         order,
+        cueless: false,
     }
 }
 
@@ -428,7 +433,8 @@ fn correction_context(
 
 /// 全件の導出 (04 §5.3)。
 ///
-/// 流れ: (1) 区切りごとの台帳 (`inputs.ledgers`) の候補に、属性の決め方と関門 1〜7 (覚えを使う) と関門 8 を当てる。
+/// 流れ: (1) 区切りごとの台帳 (`inputs.ledgers`) の候補に、属性の決め方と関門 1〜7 (覚えを使う) と関門 8 を当てる
+/// (関門 3a だけに外れた候補は、手がかりを待つ候補として畳みに渡す)。
 /// (2) 訂正の判定に、畳みの前の関門 (§6 の 1〜3・5 と `forgotten`) を当てる (版の不一致の段の台帳の判定は使わない)。
 /// (3) 候補・訂正・採る・戻す・`end` を入力の順に畳む。(4) private の印を付け、単位の本体を作って ID の順に並べる。
 #[must_use]
@@ -436,7 +442,7 @@ pub fn derive(inputs: &Inputs<'_>, cache: &mut GateCache) -> Derived {
     let mut counts = Counts::default();
     let mut stats = CacheStats::default();
     let mut previous = std::mem::take(&mut cache.map);
-    let mut used: HashMap<CacheKey, Result<Passed, Reason>> = HashMap::new();
+    let mut used: HashMap<CacheKey, Outcome> = HashMap::new();
     let mut cands: Vec<Cand> = Vec::new();
     let mut corrections: Vec<correct::Prepared> = Vec::new();
     let mut texts: HashMap<Id, fold::ContextText> = HashMap::new();
@@ -476,15 +482,25 @@ pub fn derive(inputs: &Inputs<'_>, cache: &mut GateCache) -> Derived {
                     }
                     None => {
                         stats.misses += 1;
-                        b3::screen(&inputs.env, &evidence, unit)
+                        b3::screen_outcome(&inputs.env, &evidence, unit)
                     }
                 };
                 used.insert(key, r.clone());
                 r
             };
             match result {
-                Err(r) => *counts.gates.entry(r).or_default() += 1,
-                Ok(p) => {
+                Outcome::Dropped(r) => *counts.gates.entry(r).or_default() += 1,
+                Outcome::CueMissing(p) => {
+                    // 手がかりを待つ候補: 忘れた値なら、最初に外れた `no_cue` で数えて捨てる。
+                    if b3::forgotten(inputs.directives, &p).is_some() {
+                        *counts.gates.entry(Reason::NoCue).or_default() += 1;
+                    } else {
+                        let mut c = cand_of(inputs, p);
+                        c.cueless = true;
+                        cands.push(c);
+                    }
+                }
+                Outcome::Passed(p) => {
                     for n in p.notes() {
                         *counts.notes.entry(n).or_default() += 1;
                     }

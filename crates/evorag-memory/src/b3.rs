@@ -38,9 +38,10 @@ use evorag_types::Id;
 
 use crate::apply::{DirectiveSet, Probe, ProbeAspect, ResolvedEntity, ValueKeys};
 use crate::chars::{grapheme_boundaries, is_separator};
+use crate::corrections::find_holes;
 use crate::ledger::{ByteRange, LedgerLayer, LedgerMood, LedgerTense, LedgerUnit, SentenceSpan};
 use crate::lexical::{Signals, signals};
-use crate::prefilter::Prefiltered;
+use crate::prefilter::{MODE_CHAT, Prefiltered};
 use crate::unit::{UnitLayer, UnitTense};
 use crate::value_key::{
     Edges, ForgetKey, Haystack, Hit, Needle, ValueKey, aspect_key, normalize_v1,
@@ -58,7 +59,7 @@ use sensitive::is_sensitive;
 #[cfg(test)]
 pub(crate) use text::SELF_LABELS;
 pub use text::{MAX_SUBJECT_CHARS, check_text};
-use text::{SELF, check_subject, has_redaction_marker};
+use text::{SELF, check_clause, check_subject, has_redaction_marker};
 
 /// 自由記述の属性の長さの上限 (正規化 v1 の後の文字数、04 §5.1)。
 pub const FREE_ASPECT_MAX_CHARS: usize = 40;
@@ -353,6 +354,9 @@ pub struct Utterance<'a> {
     filtered: Prefiltered,
     /// `[非表示]` の範囲 (保存した本文の位置。始まりの順)。
     hidden: Vec<Range<usize>>,
+    /// 発話に当たった訂正の型 (`{old}` の穴のある型だけ) の `{new}` の穴 (前のふるいの後の本文の位置。関門 3b の
+    /// 「訂正の型の否定」)。
+    contrast: Option<Range<usize>>,
 }
 
 impl<'a> Utterance<'a> {
@@ -361,12 +365,17 @@ impl<'a> Utterance<'a> {
     #[must_use]
     pub fn new(turn: Id, rev: u32, text: &'a str, mut hidden: Vec<Range<usize>>) -> Self {
         hidden.sort_by_key(|r| (r.start, r.end));
+        let filtered = Prefiltered::from_stored(text);
+        let contrast = find_holes(MODE_CHAT, text)
+            .filter(|h| h.old.is_some())
+            .and_then(|h| to_sent(&filtered, &h.new));
         Self {
             turn,
             rev,
             text,
-            filtered: Prefiltered::from_stored(text),
+            filtered,
             hidden,
+            contrast,
         }
     }
 
@@ -672,6 +681,49 @@ pub(crate) fn quoted(rules: &Rules<'_>, text: &str, ranges: &[Range<usize>]) -> 
 ///
 /// 最初に外れた関門の理由を返す。
 pub fn screen(env: &Env<'_>, evidence: &Evidence<'_>, unit: &LedgerUnit) -> Result<Passed, Reason> {
+    screen_with(env, evidence, unit, Cue::Required)
+}
+
+/// 関門 3a を当てるか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cue {
+    /// 当てる。
+    Required,
+    /// 当てない (手がかりを待つ候補を作るとき)。
+    Waived,
+}
+
+/// 関門 1〜7 の結果 (導出が覚える形、04 §5.3)。
+#[derive(Debug, Clone)]
+pub(crate) enum Outcome {
+    /// すべて通った。
+    Passed(Passed),
+    /// 関門 3a だけに外れた (手がかりを待つ候補。04 §5.2 の関門 3a の「訂正の新しい値」)。検証済みの訂正の許しを
+    /// 使うときだけ単位になる。
+    CueMissing(Passed),
+    /// 最初に外れた関門の理由。
+    Dropped(Reason),
+}
+
+/// 属性の決め方と関門 1〜7 を当て、関門 3a だけに外れた候補は記録する形も返す (04 §5.2 の関門 3a の「訂正の新しい
+/// 値」)。関門 3a とほかの関門の両方に外れた候補は、最初に外れた `no_cue` で捨てる。
+pub(crate) fn screen_outcome(env: &Env<'_>, evidence: &Evidence<'_>, unit: &LedgerUnit) -> Outcome {
+    match screen_with(env, evidence, unit, Cue::Required) {
+        Ok(p) => Outcome::Passed(p),
+        Err(Reason::NoCue) => match screen_with(env, evidence, unit, Cue::Waived) {
+            Ok(p) => Outcome::CueMissing(p),
+            Err(_) => Outcome::Dropped(Reason::NoCue),
+        },
+        Err(r) => Outcome::Dropped(r),
+    }
+}
+
+fn screen_with(
+    env: &Env<'_>,
+    evidence: &Evidence<'_>,
+    unit: &LedgerUnit,
+    cue: Cue,
+) -> Result<Passed, Reason> {
     let rules = env.rules;
     let mut notes = BTreeSet::new();
 
@@ -814,6 +866,7 @@ pub fn screen(env: &Env<'_>, evidence: &Evidence<'_>, unit: &LedgerUnit) -> Resu
     let sentences = sentences_at(sent, place, Cut::Delimiters);
     // 関門 3a: `cue = true` の属性は、値の位置が掛かる文のどれかに、その属性の手がかりの語を求める。
     if let Some(d) = dict
+        && cue == Cue::Required
         && d.attribute().cue
         && !sentences
             .iter()
@@ -823,7 +876,8 @@ pub fn screen(env: &Env<'_>, evidence: &Evidence<'_>, unit: &LedgerUnit) -> Resu
     }
     // 関門 3b: 値の位置が掛かる節の否定の印と叙法が合う。値の意味が否定を含む属性は否定の印を見ず、その否定
     // (`negated`) は、否定を終える語が値の文にあるときだけ通す (LLM の誤り 1 つで、食べられないものの記録を終え
-    // ないため)。
+    // ないため)。値の位置が訂正の型の `{new}` の穴の中なら、節を穴との重なりにする (型の否定の語は `{old}` の側に
+    // 付くので)。
     let extras = rules.extras();
     if dict.is_some_and(DictAttribute::negative) {
         if mood == Mood::Negated
@@ -834,8 +888,16 @@ pub fn screen(env: &Env<'_>, evidence: &Evidence<'_>, unit: &LedgerUnit) -> Resu
             return Err(Reason::Mood);
         }
     } else {
+        let contrast = u
+            .contrast
+            .as_ref()
+            .filter(|h| h.start <= place.start && place.end <= h.end);
         let negation = sentences.iter().any(|s| {
-            let clause = clause_at(sent, s, place, &extras);
+            let mut clause = clause_at(sent, s, place, &extras);
+            if let Some(h) = contrast {
+                let start = clause.start.max(h.start);
+                clause = start..clause.end.min(h.end).max(start);
+            }
             has_negation(sent, &clause, place, &extras)
         });
         if negation != (mood == Mood::Negated) {
@@ -872,6 +934,11 @@ pub fn screen(env: &Env<'_>, evidence: &Evidence<'_>, unit: &LedgerUnit) -> Resu
     }
     if let Some((o, _)) = &old {
         check_text(rules, o)?;
+    }
+    // 関門 6 の値の位置の節: 値の位置が掛かる節 (関門 3b の節) に、役割の詐称・応答の仕方の指定・ほかの指示への
+    // 言及があれば捨てる (B2 が指示の文の一部を値にしても、値だけの検査を抜けないため)。
+    for s in &sentences {
+        check_clause(rules, &sent[clause_at(sent, s, place, &extras)])?;
     }
     // 関門 6a: 機微な情報 (値・`old`・自由記述の属性)。
     let free_text = match &aspect {

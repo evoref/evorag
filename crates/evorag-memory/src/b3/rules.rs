@@ -2,7 +2,7 @@
 //!
 //! - [`Rules`]: 関門に当てる規則の集まり。旧エンジンと共有する同梱の規則 (`rules/common.toml`・
 //!   `rules/<言語>.toml`) と、v0.5 で足した規則 (`rules/b3.toml`: 関門 3b の否定の印・関門 5 の応答する側を表す語・
-//!   関門 6a の機微な情報) を合わせて持つ。
+//!   関門 6 の値の位置の節の指示・関門 6a の機微な情報) を合わせて持つ。
 //! - [`Dictionary`]: 辞書の属性 (`attributes.toml`) に、v0.5 の宣言 (層・別名・値の意味が否定を含む属性) を足した
 //!   もの。属性の決め方 (§5.2) で自由記述の属性を辞書の属性に写すのに使う。
 
@@ -20,7 +20,7 @@ use crate::value_key::normalize_v1;
 
 /// 関門の実装の版 (規則の TOML の版とは別。関門の当て方のコードを変えたら上げる。導出の指紋と関門の結果の覚え
 /// (04 §5.3) に入る)。
-pub const GATES_VERSION: u32 = 1;
+pub const GATES_VERSION: u32 = 2;
 
 /// 前のふるいの規則の版 (台帳の `inputs` の `prefilter`、04 §5.2.1)。B2 と同じ定数 ([`crate::prefilter::PREFILTER_V1`])
 /// を使う。関門は今の規則の前のふるいで本文を見るので、関門の結果の覚えの鍵に入れる。
@@ -38,6 +38,10 @@ pub struct LanguageExtra {
     pub polarity_clause_break: Vec<String>,
     /// 関門 3b: 値の意味が否定を含む属性の `negated` を通す、否定を終える語 (「食べられるようになった」など)。
     pub negative_end: Vec<String>,
+    /// 関門 6 の値の位置の節: 応答の仕方の指定・ほかの指示を無視させる語・役を演じさせる語 (04 §5.2)。
+    pub instruction_clause: Vec<String>,
+    /// `instruction_clause` の一致が、この語の一致 1 つにすっかり収まるときは数えない (事実を述べる形)。
+    pub instruction_clause_exclude: Vec<String>,
     /// 関門 6a の機微な情報。
     pub sensitive: Sensitive,
 }
@@ -158,6 +162,8 @@ impl B3Rules {
                 ("negation_mark_exclude", &x.negation_mark_exclude),
                 ("polarity_clause_break", &x.polarity_clause_break),
                 ("negative_end", &x.negative_end),
+                ("instruction_clause", &x.instruction_clause),
+                ("instruction_clause_exclude", &x.instruction_clause_exclude),
                 ("sensitive.exclude", &x.sensitive.exclude),
                 ("sensitive.address_shapes", &x.sensitive.address_shapes),
             ] {

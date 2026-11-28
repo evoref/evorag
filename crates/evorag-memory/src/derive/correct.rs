@@ -87,8 +87,10 @@ pub(super) struct Prepared {
     pub rev: u32,
     /// 新しい値の範囲 (入力の順の位置。新しい値の候補の値の範囲)。
     pub new_range: ByteRange,
-    /// 古い値 (`{old}` の穴の中で一致した保存した本文の部分文字列)。
+    /// 古い値 (`{old}` の穴の全体の保存した本文の部分文字列)。
     pub old: Recorded,
+    /// 穴が主題の語句で始まるときの、その後ろの古い値 (04 §6 の「主題の語句」。畳みは穴の全体を先に試す)。
+    pub old_topic: Option<Recorded>,
     /// 新しい値の単位の候補 (畳みの候補の番号。入力の順)。
     pub cands: Vec<usize>,
     /// 関門 4 で古い値を探す本文のターン (直前の応答と、同じセッションのそれより前の利用者の発話)。
@@ -110,6 +112,43 @@ fn trim_old(text: &str, r: &Range<usize>) -> Option<Range<usize>> {
     let lead = s.len() - s.trim_start_matches(edge).len();
     let trail = s.len() - s.trim_end_matches(edge).len();
     (lead + trail < s.len()).then(|| r.start + lead..r.end - trail)
+}
+
+/// 主題の語句の後の助詞 (04 §6 の「主題の語句」)。
+const TOPIC_PARTICLES: [&str; 2] = ["は", "って"];
+
+/// 古い値の穴 `whole` (前後の読点・空白を除いたもの) の、主題の語句の後ろ (04 §6 の「主題の語句」)。穴が、1 文字
+/// 以上の「の」を含まない主題の語句と、その後の最初の「は」か「って」で始まり、その後ろが空でないときだけ。
+fn topic_tail(text: &str, whole: &Range<usize>) -> Option<Range<usize>> {
+    let s = text.get(whole.clone())?;
+    let (i, n) = TOPIC_PARTICLES
+        .iter()
+        .filter_map(|p| s.find(p).map(|i| (i, p.len())))
+        .min_by_key(|&(i, _)| i)?;
+    let topic = &s[..i];
+    if topic.is_empty() || topic.contains('の') {
+        return None;
+    }
+    trim_old(text, &(whole.start + i + n..whole.end))
+}
+
+/// 手がかりを待つ候補の値と比べるとき、`{new}` の穴の末尾から 1 回だけ除く語 (04 §5.2 の関門 3a の「訂正の新しい
+/// 値」)。長いものから試す。
+const COPULAS: [&str; 4] = ["でした", "だった", "です", "だ"];
+
+/// `{new}` の穴 `hole` (前後の記号・空白を除いたもの) が、値の範囲 `value` と同じか、末尾の [`COPULAS`] の 1 つを
+/// 除くと同じか。
+fn hole_is_value(text: &str, hole: &Range<usize>, value: &Range<usize>) -> bool {
+    if hole == value {
+        return true;
+    }
+    let Some(h) = text.get(hole.clone()) else {
+        return false;
+    };
+    COPULAS.iter().any(|c| {
+        h.ends_with(c)
+            && trim_separators(text, &(hole.start..hole.end - c.len())).as_ref() == Some(value)
+    })
 }
 
 fn to_range(r: ByteRange) -> Range<usize> {
@@ -216,10 +255,15 @@ pub(super) fn prepare(
                 v.end == hole.end
             }
     };
+    // 手がかりを待つ候補 (関門 3a だけに外れたもの) は、穴が値の全体のときだけ新しい値の候補にする (04 §5.2 の
+    // 関門 3a の「訂正の新しい値」。主題の語句で切った古い値の許しは、畳みで付けない)。
     let aligned: Vec<(usize, &Cand)> = cands
         .iter()
         .copied()
-        .filter(|(_, c)| at_edge(&c.passed))
+        .filter(|(_, c)| {
+            at_edge(&c.passed)
+                && (!c.cueless || hole_is_value(text, &hole, &to_range(c.passed.value.range)))
+        })
         .collect();
     if aligned.is_empty() {
         // 新しい値の候補が忘れた値だった (関門 8 で捨てた) ときは、忘れた値として数える (04 §6)。
@@ -246,19 +290,23 @@ pub(super) fn prepare(
     if unquoted.is_empty() {
         return Err(CorrectionReason::Quoted);
     }
-    // 古い値: `{old}` の穴の全体 (前後の読点・空白を除く) の保存した本文。
-    let old_at = trim_old(text, &old_range).ok_or(CorrectionReason::OldNotFound)?;
-    let old_text = text
-        .get(old_at.clone())
-        .ok_or(CorrectionReason::OldNotFound)?;
-    let old = Recorded {
-        text: old_text.to_owned(),
-        range: ByteRange {
-            start: u32::try_from(old_at.start).map_err(|_| CorrectionReason::OldNotFound)?,
-            end: u32::try_from(old_at.end).map_err(|_| CorrectionReason::OldNotFound)?,
-        },
-        keys: ValueKeys::of(inputs.env.key, old_text),
+    // 古い値: `{old}` の穴の全体 (前後の読点・空白を除く) の保存した本文と、主題の語句の後ろ。
+    let recorded = |at: &Range<usize>| -> Result<Recorded, CorrectionReason> {
+        let t = text.get(at.clone()).ok_or(CorrectionReason::OldNotFound)?;
+        Ok(Recorded {
+            text: t.to_owned(),
+            range: ByteRange {
+                start: u32::try_from(at.start).map_err(|_| CorrectionReason::OldNotFound)?,
+                end: u32::try_from(at.end).map_err(|_| CorrectionReason::OldNotFound)?,
+            },
+            keys: ValueKeys::of(inputs.env.key, t),
+        })
     };
+    let old_at = trim_old(text, &old_range).ok_or(CorrectionReason::OldNotFound)?;
+    let old = recorded(&old_at)?;
+    let old_topic = topic_tail(text, &old_at)
+        .map(|r| recorded(&r))
+        .transpose()?;
     // 関門 5: 向き。古い値と新しい値が値の鍵か照合の形で同じなら落とす。
     let directed: Vec<(usize, &Cand)> = unquoted
         .into_iter()
@@ -277,6 +325,7 @@ pub(super) fn prepare(
     };
     // 忘れた値を訂正で戻さない (04 §6 の「判定の入力」。entity と属性を問わない広い側)。
     let mut keys: Vec<ValueKeys> = vec![old.keys];
+    keys.extend(old_topic.as_ref().map(|o| o.keys));
     keys.extend(directed.iter().map(|(_, c)| c.passed.value.keys));
     if inputs
         .directives
@@ -290,6 +339,7 @@ pub(super) fn prepare(
         rev: corr.rev,
         new_range,
         old,
+        old_topic,
         cands: directed.iter().map(|(i, _)| *i).collect(),
         context: Vec::new(),
     }))
@@ -308,6 +358,44 @@ mod tests {
         assert_eq!(trim_separators("、。 ", &(0.."、。 ".len())), None);
         let o = " 大阪、";
         assert_eq!(trim_old(o, &(0..o.len())).map(|r| &o[r]), Some("大阪"));
+    }
+
+    #[test]
+    fn the_old_value_drops_a_topic_without_a_possessive() {
+        fn tail(t: &str) -> Option<&str> {
+            topic_tail(t, &(0..t.len())).map(|r| &t[r])
+        }
+        assert_eq!(tail("誕生日は5月3日"), Some("5月3日"));
+        assert_eq!(tail("好きな色って青"), Some("青"));
+        assert_eq!(tail("住まいは 大阪"), Some("大阪"));
+        // 名前の中の「は」でも切った形を作る (畳みは穴の全体を先に試す)。
+        assert_eq!(tail("ちはる"), Some("る"));
+        // 「の」を含む主題・穴の頭の「は」・後ろが空・「は」の無い穴は切らない。
+        for t in [
+            "妻の実家は大阪",
+            "私の誕生日は5月3日",
+            "はるか",
+            "東京は",
+            "Denver",
+            "東大阪",
+        ] {
+            assert_eq!(tail(t), None, "{t:?}");
+        }
+    }
+
+    #[test]
+    fn a_cueless_value_must_fill_the_new_hole() {
+        let at = |t: &str, v: &str| {
+            let i = t.find(v).expect("present");
+            hole_is_value(t, &(0..t.len()), &(i..i + v.len()))
+        };
+        assert!(at("東京", "東京"));
+        assert!(at("奈良でした", "奈良"));
+        assert!(at("東京 です", "東京"));
+        assert!(at("Boulder", "Boulder"));
+        assert!(!at("東京に出張です", "東京"));
+        assert!(!at("We moved to Kyoto", "Kyoto"));
+        assert!(!at("東京ですね", "東京"));
     }
 
     #[test]
