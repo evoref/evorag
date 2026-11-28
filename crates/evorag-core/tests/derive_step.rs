@@ -1,0 +1,647 @@
+//! 全件の導出 (B4) の sleep-time の手順 (04 §4 の手順 4、§5.3、v0.5 の根)。台帳の後に単位と導出の指紋を書き、
+//! 起動時の軽い検査で記録した成分が今と合えば導き直さない。llama-server は記録の再生で置き換える (09 §3.3)。
+//!
+//! 会話と指示は、コアを起動する前に v0.5 の根へ直接書いておく (v0.5 の根の忘れる・private の操作は M5.4 で入る)。
+//! 会話の文と値は架空のもの。
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use evorag_core::{Core, CoreConfig, LedgerStats, MemoryConfig, PromptLanguage, RootFormat};
+use evorag_llm::Generation;
+use evorag_llm::replay::ReplayClient;
+use evorag_memory::{
+    AssistantTurn, DirectiveBody, DirectiveOp, KIND_SESSION, KIND_TURN, KIND_UNIT, ModelProbeBody,
+    TurnState, UnitBody, UnitState, Writes,
+};
+use evorag_store::testutil::TempDir;
+use evorag_store::{
+    Envelope, OpenOptions, Read, Store, WriteOp, WriteRequest, Writer, WriterHandle, meta,
+};
+use evorag_types::api::{Command, Event};
+use evorag_types::{Id, ManualClock, Timestamp, UuidV7Gen};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+const NOW: i64 = 1_795_000_000_000;
+const MIN: i64 = 60_000;
+
+fn chat_key() -> String {
+    let meta = evorag_llm::ModelMeta {
+        n_params: Some(1),
+        size: Some(2),
+        n_vocab: Some(3),
+        n_ctx_train: None,
+    };
+    evorag_llm::model_key("/m/chat.gguf", &meta, "chat.gguf")
+}
+
+/// 応答のモデル (記録の再生の llama-server)。`chats` は順に使う答え。
+fn chat(chats: &[String]) -> ReplayClient {
+    ReplayClient::from_json(&format!(
+        r#"{{
+          "props": {{"build_info": "b1-test", "model_path": "/m/chat.gguf", "total_slots": 1,
+                     "default_generation_settings": {{"n_ctx": 8192}}}},
+          "models": {{"data": [{{"id": "chat.gguf", "meta": {{"n_params": 1, "size": 2, "n_vocab": 3}}}}]}},
+          "health": true,
+          "chats": [{}]
+        }}"#,
+        chats.join(", ")
+    ))
+    .expect("a cassette")
+}
+
+/// 生成を終えた答え。
+fn out(text: &str) -> String {
+    format!(
+        r#"{{"events": [{{"delta": {}}}, {{"done": {{"prompt_tokens": 120, "completion_tokens": 30}}}}]}}"#,
+        serde_json::to_string(text).expect("a string")
+    )
+}
+
+/// 単位の候補 1 つ (wire の形)。
+fn unit(s: u32, a: &str, v: &str) -> String {
+    format!(
+        r#"{{"s": {s}, "l": "world", "e": "self", "a": "{a}", "v": "{v}", "m": "fact", "tn": "current", "old": "", "when": ""}}"#
+    )
+}
+
+/// B2 の出力。
+fn output(keys: &[&str], units: &[String]) -> String {
+    out(&format!(
+        r#"{{"keys": {}, "units": [{}], "corrections": []}}"#,
+        serde_json::to_string(keys).expect("keys"),
+        units.join(", ")
+    ))
+}
+
+/// コアを起動する前に、v0.5 の根に会話・点検の結果・指示を書く口。
+struct Seed {
+    store: Arc<Store>,
+    handle: WriterHandle,
+    thread: Option<std::thread::JoinHandle<()>>,
+    clock: Arc<ManualClock>,
+    ids: Arc<UuidV7Gen>,
+}
+
+impl Seed {
+    fn open(root: &Path, at: i64, seed: u64) -> Self {
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
+        let (kinds, plan) = evorag_memory::v05_root();
+        let (store, _) = Store::open_with(
+            OpenOptions {
+                data_root: root.to_path_buf(),
+                evorag_version: "0.5.0".into(),
+                kinds,
+                clock: clock.clone(),
+                ids: Arc::new(UuidV7Gen::with_seed(clock.clone(), seed)),
+                config_file: None,
+            },
+            plan,
+        )
+        .expect("open the v0.5 root");
+        let store = Arc::new(store);
+        let (writer, handle) = Writer::new(store.clone()).expect("a writer");
+        let thread = std::thread::spawn(move || writer.run());
+        Self {
+            store,
+            handle,
+            thread: Some(thread),
+            ids: Arc::new(UuidV7Gen::with_seed(clock.clone(), seed + 100)),
+            clock,
+        }
+    }
+
+    fn writes(&self) -> Writes<'_> {
+        Writes {
+            clock: &*self.clock,
+            ids: &*self.ids,
+        }
+    }
+
+    fn write(&self, ops: Vec<WriteOp>) {
+        self.handle
+            .submit_wait(WriteRequest::conversation(ops))
+            .expect("write");
+    }
+
+    fn get(&self, kind: &str, id: Id) -> Envelope {
+        match self.store.read().expect("read").get(kind, id).expect("get") {
+            Some(Read::Ok(e)) => e,
+            other => panic!("{kind} {id} is not readable: {other:?}"),
+        }
+    }
+
+    fn session(&self, title: &str) -> Id {
+        let (id, ops) = self.writes().create_session(title).expect("a session");
+        self.write(ops);
+        id
+    }
+
+    /// 往復 1 つ (発話と完了した応答)。1 秒ずつ時計を進める。
+    fn pair(&self, session: Id, user: &str, reply: &str) -> Id {
+        self.clock.advance(1_000);
+        let s = self.get(KIND_SESSION, session);
+        let (u, ops) = self.writes().user_turn(&s, user).expect("an utterance");
+        self.write(ops);
+        self.clock.advance(1_000);
+        let s = self.get(KIND_SESSION, session);
+        let ue = self.get(KIND_TURN, u);
+        let (_, ops) = self
+            .writes()
+            .assistant_turn(
+                &s,
+                &ue,
+                AssistantTurn {
+                    state: TurnState::Completed,
+                    text: reply.into(),
+                    model_key: Some(chat_key()),
+                    generation: None,
+                    attached: Vec::new(),
+                    error: None,
+                    recall: None,
+                    obs: None,
+                },
+            )
+            .expect("a reply");
+        self.write(ops);
+        u
+    }
+
+    /// 点検の結果 (型縛りと B2 の型の点検に通った)。
+    fn probe(&self) {
+        let ops = self
+            .writes()
+            .save_probe(
+                None,
+                &ModelProbeBody {
+                    role: "chat".into(),
+                    model_key: chat_key(),
+                    build_info: "b1-test".into(),
+                    structured_ok: Some(true),
+                    thinking_off: Some(true),
+                    b2_ok: Some(true),
+                    ..ModelProbeBody::default()
+                },
+            )
+            .expect("a probe");
+        self.write(ops);
+    }
+
+    /// 値の鍵 (04 §5.6) の 16 進 (忘れるの鍵が無ければ作る)。
+    fn vk(&self, value: &str) -> String {
+        let key = evorag_core::forget_key::ensure(&self.store, Some(&self.handle)).expect("a key");
+        evorag_memory::value_key(key.key().expect("ready"), value).to_hex()
+    }
+
+    /// 自分の属性 `aspect` の値 `value` の private の指示 (後継まで効く)。
+    fn private(&self, aspect: &str, value: &str) -> Id {
+        let mut d = DirectiveBody::new(DirectiveOp::Private);
+        d.entity = Some("self".into());
+        d.aspect = Some(aspect.into());
+        d.vks = vec![self.vk(value)];
+        let (id, ops) = self.writes().directive(&d).expect("a directive");
+        self.write(ops);
+        id
+    }
+
+    /// 記録した単位 (ID の順)。
+    fn units(&self) -> Vec<(Id, UnitBody)> {
+        let r = self.store.read().expect("read");
+        let mut out = Vec::new();
+        r.for_each(KIND_UNIT, |x| {
+            if let Read::Ok(e) = x {
+                out.push((e.id, e.body_as::<UnitBody>().expect("a unit body")));
+            }
+            true
+        })
+        .expect("for each");
+        out
+    }
+
+    /// 記録した導出の指紋 (`meta` の `memory.derive_fingerprint`)。
+    fn fingerprint(&self) -> Option<serde_json::Value> {
+        self.store
+            .read()
+            .expect("read")
+            .meta(meta::DERIVE_FINGERPRINT)
+            .expect("meta")
+            .map(|s| serde_json::from_str(&s).expect("json"))
+    }
+}
+
+impl Drop for Seed {
+    fn drop(&mut self) {
+        self.handle.shutdown();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn config(root: &Path, at: i64) -> CoreConfig {
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
+    let mut aux = evorag_llm::RequestExtra::new();
+    aux.insert(
+        "chat_template_kwargs".into(),
+        serde_json::json!({"enable_thinking": false}),
+    );
+    CoreConfig {
+        data_root: root.to_path_buf(),
+        root_format: RootFormat::V05,
+        config_file: None,
+        evorag_version: "0.5.0".into(),
+        prompt_language: PromptLanguage::Ja,
+        prompt_language_explicit: true,
+        generation: Generation::default(),
+        request_extra: Default::default(),
+        reserve_for_output: None,
+        backup_dir: None,
+        allow_unsafe_location: false,
+        probe: evorag_core::Probe::system(),
+        model_name: "test".into(),
+        ignored_config: Vec::new(),
+        embed: None,
+        rerank: None,
+        memory: MemoryConfig::default(),
+        aux_request_extra: aux,
+        probe_models: false,
+        sleep: evorag_core::SleepConfig::immediate(),
+        memory_enabled: true,
+        precompute: false,
+        clock: clock.clone(),
+        ids: Arc::new(UuidV7Gen::with_seed(clock, (at / 1_000) as u64)),
+    }
+}
+
+/// 起動して裏の処理が落ち着いたときの様子。
+#[derive(Debug)]
+struct Seen {
+    stats: LedgerStats,
+    keys: Vec<(Id, Vec<String>)>,
+    /// 届いた `FactsChanged` (足した・置き換えた・矛盾の数)。
+    notices: Vec<(usize, usize, usize)>,
+}
+
+fn drain(rx: &mut UnboundedReceiver<Event>) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let Event::FactsChanged {
+            added,
+            replaced,
+            contested,
+        } = ev
+        {
+            out.push((added, replaced, contested));
+        }
+    }
+    out
+}
+
+async fn run_core(root: &Path, at: i64, llm: &ReplayClient) -> Seen {
+    let (core, mut rx, _) = Core::start(config(root, at), Arc::new(llm.clone()))
+        .await
+        .expect("start");
+    core.settle().await;
+    core.settle_background().await;
+    let seen = Seen {
+        stats: core.ledger_stats(),
+        keys: core.indexed_segment_keys(),
+        notices: drain(&mut rx),
+    };
+    core.shutdown().await;
+    seen
+}
+
+/// 閉じた区切り 1 つ (2 往復)。セッションの ID を返す。
+fn seed_basic(root: &Path) -> Id {
+    let seed = Seed::open(root, NOW - 30 * MIN, 1);
+    seed.probe();
+    let s = seed.session("暮らし");
+    seed.pair(s, "私は京都に住んでいます。", "京都はいい街ですね。");
+    seed.pair(s, "週末は将棋を指します。", "将棋は奥が深いですね。");
+    s
+}
+
+fn basic_output() -> String {
+    output(
+        &["京都の暮らし", "将棋の趣味"],
+        &[unit(1, "residence", "京都"), unit(2, "hobby", "将棋")],
+    )
+}
+
+fn value_of<'u>(units: &'u [(Id, UnitBody)], aspect: &str) -> &'u UnitBody {
+    &units
+        .iter()
+        .find(|(_, u)| u.aspect == aspect)
+        .unwrap_or_else(|| panic!("no {aspect} unit in {units:?}"))
+        .1
+}
+
+/// 台帳を書いた後の同じ短い待機の中で、全件の導出が単位と導出の指紋 (軽い検査の成分・数えた理由の件数と一緒に)
+/// を書き、状態の行に件数だけを知らせる。起動し直しても、記録した成分が今と合うので導き直さない。
+///
+/// verifies: 04 §4 (手順 4・起動時の軽い検査), 04 §5.3 (導出の指紋・数えた理由・知らせ), 03 §3.1.1
+/// (`memory.derive_fingerprint`)
+#[tokio::test(flavor = "multi_thread")]
+async fn units_are_derived_after_ledgers_and_not_again_on_restart() {
+    let dir = TempDir::new("derive-basic");
+    let root = dir.path().to_path_buf();
+    seed_basic(&root);
+    let seen = run_core(&root, NOW, &chat(&[basic_output()])).await;
+    assert_eq!(seen.stats.derive_runs, 1, "{seen:?}");
+    assert_eq!(seen.stats.derived_units, Some(2));
+    assert_eq!(seen.notices, [(2, 0, 0)], "counts only");
+
+    let (units, fp) = {
+        let seed = Seed::open(&root, NOW + MIN, 9);
+        (seed.units(), seed.fingerprint().expect("a fingerprint"))
+    };
+    assert_eq!(units.len(), 2, "{units:?}");
+    let residence = value_of(&units, "residence");
+    assert_eq!(residence.value, "京都");
+    assert_eq!(residence.state, Some(UnitState::Live));
+    assert!(!residence.private);
+    assert_eq!(value_of(&units, "hobby").value, "将棋");
+    assert_eq!(fp["v"], 1);
+    assert_eq!(fp["units"], 2);
+    assert_eq!(fp["fingerprint"].as_str().map(str::len), Some(64));
+    assert!(fp["stamp"]["components"]["ledgers.count"].is_string());
+    assert_eq!(fp["counts"]["fold"]["added"], 2, "{fp}");
+    assert!(
+        !fp.to_string().contains("京都"),
+        "the record keeps no values: {fp}"
+    );
+
+    // 起動し直しても導き直さない (起動時の軽い検査で済む)。
+    let again = run_core(&root, NOW + 2 * MIN, &chat(&[])).await;
+    assert_eq!(again.stats.derive_runs, 0, "{again:?}");
+    assert!(again.stats.derive_skipped >= 1, "{again:?}");
+    assert!(again.notices.is_empty());
+    let seed = Seed::open(&root, NOW + 3 * MIN, 10);
+    assert_eq!(seed.units(), units, "the units are kept as they are");
+    assert_eq!(seed.fingerprint().expect("a fingerprint"), fp);
+}
+
+/// 指示が増えたら (記録した成分の指示の件数と最大の ID が合わない)、起動の後に導き直し、private の印を付ける。
+/// 台帳が増えたら、同じ短い待機の中で導き直す。
+///
+/// verifies: 04 §4 (起動時の軽い検査の成分), 04 §5.3 (入力を変える操作で指紋が変わる), 04 §7.5 (private の印)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_directive_or_ledger_derives_again() {
+    let dir = TempDir::new("derive-again");
+    let root = dir.path().to_path_buf();
+    seed_basic(&root);
+    run_core(&root, NOW, &chat(&[basic_output()])).await;
+    let before = {
+        let seed = Seed::open(&root, NOW + MIN, 9);
+        seed.private("residence", "京都");
+        seed.fingerprint().expect("a fingerprint")
+    };
+    let seen = run_core(&root, NOW + 2 * MIN, &chat(&[])).await;
+    assert_eq!(seen.stats.derive_runs, 1, "{seen:?}");
+    let after = {
+        let seed = Seed::open(&root, NOW + 3 * MIN, 10);
+        let units = seed.units();
+        assert!(value_of(&units, "residence").private);
+        assert!(!value_of(&units, "hobby").private);
+        seed.fingerprint().expect("a fingerprint")
+    };
+    assert_ne!(before["fingerprint"], after["fingerprint"]);
+
+    // 新しい区切りの台帳 (別の値) で、単位が足される。
+    {
+        let seed = Seed::open(&root, NOW + 4 * MIN, 11);
+        let s = seed.session("仕事");
+        seed.pair(s, "私の仕事は看護師です。", "大切なお仕事ですね。");
+    }
+    let seen = run_core(
+        &root,
+        NOW + 40 * MIN,
+        &chat(&[output(&["仕事"], &[unit(1, "occupation", "看護師")])]),
+    )
+    .await;
+    assert_eq!(seen.stats.derive_runs, 1, "{seen:?}");
+    assert_eq!(seen.stats.derived_units, Some(3));
+    assert_eq!(seen.notices, [(1, 0, 0)]);
+}
+
+/// 導出で private の印を付けた単位 (後継で private になったもの) の値は、区切りの鍵から除く。区切りの鍵は導出の後に
+/// 入れ替える。
+///
+/// verifies: 04 §5.5 (区切りの鍵の検査の導出の時点のふるい、導出の後の手順 5), 04 §7.5 (後継)
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_matching_private_units_are_left_out() {
+    let dir = TempDir::new("derive-private-keys");
+    let root = dir.path().to_path_buf();
+    {
+        let seed = Seed::open(&root, NOW - 30 * MIN, 1);
+        seed.probe();
+        // 趣味の別の値への private (後継まで効く)。この後に言った趣味の値も private になる。
+        seed.private("hobby", "囲碁");
+        let s = seed.session("暮らし");
+        seed.pair(s, "私は京都に住んでいます。", "京都はいい街ですね。");
+        seed.pair(s, "週末は将棋を指します。", "将棋は奥が深いですね。");
+    }
+    let seen = run_core(&root, NOW, &chat(&[basic_output()])).await;
+    assert_eq!(seen.stats.derive_runs, 1, "{seen:?}");
+    let units = Seed::open(&root, NOW + MIN, 9).units();
+    assert!(value_of(&units, "hobby").private, "a successor");
+    assert_eq!(seen.keys.len(), 1, "{seen:?}");
+    assert_eq!(
+        seen.keys[0].1,
+        ["京都の暮らし"],
+        "the key with the private value is screened"
+    );
+}
+
+/// セッションを消すと、その台帳が無くなるので導き直し、そのセッションだけを根拠とする単位が消える。
+///
+/// verifies: 04 §7.1 (セッションの削除で単位を全件導き直す), 04 §5.3 (台帳の成分で指紋が変わる)
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_session_derives_again() {
+    let dir = TempDir::new("derive-delete");
+    let root = dir.path().to_path_buf();
+    let session = seed_basic(&root);
+    let (core, mut rx, _) = Core::start(config(&root, NOW), Arc::new(chat(&[basic_output()])))
+        .await
+        .expect("start");
+    core.settle().await;
+    core.settle_background().await;
+    assert_eq!(core.ledger_stats().derive_runs, 1);
+    core.command(Command::OpenSession { id: session });
+    core.command(Command::DeleteSession);
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("an event")
+            .expect("open");
+        if matches!(ev, Event::SessionDeleted { .. }) {
+            break;
+        }
+    }
+    core.settle_background().await;
+    let stats = core.ledger_stats();
+    core.shutdown().await;
+    assert_eq!(stats.derive_runs, 2, "{stats:?}");
+    assert_eq!(stats.derived_units, Some(0));
+    let seed = Seed::open(&root, NOW + MIN, 9);
+    assert!(seed.units().is_empty());
+    assert_eq!(seed.fingerprint().expect("a fingerprint")["units"], 0);
+}
+
+/// 単位を書く途中で止まった (指紋を消した最初の依頼の後・指紋の無いまま単位の一部だけ) ときと、指紋が今の入力と
+/// 合わないときは、次の起動で導き直して同じ単位に戻る (導出は台帳と正本だけの関数)。
+///
+/// verifies: 04 §4 (要る作り直しは状態から求める), 04 §5.3 (全件の導出を定義にする), 03 §3.4 (単位は `None` で
+/// 書く)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_while_writing_units_is_derived_again() {
+    let dir = TempDir::new("derive-crash");
+    let root = dir.path().to_path_buf();
+    seed_basic(&root);
+    run_core(&root, NOW, &chat(&[basic_output()])).await;
+    let units = Seed::open(&root, NOW + MIN, 9).units();
+    assert_eq!(units.len(), 2);
+
+    // 指紋が無く、単位が 1 つ欠けている (分けた書き込みの途中で止まった形)。
+    {
+        let seed = Seed::open(&root, NOW + 2 * MIN, 10);
+        let gone = seed.get(KIND_UNIT, units[0].0);
+        let mut ops = evorag_memory::unit_delete_ops(&gone);
+        ops.push(WriteOp::SetDeriveFingerprint(None));
+        seed.write(ops);
+    }
+    let seen = run_core(&root, NOW + 3 * MIN, &chat(&[])).await;
+    assert_eq!(seen.stats.derive_runs, 1, "{seen:?}");
+    let seed = Seed::open(&root, NOW + 4 * MIN, 11);
+    assert_eq!(seed.units(), units);
+    let fp = seed.fingerprint().expect("a fingerprint");
+    drop(seed);
+
+    // 指紋が今の入力と合わない (別の版が書いた・壊れた) ときも導き直す。
+    {
+        let seed = Seed::open(&root, NOW + 5 * MIN, 12);
+        let mut wrong = fp.clone();
+        wrong["fingerprint"] = serde_json::json!("0".repeat(64));
+        wrong["stamp"]["components"]["ledgers.count"] = serde_json::json!("ff");
+        seed.write(vec![WriteOp::SetDeriveFingerprint(Some(wrong.to_string()))]);
+    }
+    let seen = run_core(&root, NOW + 6 * MIN, &chat(&[])).await;
+    assert_eq!(seen.stats.derive_runs, 1, "{seen:?}");
+    assert!(seen.notices.is_empty(), "nothing changed: {seen:?}");
+    let seed = Seed::open(&root, NOW + 7 * MIN, 13);
+    assert_eq!(seed.units(), units);
+    assert_eq!(seed.fingerprint().expect("a fingerprint"), fp);
+}
+
+/// v0.4 の形式の根 (比較の台) では導かず、単位も指紋も書かない。
+///
+/// verifies: 08 §2.6 (旧エンジンの根は変えない)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_v04_bench_root_is_not_derived() {
+    let dir = TempDir::new("derive-v04");
+    let root = dir.path().to_path_buf();
+    let mut cfg = config(&root, NOW);
+    cfg.root_format = RootFormat::V04Bench;
+    let (core, _rx, _) = Core::start(cfg, Arc::new(chat(&[]))).await.expect("start");
+    core.settle().await;
+    core.settle_background().await;
+    let stats = core.ledger_stats();
+    core.shutdown().await;
+    assert_eq!(stats.derive_runs, 0);
+    assert_eq!(stats.derive_skipped, 0);
+    let (kinds, plan) = (
+        evorag_memory::kinds(),
+        evorag_store::migrate::FormatPlan::current(),
+    );
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(NOW)));
+    let (store, _) = Store::open_with(
+        OpenOptions {
+            data_root: root.clone(),
+            evorag_version: "0.5.0".into(),
+            kinds,
+            clock: clock.clone(),
+            ids: Arc::new(UuidV7Gen::with_seed(clock, 3)),
+            config_file: None,
+        },
+        plan,
+    )
+    .expect("open the v0.4 root");
+    assert_eq!(store.meta(meta::DERIVE_FINGERPRINT).expect("meta"), None);
+}
+
+/// `import-v04` で作った根では、v0.4 で今の値でなかった値の表 (`import.v04_ended`) の値が導出で `Live` になったら、
+/// その値の `end` を足して導き直す (`origin` は `import`)。取り込んだターンの区切りに台帳がそろったら、照らし終えた
+/// 印を書く。
+///
+/// verifies: 04 §7.4 (`import-v04` の `end`), 03 §12.4 (`import.v04_ended` の `end` の足し方)
+#[tokio::test(flavor = "multi_thread")]
+async fn values_ended_in_v04_are_ended_after_the_derivation() {
+    let dir = TempDir::new("derive-import-ends");
+    let root = dir.path().to_path_buf();
+    seed_basic(&root);
+    {
+        let seed = Seed::open(&root, NOW - 20 * MIN, 5);
+        let table = evorag_memory::V04Ended {
+            v: evorag_memory::V04_ENDED_V,
+            done: false,
+            values: vec![evorag_memory::EndedValue {
+                entity: "self".into(),
+                aspect: "residence".into(),
+                vks: vec![seed.vk("京都")],
+                turn: None,
+            }],
+        };
+        seed.write(vec![
+            WriteOp::SetMetaOnce {
+                key: meta::IMPORT_SOURCE.into(),
+                value: serde_json::json!({"v": 1, "imported_at": NOW - 10 * MIN}).to_string(),
+            },
+            WriteOp::SetMetaOnce {
+                key: meta::IMPORT_REPORT.into(),
+                value: "{}".into(),
+            },
+            WriteOp::SetMetaLatest {
+                key: meta::IMPORT_V04_ENDED.into(),
+                value: serde_json::to_string(&table).expect("json"),
+            },
+        ]);
+    }
+    let seen = run_core(&root, NOW, &chat(&[basic_output()])).await;
+    assert_eq!(seen.stats.import_ends, 1, "{seen:?}");
+    assert_eq!(seen.stats.derive_runs, 1);
+    let seed = Seed::open(&root, NOW + MIN, 9);
+    let units = seed.units();
+    assert_eq!(
+        value_of(&units, "residence").state,
+        Some(UnitState::Superseded),
+        "the value was not current in v0.4"
+    );
+    assert_eq!(value_of(&units, "hobby").state, Some(UnitState::Live));
+    let r = seed.store.read().expect("read");
+    let mut ends = Vec::new();
+    r.for_each(evorag_memory::KIND_DIRECTIVE, |x| {
+        if let Read::Ok(e) = x {
+            let b: DirectiveBody = e.body_as().expect("a directive");
+            ends.push((b.op, b.origin));
+        }
+        true
+    })
+    .expect("for each");
+    assert_eq!(ends, [("end".to_owned(), "import".to_owned())]);
+    let table: evorag_memory::V04Ended = serde_json::from_str(
+        &r.meta(meta::IMPORT_V04_ENDED)
+            .expect("meta")
+            .expect("the table"),
+    )
+    .expect("json");
+    assert!(table.done, "the imported segment has its ledger");
+    drop(r);
+    drop(seed);
+
+    // 照らし終えた後は足さず、導き直しもしない。
+    let again = run_core(&root, NOW + 2 * MIN, &chat(&[])).await;
+    assert_eq!(again.stats.import_ends, 0);
+    assert_eq!(again.stats.derive_runs, 0, "{again:?}");
+}

@@ -221,21 +221,15 @@ impl Components<'_> {
         l
     }
 
-    /// 指紋の (名前, 値) の組 (決まった順)。`light` なら、台帳ごとの成分の代わりに台帳の件数と最大の ID を入れる
+    /// 指紋の (名前, 値) の組 (決まった順)。`counted` なら、台帳ごとの成分の代わりに台帳の件数と最大の ID を入れる
     /// (起動時の軽い検査の成分、04 §5.3)。
-    fn pairs(&self, light: bool) -> Vec<(String, Vec<u8>)> {
-        let ledgers = self.sorted_ledgers();
+    fn pairs(&self, counted: Option<(u64, Option<Id>)>) -> Vec<(String, Vec<u8>)> {
         let mut out = Vec::new();
-        if light {
-            out.push((
-                "ledgers.count".to_owned(),
-                ledgers.len().to_string().into_bytes(),
-            ));
-            out.push((
-                "ledgers.max".to_owned(),
-                id_bytes(ledgers.last().map(|l| l.id)),
-            ));
+        if let Some((count, max)) = counted {
+            out.push(("ledgers.count".to_owned(), count.to_string().into_bytes()));
+            out.push(("ledgers.max".to_owned(), id_bytes(max)));
         } else {
+            let ledgers = self.sorted_ledgers();
             let mut v = Vec::with_capacity(ledgers.len() * 48);
             for l in &ledgers {
                 v.extend(l.id.as_bytes());
@@ -261,9 +255,18 @@ impl Components<'_> {
     /// 選択)。指紋と一緒に記録し、今の成分と比べて、合わなければ全件を導き直す。
     #[must_use]
     pub fn stamp(&self) -> Stamp {
+        let ledgers = self.sorted_ledgers();
+        let count = u64::try_from(ledgers.len()).unwrap_or(u64::MAX);
+        self.stamp_counted(count, ledgers.last().map(|l| l.id))
+    }
+
+    /// [`Self::stamp`] を、台帳の件数 `count` と最大の ID `max` から求める (`ledgers` は見ない)。起動時に台帳の本体を
+    /// 読まずに (キーだけを数えて) 比べるため (NFR-101)。ID の重ならない台帳の集合なら、[`Self::stamp`] と同じ。
+    #[must_use]
+    pub fn stamp_counted(&self, count: u64, max: Option<Id>) -> Stamp {
         Stamp {
             components: self
-                .pairs(true)
+                .pairs(Some((count, max)))
                 .into_iter()
                 .map(|(k, v)| (k, hex(&v)))
                 .collect(),
@@ -274,7 +277,7 @@ impl Components<'_> {
 /// 導出の指紋 (04 §5.3)。
 #[must_use]
 pub fn fingerprint(c: &Components<'_>) -> Fingerprint {
-    let pairs = c.pairs(false);
+    let pairs = c.pairs(None);
     Fingerprint(hash_pairs(
         FINGERPRINT_LABEL,
         pairs.iter().map(|(k, v)| (k.as_str(), v.as_slice())),
@@ -517,6 +520,13 @@ mod tests {
             },
         ];
         assert_ne!(s, base(&added, &v).stamp());
+        // 件数と最大の ID だけから求めても同じ (起動時に本体を読まずに比べる)。
+        assert_eq!(base(&[], &v).stamp_counted(1, Some(id(1))), s);
+        assert_eq!(
+            base(&[], &v).stamp_counted(2, Some(id(2))),
+            base(&added, &v).stamp()
+        );
+        assert_ne!(base(&[], &v).stamp_counted(2, Some(id(1))), s);
         let json = serde_json::to_string(&s).expect("serializes");
         assert_eq!(serde_json::from_str::<Stamp>(&json).expect("parses"), s);
     }

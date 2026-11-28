@@ -116,6 +116,9 @@ pub enum WriteOp {
     /// 起動時の退避の写し直しの job の作り直しを済ませた (`meta` の `forget.recheck` を消す)。job を書くのと
     /// 同じ依頼に入れる。
     ClearForgetRecheck,
+    /// 導出の指紋 (`meta` の `memory.derive_fingerprint`、03 §3.1.1・04 §5.3) を書く (`None` なら消す)。上書きして
+    /// よい派生の値で、ジャーナルには書かない。単位と同じ依頼に入れる (03 §4.2 の規則 12 の突き合わせでは消す)。
+    SetDeriveFingerprint(Option<String>),
     /// コミットの後に、ジャーナルから ID ごとの `put` の行を除く書き直し (03 §6 の「削除と忘れる」)。DB には何も
     /// 書かない。忘れるでは、指示の `put` と伏せ字にしたターンの `Patch` と同じ依頼に入れる (伏せ字の後の行を
     /// 追記してから書き直す)。sleep-time の試し直しと起動時の当て直しは、この操作だけの依頼で送る (そのときは
@@ -680,6 +683,7 @@ pub(crate) fn apply_op(
         WriteOp::ClearPendingDeletes => tx.clear_pending_deletes()?,
         WriteOp::SetCompactPending => tx.set_compact_pending()?,
         WriteOp::ClearForgetRecheck => tx.clear_forget_recheck()?,
+        WriteOp::SetDeriveFingerprint(value) => tx.set_derive_fingerprint(value.as_deref())?,
         // コミットの後に書き手が行う・ジャーナルの行の書き方だけを決める (DB には書かない)。
         WriteOp::RewriteJournal(_) | WriteOp::GroupJournalLines => {}
     }

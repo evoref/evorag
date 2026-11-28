@@ -20,9 +20,11 @@
 //! - `flow`: 区切り 1 つの呼び出しの進め方 (I/O の無い状態機械)。
 //! - `call`: 止め方・要求の受け取り・区切り 1 つの呼び出し。
 //! - `save`: 台帳と区切りを書く。
+//! - `derive`: 全件の導出 (B4) で単位と指紋を書く (04 §5.3、手順 4)。
 //! - `keys`: 使う台帳の `keys` から区切りの鍵を作り、語彙とベクトルの索引に入れる (04 §5.5、手順 5)。
 
 mod call;
+pub(crate) mod derive;
 mod flow;
 pub(crate) mod keys;
 mod save;
@@ -90,16 +92,29 @@ pub struct LedgerStats {
     pub segment_keys_changed: usize,
     /// このプロセスの間に、区切りの鍵の項目を除いた区切りの数 (鍵が無くなった・区切りが消えた)。
     pub segment_keys_removed: usize,
+    /// このプロセスの間に、全件の導出をして単位を書いた回数 (04 §5.3)。
+    pub derive_runs: usize,
+    /// このプロセスの間に、導出の指紋 (起動時は軽い検査の成分) が記録と合って、導き直さなかった回数。
+    pub derive_skipped: usize,
+    /// 最後に導いたときの単位の数 (このプロセスで導いていなければ `None`)。
+    pub derived_units: Option<usize>,
+    /// このプロセスの間に `import.v04_ended` の表で足した `end` の数 (04 §7.4)。
+    pub import_ends: usize,
 }
 
 pub(crate) fn stats(inner: &Inner) -> LedgerStats {
     let (segment_keys_changed, segment_keys_removed) = keys::counts(inner);
+    let d = derive::stats(inner);
     let st = state(inner);
     LedgerStats {
         nothing_sent: st.unsent.len(),
         halted: st.halted.as_ref().map(|(_, r)| *r),
         segment_keys_changed,
         segment_keys_removed,
+        derive_runs: d.runs,
+        derive_skipped: d.skipped,
+        derived_units: d.units,
+        import_ends: d.import_ends,
     }
 }
 
@@ -314,7 +329,9 @@ pub(crate) async fn run(inner: &Arc<Inner>, generation: u64) -> Option<bool> {
         match calling.segment(work, &info.build_info, &mut stop).await {
             Done::Written => {
                 progressed = true;
-                // 使う台帳が替わりうるので、区切りの鍵を突き合わせ直す (04 §5.5 の「作り直し」)。
+                // 台帳が増えた・替わったので導き直し、使う台帳が替わりうるので区切りの鍵を突き合わせ直す (04 §4 の
+                // 手順 4、§5.5 の「作り直し」)。
+                derive::touch(inner);
                 keys::touch(inner);
             }
             Done::Skipped | Done::Unsent | Done::Rejected => {}

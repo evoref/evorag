@@ -315,6 +315,8 @@ struct Inner {
     ledgers: Mutex<ledgers::State>,
     /// 区切りの鍵を索引に入れる手順の状態 (04 §5.5、v0.5 の根)。
     segment_keys: Mutex<ledgers::keys::State>,
+    /// 全件の導出の手順の状態 (04 §5.3、v0.5 の根。関門の結果の覚えを含む)。
+    derive: Mutex<ledgers::derive::State>,
     /// 事実の抽出の手順の状態 (04 §5.2.1)。
     extraction: Mutex<extraction::State>,
     /// 訂正の候補の検証の手順の状態 (04 §6)。
@@ -697,6 +699,7 @@ impl Core {
             notes: Mutex::new(notes::State::default()),
             ledgers: Mutex::new(ledgers::State::default()),
             segment_keys: Mutex::new(ledgers::keys::State::default()),
+            derive: Mutex::new(ledgers::derive::State::default()),
             extraction: Mutex::new(extraction::State::default()),
             correction: Mutex::new(correction::State::default()),
             fact_table: Mutex::new(fact_table::State::default()),
@@ -767,6 +770,8 @@ impl Core {
             // 古い版で消した会話の派生の記録を、DB・索引・退避から除く (03 §4.2 の規則 12)。
             orphans::reconcile(&worker, gone).await;
             embedding::open(&worker).await;
+            // 導出の指紋と一緒に記録した成分を今と比べる (v0.5 の根。合わなければ裏の処理で導き直す、04 §4)。
+            ledgers::derive::check_at_start(&worker).await;
             // 区切りの鍵を索引に合わせる (v0.5 の根。前の起動の後に変わった区切りだけを入れ替える、04 §5.5)。
             ledgers::keys::sync(&worker).await;
             // 事実の表を作っておく (最初の応答の経路で数えないように、04 §5.4)。
@@ -1515,8 +1520,9 @@ async fn save_probe_result(
             );
         }
         // 点検の結果で、区切りの呼び出しを出す先が変わりうる (縮退・止める、06 §2.1)。点検の知らせを出したときは、
-        // 状態の変化の知らせを重ねない。区切りの手順は呼ぶ先を選び直す (区切りの鍵の使う台帳も選び直す)。
+        // 状態の変化の知らせを重ねない。区切りの手順は呼ぶ先を選び直す (導出と区切りの鍵の使う台帳も選び直す)。
         ledgers::touch(inner);
+        ledgers::derive::touch(inner);
         ledgers::keys::touch(inner);
         memory_role::refresh_after_probe(inner, !found.is_empty());
     }
@@ -2305,6 +2311,8 @@ async fn delete(inner: &Arc<Inner>) {
     notes::touch(inner);
     extraction::touch(inner);
     ledgers::touch(inner);
+    // 消したセッションの台帳が無くなったので導き直す (04 §7.1 の表の「単位は全件を導き直す」)。
+    ledgers::derive::touch(inner);
     ledgers::keys::touch(inner);
     // 削除の後は、次のターンの前に事実の表を作り直す (04 §5.4 の「作り直す時機」)。
     fact_table::invalidate(inner);

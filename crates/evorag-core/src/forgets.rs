@@ -403,6 +403,7 @@ async fn after_change(inner: &Arc<Inner>, gone: HashSet<Id>) {
     crate::notes::touch(inner);
     crate::extraction::touch(inner);
     crate::ledgers::touch(inner);
+    crate::ledgers::derive::touch(inner);
     crate::ledgers::keys::touch(inner);
 }
 

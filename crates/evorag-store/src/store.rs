@@ -1685,6 +1685,28 @@ macro_rules! record_reads {
             self.for_each_from(kind, Bound::Included(kind_prefix(kind)), f)
         }
 
+        /// 1 つの種類の記録の件数と最大の ID (読めない記録を含む)。キーだけを見て、本体は読まない (起動時の軽い
+        /// 検査、04 §4 の「要る作り直しは状態から求める」)。
+        pub fn count_ids(&self, kind: &str) -> Result<(u64, Option<Id>), StoreError> {
+            let table = self.tx.open_table(RECORDS).map_err(db)?;
+            let start = kind_prefix(kind);
+            let end = key::prefix_end(&start);
+            let end = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+            let range = table
+                .range::<&[u8]>((Bound::Included(start.as_slice()), end))
+                .map_err(db)?;
+            let mut count = 0u64;
+            let mut max = None;
+            for item in range {
+                let (k, _) = item.map_err(db)?;
+                if let Some((_, id)) = split_record_key(k.value()) {
+                    count += 1;
+                    max = Some(id);
+                }
+            }
+            Ok((count, max))
+        }
+
         /// 1 つの種類の記録のうち、ID が `after` より後のものを ID の順に読む。`f` が `false` を返したら
         /// 止める。表を `after` の次のキーから引くので、前の記録は読まない。
         pub fn for_each_after(
@@ -1970,6 +1992,25 @@ impl WriteTxn<'_> {
                 Ok(())
             }
         }
+    }
+
+    /// 導出の指紋 (`meta` の `memory.derive_fingerprint`、03 §3.1.1) を書く。`None` なら消す。上書きしてよい派生の
+    /// 値で、ジャーナルには書かない (退避と書き出しにも写さない、[`crate::backup::UNCOPIED_META`])。
+    ///
+    /// # Errors
+    /// `meta` に書けないとき。
+    pub fn set_derive_fingerprint(&mut self, value: Option<&str>) -> Result<(), StoreError> {
+        let mut m = self.tx.open_table(META).map_err(db)?;
+        match value {
+            Some(v) => {
+                m.insert(meta::DERIVE_FINGERPRINT.as_bytes(), v.as_bytes())
+                    .map_err(db)?;
+            }
+            None => {
+                m.remove(meta::DERIVE_FINGERPRINT.as_bytes()).map_err(db)?;
+            }
+        }
+        Ok(())
     }
 
     /// 上書きしてよい、ジャーナルにも書く `meta` の値 (`import.old_root`・`import.v04_ended`、03 §3.1.1) を書く。

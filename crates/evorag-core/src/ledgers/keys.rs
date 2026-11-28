@@ -16,7 +16,9 @@
 //!   規則の版が変わった) と、忘れるのふるいで除いた鍵のものを消す (04 §5.5・§7.2。掃除の前と後の検査の結果の
 //!   差 [`evorag_memory::segment_keys::stale_embeddings`] と同じものを、状態から求める)。private のふるいで除いた
 //!   鍵の埋め込みは残す (索引の項目だけを除く)。
-//! - 導出 (B4) が入るまで、導出で private の印を付けた単位は無いものとしてふるう (`private_units` は空)。
+//! - 導出の時点のふるいの private は、指示に加えて、導出 ([`super::derive`]) で private の印を付けた単位 (後継・根拠の
+//!   位置で private になったものを含む) の値の鍵と照合の鍵で当てる (記録した単位を読む。単位を読めなければ、
+//!   印を確かめられないのでフェイルクローズ)。この手順は sleep-time の手順の導出の後に置く (04 §4 の手順 5)。
 //!
 //! - 索引から除けなかったときは、除く ID を索引の整理の job に書き (04 §7.7 の 2)、次の回に記録の指紋から入れ替え
 //!   直す。
@@ -33,12 +35,12 @@ use evorag_memory::b2;
 use evorag_memory::b3::Rules;
 use evorag_memory::corrections::CORRECTION_V1;
 use evorag_memory::segment_keys::{
-    CheckedKeys, KeyDrop, SEGMENT_KEYS_VERSION, Screen, SegmentKey, check_keys,
+    CheckedKeys, KeyDrop, SEGMENT_KEYS_VERSION, Screen, SegmentKey, check_keys, private_unit_keys,
 };
 use evorag_memory::{
     Current, DirectiveBody, DirectiveSet, ForgetKey, KIND_DIRECTIVE, KIND_SEGMENT, KIND_TURN,
-    LedgerBody, RuleVersions, SegmentBody, SelectEnv, Selection, StoredLedger, UNIT_SEGMENT_KEY,
-    ValueKey, select_ledger, turn_rev_checked,
+    KIND_UNIT, LedgerBody, RuleVersions, SegmentBody, SelectEnv, Selection, StoredLedger,
+    UNIT_SEGMENT_KEY, UnitBody, ValueKey, select_ledger, turn_rev_checked,
 };
 use evorag_store::{Read, ReadTxn, Store};
 use evorag_types::{Id, PromptLanguage};
@@ -71,6 +73,8 @@ pub(crate) struct Indexed {
 struct Memo {
     raw: Vec<String>,
     stamp: Stamp,
+    /// 導出で private の印を付けた単位の鍵の集合の見分け ([`private_stamp`])。
+    private: [u8; 32],
     first_turn: Option<Id>,
     checked: CheckedKeys,
     /// ふるいの後に残った鍵 (索引に入れる)。
@@ -164,11 +168,12 @@ fn fingerprint(ledger: Id, keys: &[SegmentKey]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// 今の選択と直前の選択 (選び方の入力。呼ぶ先が決まっていなければ、役割の記録のモデルを今の選択とする)。
-struct Choice {
+/// 今の選択と直前の選択 (選び方の入力。呼ぶ先が決まっていなければ、役割の記録のモデルを今の選択とする)。導出
+/// ([`super::derive`]) も同じ選択で選び、指紋の成分にする。
+pub(super) struct Choice {
     current: Owned,
-    build_info: String,
-    previous: Option<String>,
+    pub(super) build_info: String,
+    pub(super) previous: Option<String>,
 }
 
 enum Owned {
@@ -180,7 +185,7 @@ enum Owned {
 }
 
 impl Choice {
-    fn of(inner: &Inner) -> Self {
+    pub(super) fn of(inner: &Inner) -> Self {
         let previous = inner
             .store
             .read()
@@ -229,7 +234,15 @@ impl Choice {
         }
     }
 
-    fn current(&self) -> Current<'_> {
+    /// 直前の選択 (変種は今の版のもの)。
+    pub(super) fn previous_selection(&self) -> Option<Selection<'_>> {
+        self.previous.as_deref().map(|model_key| Selection {
+            variant: b2::VARIANT,
+            model_key,
+        })
+    }
+
+    pub(super) fn current(&self) -> Current<'_> {
         match &self.current {
             Owned::Ready(model_key) => Current::Ready(Selection {
                 variant: b2::VARIANT,
@@ -297,29 +310,48 @@ fn directive_bodies(r: &ReadTxn<'_>) -> Result<Option<Vec<(Id, DirectiveBody)>>,
     Ok(Some(bodies))
 }
 
+/// 導出で private の印を付けた単位の鍵の集合の見分け (鍵の順に並べた SHA-256)。
+fn private_stamp(keys: &BTreeSet<ValueKey>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for k in keys {
+        h.update(k.0);
+    }
+    h.finalize().into()
+}
+
+/// 検査とふるいの入力のうち、台帳に依らないもの。
+struct Cx<'a> {
+    rules: &'a Rules<'a>,
+    key: &'a ForgetKey,
+    directives: &'a DirectiveSet,
+    stamp: Stamp,
+    private_units: &'a BTreeSet<ValueKey>,
+    private: [u8; 32],
+}
+
 /// 台帳 1 つに検査とふるいを当てる。前と同じ入力なら使い直す (当て直したら 2 つ目が真)。
 fn memo_of(
     old: &mut HashMap<Id, Memo>,
     ledger: Id,
     body: &LedgerBody,
     first_turn: Option<Id>,
-    cx: (&Rules<'_>, &ForgetKey, &DirectiveSet, Stamp),
+    cx: &Cx<'_>,
 ) -> (Memo, bool) {
-    let (rules, key, directives, stamp) = cx;
+    let key = cx.key;
     let raw = &body.output.keys().items;
     if let Some(m) = old.remove(&ledger)
         && m.raw == *raw
-        && m.stamp == stamp
+        && m.stamp == cx.stamp
+        && m.private == cx.private
         && m.first_turn == first_turn
     {
         return (m, false);
     }
-    let checked = check_keys(rules, key, &body.output);
-    let empty = BTreeSet::new();
+    let checked = check_keys(cx.rules, key, &body.output);
     let screened = checked.screen(&Screen {
         key,
-        directives,
-        private_units: &empty,
+        directives: cx.directives,
+        private_units: cx.private_units,
         first_turn,
     });
     let by_index: BTreeMap<usize, ValueKey> = checked.entries().map(|(i, k)| (i, k.vk())).collect();
@@ -331,13 +363,44 @@ fn memo_of(
         .collect();
     let memo = Memo {
         raw: raw.clone(),
-        stamp,
+        stamp: cx.stamp,
+        private: cx.private,
         first_turn,
         kept: screened.keys().to_vec(),
         checked,
         forgotten,
     };
     (memo, true)
+}
+
+/// 導出で private の印を付けた単位の値の鍵と照合の鍵 (記録した単位から、04 §5.5)。読めない単位があれば `None`
+/// (印を確かめられない。導出が作り直すまで、区切りの鍵の項目を外す)。
+fn private_units(r: &ReadTxn<'_>, key: &ForgetKey) -> Option<BTreeSet<ValueKey>> {
+    let mut units: Vec<UnitBody> = Vec::new();
+    let mut unreadable = 0usize;
+    r.for_each(KIND_UNIT, |x| {
+        match x {
+            Read::Ok(e) => match e.body_as::<UnitBody>() {
+                Ok(b) => {
+                    if b.private {
+                        units.push(b);
+                    }
+                }
+                Err(_) => unreadable += 1,
+            },
+            _ => unreadable += 1,
+        }
+        true
+    })
+    .ok()?;
+    if unreadable > 0 {
+        tracing::warn!(
+            unreadable,
+            "units could not be read; segment keys are withdrawn until they are derived again"
+        );
+        return None;
+    }
+    Some(private_unit_keys(key, &units))
 }
 
 /// 記録を読んで、索引に入れる区切りの鍵を求める (I/O は読み取りだけ。索引を書き換える経路の直列化の外で呼ぶ)。
@@ -396,8 +459,18 @@ fn plan(
         versions: RuleVersions::current(CORRECTION_V1),
         turn_rev: |id: Id| revs.get(&id).copied(),
     };
+    let Some(private_units) = private_units(&r, key) else {
+        return Planned::Closed;
+    };
     let rules = Rules::bundled();
-    let cx = (&rules, key, &directives, stamp);
+    let cx = Cx {
+        rules: &rules,
+        key,
+        directives: &directives,
+        stamp,
+        private: private_stamp(&private_units),
+        private_units: &private_units,
+    };
     // すべての台帳 (使っていない台帳を含む。その埋め込みを見直すため) に検査とふるいを当てる。入力の変わらない
     // 台帳は前の結果を使う。
     let mut memo: HashMap<Id, Memo> = HashMap::new();
@@ -405,7 +478,7 @@ fn plan(
     for (seg, list) in &ledgers {
         let first_turn = segments.get(seg).and_then(|s| s.pairs.first().copied());
         for (id, body) in list {
-            let (m, recomputed) = memo_of(&mut old, *id, body, first_turn, cx);
+            let (m, recomputed) = memo_of(&mut old, *id, body, first_turn, &cx);
             if recomputed {
                 fresh.push(Fresh {
                     ledger: *id,

@@ -13,7 +13,8 @@ use evorag_memory::{
     KIND_CHUNK, KIND_CORRECTION, KIND_NOTE, KIND_PROPOSAL, KIND_RECALL_FEEDBACK, KIND_SEGMENT,
     KIND_SESSION, KIND_TURN, LedgerRead, NoteBody, RecallFeedbackBody, SegmentBody, read_ledger,
 };
-use evorag_store::{Read, Store, WriteOp};
+use evorag_store::key::OwnedPart;
+use evorag_store::{LookupRange, Read, Store, WriteOp};
 use evorag_types::{Id, IdGen, Timestamp};
 
 use crate::Inner;
@@ -30,6 +31,9 @@ struct Plan {
     ledgers: Vec<evorag_store::Envelope>,
     /// 事実の書き込み (出典を外す・消す)。何も変えなければ `None`。
     facts: Option<evorag_memory::SourcesDropped>,
+    /// 根拠のターンが無い単位がある (v0.5 の根)。単位は 1 件ずつ消さず、導出の指紋を消して全件を導き直す
+    /// (03 §4.2 の規則 12)。
+    units: bool,
 }
 
 fn ids_of(r: &evorag_store::ReadTxn<'_>, kind: &str) -> Option<HashSet<Id>> {
@@ -112,6 +116,26 @@ fn plan(store: &Store, ids: &dyn IdGen, now: Timestamp) -> Option<Plan> {
             p.embeddings.push(id);
         }
     }
+    // 単位は根拠のターン (副索引 `src`) で見る。区切りか台帳を消すときも、単位を導き直す。
+    if store.is_v05_root() {
+        let src = r
+            .lookup(
+                evorag_memory::KIND_UNIT,
+                evorag_memory::LOOKUP_UNIT_SRC,
+                &LookupRange::Between {
+                    from: None,
+                    to: None,
+                },
+                false,
+                None,
+            )
+            .ok()?;
+        p.units = !segments.is_empty()
+            || !ledgers.is_empty()
+            || src
+                .iter()
+                .any(|e| matches!(e.value, OwnedPart::Id(t) if !turns.contains(&t)));
+    }
     p.segments = segments;
     p.ledgers = ledgers;
     // 事実は、出典のターンの記録が DB に無ければ、その出典を外す (03 §4.2 の規則 12 の「見つけ方」)。
@@ -184,6 +208,7 @@ pub(crate) async fn reconcile(inner: &Arc<Inner>, gone_chunks: Vec<Id>) {
         && p.segments.is_empty()
         && p.ledgers.is_empty()
         && p.facts.is_none()
+        && !p.units
     {
         return;
     }
@@ -212,6 +237,9 @@ pub(crate) async fn reconcile(inner: &Arc<Inner>, gone_chunks: Vec<Id>) {
     for e in p.segments.iter().chain(&p.ledgers) {
         ops.extend(evorag_memory::delete_segment_or_ledger(e));
     }
+    if p.units {
+        ops.push(WriteOp::SetDeriveFingerprint(None));
+    }
     for f in &p.feedback {
         // 想起への操作はジャーナルにも書く種類なので、消したこともジャーナルに残る。
         ops.extend(w.delete_feedback(*f));
@@ -236,10 +264,12 @@ pub(crate) async fn reconcile(inner: &Arc<Inner>, gone_chunks: Vec<Id>) {
             .chain(&gone_facts),
     );
     let purge_ids = purge.clone();
-    let Ok((_, job)) = evorag_memory::purge_job(&w, purge) else {
-        return;
-    };
-    ops.push(job);
+    if !purge.is_empty() {
+        let Ok((_, job)) = evorag_memory::purge_job(&w, purge) else {
+            return;
+        };
+        ops.push(job);
+    }
     tracing::info!(
         chunks = gone_chunks.len(),
         notes = p.notes.len(),
@@ -250,6 +280,7 @@ pub(crate) async fn reconcile(inner: &Arc<Inner>, gone_chunks: Vec<Id>) {
         ledgers = p.ledgers.len(),
         facts_deleted = gone_facts.len(),
         facts_trimmed = facts.dropped.trimmed,
+        units_rederived = p.units,
         "orphaned derived records removed"
     );
     if crate::write(inner, ops).await.is_err() {
