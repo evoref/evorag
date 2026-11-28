@@ -24,3 +24,9 @@ slow-timeout = { period = "60s", terminate-after = 120 }
 [[profile.default.overrides]]
 filter = 'test(live_longmemeval_baseline)'
 slow-timeout = { period = "60s", terminate-after = 240 }
+
+# 旧エンジンとの比較の台 (09 §3.5.1、`cargo xtask memory-compare`) は、事例ごとに 2 つのエンジンを実際の
+# llama-server で流すので長い。上限を 8 時間にする。
+[[profile.default.overrides]]
+filter = 'test(=memory_compare)'
+slow-timeout = { period = "60s", terminate-after = 480 }
