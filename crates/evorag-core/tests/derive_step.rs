@@ -239,6 +239,19 @@ impl Drop for Seed {
     }
 }
 
+/// 埋め込みのサーバ (文字の bi-gram から作る決定的なベクトル)。
+fn embedder() -> ReplayClient {
+    ReplayClient::from_json(
+        r#"{
+          "props": {"build_info": "b1-test", "model_path": "/m/emb-9.gguf", "total_slots": 4,
+                    "default_generation_settings": {"n_ctx": 8192}},
+          "models": {"data": [{"id": "emb", "meta": {"n_params": 5, "size": 9, "n_vocab": 7}}]},
+          "embed": {"dim": 64}
+        }"#,
+    )
+    .expect("an embedder")
+}
+
 fn config(root: &Path, at: i64) -> CoreConfig {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
     let mut aux = evorag_llm::RequestExtra::new();
@@ -296,6 +309,43 @@ fn drain(rx: &mut UnboundedReceiver<Event>) -> Vec<(usize, usize, usize)> {
         }
     }
     out
+}
+
+/// 試験の注入 (`Core::inject_derive` の引数)。
+#[derive(Debug, Clone, Copy, Default)]
+struct Inject {
+    failures: usize,
+    ops_per_write: Option<usize>,
+    stale_batch: Option<usize>,
+}
+
+/// 起動して裏の処理が落ち着いたときの様子 (埋め込みのサーバと注入つき)。区切りの鍵のベクトルの行も返す。
+async fn run_injected(
+    root: &Path,
+    at: i64,
+    llm: &ReplayClient,
+    embed: Option<&ReplayClient>,
+    inject: Inject,
+) -> (Seen, std::collections::HashSet<Id>) {
+    let mut cfg = config(root, at);
+    cfg.embed = embed.map(|e| Arc::new(e.clone()) as Arc<dyn evorag_llm::LlmClient>);
+    let (core, mut rx, _) = Core::start(cfg, Arc::new(llm.clone()))
+        .await
+        .expect("start");
+    // 裏の処理を止めてから注入する (起動の後の突き合わせが済む前に)。
+    core.hold(true);
+    core.inject_derive(inject.failures, inject.ops_per_write, inject.stale_batch);
+    core.hold(false);
+    core.settle().await;
+    core.settle_background().await;
+    let seen = Seen {
+        stats: core.ledger_stats(),
+        keys: core.indexed_segment_keys(),
+        notices: drain(&mut rx),
+    };
+    let vectors = core.vector_segment_keys();
+    core.shutdown().await;
+    (seen, vectors)
 }
 
 async fn run_core(root: &Path, at: i64, llm: &ReplayClient) -> Seen {
@@ -644,4 +694,284 @@ async fn values_ended_in_v04_are_ended_after_the_derivation() {
     let again = run_core(&root, NOW + 2 * MIN, &chat(&[])).await;
     assert_eq!(again.stats.import_ends, 0);
     assert_eq!(again.stats.derive_runs, 0, "{again:?}");
+}
+
+/// 導出が済んでいない (台帳を書いた後で導出が失敗している) 間は、区切りの鍵を入れない (根拠の位置・後継で効く
+/// private は導出の印でしか当たらないため)。起動し直しても、導出が済むまでは入れない。導き終えたら、private の
+/// 単位の値を除いて入れる。
+///
+/// verifies: 04 §5.5 (導出が済むまで区切りの鍵を入れない), 04 §7.5 (後継)
+#[tokio::test(flavor = "multi_thread")]
+async fn segment_keys_wait_until_the_units_are_derived() {
+    let dir = TempDir::new("derive-keys-wait");
+    let root = dir.path().to_path_buf();
+    {
+        let seed = Seed::open(&root, NOW - 30 * MIN, 1);
+        seed.probe();
+        seed.private("hobby", "囲碁");
+        let s = seed.session("暮らし");
+        seed.pair(s, "私は京都に住んでいます。", "京都はいい街ですね。");
+        seed.pair(s, "週末は将棋を指します。", "将棋は奥が深いですね。");
+    }
+    let failing = Inject {
+        failures: 1_000,
+        ..Inject::default()
+    };
+    let emb = embedder();
+    let (seen, vectors) =
+        run_injected(&root, NOW, &chat(&[basic_output()]), Some(&emb), failing).await;
+    assert_eq!(seen.stats.derive_runs, 0, "{seen:?}");
+    assert!(
+        seen.keys.is_empty(),
+        "no keys before the derivation: {seen:?}"
+    );
+    assert!(vectors.is_empty());
+    let (seen, vectors) = run_injected(&root, NOW + MIN, &chat(&[]), Some(&emb), failing).await;
+    assert!(seen.keys.is_empty(), "nor after a restart: {seen:?}");
+    assert!(vectors.is_empty());
+    assert!(Seed::open(&root, NOW + 2 * MIN, 9).units().is_empty());
+
+    let (seen, vectors) = run_injected(
+        &root,
+        NOW + 3 * MIN,
+        &chat(&[]),
+        Some(&emb),
+        Inject::default(),
+    )
+    .await;
+    assert_eq!(seen.stats.derive_runs, 1, "{seen:?}");
+    assert_eq!(seen.keys.len(), 1, "{seen:?}");
+    assert_eq!(
+        seen.keys[0].1,
+        ["京都の暮らし"],
+        "the successor value is screened"
+    );
+    assert!(vectors.contains(&seen.keys[0].0));
+}
+
+/// 読めない単位 (本体の形の合わない記録) があれば、区切りの鍵を外し、導出の指紋を消して導き直す。同じ ID の
+/// 読めない単位は消してから書き直す。
+///
+/// verifies: 04 §5.5 (読めない単位でフェイルクローズ), 03 §8 (単位を消したら導き直す), 03 §4.2 の規則 6
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_unit_withdraws_keys_and_is_derived_again() {
+    let dir = TempDir::new("derive-unreadable-unit");
+    let root = dir.path().to_path_buf();
+    seed_basic(&root);
+    let first = run_core(&root, NOW, &chat(&[basic_output()])).await;
+    assert_eq!(first.keys.len(), 1);
+    let units = Seed::open(&root, NOW + MIN, 9).units();
+    {
+        let seed = Seed::open(&root, NOW + 2 * MIN, 10);
+        let mut broken = seed.get(KIND_UNIT, units[0].0);
+        broken
+            .set_body(&serde_json::json!({"layer": 3}))
+            .expect("a body");
+        seed.write(vec![WriteOp::Put(broken)]);
+    }
+    let seen = run_core(&root, NOW + 3 * MIN, &chat(&[])).await;
+    assert_eq!(seen.stats.derive_runs, 1, "{seen:?}");
+    assert!(seen.stats.segment_keys_removed >= 1, "withdrawn: {seen:?}");
+    assert_eq!(seen.keys, first.keys, "put back after the derivation");
+    let seed = Seed::open(&root, NOW + 4 * MIN, 11);
+    assert_eq!(seed.units(), units);
+    assert!(seed.fingerprint().is_some());
+}
+
+/// セッションを消すと、その依頼の中で、そのセッションのターンを根拠に持つ単位と導出の指紋を消す (導出が動かなく
+/// ても、消した会話の単位が残らない)。
+///
+/// verifies: 04 §5.2.1 (セッションを消すとき), 04 §7.1 (セッションの削除)
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_session_removes_its_units_at_once() {
+    let dir = TempDir::new("derive-delete-now");
+    let root = dir.path().to_path_buf();
+    let session = seed_basic(&root);
+    let (core, mut rx, _) = Core::start(config(&root, NOW), Arc::new(chat(&[basic_output()])))
+        .await
+        .expect("start");
+    core.settle().await;
+    core.settle_background().await;
+    assert_eq!(core.ledger_stats().derived_units, Some(2));
+    core.inject_derive(1_000, None, None);
+    core.command(Command::OpenSession { id: session });
+    core.command(Command::DeleteSession);
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("an event")
+            .expect("open");
+        if matches!(ev, Event::SessionDeleted { .. }) {
+            break;
+        }
+    }
+    core.shutdown().await;
+    let seed = Seed::open(&root, NOW + MIN, 9);
+    assert!(seed.units().is_empty());
+    assert_eq!(seed.fingerprint(), None);
+    let r = seed.store.read().expect("read");
+    for field in [
+        evorag_memory::LOOKUP_UNIT_SRC,
+        evorag_memory::LOOKUP_UNIT_EA,
+    ] {
+        let all = evorag_store::LookupRange::Between {
+            from: None,
+            to: None,
+        };
+        assert!(
+            r.lookup(KIND_UNIT, field, &all, false, None)
+                .expect("lookup")
+                .is_empty(),
+            "{field}"
+        );
+    }
+}
+
+/// 単位の書き込みを分けたとき: 2 つ目の依頼が断られても、待たずに導き直して書き終える。最後の (1 つだけの) 依頼が
+/// 前提の外れで断られたら、単位も指紋も書かず、次の機会に導き直す。
+///
+/// verifies: 04 §5.3 (単位の書き方: 分けた依頼・最後の依頼の前提)
+#[tokio::test(flavor = "multi_thread")]
+async fn split_and_refused_unit_writes_are_derived_again() {
+    let dir = TempDir::new("derive-split");
+    let root = dir.path().to_path_buf();
+    seed_basic(&root);
+    let split = Inject {
+        ops_per_write: Some(1),
+        stale_batch: Some(1),
+        ..Inject::default()
+    };
+    let (seen, _) = run_injected(&root, NOW, &chat(&[basic_output()]), None, split).await;
+    assert_eq!(seen.stats.derive_runs, 1, "retried at once: {seen:?}");
+    {
+        let seed = Seed::open(&root, NOW + MIN, 9);
+        assert_eq!(seed.units().len(), 2);
+        assert_eq!(seed.fingerprint().expect("a fingerprint")["units"], 2);
+    }
+
+    let dir = TempDir::new("derive-stale");
+    let root = dir.path().to_path_buf();
+    seed_basic(&root);
+    let stale = Inject {
+        stale_batch: Some(0),
+        ..Inject::default()
+    };
+    let (seen, _) = run_injected(&root, NOW, &chat(&[basic_output()]), None, stale).await;
+    assert_eq!(seen.stats.derive_runs, 0, "{seen:?}");
+    {
+        let seed = Seed::open(&root, NOW + MIN, 9);
+        assert!(seed.units().is_empty());
+        assert_eq!(seed.fingerprint(), None);
+    }
+    let seen = run_core(&root, NOW + 2 * MIN, &chat(&[])).await;
+    assert_eq!(seen.stats.derive_runs, 1, "{seen:?}");
+}
+
+/// 単位の根拠のターンが DB から無くなっていたら (古い版・取り込みの経路)、起動時の突き合わせが導出の指紋を消し、
+/// 全件を導き直す。
+///
+/// verifies: 03 §4.2 の規則 12 (v0.5 の単位の見つけ方)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_anchor_turn_derives_again_at_startup() {
+    let dir = TempDir::new("derive-rule12");
+    let root = dir.path().to_path_buf();
+    seed_basic(&root);
+    run_core(&root, NOW, &chat(&[basic_output()])).await;
+    let turn = {
+        let seed = Seed::open(&root, NOW + MIN, 9);
+        let units = seed.units();
+        let turn = value_of(&units, "hobby").anchors[0].turn;
+        seed.write(vec![
+            WriteOp::Delete {
+                kind: KIND_TURN.into(),
+                id: turn,
+            },
+            WriteOp::DeleteLinksOf(turn),
+        ]);
+        turn
+    };
+    let seen = run_core(&root, NOW + 2 * MIN, &chat(&[])).await;
+    assert_eq!(seen.stats.derive_runs, 1, "{seen:?}");
+    // 台帳の根拠のターンが欠けたので、その台帳は有効でなくなり、単位は残らない (04 §5.2.1 の有効な台帳)。
+    let seed = Seed::open(&root, NOW + 3 * MIN, 10);
+    let units = seed.units();
+    assert!(
+        units
+            .iter()
+            .all(|(_, u)| u.anchors.iter().all(|a| a.turn != turn)),
+        "{units:?}"
+    );
+    assert!(seed.fingerprint().is_some());
+}
+
+/// `import.v04_ended` に書いた値の `end` を書く `meta` の行を、取り込んだ根に書く。
+fn mark_imported(seed: &Seed, imported_at: i64) {
+    let table = evorag_memory::V04Ended {
+        v: evorag_memory::V04_ENDED_V,
+        done: false,
+        values: vec![evorag_memory::EndedValue {
+            entity: "self".into(),
+            aspect: "residence".into(),
+            vks: vec![seed.vk("京都")],
+            turn: None,
+        }],
+    };
+    seed.write(vec![
+        WriteOp::SetMetaOnce {
+            key: meta::IMPORT_SOURCE.into(),
+            value: serde_json::json!({"v": 1, "imported_at": imported_at}).to_string(),
+        },
+        WriteOp::SetMetaOnce {
+            key: meta::IMPORT_REPORT.into(),
+            value: "{}".into(),
+        },
+        WriteOp::SetMetaLatest {
+            key: meta::IMPORT_V04_ENDED.into(),
+            value: serde_json::to_string(&table).expect("json"),
+        },
+    ]);
+}
+
+/// 記録した `import.v04_ended` の照らし終えた印。
+fn import_done(root: &Path) -> bool {
+    let seed = Seed::open(root, NOW + 5 * MIN, 20);
+    let raw = seed
+        .store
+        .read()
+        .expect("read")
+        .meta(meta::IMPORT_V04_ENDED)
+        .expect("meta")
+        .expect("the table");
+    serde_json::from_str::<evorag_memory::V04Ended>(&raw)
+        .expect("json")
+        .done
+}
+
+/// `import.v04_ended` の値でも、取り込みの後に言い直した値には `end` を足さない。取り込んだターンの区切りの台帳が
+/// `failed` なら、照らし終えた印を立てない。
+///
+/// verifies: 04 §7.4 (`import-v04` の `end` の照らし方)
+#[tokio::test(flavor = "multi_thread")]
+async fn import_ends_skip_restated_values_and_wait_for_complete_ledgers() {
+    // 取り込んだ時点が会話より前 (会話は取り込みの後に言い直した値)。
+    let dir = TempDir::new("derive-import-restated");
+    let root = dir.path().to_path_buf();
+    seed_basic(&root);
+    mark_imported(&Seed::open(&root, NOW - 20 * MIN, 5), NOW - 60 * MIN);
+    let seen = run_core(&root, NOW, &chat(&[basic_output()])).await;
+    assert_eq!(seen.stats.import_ends, 0, "{seen:?}");
+    let units = Seed::open(&root, NOW + MIN, 9).units();
+    assert_eq!(value_of(&units, "residence").state, Some(UnitState::Live));
+
+    // 取り込んだターンの区切りの台帳が `failed` (型が合わない出力が 2 回)。
+    let dir = TempDir::new("derive-import-failed");
+    let root = dir.path().to_path_buf();
+    seed_basic(&root);
+    mark_imported(&Seed::open(&root, NOW - 20 * MIN, 5), NOW - 10 * MIN);
+    let seen = run_core(&root, NOW, &chat(&[out("not json"), out("not json")])).await;
+    assert_eq!(seen.stats.import_ends, 0, "{seen:?}");
+    assert!(
+        !import_done(&root),
+        "a failed ledger does not settle the table"
+    );
 }

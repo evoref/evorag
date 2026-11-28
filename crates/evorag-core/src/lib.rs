@@ -771,9 +771,12 @@ impl Core {
             orphans::reconcile(&worker, gone).await;
             embedding::open(&worker).await;
             // 導出の指紋と一緒に記録した成分を今と比べる (v0.5 の根。合わなければ裏の処理で導き直す、04 §4)。
-            ledgers::derive::check_at_start(&worker).await;
-            // 区切りの鍵を索引に合わせる (v0.5 の根。前の起動の後に変わった区切りだけを入れ替える、04 §5.5)。
+            let derived = ledgers::derive::check_at_start(&worker).await;
+            // 区切りの鍵を索引に合わせる (v0.5 の根。前の起動の後に変わった区切りだけを入れ替える、04 §5.5)。合わ
+            // なかったときも突き合わせ、前の起動の鍵を外す (区切りの鍵の手順は、導出が今の入力で済んでいなければ
+            // 鍵をすべて外す。古い単位の private の印でふるった鍵を残さないため)。
             ledgers::keys::sync(&worker).await;
+            tracing::debug!(derived, "segment keys checked at startup");
             // 事実の表を作っておく (最初の応答の経路で数えないように、04 §5.4)。
             fact_table::prepare(&worker).await;
             // 前の起動で済まなかった整理の job (強制終了・索引や退避を除けなかった分) を続ける (04 §7.7 の 2・5)。
@@ -883,6 +886,25 @@ impl Core {
             .iter()
             .map(|t| views::display(hide.as_ref(), t))
             .collect()
+    }
+
+    /// 試験のための注入: 全件の導出を、次の `failures` 回失敗させ、1 回の書き込みの依頼の操作の数を `ops_per_write`
+    /// にし、次の導出の `stale_batch` 番目の依頼を書き手に前提の外れで断らせる (04 §5.3 の「単位の書き方」)。
+    #[doc(hidden)]
+    pub fn inject_derive(
+        &self,
+        failures: usize,
+        ops_per_write: Option<usize>,
+        stale_batch: Option<usize>,
+    ) {
+        ledgers::derive::inject(
+            &self.inner,
+            ledgers::derive::Injected {
+                failures,
+                ops_per_write,
+                stale_batch,
+            },
+        );
     }
 
     /// 試験のための注入: 次の `n` 回、消した ID を索引から除くのを失敗させる (04 §7.7 の 2)。
@@ -2233,6 +2255,11 @@ async fn delete(inner: &Arc<Inner>) {
         reject(inner, MessageKey::NoSession);
         return;
     };
+    // 利用者の操作として世代を進める (v0.5 の根: 裏の導出が単位を書く経路のロックを持っていれば、段の間で手放させる、
+    // 04 §4)。旧エンジンの根では、流れている抽出を止めない (従来どおり)。
+    if !old_engine(inner) {
+        inner.activity.touch();
+    }
     // 関係を読んでから索引から除くまでを、チャンクと索引の鍵の下で行う (保存中の埋め込みや、作り直し中の
     // チャンクが、消した会話に残らないように)。
     let _lock = inner.index_lock.lock().await;
@@ -2259,9 +2286,16 @@ async fn delete(inner: &Arc<Inner>) {
             Err(evorag_memory::MemoryError::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e.to_string()),
         };
-        evorag_memory::delete_session(&rtx, &s.envelope, &writes(&worker))
-            .map(Some)
-            .map_err(|e| e.to_string())
+        let mut ops = evorag_memory::delete_session(&rtx, &s.envelope, &writes(&worker))
+            .map_err(|e| e.to_string())?;
+        // v0.5 の根: そのセッションのターンを根拠に持つ単位を同じ依頼で消し、導出の指紋を消す (次の導出で全件を
+        // 導き直す。04 §7.1・§7.2 の表の `evorag.redb` の行)。
+        if rtx.is_v05_root() {
+            ops.extend(
+                ledgers::derive::session_unit_deletes(&rtx, sid).map_err(|e| e.to_string())?,
+            );
+        }
+        Ok(Some(ops))
     })
     .await;
     let mut ops = match planned {

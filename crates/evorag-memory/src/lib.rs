@@ -161,7 +161,7 @@ pub use table::{
 };
 pub use unit::{
     Anchor, AnchorKind, KIND_UNIT, LOOKUP_UNIT_DATE, LOOKUP_UNIT_EA, LOOKUP_UNIT_SRC,
-    LOOKUP_UNIT_VK, REL_UNIT_ANCHOR, UnitBody, UnitLayer, UnitState, UnitTense, UnitWhen,
+    LOOKUP_UNIT_VK, REL_UNIT_ANCHOR, UNIT_V, UnitBody, UnitLayer, UnitState, UnitTense, UnitWhen,
     WhenBasis, entity_aspect_key, unit_delete_ops, unit_ops, units_request,
 };
 pub use value_key::{

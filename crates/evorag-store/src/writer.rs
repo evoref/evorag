@@ -119,6 +119,20 @@ pub enum WriteOp {
     /// 導出の指紋 (`meta` の `memory.derive_fingerprint`、03 §3.1.1・04 §5.3) を書く (`None` なら消す)。上書きして
     /// よい派生の値で、ジャーナルには書かない。単位と同じ依頼に入れる (03 §4.2 の規則 12 の突き合わせでは消す)。
     SetDeriveFingerprint(Option<String>),
+    /// 種類 `kind` の副索引のうち、記録 `id` を指す項目をすべて消す (種類の `derived_lookups` の項目を走査する)。本体を
+    /// 読めない記録を消して作り直すとき (v0.5 の `unit`、03 §4.2 の規則 6) に使う。
+    DeleteLookupsOf {
+        kind: String,
+        id: Id,
+    },
+    /// 依頼の前提: 種類 `kind` の記録の件数 (読めない記録を含む) と最大の ID が、外で読んだときと同じ。合わなければ
+    /// 依頼の全体を断る ([`StoreError::Stale`]、`id` は最大の ID か 0)。追記だけの種類 (指示) に、読んだ後に記録が
+    /// 足されていないことを確かめるのに使う (04 §5.3 の「単位の書き方」)。
+    ExpectIds {
+        kind: String,
+        count: u64,
+        max: Option<Id>,
+    },
     /// コミットの後に、ジャーナルから ID ごとの `put` の行を除く書き直し (03 §6 の「削除と忘れる」)。DB には何も
     /// 書かない。忘れるでは、指示の `put` と伏せ字にしたターンの `Patch` と同じ依頼に入れる (伏せ字の後の行を
     /// 追記してから書き直す)。sleep-time の試し直しと起動時の当て直しは、この操作だけの依頼で送る (そのときは
@@ -684,6 +698,22 @@ pub(crate) fn apply_op(
         WriteOp::SetCompactPending => tx.set_compact_pending()?,
         WriteOp::ClearForgetRecheck => tx.clear_forget_recheck()?,
         WriteOp::SetDeriveFingerprint(value) => tx.set_derive_fingerprint(value.as_deref())?,
+        WriteOp::DeleteLookupsOf { kind, id } => {
+            let fields = tx
+                .store
+                .kinds
+                .get(kind.as_str())
+                .map_or(&[][..], |s| s.derived_lookups);
+            tx.delete_lookups_of(kind, fields, *id)?;
+        }
+        WriteOp::ExpectIds { kind, count, max } => {
+            if tx.count_ids(kind)? != (*count, *max) {
+                return Err(StoreError::Stale {
+                    kind: kind.clone(),
+                    id: max.unwrap_or(Id::from_bytes([0; 16])),
+                });
+            }
+        }
         // コミットの後に書き手が行う・ジャーナルの行の書き方だけを決める (DB には書かない)。
         WriteOp::RewriteJournal(_) | WriteOp::GroupJournalLines => {}
     }

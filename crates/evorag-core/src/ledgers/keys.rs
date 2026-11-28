@@ -18,7 +18,9 @@
 //!   鍵の埋め込みは残す (索引の項目だけを除く)。
 //! - 導出の時点のふるいの private は、指示に加えて、導出 ([`super::derive`]) で private の印を付けた単位 (後継・根拠の
 //!   位置で private になったものを含む) の値の鍵と照合の鍵で当てる (記録した単位を読む。単位を読めなければ、
-//!   印を確かめられないのでフェイルクローズ)。この手順は sleep-time の手順の導出の後に置く (04 §4 の手順 5)。
+//!   印を確かめられないのでフェイルクローズにし、導出の指紋を消して導き直させる)。この手順は sleep-time の手順の
+//!   導出の後に置き、記録した導出の指紋の成分が今と合うとき ([`super::derive::recorded_matches`]) だけ鍵を入れる
+//!   (導出が済んでいない・失敗している間は、古い単位の印でふるわずに鍵をすべて外す)。
 //!
 //! - 索引から除けなかったときは、除く ID を索引の整理の job に書き (04 §7.7 の 2)、次の回に記録の指紋から入れ替え
 //!   直す。
@@ -42,7 +44,7 @@ use evorag_memory::{
     KIND_UNIT, LedgerBody, RuleVersions, SegmentBody, SelectEnv, Selection, StoredLedger,
     UNIT_SEGMENT_KEY, UnitBody, ValueKey, select_ledger, turn_rev_checked,
 };
-use evorag_store::{Read, ReadTxn, Store};
+use evorag_store::{Read, ReadTxn, Store, WriteOp};
 use evorag_types::{Id, PromptLanguage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -276,9 +278,11 @@ struct Fresh {
 /// 記録を読んだ結果。
 enum Planned {
     Ready(Plan),
-    /// 鍵の値の鍵か忘れるの範囲を確かめられない (`memory.forget_key` が使えない・指示を読めない)。区切りの鍵の
-    /// 項目をすべて外す (フェイルクローズ、03 §3.1.1)。
+    /// 鍵の値の鍵か忘れるの範囲か private の単位を確かめられない (`memory.forget_key` が使えない・指示を読めない・
+    /// 導出が今の入力で済んでいない)。区切りの鍵の項目をすべて外す (フェイルクローズ、03 §3.1.1・04 §5.5)。
     Closed,
+    /// 単位を読めない (導出の指紋を消して導き直させ、それまで [`Planned::Closed`] と同じく鍵を外す)。
+    UnitsUnreadable,
     /// 記録を読めなかった (次の回に試し直す)。
     Failed,
 }
@@ -414,6 +418,11 @@ fn plan(
     let Ok(r) = store.read() else {
         return Planned::Failed;
     };
+    // 導出が今の入力で済んでいなければ (記録した指紋が無い・成分が今と合わない)、導出で private の印を付けた単位の
+    // 値でふるえないので、鍵をすべて外す (04 §5.5。導き終えたら突き合わせ直す)。
+    if !super::derive::recorded_matches(&r, choice) {
+        return Planned::Closed;
+    }
     let bodies = match directive_bodies(&r) {
         Ok(Some(b)) => b,
         Ok(None) => return Planned::Failed,
@@ -460,7 +469,7 @@ fn plan(
         turn_rev: |id: Id| revs.get(&id).copied(),
     };
     let Some(private_units) = private_units(&r, key) else {
-        return Planned::Closed;
+        return Planned::UnitsUnreadable;
     };
     let rules = Rules::bundled();
     let cx = Cx {
@@ -627,6 +636,18 @@ pub(crate) async fn sync(inner: &Arc<Inner>) -> bool {
         if matches!(planned, Planned::Failed) {
             return false;
         }
+        let planned = if matches!(planned, Planned::UnitsUnreadable) {
+            // 単位を読めない: 導出の指紋を消して導き直させ (03 §8)、それまで鍵を外す。
+            super::derive::touch(inner);
+            if let Err(e) =
+                crate::write_derived(inner, vec![WriteOp::SetDeriveFingerprint(None)]).await
+            {
+                tracing::warn!(error = %e, "the derive fingerprint could not be cleared");
+            }
+            Planned::Closed
+        } else {
+            planned
+        };
         // 鍵は spawn の前に取る (終了の処理が鍵を取れたら、出した保存は終わっている)。
         let lock = inner.index_lock.clone().lock_owned().await;
         if state(inner).version != version {
@@ -662,7 +683,7 @@ async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
             state(inner).memo.clear();
             (HashMap::new(), Vec::new())
         }
-        Planned::Failed => return false,
+        Planned::Failed | Planned::UnitsUnreadable => return false,
     };
     if !fresh.is_empty() {
         let store = inner.store.clone();

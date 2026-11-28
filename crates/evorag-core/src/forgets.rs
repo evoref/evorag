@@ -496,6 +496,11 @@ pub(crate) async fn execute(
     let Some(key) = inner.facts_key.key().cloned() else {
         return Executed::Failed("facts are disabled: memory.forget_key is not usable".into());
     };
+    // 利用者の操作として世代を進める (v0.5 の根: 裏の導出が単位を書く経路のロックを持っていれば、段の間で手放させる、
+    // 04 §4)。旧エンジンの根では、流れている抽出を止めない (従来どおり)。
+    if !crate::old_engine(inner) {
+        inner.activity.touch();
+    }
     let index = inner.index_lock.clone().lock_owned().await;
     let facts = inner.facts_lock.clone().lock_owned().await;
     let worker = inner.clone();
