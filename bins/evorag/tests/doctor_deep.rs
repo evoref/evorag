@@ -171,7 +171,11 @@ fn copy_dir(from: &Path, to: &Path) {
 fn doctor_deep_guides_a_v04_root_to_import() {
     let tmp = TempDir::new("cli-doctor-deep-v04");
     let data = tmp.path().join("data");
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/db/0.4.0/root");
+    // nextest が写しの中で走らせるとき (CI の no-network) は、実行時の値が写しの場所を指す (import_v04.rs と同じ)。
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let fixture = manifest.join("../../tests/fixtures/db/0.4.0/root");
     copy_dir(&fixture, &data);
     let before = files(&data);
     let out = evorag(tmp.path(), &["doctor", "--deep"]);
