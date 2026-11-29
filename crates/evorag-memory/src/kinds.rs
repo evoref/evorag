@@ -67,13 +67,17 @@ pub const UNIT_CHUNK: &str = "chunk";
 pub const UNIT_KEY: &str = "key";
 /// 埋め込みの単位: 区切りの鍵 (04 §5.5、v0.5 の根)。`target` は台帳、`vk` は鍵の文字列の値の鍵。
 pub const UNIT_SEGMENT_KEY: &str = "segment_key";
+/// 埋め込みの単位: 単位の鍵 (04 §5.5、v0.5 の根)。`target` は単位、`vk` は鍵の本文の値の鍵 (鍵の本文が変わったかを
+/// 見分ける)、`session` は単位の鍵の項目のセッション (どのセッションにも属さない値)。退避と書き出しには写さない
+/// (03 §7.1。`evorag-store` の `backup` が本体の `unit` で見分ける)。
+pub const UNIT_UNIT_KEY: &str = "unit_key";
 
 /// `embedding` の本体 (v1)。出典の ID を本体にも持つ (03 §4.2 の規則 12)。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmbeddingBody {
-    /// 対象の記録 (チャンクかノート)。
+    /// 対象の記録 (チャンク・ノート・台帳・単位)。
     pub target: Id,
-    /// 単位 (`chunk`・`key`)。知らない値は読んで残し、使わない。
+    /// 単位 (`chunk`・`key`・`segment_key`・`unit_key`)。知らない値は読んで残し、使わない。
     pub unit: String,
     /// 対象のセッション (今のセッションを候補から除くため)。
     pub session: Id,
@@ -89,8 +93,9 @@ pub struct EmbeddingBody {
     /// 無い・null は 0 とみなす ([`SrcRev::of`])。
     #[serde(default)]
     pub src_rev: Option<u32>,
-    /// 単位 `segment_key` のときの、鍵の文字列の値の鍵 (64 桁の小文字の 16 進、04 §5.5)。区切りの鍵の埋め込みは
-    /// (台帳の ID, この値) で指す (台帳の掃除で `keys` の位置がずれるため)。ほかの単位では書かない。
+    /// 単位 `segment_key`・`unit_key` のときの、鍵の文字列の値の鍵 (64 桁の小文字の 16 進、04 §5.5)。区切りの鍵の
+    /// 埋め込みは (台帳の ID, この値) で指す (台帳の掃除で `keys` の位置がずれるため)。単位の鍵の埋め込みは単位の ID
+    /// で指し、この値で鍵の本文が変わったかを見分ける。ほかの単位では書かない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vk: Option<String>,
 }

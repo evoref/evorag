@@ -1136,6 +1136,17 @@ impl Core {
         ids
     }
 
+    /// 試験のため: 今の埋め込みのモデルのベクトルの索引に行のある単位 (単位の鍵の行、04 §5.5)。
+    #[doc(hidden)]
+    pub fn vector_unit_keys(&self) -> std::collections::HashSet<Id> {
+        embedding::current(&self.inner)
+            .map(|(_, ix)| {
+                ix.snapshot()
+                    .ids_where(|r| r.session == recall::UNIT_KEY_SESSION)
+            })
+            .unwrap_or_default()
+    }
+
     /// 試験のため: 今の埋め込みのモデルのベクトルの索引に行のある区切り (区切りの鍵の行、04 §5.5)。
     #[doc(hidden)]
     pub fn vector_segment_keys(&self) -> std::collections::HashSet<Id> {

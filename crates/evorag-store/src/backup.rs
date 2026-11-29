@@ -21,6 +21,19 @@ use crate::store::{StoreError, TABLES, db};
 /// 単位を退避に残さないため。restore の後は導出の指紋が無いので、全件を導き直して作る。
 pub const UNCOPIED_KINDS: &[&str] = &["unit"];
 
+/// 退避と書き出しに写さない埋め込みの単位 (`embedding` の本体の `unit`、03 §7.1)。単位の鍵の埋め込みは単位を指す
+/// 派生で、単位と一緒に restore の後に作り直す。記録の関係と `blobs` (ベクトル) も写さない。
+pub const UNCOPIED_EMBEDDING_UNITS: &[&str] = &["unit_key"];
+
+/// 埋め込みの種類の名前 (`evorag-memory` の `KIND_EMBEDDING`)。
+pub(crate) const KIND_EMBEDDING: &str = "embedding";
+
+/// 記録 (キー `k`・値 `v`) が、写さない単位の埋め込み ([`UNCOPIED_EMBEDDING_UNITS`]) か。
+pub(crate) fn uncopied_embedding(kind: &str, k: &[u8], v: &[u8]) -> bool {
+    kind == KIND_EMBEDDING
+        && body_text(k, v, "unit").is_some_and(|u| UNCOPIED_EMBEDDING_UNITS.contains(&u.as_str()))
+}
+
 /// 退避に写さない `meta` のキー (03 §7.1。単位と組の導出の指紋)。
 pub const UNCOPIED_META: &[&str] = &[meta::DERIVE_FINGERPRINT];
 
@@ -34,6 +47,8 @@ struct Uncopied {
     prefixes: Vec<Vec<u8>>,
     /// 隔離の記録のキーの接頭辞。
     quarantine: Vec<u8>,
+    /// 埋め込みの記録のキーの接頭辞 ([`UNCOPIED_EMBEDDING_UNITS`])。
+    embedding: Vec<u8>,
 }
 
 fn kind_prefix(kind: &str) -> Vec<u8> {
@@ -42,16 +57,21 @@ fn kind_prefix(kind: &str) -> Vec<u8> {
     k.into_bytes()
 }
 
-/// 隔離の記録 (`quarantine`) の、元の記録の種類 (本体の `kind`)。
-fn quarantined_kind(k: &[u8], v: &[u8]) -> Option<String> {
+/// 記録の本体の、文字列の項目 `field` の値。
+pub(crate) fn body_text(k: &[u8], v: &[u8], field: &str) -> Option<String> {
     let env = crate::envelope::Envelope::decode(k, v).ok()?;
     let ciborium::Value::Map(map) = &env.body else {
         return None;
     };
     map.iter()
-        .find(|(k, _)| k.as_text() == Some("kind"))
+        .find(|(k, _)| k.as_text() == Some(field))
         .and_then(|(_, v)| v.as_text())
         .map(str::to_owned)
+}
+
+/// 隔離の記録 (`quarantine`) の、元の記録の種類 (本体の `kind`)。
+fn quarantined_kind(k: &[u8], v: &[u8]) -> Option<String> {
+    body_text(k, v, "kind")
 }
 
 impl Uncopied {
@@ -60,6 +80,7 @@ impl Uncopied {
             ids: BTreeSet::new(),
             prefixes: UNCOPIED_KINDS.iter().map(|k| kind_prefix(k)).collect(),
             quarantine: kind_prefix(crate::store::KIND_QUARANTINE),
+            embedding: kind_prefix(KIND_EMBEDDING),
         }
     }
 
@@ -75,7 +96,10 @@ impl Uncopied {
                 let gone = self.uncopied_kind(k)
                     || (k.starts_with(&self.quarantine)
                         && quarantined_kind(k, v)
-                            .is_some_and(|kind| UNCOPIED_KINDS.contains(&kind.as_str())));
+                            .is_some_and(|kind| UNCOPIED_KINDS.contains(&kind.as_str())))
+                    || (k.starts_with(&self.embedding)
+                        && body_text(k, v, "unit")
+                            .is_some_and(|u| UNCOPIED_EMBEDDING_UNITS.contains(&u.as_str())));
                 if gone && let Some((_, id)) = crate::store::split_record_key(k) {
                     self.ids.insert(id);
                 }

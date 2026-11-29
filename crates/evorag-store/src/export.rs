@@ -2,7 +2,8 @@
 //!
 //! - `<出力先>/<kind>.jsonl`。先頭の行は形式名 `evorag-export` と形式の版、以降の行は封筒
 //!   (`body` は JSON に写す。JSON にそのまま写せない値は `{"$cbor": …}`)。
-//! - 含めないもの: `quarantine` の記録、導き直せる派生 ([`crate::backup::UNCOPIED_KINDS`]。v0.5 の単位)、
+//! - 含めないもの: `quarantine` の記録、導き直せる派生 ([`crate::backup::UNCOPIED_KINDS`]。v0.5 の単位と、
+//!   [`crate::backup::UNCOPIED_EMBEDDING_UNITS`] の単位の鍵の埋め込み)、
 //!   呼ぶ側が挙げた作り直せる種類 (点検の結果など、03 §11)、
 //!   [`ExportChecks::include`] が外した記録 (出典の無い派生の記録など)、DB の外にある索引。読めない記録は数えて
 //!   飛ばす。
@@ -253,6 +254,7 @@ fn write_records(
         if kind == KIND_QUARANTINE
             || opts.exclude.contains(&kind.as_str())
             || crate::backup::UNCOPIED_KINDS.contains(&kind.as_str())
+            || crate::backup::uncopied_embedding(&kind, k.value(), v.value())
         {
             continue;
         }

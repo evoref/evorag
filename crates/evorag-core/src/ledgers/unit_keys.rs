@@ -48,6 +48,8 @@ pub(crate) struct State {
     clean: Option<u64>,
     /// 索引に入れた鍵の指紋 (単位の ID ごと)。起動の後に突き合わせるまでは `None`。
     indexed: Option<BTreeMap<Id, String>>,
+    /// 索引に入れた鍵の本文 (`indexed` と同じ単位。埋め込みの手順が読む。`indexed` が `None` の間は空)。
+    texts: BTreeMap<Id, String>,
     /// 今の `indexed` をファイルに書けた。
     saved: bool,
     /// このプロセスの間に入れ替えた単位と、除いた単位の数 ([`counts`])。
@@ -81,6 +83,16 @@ pub(crate) fn needed(inner: &Inner) -> bool {
 pub(crate) fn counts(inner: &Inner) -> (usize, usize) {
     let st = state(inner);
     (st.changed_total, st.removed_total)
+}
+
+/// 索引に入れた単位 `unit` の鍵の本文 (埋め込みの手順が読む)。入れていなければ `None`。
+pub(crate) fn indexed_text(inner: &Inner, unit: Id) -> Option<String> {
+    state(inner).texts.get(&unit).cloned()
+}
+
+/// 索引に入れた単位の鍵の単位の ID (突き合わせる前は空)。
+pub(crate) fn indexed_ids(inner: &Inner) -> HashSet<Id> {
+    state(inner).texts.keys().copied().collect()
 }
 
 /// 単位の項目の指紋: 作り方の版と鍵の本文の SHA-256。
@@ -269,7 +281,17 @@ async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
         .iter()
         .map(|(id, k)| (*id, fingerprint(k)))
         .collect();
+    let texts: BTreeMap<Id, String> = desired
+        .iter()
+        .map(|(id, k)| (*id, k.text.clone()))
+        .collect();
     let in_lex = ix.snapshot().ids_where(crate::recall::is_unit_key);
+    let in_vec: HashSet<Id> = crate::embedding::current(inner)
+        .map(|(_, v)| {
+            v.snapshot()
+                .ids_where(|r| r.session == crate::recall::UNIT_KEY_SESSION)
+        })
+        .unwrap_or_default();
     // 入れ替える単位 (指紋が違う・語彙の索引に無い) と、除く単位 (今は鍵が無い)。
     let changed: BTreeSet<Id> = want
         .iter()
@@ -279,12 +301,17 @@ async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
     let removed: BTreeSet<Id> = recorded
         .keys()
         .chain(&in_lex)
+        .chain(&in_vec)
         .filter(|id| !want.contains_key(id))
         .copied()
         .collect();
     if changed.is_empty() && removed.is_empty() {
         let same = saved && want == recorded;
-        state(inner).indexed = Some(want.clone());
+        {
+            let mut st = state(inner);
+            st.indexed = Some(want.clone());
+            st.texts = texts;
+        }
         return same || persist(inner, &root, want).await;
     }
     // 入れ替える前に、入れ替える単位を除いた指紋を書く (途中で止まったら、次の起動で入れ替え直す)。
@@ -298,7 +325,9 @@ async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
         let saved = tokio::task::spawn_blocking(move || save_recorded(&r2, &kept)).await;
         if !matches!(saved, Ok(Ok(()))) {
             tracing::warn!("the unit key fingerprints could not be written; keys wait");
-            state(inner).indexed = None;
+            let mut st = state(inner);
+            st.indexed = None;
+            st.texts.clear();
             return false;
         }
     }
@@ -311,6 +340,7 @@ async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
     {
         let mut st = state(inner);
         st.indexed = None;
+        st.texts.clear();
         st.saved = false;
     }
     let worker = inner.clone();
@@ -338,11 +368,51 @@ async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
     {
         let mut st = state(inner);
         st.indexed = Some(want.clone());
+        st.texts = texts;
         st.changed_total += n_changed;
         st.removed_total += n_removed;
     }
     tracing::info!(changed = n_changed, removed = n_removed, "unit keys synced");
+    // 消えた単位を指す鍵の埋め込みの記録を消す (private になった単位の埋め込みは残す。`/private off` で同じ鍵が戻る)。
+    delete_orphan_embeddings(inner, &removed).await;
     persist(inner, &root, want).await
+}
+
+/// 記録の無い単位を指す単位の鍵の埋め込みの記録を消す (除く単位があったときだけ走査する。単位を消す依頼は単位の関係も
+/// 消すので、関係からは引かず、本体の `target` で見る。取りこぼした分は起動の突き合わせ (`orphans.rs`) が消す、03 §4.2
+/// の規則 12)。private になった単位の埋め込みは残す (`/private off` で同じ鍵が戻る)。
+async fn delete_orphan_embeddings(inner: &Arc<Inner>, removed: &BTreeSet<Id>) {
+    if removed.is_empty() {
+        return;
+    }
+    let store = inner.store.clone();
+    let found = tokio::task::spawn_blocking(move || -> Option<Vec<Id>> {
+        let r = store.read().ok()?;
+        let mut out = Vec::new();
+        for (id, b) in evorag_memory::embedding_bodies(&r).ok()? {
+            if b.unit == evorag_memory::UNIT_UNIT_KEY
+                && matches!(r.get(KIND_UNIT, b.target), Ok(None))
+            {
+                out.push(id);
+            }
+        }
+        Some(out)
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(ids) = found.filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let w = crate::writes(inner);
+    let ops: Vec<_> = ids.iter().flat_map(|id| w.delete_embedding(*id)).collect();
+    match crate::write_derived(inner, ops).await {
+        Ok(_) => tracing::info!(
+            removed = ids.len(),
+            "unit key embeddings of removed units deleted"
+        ),
+        Err(e) => tracing::warn!(error = %e, "unit key embeddings could not be deleted"),
+    }
 }
 
 /// 今の指紋を書く。
