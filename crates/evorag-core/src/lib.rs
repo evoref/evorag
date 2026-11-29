@@ -13,6 +13,7 @@ pub(crate) mod embedding;
 pub mod forget_key;
 pub mod power;
 mod sleep;
+mod unit_ops;
 pub use sleep::{OnBattery, SleepConfig};
 mod context;
 mod correction;
@@ -2283,12 +2284,15 @@ async fn handle_command(inner: &Arc<Inner>, cmd: Command) {
             plan,
         } => forget_ops::run(inner, target, options, plan),
         Command::DiscardBroken => forget_ops::discard_broken(inner),
-        // 単位への統治の操作 (04 §7、M5.4)。中身はこの後の段で入れる。それまでは開発中の版として断る (v0.5 の根の
+        // 単位への照会 (07 §3 の `/memory`・`/memory history`・`/memory forgotten`)。
+        Command::ShowUnits => unit_ops::show(inner, unit_ops::Query::Units),
+        Command::ShowUnitHistory { group } => {
+            unit_ops::show(inner, unit_ops::Query::History(group))
+        }
+        Command::ShowForgottenUnits => unit_ops::show(inner, unit_ops::Query::Forgotten),
+        // 単位への操作 (04 §7、M5.4)。中身はこの後の段で入れる。それまでは開発中の版として断る (v0.5 の根の
         // 事実への操作と同じ文言)。
-        Command::ShowUnits
-        | Command::ShowUnitHistory { .. }
-        | Command::ShowForgottenUnits
-        | Command::SetUnitPrivate { .. }
+        Command::SetUnitPrivate { .. }
         | Command::UnsetUnitPrivate { .. }
         | Command::AcceptUnit { .. }
         | Command::RevertUnit { .. }

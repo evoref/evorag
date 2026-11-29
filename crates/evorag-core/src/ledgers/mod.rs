@@ -355,6 +355,14 @@ pub(crate) async fn run(inner: &Arc<Inner>, generation: u64) -> Option<bool> {
     Some(progressed)
 }
 
+/// 効いている指示の集合 (読めない指示があれば `None`。core の単位の照会と操作が使う)。
+pub(crate) fn directive_set(
+    r: &evorag_store::ReadTxn<'_>,
+    lang: evorag_types::PromptLanguage,
+) -> Option<evorag_memory::DirectiveSet> {
+    snapshot::load_directives(r, lang)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
