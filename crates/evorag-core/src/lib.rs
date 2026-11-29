@@ -35,6 +35,7 @@ mod notes;
 mod orphans;
 mod precompute;
 pub mod probe;
+mod profile;
 mod prompt;
 pub mod rebind;
 pub mod rebuild;
@@ -323,6 +324,8 @@ struct Inner {
     correction: Mutex<correction::State>,
     /// 事実の表と事実の検索の鍵の状態 (04 §5.4・§5.5)。
     fact_table: Mutex<fact_table::State>,
+    /// プロファイルと、セッションごとに置いたものの状態 (04 §5.4、05 §4.1、v0.5 の根)。
+    profile: Mutex<profile::State>,
     /// 事実を書く経路のロック (04 §5.2.1 の「書き込みの直列化」)。記録を読む前に取り、書き手が書き終えるまで
     /// 放さない。統合のほか、事実への指示・出典の無い事実の掃除・忘れる・`rebuild --facts` も取る。
     /// 落とされない保存の task には、spawn の前に取った鍵 (`lock_owned`) を渡す。
@@ -703,6 +706,7 @@ impl Core {
             extraction: Mutex::new(extraction::State::default()),
             correction: Mutex::new(correction::State::default()),
             fact_table: Mutex::new(fact_table::State::default()),
+            profile: Mutex::new(profile::State::default()),
             facts_lock: Arc::new(tokio::sync::Mutex::new(())),
             precompute: cfg.precompute,
             backoff: Mutex::new(std::collections::HashMap::new()),
@@ -777,8 +781,10 @@ impl Core {
             // 鍵をすべて外す。古い単位の private の印でふるった鍵を残さないため)。
             ledgers::keys::sync(&worker).await;
             tracing::debug!(derived, "segment keys checked at startup");
-            // 事実の表を作っておく (最初の応答の経路で数えないように、04 §5.4)。
+            // 事実の表 (v0.4 の比べる台の根) とプロファイル (v0.5 の根) を作っておく (最初の応答の経路で数えない
+            // ように、04 §5.4)。
             fact_table::prepare(&worker).await;
+            profile::prepare(&worker).await;
             // 前の起動で済まなかった整理の job (強制終了・索引や退避を除けなかった分) を続ける (04 §7.7 の 2・5)。
             run_cleanup_jobs(&worker).await;
             let done = worker.clone();
@@ -2348,8 +2354,9 @@ async fn delete(inner: &Arc<Inner>) {
     // 消したセッションの台帳が無くなったので導き直す (04 §7.1 の表の「単位は全件を導き直す」)。
     ledgers::derive::touch(inner);
     ledgers::keys::touch(inner);
-    // 削除の後は、次のターンの前に事実の表を作り直す (04 §5.4 の「作り直す時機」)。
+    // 削除の後は、次のターンの前に事実の表とプロファイルを作り直す (04 §5.4 の「作り直す時機」)。
     fact_table::invalidate(inner);
+    profile::invalidate(inner);
     // 応答のモデルのスロットのキャッシュの消去を求める (06 §4。断られたら無視する)。知らせる前に `background` に
     // 載せる (知らせを受けてから裏の処理を待つ呼び手が、この task を見落とさないため)。
     let worker = inner.clone();
@@ -3558,21 +3565,21 @@ fn start_generation(inner: &Arc<Inner>, session: Id, user_turn: Id, extra: Vec<I
     }
 }
 
-/// 凍結の核・選べる既定・事実の表 `table` のシステムプロンプト (05 §4.1 の順 1〜4)。答え方の既定と事実の表が
-/// 変わらなければ、ターンをまたいで同じバイト列になる (ADR-0017、AC-FR-304-5)。
+/// 凍結の核・選べる既定・順 4 (`frame`: 事実の表かプロファイルの本文) のシステムプロンプト (05 §4.1 の順 1〜4)。
+/// 答え方の既定と順 4 が変わらなければ、ターンをまたいで同じバイト列になる (ADR-0017、AC-FR-304-5・AC-FR-316-1)。
 fn system_with(
     inner: &Inner,
     defaults: &prompt::AnswerDefaults,
-    table: Option<&evorag_memory::FactTable>,
+    frame: Option<&str>,
 ) -> ChatMessage {
     let mut text = prompt::system_prompt(inner.language, defaults);
-    if let Some(t) = table {
-        text = prompt::with_fact_table(text, &t.text);
+    if let Some(t) = frame {
+        text = prompt::with_fact_table(text, t);
     }
     ChatMessage::new(Role::System, text)
 }
 
-/// セッションに置いている事実の表 (05 §4.1 の「事実の表の差し替え」、v0.4)。
+/// セッションに置いている事実の表 (05 §4.1 の「事実の表の差し替え」、v0.4 の比べる台の根)。
 #[derive(Clone)]
 pub(crate) struct Placed {
     table: Option<evorag_memory::FactTable>,
@@ -3580,12 +3587,10 @@ pub(crate) struct Placed {
     invalidations: u64,
 }
 
-/// 事実の表を差し替えてよい、履歴の短さ (トークン、目安。05 §4.1)。
-const SWAP_HISTORY_TOKENS: usize = 1_000;
-
 /// 次のターンに置く事実の表を選ぶ (05 §4.1、FR-419)。新しい表 `new` に差し替えるのは、このセッションで
-/// まだ置いていない (新しいセッション・起動の後の最初)、忘れる・private・削除の後、版が同じ、履歴が短い、の
-/// どれかのとき。ほかは前に置いた表のまま待つ (先頭を変えると履歴の全体を処理し直すため)。
+/// まだ置いていない (新しいセッション・起動の後の最初)、忘れる・private・削除の後、版が同じ、履歴が短い
+/// (`evorag_memory::profile::SWAP_HISTORY_TOKENS` 未満)、のどれかのとき。ほかは前に置いた表のまま待つ (先頭を
+/// 変えると履歴の全体を処理し直すため)。
 fn choose_table(
     inner: &Inner,
     session: Id,
@@ -3598,14 +3603,17 @@ fn choose_table(
         .unwrap_or_else(|e| e.into_inner())
         .get(&session)
         .cloned();
-    let version = |t: &Option<evorag_memory::FactTable>| t.as_ref().map(|t| t.version.clone());
     match placed {
         None => new,
         Some(p) if p.invalidations < fact_table::invalidations(inner) => new,
-        Some(p) if version(&p.table) == version(&new) => new,
-        Some(_) if history_tokens < SWAP_HISTORY_TOKENS => new,
+        Some(p) if table_version(&p.table) == table_version(&new) => new,
+        Some(_) if history_tokens < evorag_memory::profile::SWAP_HISTORY_TOKENS => new,
         Some(p) => p.table,
     }
+}
+
+fn table_version(t: &Option<evorag_memory::FactTable>) -> Option<String> {
+    t.as_ref().map(|t| t.version.clone())
 }
 
 /// 履歴 (前のターンが始めた位置から) のトークン数の見積もり。
@@ -3622,16 +3630,106 @@ fn history_estimate(conv: &Conversation) -> usize {
         .sum()
 }
 
-/// 次のターンのシステムプロンプト (置いている表を変えずに選ぶ。次のターンの分と先読みが使う)。
+/// 次のターンのシステムプロンプトの順 4 に置くもの (05 §4.1)。v0.4 の比べる台の根では事実の表、v0.5 の根では
+/// プロファイル (04 §5.4)。要求を組み立てる前に選び、古い発言を省いたと分かったら [`Frame::compacted`] で選び
+/// 直し、応答の要求では [`Frame::commit`] で置いたものを覚える。
+pub(crate) enum Frame {
+    Table {
+        /// 今の事実から作った表。
+        new: Option<evorag_memory::FactTable>,
+        /// 置く表。
+        chosen: Option<evorag_memory::FactTable>,
+    },
+    Profile(profile::Pick),
+}
+
+impl Frame {
+    /// セッション `session` の次のターン (会話 `conv`) に置くもの。
+    pub(crate) async fn of(inner: &Arc<Inner>, session: Id, conv: &Conversation) -> Self {
+        let history = history_estimate(conv);
+        if old_engine(inner) {
+            let new = fact_table::for_turn(inner, session).await;
+            let chosen = choose_table(inner, session, new.clone(), history);
+            Self::Table { new, chosen }
+        } else {
+            Self::Profile(profile::Pick::of(inner, session, history).await)
+        }
+    }
+
+    /// 置く本文。
+    pub(crate) fn text(&self) -> Option<&str> {
+        match self {
+            Self::Table { chosen, .. } => chosen.as_ref().map(|t| t.text.as_str()),
+            Self::Profile(p) => p.chosen().map(|p| p.text.as_str()),
+        }
+    }
+
+    /// 置く事実の表の版 (応答のターンの観測値 `fact_table`、05 §3.6)。
+    fn table_version(&self) -> Option<String> {
+        match self {
+            Self::Table { chosen, .. } => table_version(chosen),
+            Self::Profile(_) => None,
+        }
+    }
+
+    /// 置くプロファイルの版 (応答のターンの観測値 `profile`、05 §3.6)。
+    fn profile_version(&self) -> Option<String> {
+        match self {
+            Self::Table { .. } => None,
+            Self::Profile(p) => p.chosen().map(|p| p.version.clone()),
+        }
+    }
+
+    /// 古い発言をまとめて省いた (どのみち処理し直すので、新しいものに差し替える、05 §4.1)。置くものが変わったら
+    /// 真 (呼び手は組み立て直す)。
+    fn compacted(&mut self) -> bool {
+        match self {
+            Self::Table { new, chosen } => {
+                if table_version(chosen) == table_version(new) {
+                    return false;
+                }
+                chosen.clone_from(new);
+                true
+            }
+            Self::Profile(p) => p.compacted(),
+        }
+    }
+
+    /// 応答の要求に置いたものを覚える。差し替えたら、先読みの世代を上げる (05 §4.5)。
+    fn commit(&self, inner: &Inner, session: Id) {
+        match self {
+            Self::Table { chosen, .. } => {
+                let swapped = {
+                    let mut placed = inner.placed.lock().unwrap_or_else(|e| e.into_inner());
+                    let before = placed.get(&session).map(|p| table_version(&p.table));
+                    placed.insert(
+                        session,
+                        Placed {
+                            table: chosen.clone(),
+                            invalidations: fact_table::invalidations(inner),
+                        },
+                    );
+                    before.is_some_and(|b| b != table_version(chosen))
+                };
+                if swapped {
+                    drop(inner.pre.bump());
+                }
+            }
+            Self::Profile(p) => p.commit(inner, session),
+        }
+    }
+}
+
+/// 次のターンのシステムプロンプト (置いているものを変えずに選ぶ。次のターンの分と先読みが使う) と、順 4 を置くか。
 pub(crate) async fn system_for_next(
-    inner: &Inner,
+    inner: &Arc<Inner>,
     session: Id,
     defaults: &prompt::AnswerDefaults,
     conv: &Conversation,
-) -> (ChatMessage, Option<evorag_memory::FactTable>) {
-    let new = fact_table::for_turn(inner, session).await;
-    let table = choose_table(inner, session, new, history_estimate(conv));
-    (system_with(inner, defaults, table.as_ref()), table)
+) -> (ChatMessage, bool) {
+    let frame = Frame::of(inner, session, conv).await;
+    let text = frame.text();
+    (system_with(inner, defaults, text), text.is_some())
 }
 
 /// LLM に送る会話 (05 §4.1)。
@@ -3835,12 +3933,12 @@ async fn generate(
     let n_ctx = server.n_ctx as usize;
     let reserve = context::reserve_for_output(n_ctx, inner.reserve);
     let conv = conversation(inner, session, user_turn);
-    // システムプロンプトは凍結の核・選べる既定・事実の表だけ。日時と引用は今の発話の側に置く (ADR-0017)。
+    // システムプロンプトは凍結の核・選べる既定・順 4 (事実の表かプロファイル) だけ。日時と引用は今の発話の側に置く
+    // (ADR-0017)。
     let defaults = *inner.answer.lock().unwrap_or_else(|e| e.into_inner());
-    // 事実の表は、差し替えの時機が来たときだけ新しい表にする (05 §4.1、FR-419)。
-    let new_table = fact_table::for_turn(inner, session).await;
-    let mut table = choose_table(inner, session, new_table.clone(), history_estimate(&conv));
-    let budgets = context::frame_budgets(n_ctx, reserve, table.is_some());
+    // 順 4 は、差し替えの時機が来たときだけ新しいものにする (05 §4.1、FR-419)。
+    let mut frame = Frame::of(inner, session, &conv).await;
+    let budgets = context::frame_budgets(n_ctx, reserve, frame.text().is_some());
     let (text, at) = conv
         .current
         .clone()
@@ -3893,14 +3991,14 @@ async fn generate(
     };
     let quote = memory.as_ref().and_then(|m| m.quote.clone());
     let current = stamped(inner.language, at, &text);
-    let assemble = async |table: Option<&evorag_memory::FactTable>| {
+    let assemble = async |frame: Option<&str>| {
         context::assemble(
             &*llm,
             &inner.tokens,
             &server.model_key,
             n_ctx,
             reserve,
-            system_with(inner, &defaults, table),
+            system_with(inner, &defaults, frame),
             conv.past.clone(),
             quote.clone().map(|q| ChatMessage::new(Role::User, q)),
             (user_turn, ChatMessage::new(Role::User, current.clone())),
@@ -3908,30 +4006,14 @@ async fn generate(
         )
         .await
     };
-    let mut assembled = assemble(table.as_ref()).await;
-    // 古い発言をまとめて省いたターンでは、どのみち処理し直すので、新しい表に差し替える (05 §4.1)。
+    let mut assembled = assemble(frame.text()).await;
+    // 古い発言をまとめて省いたターンでは、どのみち処理し直すので、新しいものに差し替える (05 §4.1)。
     let compacted = conv.from.is_some_and(|f| assembled.history_from != f);
-    let version = |t: &Option<evorag_memory::FactTable>| t.as_ref().map(|t| t.version.clone());
-    if compacted && version(&table) != version(&new_table) {
-        table = new_table;
-        assembled = assemble(table.as_ref()).await;
+    if compacted && frame.compacted() {
+        assembled = assemble(frame.text()).await;
     }
-    // 置いた表を覚える。表を差し替えたら、先読みの世代を上げる (05 §4.5)。
-    let swapped = {
-        let mut placed = inner.placed.lock().unwrap_or_else(|e| e.into_inner());
-        let before = placed.get(&session).map(|p| version(&p.table));
-        placed.insert(
-            session,
-            Placed {
-                table: table.clone(),
-                invalidations: fact_table::invalidations(inner),
-            },
-        );
-        before.is_some_and(|b| b != version(&table))
-    };
-    if swapped {
-        drop(inner.pre.bump());
-    }
+    // 置いたものを覚える。差し替えたら、先読みの世代を上げる (05 §4.5)。
+    frame.commit(inner, session);
     let recall_obs = memory.as_ref().map(|m| m.obs.clone()).unwrap_or_default();
     let obs = evorag_memory::TurnObs {
         source_base: Some(conv.next_source),
@@ -3946,7 +4028,8 @@ async fn generate(
         band: recall_obs.band,
         user_attached: recall_obs.user_attached,
         degraded: recall_obs.degraded,
-        fact_table: table.map(|t| t.version),
+        fact_table: frame.table_version(),
+        profile: frame.profile_version(),
         candidates: recall_obs.candidates,
         query: recall_obs.query,
         packed: recall_obs.packed,

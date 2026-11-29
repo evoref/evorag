@@ -400,6 +400,7 @@ async fn after_change(inner: &Arc<Inner>, gone: HashSet<Id>) {
     inner.query_cache.clear();
     inner.rerank_cache.clear();
     crate::fact_table::invalidate(inner);
+    crate::profile::invalidate(inner);
     crate::notes::touch(inner);
     crate::extraction::touch(inner);
     crate::ledgers::touch(inner);

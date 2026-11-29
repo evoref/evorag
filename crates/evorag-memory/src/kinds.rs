@@ -640,6 +640,10 @@ pub struct TurnObs {
     /// 置いた事実の表の版 (表の本文の SHA-256 の 16 進、04 §5.4、v0.3)。表を置かなかったら無い。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fact_table: Option<String>,
+    /// 置いたプロファイルの版 (本文 (前置きを含む) の SHA-256 の 16 進、04 §5.4・05 §3.6、v0.5 の根)。置かなかったら
+    /// 無い。v0.5 の根では `fact_table` を書かず、これを書く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// 候補の上位 (融合の順。往復の代表のターンと、語彙とベクトルのそれぞれの順位、05 §3.6、v0.4)。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<RecallCandidate>,
