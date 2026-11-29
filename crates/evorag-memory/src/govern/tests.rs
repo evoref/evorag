@@ -239,3 +239,35 @@ fn a_superseded_row_is_not_a_value_row() {
     let planned = plan_forget(&world, &before.units[0], ForgetOptions::default(), id(99)).unwrap();
     assert!(matches!(planned, Planned::NotAValue), "{planned:?}");
 }
+
+/// 単位に効いている private の指示は、値の鍵で当たるもの・後継で当たるものをすべて探す。自由記述の属性の private は
+/// 「この値だけ」にする (「後継まで」は辞書の属性だけ、04 §7.5)。
+///
+/// verifies: 04 §7.5 (`private_off` の相手、private の効く範囲)
+#[test]
+fn private_off_finds_every_private_on_the_row() {
+    let first = unit(1, "dietary", "くるみ", UnitState::Live, &[10]);
+    let later = unit(2, "dietary", "落花生", UnitState::Live, &[30]);
+    let other = unit(3, "residence", "港南台", UnitState::Live, &[50]);
+    // 後継まで効く private (指示の ID は 20: 10 より後、30 より前)。
+    let p = private_body(&KEY, &first, PrivateScope::Successors);
+    // 落花生だけの private。
+    let q = private_body(&KEY, &later, PrivateScope::ValueOnly);
+    let directives = vec![(id(20), p), (id(40), q)];
+    let set = crate::apply::DirectiveSet::new(directives, "[伏せ字]", |s: &str| s.to_owned());
+    assert_eq!(privates_on(&set, &KEY, &first), [id(20)]);
+    assert_eq!(
+        privates_on(&set, &KEY, &later),
+        [id(20), id(40)],
+        "successor and value"
+    );
+    assert!(privates_on(&set, &KEY, &other).is_empty());
+
+    let mut free = unit(4, "通っているジム", "北口ジム", UnitState::Live, &[10]);
+    free.body.free = true;
+    let b = private_body(&KEY, &free, PrivateScope::Successors);
+    assert_eq!(b.scope.as_deref(), Some("value_only"));
+    assert!(b.aspect_mac.is_some() && b.aspect.is_none());
+    let off = release_body(DirectiveOp::PrivateOff, id(20));
+    assert_eq!(off.target, Some(id(20)));
+}

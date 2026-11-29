@@ -15,6 +15,7 @@
 //! `table`・`forget`・`mask`・`view`・`gates`) に依存しない (旧エンジンは v0.5 の判定の前に外す、08 §2.6)。
 
 mod forget;
+mod ops;
 #[cfg(test)]
 mod tests;
 
@@ -22,6 +23,7 @@ pub use forget::{
     ForgetError, ForgetOptions, ForgetPlan, ForgetWarning, ForgetWorld, Planned, RedactedTurn,
     ScrubbedLedger, TurnView, affected_units, plan_forget, plan_hash,
 };
+pub use ops::{adopt_body, private_body, privates_on, release_body};
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -27,8 +27,8 @@ use crate::b3::{Dictionary, Rules};
 use crate::corrections::{CORRECTION_V1, find_holes};
 use crate::directive::{DirectiveBody, DirectiveOp, DirectiveOrigin, PrivateScope, TurnSpan};
 use crate::govern::{
-    ForgetOptions, ForgetWorld, Planned, TurnView, affected_units, plan_ends, plan_forget,
-    plan_lost_privates,
+    ForgetOptions, ForgetWorld, Planned, TurnView, adopt_body, affected_units, plan_ends,
+    plan_forget, plan_lost_privates, private_body, privates_on, release_body,
 };
 use crate::import_v04::{EndedValue, V04Ended};
 use crate::ledger::{ByteRange, CALL_SEGMENT, CorrInput, LedgerBody, LedgerOutput, SentenceSpan};
@@ -76,10 +76,20 @@ const CASES: &[(&str, &str)] = &[
 const ELSEWHERE: &[&str] = &["AT02", "AT05", "FI02"];
 
 /// 走らせない操作。
-const IGNORED_OPS: &[&str] = &["restart"];
+/// `jobs` は索引・退避の job を流す段で、導出の結果を変えない (core の走らせる側で流す)。
+const IGNORED_OPS: &[&str] = &["restart", "jobs"];
 
 /// 比べない期待の項目。
-const IGNORED_EXPECT: &[&str] = &["ledgers", "scan"];
+const IGNORED_EXPECT: &[&str] = &[
+    "ledgers",
+    // 以下は core の経路 (索引・想起・要求・記録のバイト列) でしか比べられない期待 (core の走らせる側で比べる)。
+    "scan",
+    "seg_keys",
+    "unit_keys",
+    "recall",
+    "chat_request",
+    "fingerprint",
+];
 
 /// `counts` で比べる訂正の理由 (04 §6 の括弧の中の名前と効き方)。
 const CORRECTION_REASONS: &[CorrectionReason] = &[
@@ -197,6 +207,8 @@ struct Run {
     affected: Vec<String>,
     /// 直前の操作が中止された。
     aborted: bool,
+    /// 名前を付けた忘れるの指示 (`unblock` が名前で指す)。
+    forgets: BTreeMap<String, Id>,
 }
 
 /// 台帳の候補の要素を wire の形に (長い名前 → `s`・`l`・`e`・`a`・`v`・`m`・`tn`)。
@@ -428,18 +440,71 @@ impl Run {
         ));
     }
 
-    /// `private` の段: 利用者の `/private` (後継まで効く、04 §7.5)。位置は今までのターンの後 (指示の ID)。
-    fn private(&mut self, op: &Table) {
+    /// 段の `target` の単位を、今の入力で導いた結果から探す。
+    fn unit_of(&mut self, op: &Table) -> Option<DerivedUnit> {
         let target = op["target"].as_table().expect("target");
-        let mut b = DirectiveBody::new(DirectiveOp::Private);
-        b.entity = Some(str_of(target, "entity").unwrap_or("self").to_owned());
-        b.entity_raw = b.entity.clone();
-        b.aspect = Some(str_of(target, "aspect").expect("aspect").to_owned());
-        b.vks = ValueKeys::of(&KEY, str_of(target, "value").expect("value")).to_hex();
-        b.norm = Some(1);
-        b.scope = Some(PrivateScope::Successors.name().to_owned());
+        let entity = str_of(target, "entity").unwrap_or("self").to_owned();
+        let aspect = str_of(target, "aspect").expect("aspect").to_owned();
+        let value = str_of(target, "value").expect("value").to_owned();
+        self.derive(None);
+        let found = self.last.as_ref().and_then(|d| {
+            d.units
+                .iter()
+                .find(|u| {
+                    u.body.entity == entity && u.body.aspect == aspect && u.body.value == value
+                })
+                .cloned()
+        });
+        if found.is_none() {
+            self.fail(format!("no unit {entity}/{aspect}={value}"));
+        }
+        found
+    }
+
+    /// `private` の段: 利用者の `/private` (04 §7.5)。位置は今までのターンの後 (指示の ID)。
+    fn private(&mut self, op: &Table) {
+        let Some(u) = self.unit_of(op) else {
+            return;
+        };
+        let scope = match str_of(op, "scope") {
+            Some("value_only") => PrivateScope::ValueOnly,
+            _ => PrivateScope::Successors,
+        };
         let id = self.next_id();
-        self.directives.push((id, b));
+        self.directives.push((id, private_body(&KEY, &u, scope)));
+        // 統治の操作は、すぐ導き直す (04 §7.2)。
+        self.derive(None);
+    }
+
+    /// `private_off` の段: その行に効いているすべての private の指示を解く (04 §7.5)。
+    fn private_off(&mut self, op: &Table) {
+        let Some(u) = self.unit_of(op) else {
+            return;
+        };
+        let rules = Rules::bundled();
+        let set = DirectiveSet::new(self.directives.iter().cloned(), "[伏せ字]", |s: &str| {
+            rules.resolve_entity(s)
+        });
+        let targets = privates_on(&set, &KEY, &u);
+        if targets.is_empty() {
+            self.fail("no private directive on the row".to_owned());
+        }
+        for t in targets {
+            let id = self.next_id();
+            self.directives
+                .push((id, release_body(DirectiveOp::PrivateOff, t)));
+        }
+        self.derive(None);
+    }
+
+    /// `accept`・`revert` の段 (04 §7.5)。
+    fn adopt(&mut self, op: &Table, kind: DirectiveOp) {
+        let Some(u) = self.unit_of(op) else {
+            return;
+        };
+        let id = self.next_id();
+        self.directives.push((id, adopt_body(&KEY, &u, kind)));
+        self.derive(None);
     }
 
     /// `delete_session` の段 (04 §7.1 の「セッションの削除」): セッションのターンと、その区切りの台帳を除いて導き直し、
@@ -576,6 +641,9 @@ impl Run {
         self.aborted = false;
         self.seq += 1;
         self.directives.push((id, plan.directive.clone()));
+        if let Some(name) = str_of(op, "name") {
+            self.forgets.insert(name.to_owned(), id);
+        }
         for t in &plan.turns {
             if let Some(turn) = self.turns.iter_mut().find(|x| x.id == t.id) {
                 turn.text.clone_from(&t.text);
@@ -1172,6 +1240,20 @@ impl Run {
                 "import_v04" => self.import(op),
                 "delete_session" => self.delete_session(op),
                 "forget" => self.forget(op),
+                "private_off" => self.private_off(op),
+                "accept" => self.adopt(op, DirectiveOp::Accept),
+                "revert" => self.adopt(op, DirectiveOp::Revert),
+                "unblock" => {
+                    let name = str_of(op, "forget").expect("forget");
+                    let Some(target) = self.forgets.get(name).copied() else {
+                        self.fail(format!("no forget named {name}"));
+                        return;
+                    };
+                    let id = self.next_id();
+                    self.directives
+                        .push((id, release_body(DirectiveOp::Unblock, target)));
+                    self.derive(None);
+                }
                 "private" => self.private(op),
                 "forget_key" => {
                     self.key_unavailable =
@@ -1241,6 +1323,10 @@ const CASES_M5_4: &[(&str, &str)] = &[
     ("forget.toml", "FG53"),
     ("forget.toml", "FG54"),
     ("forget.toml", "FG55"),
+    ("forget.toml", "FG30"),
+    ("forget.toml", "FG31"),
+    ("governance.toml", "GV04"),
+    ("governance.toml", "GV05"),
     ("governance.toml", "GV06"),
 ];
 
