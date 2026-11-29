@@ -316,3 +316,87 @@ pub(crate) fn label(u: &DerivedUnit) -> UnitLabel {
         value: u.body.value.clone(),
     }
 }
+
+/// セッション `session` を消すときに、同じ依頼で足す指示 (04 §7.1 の「セッションの削除」、§7.4・§7.5)。消した後の
+/// 入力 (そのセッションのターンと、それを出典に持つ台帳を除く) をメモリの上で導き直し、今の値が消えて前の値が戻る
+/// 組の `end` (`origin` は `delete`) と、後継でなくなって private でなくなる値の「この値だけ」の private を、足すもの
+/// が無くなるまで繰り返して求める (足すと導き直しの結果が変わりうるため、最大 [`END_ROUNDS`] 回)。ID と本体。
+pub(crate) fn delete_directives(
+    inner: &Inner,
+    session: Id,
+) -> Result<Vec<(Id, DirectiveBody)>, String> {
+    let key = inner
+        .facts_key
+        .key()
+        .ok_or("the forget key is unavailable")?
+        .clone();
+    let snap = read_all(&inner.store).ok_or("the records could not be read")?;
+    let gone: std::collections::BTreeSet<Id> = snap
+        .turns
+        .iter()
+        .filter(|t| t.body.session == session)
+        .map(|t| t.envelope.id)
+        .collect();
+    if gone.is_empty() {
+        return Ok(Vec::new());
+    }
+    let choice = Choice::of(inner);
+    let basis = Basis {
+        key: &key,
+        lang: inner.language,
+        choice: &choice,
+    };
+    let revs = revs_of(&snap.turns);
+    let turns = turn_inputs(&snap.turns, &snap.chains);
+    let mut cache = GateCache::default();
+    let before = derive_from(
+        &basis,
+        &snap.ledgers,
+        &turns,
+        &snap.directives,
+        &revs,
+        &mut cache,
+    );
+    let mut turns_after = turns.clone();
+    turns_after.retain(|id, _| !gone.contains(id));
+    // 消すセッションの区切りの台帳 (根拠の文か入力の出典に、そのセッションのターンを持つもの) を除く。
+    let mut ledgers = snap.ledgers.clone();
+    ledgers.retain(|_, list| {
+        !list.iter().any(|(_, b)| {
+            b.sentences.iter().any(|s| gone.contains(&s.turn))
+                || b.inputs.refs.iter().any(|s| gone.contains(&s.turn))
+        })
+    });
+    let mut directives = snap.directives.clone();
+    let mut out: Vec<(Id, DirectiveBody)> = Vec::new();
+    for _ in 0..END_ROUNDS {
+        let after = derive_from(
+            &basis,
+            &ledgers,
+            &turns_after,
+            &directives,
+            &revs,
+            &mut cache,
+        );
+        let ends = plan_ends(&before, &after, &key, DirectiveOrigin::Delete);
+        let privates = evorag_memory::govern::plan_lost_privates(
+            &before,
+            &after,
+            &key,
+            DirectiveOrigin::Delete,
+        );
+        if ends.is_empty() && privates.is_empty() {
+            return Ok(out);
+        }
+        for b in ends.iter().map(PlannedEnd::body).chain(
+            privates
+                .iter()
+                .map(evorag_memory::govern::PlannedPrivate::body),
+        ) {
+            let id = inner.ids.next_id();
+            directives.push((id, b.clone()));
+            out.push((id, b));
+        }
+    }
+    Err("the delete ends do not settle".to_owned())
+}
