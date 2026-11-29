@@ -53,6 +53,8 @@ message_keys! {
     NothingToRate => "error.nothing_to_rate",
     /// セッションを消せなかった。引数: `detail`。
     DeleteFailed => "error.delete_failed",
+    /// 取り込んだ古い根が残っているので、セッションを消さない (先に処分を求める、04 §7.1)。
+    DeleteOldRootKept => "error.delete_old_root_kept",
     /// 空きが足りないので裏の処理を止めた。引数: `free`、`need` (MiB)。
     LowSpace => "notice.low_space",
     /// 引数: `detail`。

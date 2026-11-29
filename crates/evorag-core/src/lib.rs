@@ -11,6 +11,7 @@
 pub mod calibration;
 pub(crate) mod embedding;
 pub mod forget_key;
+mod old_root;
 pub mod power;
 mod sleep;
 mod unit_ops;
@@ -58,7 +59,7 @@ use evorag_store::{
     Envelope, OpenError, OpenOptions, Read, Store, WriteOp, WriteRequest, Writer, WriterHandle,
     meta,
 };
-use evorag_types::api::{Command, Event, MemoryState, OldRootState, RecallState, RoleStatus};
+use evorag_types::api::{Command, Event, MemoryState, RecallState, RoleStatus};
 use evorag_types::{Clock, Id, IdGen, Message, MessageKey};
 use tokio::sync::{mpsc, oneshot};
 
@@ -362,6 +363,8 @@ struct Inner {
     /// 答え方の既定 (07 §3 の `/style`)。データ根の `setting` から読み、選び直したらすぐ効かせる。
     answer: Mutex<prompt::AnswerDefaults>,
     backup_dir: Option<PathBuf>,
+    /// 設定のファイル (古い根の処分で、消してはいけない場所に入れる、03 §10.2)。
+    config_file: Option<PathBuf>,
     probe: Probe,
     /// 裏で走らせている退避・退避の整理の task (終了のときに待つ。ストアを持ったまま戻らないように)。
     background: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -515,7 +518,7 @@ impl Core {
             kinds: Vec::new(),
             clock: cfg.clock.clone(),
             ids: cfg.ids.clone(),
-            config_file: cfg.config_file,
+            config_file: cfg.config_file.clone(),
         };
         let (store, mut open_report) = cfg.root_format.open(opts, lock)?;
         if let Some(r) = store.read_only() {
@@ -738,6 +741,7 @@ impl Core {
             language,
             answer: Mutex::new(answer),
             backup_dir: cfg.backup_dir,
+            config_file: cfg.config_file,
             probe: cfg.probe,
             background: Mutex::new(Vec::new()),
             cleanup_pending: std::sync::atomic::AtomicBool::new(false),
@@ -2327,13 +2331,8 @@ async fn handle_command(inner: &Arc<Inner>, cmd: Command) {
             options,
             plan,
         } => unit_ops::forget(inner, target, options, plan),
-        Command::ShowOldRoot | Command::DisposeOldRoot { .. } => emit(
-            inner,
-            Event::OldRootRejected {
-                error: Message::new(MessageKey::FactsDevelopmentBuild),
-                state: OldRootState::NotImported,
-            },
-        ),
+        Command::ShowOldRoot => old_root::show(inner),
+        Command::DisposeOldRoot { missing_ok } => old_root::dispose(inner, missing_ok),
         _ => {}
     }
 }
@@ -2380,6 +2379,18 @@ async fn delete(inner: &Arc<Inner>) {
         reject(inner, MessageKey::NoSession);
         return;
     };
+    // 取り込んだ古い根が残っている間は消さない (古い根に消す会話が残るため、04 §7.1 の「古い根の処分を先に求める」)。
+    if !old_engine(inner)
+        && inner.store.read().is_ok_and(|r| {
+            matches!(
+                unit_ops::old_root(&r),
+                evorag_types::api::OldRootState::Kept(_)
+            )
+        })
+    {
+        reject(inner, MessageKey::DeleteOldRootKept);
+        return;
+    }
     // 利用者の操作として世代を進める (v0.5 の根: 裏の導出が単位を書く経路のロックを持っていれば、段の間で手放させる、
     // 04 §4)。旧エンジンの根では、流れている抽出を止めない (従来どおり)。
     if !old_engine(inner) {
