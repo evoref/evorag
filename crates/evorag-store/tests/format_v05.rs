@@ -555,6 +555,113 @@ fn units_and_the_derive_fingerprint_are_left_out_of_backups_and_exports() {
     assert_eq!(report.kinds.get("sample"), Some(&1));
 }
 
+/// 埋め込みの種類 (`evorag-memory` の `embedding` に倣う)。
+const EMBEDDING: KindSpec = KindSpec::new("embedding", 1);
+
+#[derive(Serialize)]
+struct EmbeddingBody {
+    target: Id,
+    unit: String,
+}
+
+fn embedding(store: &Store, id: Id, target: Id, unit: &str) -> Vec<WriteOp> {
+    let mut e = Envelope::new(id, "embedding", 1, store.clock().now(), "");
+    e.set_body(&EmbeddingBody {
+        target,
+        unit: unit.into(),
+    })
+    .unwrap();
+    vec![
+        WriteOp::Put(e),
+        WriteOp::PutBlob {
+            id,
+            part: 0,
+            bytes: vec![0; 8],
+        },
+        WriteOp::PutLink {
+            from: id,
+            rel: "embedding_of".into(),
+            to: target,
+            attrs: Vec::new(),
+        },
+    ]
+}
+
+/// 単位の鍵の埋め込み (本体の `unit` が `unit_key`) は、関係とベクトルの `blobs` ごと退避と書き出しに写さない。ほかの
+/// 埋め込み (チャンク) は写す。
+///
+/// verifies: 03 §7.1 (v0.5 の根の退避に単位の鍵の埋め込みを写さない), 03 §11
+#[test]
+fn unit_key_embeddings_are_left_out_of_backups_and_exports() {
+    let dir = TempDir::new("v05-backup-unit-key-embeddings");
+    let (store, _) = Store::open_with(
+        options(dir.path(), vec![SAMPLE, UNIT, EMBEDDING], 7),
+        FormatPlan::v05(),
+    )
+    .unwrap();
+    let store = Arc::new(store);
+    let (turn, chunk_emb, unit_emb) = (
+        store.ids().next_id(),
+        store.ids().next_id(),
+        store.ids().next_id(),
+    );
+    let unit = Id::from_bytes([0x5b; 16]);
+    let mut ops = vec![WriteOp::Put(record(&store, "unit", unit, "単位"))];
+    ops.extend(embedding(&store, chunk_emb, turn, "chunk"));
+    ops.extend(embedding(&store, unit_emb, unit, "unit_key"));
+    write_all(
+        &store,
+        vec![
+            WriteRequest::conversation(vec![WriteOp::Put(record(&store, "sample", turn, "根拠"))]),
+            WriteRequest::background(ops),
+        ],
+    );
+    let daily = store.daily_backup(None).unwrap().unwrap().join(DB_FILE);
+    let (_copy_dir, copy) = open_copy_with(&daily, vec![SAMPLE, UNIT, EMBEDDING]);
+    {
+        let rtx = copy.read().unwrap();
+        assert!(rtx.get("embedding", unit_emb).unwrap().is_none());
+        assert!(rtx.blob(unit_emb, 0).unwrap().is_none());
+        assert!(rtx.links_from(unit_emb, "embedding_of").unwrap().is_empty());
+        assert!(
+            rtx.get("embedding", chunk_emb).unwrap().is_some(),
+            "chunk embeddings are kept"
+        );
+        assert!(rtx.blob(chunk_emb, 0).unwrap().is_some());
+        assert_eq!(rtx.links_from(chunk_emb, "embedding_of").unwrap().len(), 1);
+    }
+    drop(copy);
+    drop(store);
+
+    let out = dir.path().with_extension("export");
+    let _ = std::fs::remove_dir_all(&out);
+    let report = export(
+        dir.path(),
+        &out,
+        &ExportOptions {
+            evorag_version: "0.5.0",
+            now_ms: T0,
+            exclude: &[],
+            checks: &NoChecks,
+        },
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&out);
+    assert_eq!(
+        report.kinds.get("embedding"),
+        Some(&1),
+        "only the chunk embedding"
+    );
+}
+
+/// 退避の DB を別のデータ根に置き、種類 `kinds` で開く。
+fn open_copy_with(backup_db: &Path, kinds: Vec<KindSpec>) -> (TempDir, Arc<Store>) {
+    let other = TempDir::new("v05-backup-copy-kinds");
+    std::fs::copy(backup_db, other.path().join(DB_FILE)).unwrap();
+    let (store, _) = Store::open_with(options(other.path(), kinds, 8), FormatPlan::v05()).unwrap();
+    (other, Arc::new(store))
+}
+
 #[derive(Serialize)]
 struct TurnBody {
     text: String,

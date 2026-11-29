@@ -109,8 +109,8 @@ pub use kinds::{
     RecallRecord, Reranked, SETTING_ANSWER_FORMAT, SETTING_ANSWER_LANGUAGE, SETTING_ANSWER_LENGTH,
     SETTING_IGNORED_CONFIG, SessionBody, SessionState, SettingBody, SignalBody, SignalKind, SrcRev,
     TARGET_CONVERSATION, TURN_REV_FIELD, ThresholdBody, TurnBody, TurnObs, TurnRole, TurnState,
-    UNIT_CHUNK, UNIT_KEY, UNIT_SEGMENT_KEY, WindowRef, carried_on_restore, kinds, kinds_v05,
-    v05_root,
+    UNIT_CHUNK, UNIT_KEY, UNIT_SEGMENT_KEY, UNIT_UNIT_KEY, WindowRef, carried_on_restore, kinds,
+    kinds_v05, v05_root,
 };
 pub use ledger::{
     ByteRange, CALL_SEGMENT, CorrInput, KIND_PROPOSAL, LEDGER_SCHEMA, LOOKUP_LEDGER_SEGMENT,

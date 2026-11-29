@@ -23,8 +23,8 @@ use evorag_index::lex::Opened;
 use evorag_index::vec::{Unit, VecIndex, VecInput};
 use evorag_llm::LlmClient;
 use evorag_memory::{
-    ChunkBody, EmbeddingBody, KIND_CHUNK, KIND_NOTE, KIND_PROPOSAL, KIND_TURN, NoteBody, TurnBody,
-    UNIT_CHUNK, UNIT_KEY, UNIT_SEGMENT_KEY, ValueKey,
+    ChunkBody, EmbeddingBody, KIND_CHUNK, KIND_NOTE, KIND_PROPOSAL, KIND_TURN, KIND_UNIT, NoteBody,
+    TurnBody, UNIT_CHUNK, UNIT_KEY, UNIT_SEGMENT_KEY, UNIT_UNIT_KEY, ValueKey,
 };
 use evorag_store::Read;
 use evorag_types::Id;
@@ -99,11 +99,12 @@ fn missing(inner: &Inner, key: &str) -> (Vec<Id>, usize) {
         return (Vec::new(), 0);
     };
     let segments = crate::ledgers::keys::indexed_ids(inner);
-    // 単位の鍵の埋め込みはまだ作らない (語彙の索引だけ、04 §5.5 の「単位の鍵の索引への入れ方」)。
+    // 区切りの鍵と単位の鍵は、それぞれの手順が今索引に入れているものだけ (入れ替えの途中のものは埋め込まない)。
+    let units = crate::ledgers::unit_keys::indexed_ids(inner);
     let all = lex.snapshot().ids_where(|d| {
         !crate::recall::is_fact_key(d)
-            && !crate::recall::is_unit_key(d)
             && (!crate::recall::is_segment_key(d) || segments.contains(&d.id))
+            && (!crate::recall::is_unit_key(d) || units.contains(&d.id))
     });
     let have: HashSet<Id> = match current(inner) {
         Some((k, ix)) if k == key => ix.snapshot().ids(),
@@ -363,7 +364,7 @@ fn plan_open(inner: &Inner, key: &str, previous: Option<&str>) -> Option<OpenPla
             Some(v) if v.len() == dim && b.dim as usize == dim => add.push(VecInput {
                 id: *target,
                 session: b.session,
-                unit: if b.unit == UNIT_KEY {
+                unit: if b.unit == UNIT_KEY || b.unit == UNIT_UNIT_KEY {
                     Unit::Key
                 } else {
                     Unit::Chunk
@@ -486,6 +487,8 @@ enum Target {
         vk: ValueKey,
         session: Id,
     },
+    /// 単位の鍵 (04 §5.5)。記録は単位の ID で指し、`vk` は鍵の本文の値の鍵 (本文が変わったかを見分ける)。
+    Unit { vk: ValueKey },
 }
 
 /// 埋め込む 1 件 (チャンク 1 つ、ノートの鍵 1 つ、または区切りの鍵 1 つ)。
@@ -524,6 +527,26 @@ fn segment_key_embeddings(
     out
 }
 
+/// 単位の鍵の、あるモデルの埋め込みの記録 (新しい順)。`vk` を渡せば、その本文の記録だけ。
+fn unit_key_embeddings(
+    r: &evorag_store::ReadTxn<'_>,
+    unit: Id,
+    model_key: &str,
+    vk: Option<&ValueKey>,
+) -> Vec<(Id, Option<String>)> {
+    let mut out: Vec<(Id, Option<String>)> = evorag_memory::embeddings_of(r, unit)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(id, b)| {
+            let b = b?;
+            (b.unit == UNIT_UNIT_KEY && b.model_key == model_key).then_some((id, b.vk))
+        })
+        .filter(|(_, v)| vk.is_none_or(|vk| v.as_deref() == Some(vk.to_hex().as_str())))
+        .collect();
+    out.sort_by_key(|a| std::cmp::Reverse(a.0));
+    out
+}
+
 /// 埋め込む本文を読む。チャンクは範囲を元のターンの本文から取り、ノートは鍵のそれぞれを 1 件にする。区切りは
 /// 索引に入れた鍵のそれぞれを 1 件にし、同じモデルの記録があればそのベクトルを添える。
 fn unit_texts(inner: &Inner, ids: &[Id], model_key: &str) -> Vec<(Item, Option<Vec<f32>>)> {
@@ -557,6 +580,28 @@ fn unit_texts(inner: &Inner, ids: &[Id], model_key: &str) -> Vec<(Item, Option<V
                     known,
                 ));
             }
+            continue;
+        }
+        if let Some(text) = crate::ledgers::unit_keys::indexed_text(inner, *id) {
+            // 単位の鍵: 同じモデル・同じ本文の記録があれば、そのベクトルを使い直す (`/private off` で戻ったとき)。
+            let Some(fkey) = inner.facts_key.key() else {
+                continue;
+            };
+            let vk = evorag_memory::value_key(fkey, &text);
+            let known = unit_key_embeddings(&r, *id, model_key, Some(&vk))
+                .into_iter()
+                .find_map(|(e, _)| evorag_memory::embedding_vector(&r, e).ok().flatten())
+                .filter(|v| !v.is_empty() && v.iter().all(|x| x.is_finite()));
+            out.push((
+                Item {
+                    id: *id,
+                    session: crate::recall::UNIT_KEY_SESSION,
+                    target: Target::Unit { vk },
+                    text,
+                    reused: known.is_some(),
+                },
+                known,
+            ));
             continue;
         }
         if let Ok(Some(Read::Ok(e))) = r.get(KIND_NOTE, *id)
@@ -801,6 +846,15 @@ impl Item {
                 vk: Some(*vk),
                 session: *session,
             },
+            Target::Unit { vk } => Record {
+                kind: KIND_UNIT,
+                target: self.id,
+                unit: UNIT_UNIT_KEY,
+                key: None,
+                src_rev: None,
+                vk: Some(*vk),
+                session: self.session,
+            },
         }
     }
 }
@@ -822,6 +876,24 @@ async fn save(inner: &Arc<Inner>, key: &str, items: Vec<Item>, vectors: Vec<Vec<
             if matches!(item.target, Target::Segment { .. }) && !segments.contains(&item.id) {
                 continue;
             }
+            // 埋め込んでいる間に単位の鍵の手順が本文を入れ替えた単位は書かない (次の回に今の本文で埋め込む)。
+            if let Target::Unit { vk } = &item.target {
+                let now = crate::ledgers::unit_keys::indexed_text(inner, item.id);
+                let same = inner
+                    .facts_key
+                    .key()
+                    .zip(now)
+                    .is_some_and(|(k, t)| evorag_memory::value_key(k, &t) == *vk);
+                if !same {
+                    continue;
+                }
+                // 前の本文の記録は消す (使い直すときも。起動のときに古い本文のベクトルを行に戻さないため)。
+                for (old, v) in unit_key_embeddings(&r, item.id, key, None) {
+                    if v.as_deref() != Some(vk.to_hex().as_str()) {
+                        ops.extend(w.delete_embedding(old));
+                    }
+                }
+            }
             let rec = item.record();
             // 埋め込んでいる間に消えたチャンク・ノート・台帳は書かない (削除・区切りの作り直し・ノートの作り直しと
             // 区切りの鍵の入れ替えは、この鍵の下で行う)。
@@ -834,9 +906,15 @@ async fn save(inner: &Arc<Inner>, key: &str, items: Vec<Item>, vectors: Vec<Vec<
                     ops.push(evorag_memory::expect_record(rec.kind, rec.target));
                 }
                 if cleared.insert((rec.target, rec.vk)) {
-                    let old = match &rec.vk {
-                        Some(vk) => segment_key_embeddings(&r, rec.target, vk, key),
-                        None => evorag_memory::embeddings_of_chunk(&r, rec.target, key)
+                    let old = match (&item.target, &rec.vk) {
+                        (Target::Unit { vk }, _) => {
+                            unit_key_embeddings(&r, rec.target, key, Some(vk))
+                                .into_iter()
+                                .map(|(id, _)| id)
+                                .collect()
+                        }
+                        (_, Some(vk)) => segment_key_embeddings(&r, rec.target, vk, key),
+                        (_, None) => evorag_memory::embeddings_of_chunk(&r, rec.target, key)
                             .unwrap_or_default(),
                     };
                     for old in old {
@@ -863,7 +941,7 @@ async fn save(inner: &Arc<Inner>, key: &str, items: Vec<Item>, vectors: Vec<Vec<
                 session: item.session,
                 unit: match item.target {
                     Target::Chunk { .. } => Unit::Chunk,
-                    Target::Note { .. } | Target::Segment { .. } => Unit::Key,
+                    Target::Note { .. } | Target::Segment { .. } | Target::Unit { .. } => Unit::Key,
                 },
                 vector: v,
             });

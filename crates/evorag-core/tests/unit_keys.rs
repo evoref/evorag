@@ -5,6 +5,7 @@
 //! 応答の要求は、裏の処理を止めた (`hold`) まま送り、台帳と導出は止めを解いてから進める (再生の答えの順を決める
 //! ため)。会話の文と値は架空のもの。
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -189,6 +190,12 @@ impl Seed {
         self.write(ops);
     }
 
+    /// 値の鍵 (04 §5.6) の 16 進 (忘れるの鍵が無ければ作る)。
+    fn vk(&self, value: &str) -> String {
+        let key = evorag_core::forget_key::ensure(&self.store, Some(&self.handle)).expect("a key");
+        evorag_memory::value_key(key.key().expect("ready"), value).to_hex()
+    }
+
     /// 自分の属性 `aspect` の値 `value` の private の指示 (後継まで効く)。
     fn private(&self, aspect: &str, value: &str) {
         let key = evorag_core::forget_key::ensure(&self.store, Some(&self.handle)).expect("a key");
@@ -211,6 +218,10 @@ impl Drop for Seed {
 }
 
 fn config(root: &Path, at: i64) -> CoreConfig {
+    config_with(root, at, None)
+}
+
+fn config_with(root: &Path, at: i64, embed: Option<&ReplayClient>) -> CoreConfig {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
     let mut aux = evorag_llm::RequestExtra::new();
     aux.insert(
@@ -232,7 +243,7 @@ fn config(root: &Path, at: i64) -> CoreConfig {
         probe: evorag_core::Probe::system(),
         model_name: "test".into(),
         ignored_config: Vec::new(),
-        embed: None,
+        embed: embed.map(|e| Arc::new(e.clone()) as Arc<dyn evorag_llm::LlmClient>),
         rerank: None,
         memory: MemoryConfig::default(),
         aux_request_extra: aux,
@@ -518,4 +529,128 @@ async fn unit_keys_are_withdrawn_until_the_units_are_derived_again() {
     let back = core.indexed_unit_keys();
     core.shutdown().await;
     assert_eq!(back.len(), 1, "only the unit that is not private: {back:?}");
+}
+
+/// 埋め込みのサーバ (文字の bi-gram から作る決定的なベクトル)。
+fn embedder() -> ReplayClient {
+    ReplayClient::from_json(
+        r#"{
+          "props": {"build_info": "b1-test", "model_path": "/m/emb-9.gguf", "total_slots": 4,
+                    "default_generation_settings": {"n_ctx": 8192}},
+          "models": {"data": [{"id": "emb", "meta": {"n_params": 5, "size": 9, "n_vocab": 7}}]},
+          "embed": {"dim": 64}
+        }"#,
+    )
+    .expect("an embedder")
+}
+
+/// 埋め込みのサーバつきで起動し、裏の処理が落ち着いたときの単位の鍵の項目と行。
+async fn run_embedded(root: &Path, at: i64, llm: &ReplayClient) -> (Vec<Id>, BTreeSet<Id>) {
+    let (core, _rx, _) = Core::start(
+        config_with(root, at, Some(&embedder())),
+        Arc::new(llm.clone()),
+    )
+    .await
+    .expect("start");
+    core.settle().await;
+    core.settle_background().await;
+    let seen = (
+        core.indexed_unit_keys(),
+        core.vector_unit_keys().into_iter().collect(),
+    );
+    core.shutdown().await;
+    seen
+}
+
+/// 記録した単位の鍵の埋め込み (記録の ID → 対象の単位・値の鍵)。
+fn unit_key_embeddings(root: &Path) -> BTreeMap<Id, (Id, Option<String>)> {
+    let seed = Seed::open(root, NOW + 200 * MIN, 77);
+    let r = seed.store.read().expect("read");
+    evorag_memory::embedding_bodies(&r)
+        .expect("embeddings")
+        .into_iter()
+        .filter(|(_, b)| b.unit == evorag_memory::UNIT_UNIT_KEY)
+        .map(|(id, b)| (id, (b.target, b.vk)))
+        .collect()
+}
+
+/// 単位の鍵は、単位ごとに埋め込んでベクトルの索引に単位の ID の行で入れ、記録は単位を指す (値の鍵は鍵の本文の値の鍵)。
+/// 起動し直しても埋め込み直さない。単位が private になったら行を除き記録は残し、単位が消えたら記録も消す。
+///
+/// verifies: 04 §5.5 (単位の鍵の埋め込みは単位の ID で指す), 03 §3.3 (`embedding`), 09 §3 の忘れるの置き場所の表
+/// (検索の鍵の埋め込み)
+#[tokio::test(flavor = "multi_thread")]
+async fn unit_keys_are_embedded_and_their_records_point_at_the_unit() {
+    let dir = TempDir::new("unit-keys-embedded");
+    let root = dir.path().to_path_buf();
+    let session = {
+        let seed = Seed::open(&root, NOW - 30 * MIN, 1);
+        seed.probe();
+        seed_basic(&seed)
+    };
+    let llm = chat(&[units_only(&[
+        unit(1, "residence", "京都"),
+        unit(2, "hobby", "将棋"),
+    ])]);
+    let (items, rows) = run_embedded(&root, NOW, &llm).await;
+    assert_eq!(items.len(), 2);
+    assert_eq!(rows, items.iter().copied().collect(), "one row per unit");
+    let records = unit_key_embeddings(&root);
+    assert_eq!(records.len(), 2, "{records:?}");
+    let targets: BTreeSet<Id> = records.values().map(|(t, _)| *t).collect();
+    assert_eq!(targets, rows);
+    let vks: BTreeSet<String> = records.values().filter_map(|(_, v)| v.clone()).collect();
+    let want: BTreeSet<String> = {
+        let seed = Seed::open(&root, NOW + MIN, 9);
+        ["residence 京都", "hobby 将棋"]
+            .into_iter()
+            .map(|t| seed.vk(t))
+            .collect()
+    };
+    assert_eq!(vks, want, "the value keys of the key texts");
+
+    // 起動し直しても、項目と行はそのまま (埋め込み直さない)。
+    let again = run_embedded(&root, NOW + 2 * MIN, &chat(&[])).await;
+    assert_eq!(again, (items.clone(), rows.clone()));
+    assert_eq!(
+        unit_key_embeddings(&root),
+        records,
+        "nothing is embedded again"
+    );
+
+    // private にした単位は、項目と行を除き、記録は残す (`/private off` で使い直す)。
+    {
+        let seed = Seed::open(&root, NOW + 3 * MIN, 10);
+        seed.private("hobby", "将棋");
+    }
+    let private = run_embedded(&root, NOW + 4 * MIN, &chat(&[])).await;
+    assert_eq!(private.0.len(), 1);
+    assert_eq!(private.1, private.0.iter().copied().collect());
+    assert_eq!(
+        unit_key_embeddings(&root),
+        records,
+        "the record of the private unit stays"
+    );
+
+    // セッションを消すと単位が消え、単位の鍵の埋め込みの記録も消える。
+    let (core, mut rx, _) = Core::start(
+        config_with(&root, NOW + 5 * MIN, Some(&embedder())),
+        Arc::new(chat(&[])),
+    )
+    .await
+    .expect("start");
+    core.settle().await;
+    core.settle_background().await;
+    open_session(&core, &mut rx, session).await;
+    core.command(Command::DeleteSession);
+    until(&mut rx, |e| matches!(e, Event::SessionDeleted { .. })).await;
+    core.settle().await;
+    core.settle_background().await;
+    let rows_left = core.vector_unit_keys();
+    core.shutdown().await;
+    assert!(rows_left.is_empty(), "{rows_left:?}");
+    assert!(
+        unit_key_embeddings(&root).is_empty(),
+        "the records are gone"
+    );
 }

@@ -100,8 +100,8 @@ fn plan(store: &Store, ids: &dyn IdGen, now: Timestamp) -> Option<Plan> {
     // 区切りは、セッションか往復のターンがすべて無ければ消す。台帳は、出典のターン (`sentences`・`refs`・`corr`・
     // `through`) がすべて無ければ消す (区切りの記録を失った台帳は、区切りを戻すのに使うので残す、04 §2)。
     let (segments, ledgers) = sourceless_segments_and_ledgers(&r, &sessions, &turns)?;
-    // 埋め込みは、対象 (チャンク・ノート・台帳) が無いか消すものなら消す (区切りの鍵の埋め込みは台帳を指す、
-    // 04 §5.5)。v0.4 の形式の根には台帳の種類が無い。v0.5 の根で台帳を読めなければ、何も消さない (台帳の集合を空と
+    // 埋め込みは、対象 (チャンク・ノート・台帳・単位) が無いか消すものなら消す (区切りの鍵の埋め込みは台帳を、単位の
+    // 鍵の埋め込みは単位を指す、04 §5.5)。v0.4 の形式の根には台帳の種類が無い。v0.5 の根で台帳を読めなければ、何も消さない (台帳の集合を空と
     // みなして、有効な埋め込みを消さないため)。
     let gone: HashSet<Id> = ledgers.iter().map(|e| e.id).collect();
     let all_ledgers = if store.is_v05_root() {
@@ -113,10 +113,17 @@ fn plan(store: &Store, ids: &dyn IdGen, now: Timestamp) -> Option<Plan> {
         .into_iter()
         .filter(|id| !gone.contains(id))
         .collect();
+    // 単位の鍵の埋め込みは単位を指す (04 §5.5)。記録のある単位を指すものは残す (単位が private になっても残す)。
+    let units = if store.is_v05_root() {
+        ids_of(&r, evorag_memory::KIND_UNIT)?
+    } else {
+        HashSet::new()
+    };
     for (id, b) in evorag_memory::embedding_bodies(&r).ok()? {
         if !chunks.contains(&b.target)
             && !notes.contains(&b.target)
             && !kept_ledgers.contains(&b.target)
+            && !(b.unit == evorag_memory::UNIT_UNIT_KEY && units.contains(&b.target))
         {
             p.embeddings.push(id);
         }
