@@ -20,10 +20,10 @@ use std::sync::Arc;
 use evorag_memory::{
     ChunkBody, CorrectionBody, Directives, EmbeddingBody, FactBody, FactDirectiveBody, ForgetAbort,
     ForgetEnv, ForgetOptions, ForgetPreview, JOB_FORGET_BACKUPS, JobBody, KIND_CHUNK,
-    KIND_CORRECTION, KIND_EMBEDDING, KIND_FACT, KIND_FACT_DIRECTIVE, KIND_JOB, KIND_NOTE,
-    KIND_TURN, NoteBody, OP_FORGET, PlanHash, TurnBody, TurnForgets, TurnRole, ValueKey,
-    attributes, block_mark, hidden_marker, journal_cuts, load_directives, loose_key, plan_forget,
-    redaction_marker, replay_forgets, turn_rev_checked,
+    KIND_CORRECTION, KIND_EMBEDDING, KIND_FACT, KIND_JOB, KIND_NOTE, KIND_TURN, NoteBody,
+    OP_FORGET, PlanHash, TurnBody, TurnForgets, TurnRole, ValueKey, attributes, block_mark,
+    hidden_marker, journal_cuts, load_directives, loose_key, plan_forget, redaction_marker,
+    replay_forgets, turn_rev_checked,
 };
 use evorag_store::forget::{Redaction, TurnOutcome, apply_to_turn};
 use evorag_store::key::OwnedPart;
@@ -803,15 +803,13 @@ impl RecopyRules {
         key: Option<evorag_memory::ForgetKey>,
         jobs: Vec<(Id, JobBody)>,
     ) -> Result<Self, String> {
+        // v0.4 の根の `fact_directive` と、v0.5 の根の `directive` の忘れるの指示 (04 §7.2、03 §7.3)。v0.5 の根の退避の
+        // 中の台帳の掃除は、まだ当てない (写し直しが記録を書き換えられるようになってから、M5.4)。
         let mut bodies: Vec<(Id, FactDirectiveBody)> = Vec::new();
-        r.for_each(KIND_FACT_DIRECTIVE, |x| {
-            if let Read::Ok(e) = x
-                && let Ok(b) = e.body_as::<FactDirectiveBody>()
-                && b.op == OP_FORGET
-            {
-                bodies.push((e.id, b));
+        evorag_memory::for_each_forget_body(r, |id, b| {
+            if b.op == OP_FORGET {
+                bodies.push((id, b));
             }
-            true
         })
         .map_err(|e| e.to_string())?;
         let forgets = TurnForgets::from_directives(bodies.clone());
