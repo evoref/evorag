@@ -82,6 +82,47 @@ pub enum Command {
     },
     /// `broken/` に移した壊れた DB のファイルを消す (忘れるの後に尋ねて、利用者が選んだとき、04 §7.2)。
     DiscardBroken,
+    /// 単位の一覧を照会する (v0.5 の根の `/memory`、04 §7.1)。答えは [`Event::UnitsInfo`]。
+    ShowUnits,
+    /// (entity, 辞書の属性) の置き換えの履歴を照会する (`/memory history`)。答えは [`Event::UnitHistoryInfo`]。
+    ShowUnitHistory { group: FactGroupKey },
+    /// 忘れた単位の一覧を照会する (`/memory forgotten`)。答えは [`Event::ForgottenUnitsInfo`]。
+    ShowForgottenUnits,
+    /// 値の行を private にする (`/private`、04 §7.5)。画面が確認した後に送る。
+    SetUnitPrivate {
+        target: UnitRef,
+        scope: PrivateScope,
+    },
+    /// 行に効いているすべての private の指示を解く (`/private off`、04 §7.5)。`directives` は確認の画面に示した解く
+    /// 指示の集合 (今と違えば断り、新しい一覧を返す)。
+    UnsetUnitPrivate {
+        target: UnitRowRef,
+        directives: Vec<Id>,
+    },
+    /// `Contested` の値を今の値にする (`/memory accept`、04 §7.4)。
+    AcceptUnit { target: UnitRef },
+    /// 履歴の値を今の値に戻す (`/memory revert`、04 §7.4)。
+    RevertUnit { target: UnitRef },
+    /// 再び覚えない印を解く (`/memory unblock`、04 §7.5)。
+    UnblockUnit { target: ForgottenRef },
+    /// 単位の忘れるの見本を求める (`/forget` の確認の画面、04 §7.1)。記録は変えない。答えは
+    /// [`Event::UnitForgetPreviewInfo`]。
+    PreviewUnitForget {
+        target: UnitRef,
+        options: ForgetOptions,
+    },
+    /// 単位を忘れる (`/forget`、04 §7.1〜§7.3)。`plan` は見本の計画のハッシュ。古い根が残っている間は断る
+    /// (04 §7.1 の「古い根の処分を先に求める」)。答えは [`Event::UnitForgotten`] か [`Event::UnitForgetRejected`]。
+    ForgetUnit {
+        target: UnitRef,
+        options: ForgetOptions,
+        plan: ForgetPlanHash,
+    },
+    /// 取り込んだ古い根の状態を照会する (`/delete` の前の確認、04 §7.1)。答えは [`Event::OldRootInfo`]。
+    ShowOldRoot,
+    /// 古い根を処分する (03 §10.2 と同じ関数、07 §3)。`missing_ok` は、古い根が見つからないことを利用者が確かめた
+    /// とき。答えは [`Event::OldRootDisposed`] か [`Event::OldRootRejected`]。
+    DisposeOldRoot { missing_ok: bool },
 }
 
 /// 忘れるの選択 (04 §7.1 の確認の画面)。既定は [`ForgetOptions::default`]。
@@ -427,6 +468,304 @@ pub struct ForgottenFact {
 /// 事実への操作 (結果の知らせを選ぶため)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactOp {
+    Private,
+    PrivateOff,
+    Accept,
+    Revert,
+    Unblock,
+}
+
+// ---- v0.5 の根の単位への統治の操作 (04 §7、07 §3。08 §2.6 の M5.4) ----
+//
+// v0.4 の事実の型 (`Fact*`) とは別に並べる (事実の型は v0.4 の比べる台の根の旧エンジンが使い、M5.5 で旧エンジンと
+// 一緒に消す)。画面は v0.5 の根では単位の型だけを使う。値の型 (`FactSubject`・`FactStatus`・`FactTense`・
+// `FactGroupKey`・`PrivateInfo` など) は中身が同じなので使い回し、名前は M5.5 で付け替える。
+
+/// 単位の層 (04 §5.1)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum UnitLayer {
+    /// 置き換えのある事実。
+    World,
+    /// 出来事 (状態を持たない)。
+    Episode,
+}
+
+/// 単位の属性 (04 §5.1)。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum UnitAspect {
+    /// 辞書の属性の名前 (表示名は画面がカタログの表で引く)。
+    Dict(String),
+    /// 自由記述の属性 (正規化した名前。そのまま示す)。
+    Free(String),
+}
+
+/// 単位の行の参照 (04 §7.1 の「番号」): 単位の ID と、指示と同じ鍵 (entity, 属性, 値の鍵) と、表示したときの状態の
+/// 種類と時制。等しさは全部の項目で比べる (同じ値の出来事が日付で別の単位になるため)。根拠の増減・`against`・
+/// `by`・private の印は持たない (変わったに数えない)。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UnitRef {
+    pub unit: Id,
+    pub layer: UnitLayer,
+    pub entity: FactSubject,
+    pub aspect: UnitAspect,
+    /// 値の鍵 (64 桁の小文字の 16 進)。
+    pub vk: String,
+    /// 状態の種類 (出来事は `None`)。
+    pub state: Option<FactStatus>,
+    pub tense: FactTense,
+}
+
+impl UnitRef {
+    /// `/forget` を当てられる値の行か (04 §7.1: 今の値・`Contested` の値・自由記述の属性と出来事の単位。辞書の属性の
+    /// 置き換えの履歴は「まとめて忘れる」で選ぶ)。
+    #[must_use]
+    pub fn forgettable(&self) -> bool {
+        !(self.layer == UnitLayer::World
+            && matches!(self.aspect, UnitAspect::Dict(_))
+            && self.state == Some(FactStatus::Superseded))
+    }
+
+    /// `/memory accept` を当てられるか (`Contested` の値だけ)。
+    #[must_use]
+    pub fn acceptable(&self) -> bool {
+        self.state == Some(FactStatus::Contested)
+    }
+
+    /// 選べる private の効く範囲 (04 §7.5: 「後継まで」は辞書の属性の `world` だけ)。
+    #[must_use]
+    pub fn private_scopes(&self) -> &'static [PrivateScope] {
+        if self.layer == UnitLayer::World && matches!(self.aspect, UnitAspect::Dict(_)) {
+            &[PrivateScope::Successors, PrivateScope::ValueOnly]
+        } else {
+            &[PrivateScope::ValueOnly]
+        }
+    }
+
+    /// 置き換えの履歴を持ちうるか (辞書の属性の `world` だけ。`/memory history` と「まとめて忘れる」)。
+    #[must_use]
+    pub fn has_history(&self) -> bool {
+        self.layer == UnitLayer::World && matches!(self.aspect, UnitAspect::Dict(_))
+    }
+}
+
+/// 単位の日付の決め方 (04 §5.1 の `when` の `basis`)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitDateBasis {
+    /// 発話に書いた日付。
+    Stated,
+    /// 相対の日付を発話のときから解いた。
+    Relative,
+    /// 発話のときの日付。
+    Utterance,
+    /// UTC からのずれが無いターンの日付 (日付がずれうる)。
+    NoOffset,
+}
+
+/// 単位の日付 (出来事の行は日付で見分ける、07 §3)。`YYYY-MM-DD` の文字列。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitDate {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub basis: UnitDateBasis,
+}
+
+/// 単位の一覧の 1 行 (04 §7.1 の「番号を振る行」)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnitRow {
+    /// 今の値・予定の値・`Contested` の値、自由記述の属性と出来事の単位。
+    Value {
+        key: UnitRef,
+        value: String,
+        when: Option<UnitDate>,
+        private: Option<PrivateInfo>,
+    },
+    /// 今の値が消えた属性 (04 §7.4)。履歴に届く。
+    Vacant { group: FactGroupKey },
+    /// 値が 1 つも無く、後継まで効く private の指示だけが残る属性。
+    RuleOnly {
+        group: FactGroupKey,
+        directives: Vec<Id>,
+    },
+}
+
+/// `/private off` の対象の行。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum UnitRowRef {
+    Value(UnitRef),
+    RuleOnly(FactGroupKey),
+}
+
+/// (層, entity, 属性) ごとの行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitGroup {
+    pub layer: UnitLayer,
+    pub entity: FactSubject,
+    pub aspect: UnitAspect,
+    /// 辞書の属性が多値か (自由記述の属性と出来事は偽)。
+    pub multi: bool,
+    pub rows: Vec<UnitRow>,
+    /// 置き換えの履歴 (`Superseded`) の値の数 (辞書の属性の `world` だけ)。
+    pub history: usize,
+    /// 履歴の値のうち private のもの (`/private off` の確認で、一緒に印が外れる値を示す、04 §7.5)。
+    pub private_history: Vec<PrivateHistoryValue>,
+}
+
+/// 単位の一覧の注記 (07 §3 の `/memory`)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitsNote {
+    /// `memory.sleep_time = false`。
+    SleepTimeOff,
+    /// 点検で区切りの呼び出しを止めた (06 §3.3)。
+    StoppedByProbe,
+    /// `memory.forget_key` が使えない (03 §3.1.1)。単位への操作もできない。
+    KeyUnavailable,
+}
+
+/// 取り込んだ古い根の状態 (04 §7.1 の「古い根の処分を先に求める」、03 §10.2)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OldRootState {
+    /// `import-v04` で取り込んだ根ではない。
+    NotImported,
+    /// 古い根が残っている (最初の忘れると削除の前に処分を求める)。
+    Kept(OldRootNotice),
+    /// 処分した。
+    Disposed,
+}
+
+/// 残っている古い根の知らせ (確認の画面に示す)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OldRootNotice {
+    /// 古い根の場所。
+    pub path: String,
+    /// 取り込みで除いたターンの数 (`import.report`)。
+    pub excluded_turns: usize,
+    pub status: OldRootStatus,
+}
+
+/// 古い根を処分できるか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OldRootStatus {
+    /// 取り込んだときのまま。処分できる。
+    Disposable,
+    /// 途中で止まった処分 (`*.deleting-*`) の続き。
+    Resume,
+    /// 取り込みの後に v0.4 で使った (要約が変わった)。処分を断り、取り込み直しを案内する。
+    Changed { changed: usize },
+    /// 古い根が見つからない (処分の確認を言い替えて求め直す)。
+    Missing,
+}
+
+/// 単位の一覧 (`/memory`、04 §7.1)。データ根の全体のもの。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitList {
+    /// 辞書の属性の組 (属性の一覧の順 → entity (`self` が先) の順)、自由記述の属性 (entity → 属性の名前の順)、
+    /// 出来事 (日付の新しい順)。
+    pub groups: Vec<UnitGroup>,
+    pub notes: Vec<UnitsNote>,
+    /// まだ台帳の無い区切りの数 (裏の処理で単位が増えうる)。
+    pub pending_segments: usize,
+    pub old_root: OldRootState,
+}
+
+/// 置き換えの履歴の 1 件 (`/memory history`)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitHistoryRow {
+    /// 状態は `Superseded`。
+    pub key: UnitRef,
+    pub value: String,
+    /// 置き換えた・終えた出来事の時刻 (単位の `state_at`)。
+    pub superseded_at: Option<Timestamp>,
+    pub private: bool,
+}
+
+/// (entity, 辞書の属性) の置き換えの履歴 (新しい順)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitHistory {
+    pub group: FactGroupKey,
+    pub multi: bool,
+    pub items: Vec<UnitHistoryRow>,
+}
+
+/// 忘れた単位の一覧の属性 (自由記述の属性の指示は属性の鍵しか持たないので、名前を示さない、04 §7.5)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForgottenAspect {
+    Dict(String),
+    Free,
+}
+
+/// 忘れた単位の一覧の 1 件 (`/memory forgotten`、値は持たない、04 §7.5)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgottenUnit {
+    pub target: ForgottenRef,
+    /// 指示の entity (無い指示は `None`)。
+    pub entity: Option<FactSubject>,
+    pub aspect: Option<ForgottenAspect>,
+    /// 忘れた日時。
+    pub at: Timestamp,
+    /// 出典の発話を伏せ字にしたか。
+    pub redacted: bool,
+    /// 根拠のセッションの題名 (残っているもの)。
+    pub sessions: Vec<String>,
+    /// 消えた根拠のターンの数。
+    pub deleted_turns: usize,
+}
+
+/// 見本に示す単位 1 つ (忘れる単位・影響するほかの単位)。`Debug` は値を出さない。
+#[derive(Clone, PartialEq, Eq)]
+pub struct UnitLabel {
+    pub key: UnitRef,
+    pub value: String,
+}
+
+impl std::fmt::Debug for UnitLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnitLabel")
+            .field("key", &self.key)
+            .field("value_len", &self.value.len())
+            .finish()
+    }
+}
+
+/// 単位の忘れるを中止する理由 (04 §7.1 の「中止」と「計画の細目」。当たったものをすべて決まった順で返す)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitForgetWarning {
+    /// 伏せ字にするターンが読めない。
+    UnreadableTurn(Id),
+    /// 忘れる単位の根拠の改訂の番号が、今のターンと合わない。
+    StaleAnchor(Id),
+    /// 伏せ字にする範囲の本文が、忘れる値の鍵と合わない。
+    ValueMismatch(Id),
+    /// 根拠の文に値の跡がまったく無い (F11。伏せ字にするときだけ)。
+    NoTrace(Id),
+}
+
+/// 単位の忘れるの見本 (04 §7.1 の「見本と計画」)。値は見本の本文と単位の札の中にだけある。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitForgetPreview {
+    pub target: UnitRef,
+    /// 見本を作った選択 (画面は、今の選択と同じ見本だけを使う)。
+    pub options: ForgetOptions,
+    /// 伏せ字 (か `[非表示]`) にするターンの見本 (ターンの順)。
+    pub samples: Vec<ForgetSample>,
+    /// 忘れる単位 (同じ entity の同値類で、値の鍵が当たるもの。まとめる履歴を含む)。
+    pub forgotten: Vec<UnitLabel>,
+    /// まとめて忘れられる履歴の値の数 (選んでいなくても数える)。
+    pub history_values: usize,
+    /// 影響するほかの単位 (導き直すと消える、04 §7.1)。
+    pub affected: Vec<UnitLabel>,
+    /// 伏せ字にしない出典のターン (書記素の境界で切り出せない・すでに伏せ字の印を含む)。
+    pub unredacted_sources: Vec<Id>,
+    /// 探さずに飛ばした読めないターンの数 (応答を含む)。
+    pub skipped_unreadable: usize,
+    /// 古い根が残っていれば、その知らせ (実行の前に処分を求める)。
+    pub old_root: Option<OldRootNotice>,
+    /// 実行できる計画のハッシュ。中止に当たれば、その理由のすべて (計画は無い)。
+    pub plan: Result<ForgetPlanHash, Vec<UnitForgetWarning>>,
+}
+
+/// 単位への操作 (結果の知らせを選ぶため)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitOp {
     Private,
     PrivateOff,
     Accept,
@@ -836,4 +1175,98 @@ pub enum Event {
     ForgetState { state: ForgetState },
     /// `broken/` の置き場所 (フォルダ) を消した (`DiscardBroken` の答え)。`failed` は消せなかった数。
     BrokenDiscarded { removed: usize, failed: usize },
+    /// 単位の一覧 (`ShowUnits` の答え)。
+    UnitsInfo { list: UnitList },
+    /// 置き換えの履歴 (`ShowUnitHistory` の答え)。
+    UnitHistoryInfo { history: UnitHistory },
+    /// 忘れた単位の一覧 (`ShowForgottenUnits` の答え)。
+    ForgottenUnitsInfo { items: Vec<ForgottenUnit> },
+    /// 単位への操作をした。`list` は操作の後の一覧 (前の番号は使えなくなる)。`slow_next_turn` は、次の応答の前に
+    /// プロファイルを作り直すので、始まるまで少し長くかかるか (04 §5.4)。
+    UnitsUpdated {
+        op: UnitOp,
+        list: UnitList,
+        slow_next_turn: bool,
+    },
+    /// 単位への操作をしなかった。指した行が変わっていたときは、同じ読み取りで作った新しい一覧を持つ (04 §7.1。
+    /// 「一覧が更新されました」)。
+    UnitOpRejected {
+        error: Message,
+        list: Option<UnitList>,
+    },
+    /// 単位の忘れるの見本 (`PreviewUnitForget` の答え)。
+    UnitForgetPreviewInfo { preview: UnitForgetPreview },
+    /// 単位を忘れた (`ForgetUnit`)。項目は [`Event::FactForgotten`] と同じ。
+    UnitForgotten {
+        list: Option<UnitList>,
+        redacted: usize,
+        journal_pending: bool,
+        broken: usize,
+        slow_next_turn: bool,
+    },
+    /// 単位の忘れるの見本を作れなかった・実行しなかった。計画が変わったときは新しい見本を、指した行が変わって
+    /// いたときは新しい一覧を持つ。
+    UnitForgetRejected {
+        error: Message,
+        preview: Option<UnitForgetPreview>,
+        list: Option<UnitList>,
+    },
+    /// 取り込んだ古い根の状態 (`ShowOldRoot` の答え)。
+    OldRootInfo { state: OldRootState },
+    /// 古い根を処分した (`DisposeOldRoot` の答え)。`backups` は一緒に消した古い根の退避の数。
+    OldRootDisposed { backups: usize },
+    /// 古い根を処分しなかった (変わっていた・見つからない・消せない)。理由の文は件数や場所を引数に持つ。
+    OldRootRejected { error: Message, state: OldRootState },
+}
+
+#[cfg(test)]
+mod unit_ref_tests {
+    use super::*;
+
+    fn unit_ref(layer: UnitLayer, aspect: UnitAspect, state: Option<FactStatus>) -> UnitRef {
+        UnitRef {
+            unit: Id::from_bytes([1; 16]),
+            layer,
+            entity: FactSubject::User,
+            aspect,
+            vk: "ab".repeat(32),
+            state,
+            tense: FactTense::Current,
+        }
+    }
+
+    /// 行で当てられる操作 (04 §7.1 の番号・§7.5 の private の効く範囲): 辞書の属性の置き換えの履歴は `/forget` の値の
+    /// 行ではなく、自由記述の属性と出来事は「この値だけ」の private で、履歴を持たない。
+    #[test]
+    fn row_capabilities_follow_the_layer_and_the_aspect() {
+        let dict = || UnitAspect::Dict("residence".into());
+        let free = || UnitAspect::Free("通っているジム".into());
+        let live = unit_ref(UnitLayer::World, dict(), Some(FactStatus::Live));
+        assert!(live.forgettable() && !live.acceptable() && live.has_history());
+        assert_eq!(
+            live.private_scopes(),
+            [PrivateScope::Successors, PrivateScope::ValueOnly]
+        );
+        assert!(unit_ref(UnitLayer::World, dict(), Some(FactStatus::Contested)).acceptable());
+        assert!(!unit_ref(UnitLayer::World, dict(), Some(FactStatus::Superseded)).forgettable());
+        let ended_free = unit_ref(UnitLayer::World, free(), Some(FactStatus::Superseded));
+        assert!(
+            ended_free.forgettable(),
+            "a free unit is a value row even when ended"
+        );
+        assert!(!ended_free.has_history());
+        assert_eq!(ended_free.private_scopes(), [PrivateScope::ValueOnly]);
+        let episode = unit_ref(UnitLayer::Episode, dict(), None);
+        assert!(episode.forgettable() && !episode.has_history());
+        assert_eq!(episode.private_scopes(), [PrivateScope::ValueOnly]);
+    }
+
+    /// 行の参照は単位の ID も比べる (同じ値の出来事が日付で別の単位になる)。
+    #[test]
+    fn unit_refs_compare_every_field() {
+        let a = unit_ref(UnitLayer::Episode, UnitAspect::Dict("event".into()), None);
+        let mut b = a.clone();
+        b.unit = Id::from_bytes([2; 16]);
+        assert_ne!(a, b);
+    }
 }
