@@ -70,7 +70,7 @@ pub(crate) fn body_text(k: &[u8], v: &[u8], field: &str) -> Option<String> {
 }
 
 /// 隔離の記録 (`quarantine`) の、元の記録の種類 (本体の `kind`)。
-fn quarantined_kind(k: &[u8], v: &[u8]) -> Option<String> {
+pub(crate) fn quarantined_kind(k: &[u8], v: &[u8]) -> Option<String> {
     body_text(k, v, "kind")
 }
 

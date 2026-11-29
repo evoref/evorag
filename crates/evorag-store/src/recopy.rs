@@ -81,6 +81,9 @@ impl RecopyView<'_> {
 /// 呼び手の判定を繰り返す上限 (派生の記録の段の数より多ければよい)。
 const DROP_ROUNDS: usize = 4;
 
+/// 写しの記録を書き換える呼び手の判定 ([`ForgetRecopy::rewrite`])。新しい封筒を返せば置き換える。
+pub type RewriteFn<'f> = dyn Fn(&Envelope, &RecopyView<'_>) -> Option<Envelope> + 'f;
+
 /// 退避の写し直しの対象 (1 つ以上の `forget_backups` の job をまとめたもの)。
 pub struct ForgetRecopy<'a> {
     /// 写しから除く記録の ID (job の `ids`)。
@@ -103,6 +106,13 @@ pub struct ForgetRecopy<'a> {
     /// 印に当たる事実、`vks` に当たる訂正、伏せ字にしたターンを出典とし出典の改訂の番号が写しのターンと合わない
     /// 派生の記録などを、ここで判定する (03 §7.3)。
     pub drop: &'a dyn Fn(&Envelope, &RecopyView<'_>) -> bool,
+    /// 写しの記録 (除かなかった読めるもの。伏せ字にしたターン・`quarantine` を除く) ごとに呼ぶ。新しい封筒を返せば、
+    /// 写しの中でその記録を置き換える (v0.5 の根の台帳の掃除、03 §7.3。関係と副索引は変えない)。`None` なら書き換え
+    /// ない。
+    pub rewrite: Option<&'a RewriteFn<'a>>,
+    /// 写しの中の隔離の記録のうち、元の記録の種類がこれに入るものを写さない (v0.5 の根の台帳 `proposal`。隔離した
+    /// 台帳に忘れた値が残りうるため、03 §7.3)。
+    pub drop_quarantined: BTreeSet<String>,
 }
 
 impl fmt::Debug for ForgetRecopy<'_> {
@@ -412,6 +422,11 @@ impl Changes {
                     out.drop_record.insert(id);
                 }
             } else if kind == KIND_QUARANTINE
+                && crate::backup::quarantined_kind(k, v)
+                    .is_some_and(|q| plan.drop_quarantined.contains(&q))
+            {
+                out.drop_record.insert(id);
+            } else if kind == KIND_QUARANTINE
                 && let Some(orig) = quarantined_id(k, v)
             {
                 quarantined.push((id, orig));
@@ -448,6 +463,35 @@ impl Changes {
                 break;
             }
             out.drop.extend(more);
+        }
+        // 呼び手の書き換え (除かなかった記録。v0.5 の根の台帳の掃除)。
+        if let Some(rewrite) = plan.rewrite {
+            let view = RecopyView {
+                turns: &turns,
+                dropped: &out.drop,
+            };
+            let mut changed: Vec<(Id, Vec<u8>)> = Vec::new();
+            for item in records.iter().map_err(db)? {
+                let (k, v) = item.map_err(db)?;
+                let (k, v) = (k.value(), v.value());
+                let Some((kind, id)) = crate::store::split_record_key(k) else {
+                    continue;
+                };
+                if kind == KIND_QUARANTINE
+                    || out.drop.contains(&id)
+                    || out.drop_record.contains(&id)
+                    || turns.contains_key(&id)
+                {
+                    continue;
+                }
+                if let Ok(env) = Envelope::decode(k, v)
+                    && let Some(new) = rewrite(&env, &view)
+                    && new.id == id
+                {
+                    changed.push((id, new.encode(k)));
+                }
+            }
+            out.rewritten.extend(changed);
         }
         // 除く記録・除く ID・伏せ字にするターンの隔離の記録 (隔離した原文に伏せる前の本文が残るため、04 §7.2)。
         // 写しに元の記録が無くても、計画の ID なら除く。
