@@ -164,7 +164,7 @@ pub fn journal_leftovers(
 }
 
 /// 伏せ字の印: データ根のプロンプトの言語 (`ja`・`en`) の印。言語の記録が無い・知らない値なら、すべての印。
-fn markers(prompt_language: Option<&str>) -> Vec<&'static str> {
+pub(crate) fn markers(prompt_language: Option<&str>) -> Vec<&'static str> {
     match prompt_language {
         Some(l @ ("ja" | "en")) => vec![redaction_marker(l)],
         _ => REDACTION_MARKERS.to_vec(),
@@ -410,7 +410,11 @@ impl Prepared {
 }
 
 /// どれかの印で合えば合う。
-fn check_turn_any(forgets: &TurnForgets, turn: &Envelope, markers: &[&str]) -> TurnCheck {
+pub(crate) fn check_turn_any(
+    forgets: &TurnForgets,
+    turn: &Envelope,
+    markers: &[&str],
+) -> TurnCheck {
     markers
         .iter()
         .map(|m| crate::forgets::check_turn(forgets, turn, m))

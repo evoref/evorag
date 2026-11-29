@@ -1221,6 +1221,35 @@ message_keys! {
     DoctorDeepDeriveOk => "doctor.deep_derive_ok",
     DoctorDeepDeriveMismatchRestart => "doctor.deep_derive_mismatch_restart",
     DoctorDeepDeriveMismatchRebuild => "doctor.deep_derive_mismatch_rebuild",
+    /// 忘れた値の残りの走査 (03 §10.1)。引数: `count` (忘れるの指示の数)。
+    DoctorDeepForgetStart => "doctor.deep_forget_start",
+    DoctorDeepForgetNone => "doctor.deep_forget_none",
+    DoctorDeepForgetDirectivesUnreadable => "doctor.deep_forget_directives_unreadable",
+    DoctorDeepForgetKeyUnavailable => "doctor.deep_forget_key_unavailable",
+    /// 置き場所ごとの件数。引数: `left`、`unknown`。
+    DoctorDeepForgetTurns => "doctor.deep_forget_turns",
+    /// 引数: `left`、`unknown`。
+    DoctorDeepForgetJournal => "doctor.deep_forget_journal",
+    /// 引数: `left`、`unknown`。
+    DoctorDeepForgetLedgers => "doctor.deep_forget_ledgers",
+    /// 引数: `left`、`unknown`。
+    DoctorDeepForgetUnits => "doctor.deep_forget_units",
+    /// 引数: `left`、`unknown`。
+    DoctorDeepForgetChunks => "doctor.deep_forget_chunks",
+    /// 引数: `left`、`unknown`。
+    DoctorDeepForgetIndex => "doctor.deep_forget_index",
+    /// 引数: `left`、`unknown`。
+    DoctorDeepForgetQuarantine => "doctor.deep_forget_quarantine",
+    /// 引数: `checked`、`unopened`。
+    DoctorDeepForgetBackups => "doctor.deep_forget_backups",
+    /// 引数: `turns`、`turns_unknown`、`ledgers`、`ledgers_unknown`、`quarantine`、`quarantine_unknown`。
+    DoctorDeepForgetBackupPlaces => "doctor.deep_forget_backup_places",
+    /// 引数: `count` (取り込みの後の忘れるの数)。
+    DoctorDeepForgetOldRoot => "doctor.deep_forget_old_root",
+    DoctorDeepForgetOk => "doctor.deep_forget_ok",
+    DoctorDeepForgetNextRestart => "doctor.deep_forget_next_restart",
+    DoctorDeepForgetNextBackups => "doctor.deep_forget_next_backups",
+    DoctorDeepForgetNextOldRoot => "doctor.deep_forget_next_old_root",
     CliHelpDoctorDeep => "cli.help.doctor_deep",
     /// `evorag setup` の memory の役割 (06 §3.2)。
     CliSetupMemoryDefault => "cli.setup.memory_default",

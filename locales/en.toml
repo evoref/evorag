@@ -549,7 +549,7 @@ import_v04_from = "The v0.4 data root to import (default: the current data root)
 reset = "Delete the whole data root (asks first; the config is kept)"
 reset_old = "Delete the old data root left by import-v04, and its backups"
 reset_yes = "Delete without asking"
-doctor_deep = "Check all records in depth (v0.5 data roots: re-derivation check; nothing is written to the data root)"
+doctor_deep = "Check all records in depth (v0.5 data roots: re-derivation check and scan for leftovers of forgotten values; nothing is written to the data root)"
 
 [cli.update]
 up_to_date = "No new version is available (the current version {current} is the newest)."
@@ -806,6 +806,24 @@ deep_derive_directives_unreadable = "Re-derivation check: some directives cannot
 deep_derive_ok = "Re-derivation check: no mismatch"
 deep_derive_mismatch_restart = "Re-derivation check: there are mismatches. Start evorag once and the units are derived again"
 deep_derive_mismatch_rebuild = "Re-derivation check: the fingerprint matches, but the stored units differ from the derived ones. evorag rebuild derives the units again"
+deep_forget_start = "Scan for leftovers of forgotten values: checking the places for {count} forget directive(s)..."
+deep_forget_none = "Scan for leftovers of forgotten values: there are no forget directives, so there is nothing to scan"
+deep_forget_directives_unreadable = "Scan for leftovers of forgotten values: some directives cannot be read, so the scan cannot run (the forgotten ranges are not known). Try evorag repair"
+deep_forget_key_unavailable = "  The forget key (memory.forget_key) is unavailable, so the ledgers and units were counted as not verifiable"
+deep_forget_turns = "  (1) Turn text: {left} left, {unknown} not verifiable"
+deep_forget_journal = "  (2) Journal: {left} line(s) from before the redaction left, {unknown} not verifiable"
+deep_forget_ledgers = "  (3) Ledgers: {left} left, {unknown} not verifiable"
+deep_forget_units = "  (4) Units: {left} left, {unknown} not verifiable"
+deep_forget_chunks = "  (5) Chunks: {left} left, {unknown} not verifiable"
+deep_forget_index = "  (5) Lexical index: {left} left, {unknown} not verifiable"
+deep_forget_quarantine = "  (6) quarantine: {left} left, {unknown} not verifiable"
+deep_forget_backups = "  (7) Backups: {checked} checked ({unopened} could not be opened)"
+deep_forget_backup_places = "      text {turns} left ({turns_unknown} not verifiable), ledgers {ledgers} left ({ledgers_unknown} not verifiable), quarantine {quarantine} left ({quarantine_unknown} not verifiable)"
+deep_forget_old_root = "  (8) Old data root: {count} forget(s) were made after the import, so forgotten values may remain in the old data root (it is not scanned)"
+deep_forget_ok = "Scan for leftovers of forgotten values: no leftovers were found"
+deep_forget_next_restart = "Scan for leftovers of forgotten values: leftovers remain in the data root. Most are fixed when evorag is started once (forgets are applied again and units derived again). If they remain, run evorag repair"
+deep_forget_next_backups = "Scan for leftovers of forgotten values: leftovers remain in backups. Remove the backups with evorag backups purge"
+deep_forget_next_old_root = "Scan for leftovers of forgotten values: remove the old data root with evorag reset --old"
 
 [backups]
 item_unknown_root = "{kind}  {dir}  (journal sequence {seq}, unknown data root)"

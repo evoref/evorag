@@ -91,6 +91,44 @@ fn date(b: &crate::unit::UnitBody) -> Option<UnitDate> {
     })
 }
 
+/// 記録した単位の本体 `b` に当たる忘れるの指示のうち、ID の最も小さいもの (当たらなければ `None`)。関門 8 と同じ
+/// 当て方の述語 ([`DirectiveSet::forgotten_by`]、04 §7.5) で、相手の値の値の鍵と照合の鍵、entity、属性 (自由記述の
+/// 属性は属性の鍵) と、根拠の最も新しいターン (印を解いた指示の比べ) で当てる。`doctor --deep` の単位の残りの走査
+/// (03 §10.1 の (4)) が、生きている導出と同じ関数で判定するため。
+#[must_use]
+pub fn unit_forgotten_by(
+    directives: &DirectiveSet,
+    key: &ForgetKey,
+    b: &crate::unit::UnitBody,
+) -> Option<Id> {
+    let mac = if b.free {
+        aspect_key(key, &b.aspect).to_hex()
+    } else {
+        String::new()
+    };
+    let aspect = if b.free {
+        ProbeAspect::Free { mac: &mac }
+    } else {
+        ProbeAspect::Dict {
+            name: &b.aspect,
+            was_free: None,
+        }
+    };
+    let latest = b
+        .anchors
+        .iter()
+        .map(|a| a.turn)
+        .max()
+        .unwrap_or(Id::from_bytes([0; 16]));
+    let probe = Probe::new(
+        ResolvedEntity::new(&b.entity, str::to_owned),
+        aspect,
+        ValueKeys::of(key, &b.value),
+        latest,
+    );
+    directives.forgotten_by(&probe)
+}
+
 /// 単位に効いている private の指示と、それぞれの当たり方 (ID の順)。
 fn private_hits(
     directives: &DirectiveSet,

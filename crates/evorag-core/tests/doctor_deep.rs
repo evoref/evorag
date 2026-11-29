@@ -1,4 +1,4 @@
-//! `doctor --deep` の導出のし直しの照合 (03 §10.1、AC-FR-207-2 のうち導出の食い違い)。llama-server は記録の再生で
+//! `doctor --deep` の導出のし直しの照合と忘れた値の残りの走査 (03 §10.1、AC-FR-207-2)。llama-server は記録の再生で
 //! 置き換える (09 §3.3)。会話の文と値は架空のもの。
 
 use std::collections::BTreeMap;
@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use evorag_core::deep::{
-    DeriveCheck, FingerprintState, LayerDiff, RootCopy, SelectionBasis, derive_check,
+    DeriveCheck, FingerprintState, ForgetScan, LayerDiff, Leftovers, RootCopy, SelectionBasis,
+    derive_check, forget_scan,
 };
 use evorag_core::{Core, CoreConfig, MemoryConfig, PromptLanguage, RootFormat};
 use evorag_llm::Generation;
@@ -19,7 +20,9 @@ use evorag_store::testutil::{TempDir, raw_set_meta};
 use evorag_store::{
     Envelope, OpenOptions, Read, Store, WriteOp, WriteRequest, Writer, WriterHandle, meta,
 };
+use evorag_types::api::{Command, Event, UnitAspect, UnitRef, UnitRow};
 use evorag_types::{Clock, Id, ManualClock, Timestamp, UuidV7Gen};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 const NOW: i64 = 1_795_000_000_000;
 const MIN: i64 = 60_000;
@@ -136,8 +139,8 @@ impl Seed {
         id
     }
 
-    /// 往復 1 つ (発話と完了した応答)。1 秒ずつ時計を進める。
-    fn pair(&self, session: Id, user: &str, reply: &str) {
+    /// 往復 1 つ (発話と完了した応答)。1 秒ずつ時計を進める。発話のターンの ID を返す。
+    fn pair(&self, session: Id, user: &str, reply: &str) -> Id {
         self.clock.advance(1_000);
         let s = self.get(KIND_SESSION, session);
         let (u, ops) = self.writes().user_turn(&s, user).expect("an utterance");
@@ -163,6 +166,7 @@ impl Seed {
             )
             .expect("a reply");
         self.write(ops);
+        u
     }
 
     /// 点検の結果 (型縛りと B2 の型の点検に通った)。
@@ -286,6 +290,9 @@ fn check(root: &Path) -> DeriveCheck {
     derive_check(copy.store(), PromptLanguage::Ja, false).expect("checked")
 }
 
+/// 写しの一時のフォルダを数える試験を、同じプロセスの中で 1 つずつ動かす (並んだ試験の写しを数えないため)。
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// この試験のプロセスが残した写しの一時のフォルダ。
 fn leftover_copies() -> Vec<PathBuf> {
     let prefix = format!("evorag-deep-{}-", std::process::id());
@@ -304,6 +311,7 @@ fn leftover_copies() -> Vec<PathBuf> {
 /// verifies: 03 §10.1 (導出のし直しの照合), AC-FR-207-2 (書き込みをしない・単位を 1 件書き換えた根で導出の食い違いを示す)
 #[tokio::test(flavor = "multi_thread")]
 async fn the_derive_check_finds_changed_and_missing_units_without_writing() {
+    let _serial = SERIAL.lock().await;
     let dir = TempDir::new("doctor-deep");
     let root = dir.path().to_path_buf();
     {
@@ -431,4 +439,232 @@ async fn the_derive_check_finds_changed_and_missing_units_without_writing() {
     .await
     .expect("rebuild");
     assert_eq!(check(&root).fingerprint, FingerprintState::Missing);
+}
+
+/// データ根のファイルが `before` と同じか (違えば、違うパスだけを示す。中身は出さない)。
+fn assert_same(root: &Path, before: &BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)>) {
+    let now = files(root);
+    let changed: Vec<&PathBuf> = now
+        .keys()
+        .chain(before.keys())
+        .filter(|p| now.get(*p) != before.get(*p))
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "the data root must not change: {changed:?}"
+    );
+}
+
+/// 写しを作って、忘れた値の残りを走査する (写しは落とすと消える)。
+fn scan(root: &Path) -> ForgetScan {
+    let copy = RootCopy::open(root).expect("a copy");
+    forget_scan(&copy, None, PromptLanguage::Ja).expect("scanned")
+}
+
+async fn event_of(rx: &mut UnboundedReceiver<Event>, pred: impl Fn(&Event) -> bool) -> Event {
+    loop {
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+            .await
+            .expect("an event in time")
+            .expect("open");
+        if pred(&ev) {
+            return ev;
+        }
+    }
+}
+
+/// 辞書の属性 `aspect` の値の行 (行の参照と値)。
+fn value_rows(list: &evorag_types::api::UnitList, aspect: &str) -> Vec<(UnitRef, String)> {
+    list.groups
+        .iter()
+        .filter(|g| g.aspect == UnitAspect::Dict(aspect.into()))
+        .flat_map(|g| &g.rows)
+        .filter_map(|r| match r {
+            UnitRow::Value { key, value, .. } => Some((key.clone(), value.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 退避の一覧 (データ根の `backups/` の下の、DB を持つフォルダ)。
+fn backup_dirs(root: &Path) -> Vec<PathBuf> {
+    evorag_store::restore::list_backups(root, None)
+        .into_iter()
+        .map(|b| b.dir)
+        .collect()
+}
+
+/// フォルダを丸ごと写す。
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("create the copy");
+    for e in std::fs::read_dir(from).expect("read the folder") {
+        let e = e.expect("an entry");
+        let target = to.join(e.file_name());
+        if e.file_type().expect("a file type").is_dir() {
+            copy_dir(&e.path(), &target);
+        } else {
+            std::fs::copy(e.path(), &target).expect("copy a file");
+        }
+    }
+}
+
+/// コアで単位を伏せ字ありで忘れた後は、データ根のどの置き場所にも残りが無い。伏せ字の前の本文をターンに書き戻すと
+/// (1) に 1 件数え、忘れる前に作った退避 (伏せ字の前の本文と台帳を持つ) は (7) に数える。データ根のファイルは中身も
+/// 更新時刻も変わらない。
+///
+/// verifies: 03 §10.1 (忘れた値の残りの走査), AC-FR-207-2 (書き込みをしない)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_forget_scan_finds_leftovers_without_writing() {
+    let _serial = SERIAL.lock().await;
+    let dir = TempDir::new("doctor-deep-forget");
+    let root = dir.path().to_path_buf();
+    let later = {
+        let seed = Seed::open(&root, NOW - 90 * MIN, 1);
+        seed.probe();
+        let a = seed.session("住まい");
+        seed.pair(a, "私は京都に住んでいます。", "いい街ですね。");
+        seed.clock.advance(20 * MIN);
+        let b = seed.session("引っ越し");
+        seed.pair(b, "先月、汐見坂に引っ越しました。", "新しい街ですね。")
+    };
+    let llm = chat(&[
+        output(&["京都"], &[unit(1, "residence", "京都")]),
+        output(&["汐見坂の家"], &[unit(1, "residence", "汐見坂")]),
+    ]);
+    let (core, rx, _) = Core::start(config(&root, NOW), Arc::new(llm.clone()))
+        .await
+        .expect("start");
+    core.hold(false);
+    core.settle().await;
+    core.settle_background().await;
+    core.shutdown().await;
+    drop(rx);
+
+    // 忘れる前は、忘れるの指示が無いので何も調べない。
+    let before = files(&root);
+    assert_eq!(scan(&root).forgets, 0);
+    assert_same(&root, &before);
+
+    // 忘れる前の退避 (伏せ字の前の本文と、値を持つ台帳を持つ)。写し直しに備えて、データ根の外にも写しておく。
+    let saved = dir.path().join("saved-backup");
+    let made = {
+        let seed = Seed::open(&root, NOW + MIN, 3);
+        seed.store.pre_op_backup("test", &[]).expect("a backup")
+    };
+    copy_dir(&made, &saved);
+    let kept = backup_dirs(&root).len();
+    assert!(kept >= 1, "a backup before the forget");
+
+    // コアで忘れる (伏せ字あり)。
+    let (core, mut rx2, _) = Core::start(config(&root, NOW + 2 * MIN), Arc::new(llm))
+        .await
+        .expect("start again");
+    core.hold(false);
+    core.settle().await;
+    core.settle_background().await;
+    core.hold(true);
+    core.command(Command::ShowUnits);
+    let Event::UnitsInfo { list } =
+        event_of(&mut rx2, |e| matches!(e, Event::UnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    let target = value_rows(&list, "residence")
+        .into_iter()
+        .find(|(_, v)| v == "汐見坂")
+        .expect("the later value")
+        .0;
+    let options = evorag_types::api::ForgetOptions {
+        redact: true,
+        history: false,
+        echo: true,
+        others: false,
+    };
+    core.command(Command::PreviewUnitForget {
+        target: target.clone(),
+        options,
+    });
+    let Event::UnitForgetPreviewInfo { preview } = event_of(&mut rx2, |e| {
+        matches!(e, Event::UnitForgetPreviewInfo { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    core.command(Command::ForgetUnit {
+        target,
+        options,
+        plan: preview.plan.expect("a plan"),
+    });
+    let ev = event_of(&mut rx2, |e| {
+        matches!(
+            e,
+            Event::UnitForgotten { .. } | Event::UnitForgetRejected { .. }
+        )
+    })
+    .await;
+    assert!(matches!(ev, Event::UnitForgotten { .. }), "{ev:?}");
+    core.hold(false);
+    core.settle().await;
+    core.settle_background().await;
+    core.shutdown().await;
+
+    // (a) 忘れた後は、データ根の置き場所に残りが無い。
+    let before = files(&root);
+    let clean = scan(&root);
+    assert_same(&root, &before);
+    assert_eq!(clean.forgets, 1);
+    assert!(!clean.in_root(), "{clean:?}");
+    assert!(!clean.found(), "{clean:?}");
+    // 忘れるの退避の写し直しが、忘れる前の退避からも本文と台帳の値を除いている (03 §7.3)。
+    assert_eq!(clean.backups.checked, kept, "{clean:?}");
+    assert!(!clean.backups.any(), "{clean:?}");
+    assert!(leftover_copies().is_empty(), "{:?}", leftover_copies());
+
+    // (b) 伏せ字の前の本文をターンに書き戻す (忘れるを通さずに)。
+    {
+        let seed = Seed::open(&root, NOW + 10 * MIN, 9);
+        let mut e = seed.get(KIND_TURN, later);
+        let mut body: serde_json::Value = e.body_as().expect("a body");
+        body["text"] = "先月、汐見坂に引っ越しました。".into();
+        e.set_body(&body).expect("set the body");
+        seed.write(vec![WriteOp::Put(e)]);
+    }
+    let before = files(&root);
+    let planted = scan(&root);
+    assert_same(&root, &before);
+    assert_eq!(
+        planted.turns,
+        Leftovers {
+            left: 1,
+            unknown: 0
+        },
+        "{planted:?}"
+    );
+    assert_eq!(planted.journal, Leftovers::default(), "{planted:?}");
+    assert!(planted.in_root());
+
+    // (c) 写し直す前の退避 (忘れる前に写しておいたもの) を退避の置き場所に戻すと、(7) に本文と台帳を数える。
+    copy_dir(
+        &saved,
+        &root
+            .join("backups")
+            .join("pre-op")
+            .join("20261118T000000000Z-test-vcurrent"),
+    );
+    let before = files(&root);
+    let stale = scan(&root);
+    assert_same(&root, &before);
+    assert_eq!(stale.backups.checked, kept + 1, "{stale:?}");
+    assert_eq!(stale.backups.unopened, 0, "{stale:?}");
+    assert_eq!(
+        stale.backups.turns,
+        Leftovers {
+            left: 1,
+            unknown: 0
+        },
+        "{stale:?}"
+    );
+    assert!(stale.backups.ledgers.left >= 1, "{stale:?}");
+    assert!(leftover_copies().is_empty(), "{:?}", leftover_copies());
 }

@@ -549,7 +549,7 @@ import_v04_from = "取り込む v0.4 のデータ根 (省くと、今のデー�
 reset = "データ根を丸ごと消す (確認あり。設定は残す)"
 reset_old = "import-v04 で取り込んだ後の古い根と、その退避を消す"
 reset_yes = "尋ねずに消す"
-doctor_deep = "全記録を深く調べる (v0.5 のデータ根。導出のし直しの照合。データ根には書かない)"
+doctor_deep = "全記録を深く調べる (v0.5 のデータ根。導出のし直しの照合と忘れた値の残りの走査。データ根には書かない)"
 
 [cli.update]
 up_to_date = "新しい版はありません (今の版 {current} が最新です)。"
@@ -806,6 +806,24 @@ deep_derive_directives_unreadable = "導出のし直しの照合: 読めない�
 deep_derive_ok = "導出のし直しの照合: 食い違いはありません"
 deep_derive_mismatch_restart = "導出のし直しの照合: 食い違いがあります。evorag を一度起動すると、単位を導き直します"
 deep_derive_mismatch_rebuild = "導出のし直しの照合: 指紋は合うのに、保存した単位が導き直した単位と違います。evorag rebuild で単位を導き直せます"
+deep_forget_start = "忘れた値の残りの走査: 忘れるの指示 {count} 件について、置き場所を調べています…"
+deep_forget_none = "忘れた値の残りの走査: 忘れるの指示が無いので、調べるものはありません"
+deep_forget_directives_unreadable = "忘れた値の残りの走査: 読めない指示があるので、走査できません (忘れるの範囲を確かめられないため)。evorag repair を試してください"
+deep_forget_key_unavailable = "  忘れるの鍵 (memory.forget_key) が使えないので、台帳と単位は確かめられないに数えました"
+deep_forget_turns = "  (1) ターンの本文: 残り {left} 件、確かめられない {unknown} 件"
+deep_forget_journal = "  (2) ジャーナル: 伏せ字の前の行の残り {left} 行、確かめられない {unknown} 件"
+deep_forget_ledgers = "  (3) 台帳: 残り {left} 件、確かめられない {unknown} 件"
+deep_forget_units = "  (4) 単位: 残り {left} 件、確かめられない {unknown} 件"
+deep_forget_chunks = "  (5) チャンク: 残り {left} 件、確かめられない {unknown} 件"
+deep_forget_index = "  (5) 語彙の索引: 残り {left} 件、確かめられない {unknown} 件"
+deep_forget_quarantine = "  (6) quarantine: 残り {left} 件、確かめられない {unknown} 件"
+deep_forget_backups = "  (7) 退避: {checked} 件を調べました (開けない退避 {unopened} 件)"
+deep_forget_backup_places = "      本文の残り {turns} 件 (確かめられない {turns_unknown} 件)、台帳の残り {ledgers} 件 (確かめられない {ledgers_unknown} 件)、quarantine の残り {quarantine} 件 (確かめられない {quarantine_unknown} 件)"
+deep_forget_old_root = "  (8) 古い根: 取り込みの後に {count} 件の忘れるをしたので、古い根に忘れた値が残りえます (古い根は調べません)"
+deep_forget_ok = "忘れた値の残りの走査: 残りは見つかりませんでした"
+deep_forget_next_restart = "忘れた値の残りの走査: データ根に残りがあります。多くは evorag を一度起動すると、当て直しと導き直しで直ります。直らなければ evorag repair を実行してください"
+deep_forget_next_backups = "忘れた値の残りの走査: 退避に残りがあります。evorag backups purge で退避を消せます"
+deep_forget_next_old_root = "忘れた値の残りの走査: 古い根は evorag reset --old で消せます"
 
 [backups]
 item_unknown_root = "{kind}  {dir}  (ジャーナルの連番 {seq}、どの根の退避か分かりません)"
