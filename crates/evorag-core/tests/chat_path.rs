@@ -364,6 +364,18 @@ async fn shutdown_releases_the_data_root_lock_before_returning() {
     evorag_store::lock::DataRootLock::acquire(dir.path()).expect("the lock is free after shutdown");
 }
 
+/// ストアの写しだけを持つ切り離した仕事 (`Inner` を持たない) も、終了のときに待つ (CI の負荷の下で、閉じた直後に
+/// 根を開くとロックが残っていた、2026-11-30)。
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_waits_for_work_holding_only_the_store() {
+    let dir = TempDir::new("core-shutdown-store");
+    let llm = cassette(8192, "");
+    let (core, _rx) = start(dir.path(), &llm).await;
+    core.spawn_detached_store_reader(Duration::from_millis(500));
+    core.shutdown().await;
+    evorag_store::lock::DataRootLock::acquire(dir.path()).expect("the lock is free after shutdown");
+}
+
 /// 07 §6.1: プロンプトの言語は最初の起動で記録し、後で設定を変えても変わらない。
 /// verifies: AC-FR-909-1, AC-FR-909-2
 #[tokio::test(flavor = "multi_thread")]
