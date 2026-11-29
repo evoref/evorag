@@ -292,3 +292,31 @@ fn a_purge_stops_between_backups_when_asked() {
     assert!(r.is_err(), "{r:?}");
     assert!(contains(&daily, gone, clock));
 }
+
+/// 退避の一覧は、退避のファイルを書き換えない (中身も更新時刻も。`doctor` と `backups list` が読むだけであるため)。
+/// verifies: AC-FR-207-1
+#[test]
+fn listing_backups_does_not_write_them() {
+    let dir = TempDir::new("daily-list-readonly");
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_767_614_400_000)));
+    let store = open(dir.path(), clock);
+    write_one(&store);
+    let daily = store.daily_backup(None).unwrap().unwrap();
+    let file = daily.join(evorag_store::DB_FILE);
+    let before = (
+        std::fs::read(&file).unwrap(),
+        std::fs::metadata(&file).unwrap().modified().unwrap(),
+    );
+    let listed = evorag_store::restore::list_backups(dir.path(), None);
+    assert!(
+        listed
+            .iter()
+            .any(|b| b.dir == daily && b.data_root_id.is_some()),
+        "{listed:?}"
+    );
+    let after = (
+        std::fs::read(&file).unwrap(),
+        std::fs::metadata(&file).unwrap().modified().unwrap(),
+    );
+    assert!(before == after, "the backup was written by listing it");
+}

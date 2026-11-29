@@ -57,7 +57,10 @@ pub fn move_broken(root: &Path, now_ms: i64) -> std::io::Result<PathBuf> {
 
 /// 退避の DB の (`journal.last_seq`, `data_root.id`)。読めない値は `None`。
 fn backup_meta_of(file: &Path) -> (Option<u64>, Option<String>) {
-    let Ok(db) = Database::open(file) else {
+    // 読むだけで開く (書き込みのできる開き方は、開くときと閉じるときにファイルの頭を書くので、`doctor` と
+    // `backups list` が退避を書き換えてしまう。AC-FR-207-1)。読むだけで開けない (修復が要る) 退避は、版と根の ID を
+    // 示さない。
+    let Ok(db) = redb::ReadOnlyDatabase::open(file) else {
         return (None, None);
     };
     let Ok(rtx) = db.begin_read() else {
