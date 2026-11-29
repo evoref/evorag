@@ -832,7 +832,7 @@ async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
 }
 
 /// 索引から除けなかった ID を、索引の整理の job に書く (同じ ID の集合の job が残っていれば足さない)。
-async fn queue_cleanup(inner: &Arc<Inner>, gone: &HashSet<Id>) {
+pub(super) async fn queue_cleanup(inner: &Arc<Inner>, gone: &HashSet<Id>) {
     let queued = inner
         .store
         .read()

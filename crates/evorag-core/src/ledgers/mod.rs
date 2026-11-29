@@ -29,6 +29,7 @@ mod flow;
 pub(crate) mod keys;
 mod save;
 mod snapshot;
+pub(crate) mod unit_keys;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -92,6 +93,10 @@ pub struct LedgerStats {
     pub segment_keys_changed: usize,
     /// このプロセスの間に、区切りの鍵の項目を除いた区切りの数 (鍵が無くなった・区切りが消えた)。
     pub segment_keys_removed: usize,
+    /// このプロセスの間に、単位の鍵の項目を入れ替えた単位の数 (指紋が違った・語彙の索引に無かった、04 §5.5)。
+    pub unit_keys_changed: usize,
+    /// このプロセスの間に、単位の鍵の項目を除いた単位の数 (鍵が無くなった・単位が消えた・確かめられない)。
+    pub unit_keys_removed: usize,
     /// このプロセスの間に、全件の導出をして単位を書いた回数 (04 §5.3)。
     pub derive_runs: usize,
     /// このプロセスの間に、導出の指紋 (起動時は軽い検査の成分) が記録と合って、導き直さなかった回数。
@@ -104,6 +109,7 @@ pub struct LedgerStats {
 
 pub(crate) fn stats(inner: &Inner) -> LedgerStats {
     let (segment_keys_changed, segment_keys_removed) = keys::counts(inner);
+    let (unit_keys_changed, unit_keys_removed) = unit_keys::counts(inner);
     let d = derive::stats(inner);
     let st = state(inner);
     LedgerStats {
@@ -111,6 +117,8 @@ pub(crate) fn stats(inner: &Inner) -> LedgerStats {
         halted: st.halted.as_ref().map(|(_, r)| *r),
         segment_keys_changed,
         segment_keys_removed,
+        unit_keys_changed,
+        unit_keys_removed,
         derive_runs: d.runs,
         derive_skipped: d.skipped,
         derived_units: d.units,

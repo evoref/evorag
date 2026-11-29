@@ -99,8 +99,10 @@ fn missing(inner: &Inner, key: &str) -> (Vec<Id>, usize) {
         return (Vec::new(), 0);
     };
     let segments = crate::ledgers::keys::indexed_ids(inner);
+    // 単位の鍵の埋め込みはまだ作らない (語彙の索引だけ、04 §5.5 の「単位の鍵の索引への入れ方」)。
     let all = lex.snapshot().ids_where(|d| {
         !crate::recall::is_fact_key(d)
+            && !crate::recall::is_unit_key(d)
             && (!crate::recall::is_segment_key(d) || segments.contains(&d.id))
     });
     let have: HashSet<Id> = match current(inner) {

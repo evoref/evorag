@@ -870,6 +870,7 @@ fn settled(inner: &Inner, version: u64) {
     }
     drop(st);
     super::keys::touch(inner);
+    super::unit_keys::touch(inner);
     crate::profile::touch(inner);
 }
 

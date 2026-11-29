@@ -22,9 +22,9 @@ use std::sync::Arc;
 use evorag_index::lex::{LexIndex, Opened};
 use evorag_llm::LlmClient;
 use evorag_memory::{
-    ChunkBody, FactKey, KIND_CHUNK, KIND_NOTE, KIND_SEGMENT, KIND_SESSION, KIND_TURN, NoteBody,
-    REL_SEGMENT_SESSION, RecallDecision, RecallRecord, SegmentBody, Turn, TurnBody, TurnRole,
-    TurnState,
+    ChunkBody, FactKey, KIND_CHUNK, KIND_NOTE, KIND_SEGMENT, KIND_SESSION, KIND_TURN, KIND_UNIT,
+    NoteBody, REL_SEGMENT_SESSION, RecallDecision, RecallRecord, SegmentBody, Turn, TurnBody,
+    TurnRole, TurnState, UnitBody,
 };
 use evorag_retrieval::doc_input;
 use evorag_retrieval::recall::{Decision, RecallConfig, recall};
@@ -195,6 +195,22 @@ pub(crate) fn is_segment_key(d: &evorag_index::lex::Doc) -> bool {
     d.session == SEGMENT_KEY_SESSION
 }
 
+/// 単位の鍵の項目のセッション (04 §5.5)。単位の根拠は複数のセッションにまたがるので、鍵はどのセッションにも属さ
+/// ない値で語彙の索引に入れる。事実の鍵と区切りの鍵の値とは分ける (それぞれの手順が、ほかの鍵の項目を除かない
+/// ため)。今のセッションのターンは、当たりをターンに直すときに除く ([`hit_turns`])。
+pub(crate) const UNIT_KEY_SESSION: Id =
+    Id::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+
+/// 単位の鍵を語彙の索引の項目にする (単位 1 つに 1 件。ID は単位の ID、04 §5.5)。
+pub(crate) fn unit_doc(k: &evorag_memory::unit_keys::UnitKey) -> evorag_index::lex::DocInput {
+    doc_input(k.unit, UNIT_KEY_SESSION, &k.text)
+}
+
+/// 索引の項目が単位の鍵か。
+pub(crate) fn is_unit_key(d: &evorag_index::lex::Doc) -> bool {
+    d.session == UNIT_KEY_SESSION
+}
+
 /// 語彙の索引に今ある事実の鍵の項目 (事実の ID)。
 pub(crate) fn indexed_fact_keys(index: &LexIndex) -> HashSet<Id> {
     index.snapshot().ids_where(is_fact_key)
@@ -281,10 +297,10 @@ fn current_only_facts(store: &Store, current: Id) -> HashSet<Id> {
         .collect()
 }
 
-/// 索引の当たり (チャンク・ノート・区切りの鍵・事実の鍵) が指すターン。ノートは、指す往復の発話のターンのすべて
-/// (04 §2)。区切りの鍵は、区切りのすべての往復の発話のターンのうち読めるもの (今のセッションの区切りは無し、
-/// 04 §5.5)。事実の鍵は、今の状態で鍵を持つ事実の出典のターンのうち、今のセッション `current` に無いもの
-/// (新しい順、04 §5.5、05 §3.2)。
+/// 索引の当たり (チャンク・ノート・区切りの鍵・単位の鍵・事実の鍵) が指すターン。ノートは、指す往復の発話のターンの
+/// すべて (04 §2)。区切りの鍵は、区切りのすべての往復の発話のターンのうち読めるもの (今のセッションの区切りは無し、
+/// 04 §5.5)。単位の鍵と事実の鍵は、今の状態で鍵を持つ単位 (事実) の根拠 (出典) のターンのうち、今のセッション
+/// `current` に無いもの (新しい順、04 §5.5、05 §3.2)。
 fn hit_turns(rtx: &evorag_store::ReadTxn<'_>, id: Id, current: Id) -> Vec<Id> {
     if let Ok(Some(Read::Ok(e))) = rtx.get(KIND_CHUNK, id) {
         return e
@@ -313,6 +329,28 @@ fn hit_turns(rtx: &evorag_store::ReadTxn<'_>, id: Id, current: Id) -> Vec<Id> {
                 s.pairs
                     .into_iter()
                     .filter(|t| matches!(rtx.get(KIND_TURN, *t), Ok(Some(Read::Ok(_)))))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    if let Ok(Some(Read::Ok(e))) = rtx.get(KIND_UNIT, id) {
+        // 単位を読み直し、今も鍵を持つ (private でない・範囲の中) ときだけ指す (04 §5.5。索引から除くまでの間に
+        // private になった・状態が変わった単位の鍵を使わない)。消した単位は DB に無い。
+        return e
+            .body_as::<UnitBody>()
+            .ok()
+            .and_then(|b| {
+                evorag_memory::unit_keys::unit_key(id, &b, evorag_memory::b3::Dictionary::bundled())
+            })
+            .map(|k| {
+                k.turns
+                    .into_iter()
+                    .filter(|t| match rtx.get(KIND_TURN, *t) {
+                        Ok(Some(Read::Ok(e))) => {
+                            e.body_as::<TurnBody>().is_ok_and(|b| b.session != current)
+                        }
+                        _ => false,
+                    })
                     .collect()
             })
             .unwrap_or_default();
