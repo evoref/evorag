@@ -7,9 +7,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use evorag_memory::apply::RawLedger;
 use evorag_memory::{
-    DirectiveSet, ForgetKey, KIND_PROPOSAL, KIND_TURN, LedgerBody, ScrubContext, TurnTexts,
-    scrub_ledger, turn_rev_checked,
+    DirectiveSet, ForgetKey, KIND_PROPOSAL, KIND_TURN, LedgerBody, LedgerRead, ScrubContext,
+    TurnTexts, read_ledger, scan_raw_ledger, scrub_ledger, turn_rev_checked,
 };
 use evorag_store::{Envelope, Read, ReadTxn};
 use evorag_types::{Id, PromptLanguage};
@@ -44,13 +45,41 @@ impl BackupScrub {
         })
     }
 
-    /// 写しの記録 `e` が台帳なら掃除し、変わったときだけ書き換えた封筒を返す。読めない台帳は書き換えない (呼び手の
-    /// 判定で除く)。
-    pub(crate) fn rewrite(&self, e: &Envelope) -> Option<Envelope> {
-        if e.kind != KIND_PROPOSAL {
-            return None;
+    /// 台帳の記録 `e` (生きている DB の写しか退避のもの) に、忘れた値の残りがあるか (`doctor --deep`、03 §10.1 の
+    /// (3)・(7))。区切りの呼び出しの台帳は、写し直しと同じ掃除の関数に通して、除く要素 (`output` の要素・`corr` の
+    /// 要素・知らない項目の当たり) があるか、`input_hash` を消すか (送ったメッセージに忘れた値が入っていた) で判定する
+    /// (位置の写し直しだけの変わりは残りに数えない)。区切りの呼び出しでない台帳と型として読めない台帳は、本体を生の
+    /// まま走査する ([`scan_raw_ledger`])。掃除の関数が誤りを返したとき (本文を渡せない) は `None`。
+    pub(crate) fn leftover(&self, e: &Envelope) -> Option<bool> {
+        match read_ledger(e) {
+            Some(LedgerRead::Segment(_)) => {}
+            _ => {
+                return Some(scan_raw_ledger(&self.key, &self.directives, e) == RawLedger::Delete);
+            }
         }
         let mut body = e.body_as::<LedgerBody>().ok()?;
+        let texts = self.texts_of(&body);
+        let first = body.segment;
+        let scrubbed = scrub_ledger(
+            &mut body,
+            &ScrubContext {
+                key: &self.key,
+                directives: &self.directives,
+                first_turn: first,
+                texts: &texts,
+            },
+        )
+        .ok()?;
+        Some(
+            scrubbed.removed() > 0
+                || scrubbed.corr > 0
+                || scrubbed.unknown_fields > 0
+                || scrubbed.hash_cleared,
+        )
+    }
+
+    /// 台帳の出典のターン (`sentences`・`refs`・`corr` のターン) の今の本文。無いターンは「本文が無い」として渡す。
+    fn texts_of(&self, body: &LedgerBody) -> TurnTexts<'_> {
         let mut turns: BTreeSet<Id> = body.sources().into_iter().map(|s| s.turn).collect();
         turns.extend(body.inputs.corr.iter().map(|c| c.turn));
         let mut texts = TurnTexts::new();
@@ -64,6 +93,17 @@ impl BackupScrub {
                 }
             }
         }
+        texts
+    }
+
+    /// 写しの記録 `e` が台帳なら掃除し、変わったときだけ書き換えた封筒を返す。読めない台帳は書き換えない (呼び手の
+    /// 判定で除く)。
+    pub(crate) fn rewrite(&self, e: &Envelope) -> Option<Envelope> {
+        if e.kind != KIND_PROPOSAL {
+            return None;
+        }
+        let mut body = e.body_as::<LedgerBody>().ok()?;
+        let texts = self.texts_of(&body);
         let first = body.segment;
         let scrubbed = scrub_ledger(
             &mut body,

@@ -89,6 +89,25 @@ pub fn with_view<T>(
     Ok(Some(f(&crate::export::ExportView::new(&rtx))))
 }
 
+/// DB のファイル `db_file` を、読むだけで開き、読み取りのトランザクションを `f` に渡す (`doctor --deep` が、データ根の
+/// 外へ写した退避の DB の忘れた値の残りを調べるため、03 §10.1 の (7))。ロックは取らない (呼び手が、写しの元のデータ根
+/// のロックを持つこと)。ファイルが無い・読むだけでは開けない (修復が要る・ほかのプロセスが開いている) ときは `None`。
+/// 退避のファイルそのものには使わず、写しに使う (`doctor --deep` は、データ根と退避のファイルの更新時刻も変えない)。
+pub fn with_db_view<T>(
+    db_file: &Path,
+    f: impl FnOnce(&crate::export::ExportView<'_>) -> T,
+) -> Option<T> {
+    if !db_file.is_file() {
+        return None;
+    }
+    let db = ReadOnlyDatabase::open(db_file).ok()?;
+    let out = redb::ReadableDatabase::begin_read(&db)
+        .ok()
+        .map(|rtx| f(&crate::export::ExportView::new(&rtx)));
+    let _ = db.close();
+    out
+}
+
 /// ジャーナルの、種類 `kind` の `put` の行の単調に増える項目 `field` の値 (ID ごとに、行の数だけ)。何も書かない
 /// (`doctor` が、伏せ字の前の行の残りを数えるため、04 §7.2)。
 ///

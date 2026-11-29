@@ -25,7 +25,9 @@ pub use forget::{
     ScrubbedLedger, TurnView, affected_units, plan_forget, plan_hash,
 };
 pub use ops::{adopt_body, private_body, privates_on, release_body};
-pub use view::{find_unit, private_info, released_with, unit_groups, unit_history, unit_ref};
+pub use view::{
+    find_unit, private_info, released_with, unit_forgotten_by, unit_groups, unit_history, unit_ref,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 

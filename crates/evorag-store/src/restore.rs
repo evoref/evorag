@@ -215,6 +215,27 @@ pub fn list_backups(root: &Path, backups: Option<&Path>) -> Vec<BackupInfo> {
     out
 }
 
+/// 保持している退避のフォルダ (中に `evorag.redb` があるもの) を、[`list_backups`] と同じ規則で、退避の DB を開かずに
+/// 挙げる (パスの順)。`doctor --deep` が、退避のファイルを書き換えずに (DB を開くと閉じるときに書くことがあるため)
+/// データ根の外へ写してから読むために使う (03 §10.1 の (7))。
+pub fn backup_dirs(root: &Path, backups: Option<&Path>) -> Vec<(PathBuf, BackupKind)> {
+    let guard = RootGuard::new(root);
+    let mut out = Vec::new();
+    for (dir, kind) in backup_bases(root, backups) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for e in rd.filter_map(Result::ok) {
+            let path = e.path();
+            if matches!(guard.classify(&path), Candidate::Backup) && path.join(DB_FILE).is_file() {
+                out.push((path, kind));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 /// 退避のフォルダの候補の見分け ([`list_backups`] と [`purge_all_backups`] が同じ規則を使う、FR-213)。
 enum Candidate {
     /// 退避 (DB の写しを持つ、ふつうのフォルダ)。

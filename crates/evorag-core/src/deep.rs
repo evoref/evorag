@@ -6,9 +6,15 @@
 //!
 //! 調べることごとに 1 つの関数にする (03 §10.1 の表の行)。
 //! - 導出のし直しの照合 ([`derive_check`])。
-//! - 記録の整合と忘れた値の残りの走査は、M5.4 の続きの PR で足す。
+//! - 忘れた値の残りの走査 ([`forget_scan`])。ジャーナルと索引と退避は、データ根のものを読むだけで調べる (ジャーナルは
+//!   読むだけ、語彙の索引と退避の DB は一時のフォルダに写してから開く)。
+//! - 記録の整合は、M5.4 の続きの PR で足す。
 //!
 //! 結果は ID と件数だけで、値と本文を持たない (NFR-502)。
+
+mod scan;
+
+pub use scan::{BackupLeftovers, ForgetScan, Leftovers, ScanError, forget_scan};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -137,6 +143,8 @@ pub enum CopyError {
 pub struct RootCopy {
     store: Option<Store>,
     dir: PathBuf,
+    /// 写しの元のデータ根 (ジャーナル・索引・退避を読むだけで調べる)。
+    source: PathBuf,
     _lock: Option<DataRootLock>,
 }
 
@@ -156,6 +164,7 @@ impl RootCopy {
         let mut out = Self {
             store: None,
             dir,
+            source: data_root.to_path_buf(),
             _lock: lock,
         };
         // 写しは会話を含むので、ほかの利用者が読めないフォルダとファイルにする。

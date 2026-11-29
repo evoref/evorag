@@ -37,8 +37,14 @@ fn text(out: &Output) -> String {
     )
 }
 
-/// v0.5 の根に、セッション 1 つと忘れるの鍵を書く (導出はしていないので、導出の記録は無い)。
+/// v0.5 の根に、セッション 1 つと忘れるの鍵を書く (導出はしていないので、導出の記録は無い)。`leftover` なら、発話の
+/// ターンを 1 つと、そのターンを伏せ字にしたことにする忘れるの指示を書く (ターンの本文は伏せ字にしない。忘れた値の
+/// 残りとして数える)。
 fn v05_root(root: &Path) {
+    v05_root_with(root, false);
+}
+
+fn v05_root_with(root: &Path, leftover: bool) {
     let clock = Arc::new(SystemClock);
     let (kinds, plan) = evorag_memory::v05_root();
     let (store, _) = Store::open_with(
@@ -61,9 +67,38 @@ fn v05_root(root: &Path) {
         clock: &*clock,
         ids: &**store.ids(),
     };
-    let (_, ops) = writes.create_session("架空の題").expect("a session");
+    let (session, ops) = writes.create_session("架空の題").expect("a session");
     h.submit_wait(WriteRequest::conversation(ops))
         .expect("write");
+    if leftover {
+        let s = match store
+            .read()
+            .expect("read")
+            .get(evorag_memory::KIND_SESSION, session)
+        {
+            Ok(Some(evorag_store::Read::Ok(e))) => e,
+            other => panic!("the session is not readable: {other:?}"),
+        };
+        let (turn, ops) = writes
+            .user_turn(&s, "架空の町に住んでいます。")
+            .expect("an utterance");
+        h.submit_wait(WriteRequest::conversation(ops))
+            .expect("write");
+        let mut forget = evorag_memory::DirectiveBody::new(evorag_memory::DirectiveOp::Forget);
+        forget.redact = true;
+        forget.turns = vec![turn];
+        forget.redactions = vec![evorag_memory::DirectiveRedaction {
+            turn,
+            rev_before: 0,
+            rev_after: 1,
+            start: 0,
+            end: 9,
+            hash: "0".repeat(64),
+        }];
+        let (_, ops) = writes.directive(&forget).expect("a directive");
+        h.submit_wait(WriteRequest::conversation(ops))
+            .expect("write");
+    }
     h.shutdown();
     t.join().expect("the writer");
 }
@@ -138,6 +173,36 @@ fn doctor_deep_exit_codes_and_no_writes() {
     let out = evorag(tmp.path(), &["doctor", "--deep"]);
     assert_eq!(out.status.code(), Some(2), "{}", text(&out));
     drop(lock);
+}
+
+/// 忘れた値の残りがあれば、置き場所ごとの件数と次にすることを示して 1 で終わり、データ根のファイルを変えない。
+/// 忘れるの指示が無ければ、走査するものが無いことを示す。
+///
+/// verifies: 03 §10.1 (忘れた値の残りの走査、終了コード 1), AC-FR-207-2 (書き込みをしない)
+#[test]
+fn doctor_deep_reports_leftovers_of_forgotten_values() {
+    let tmp = TempDir::new("cli-doctor-deep-forget");
+    let data = tmp.path().join("data");
+    v05_root(&data);
+    let out = evorag(tmp.path(), &["doctor", "--deep"]);
+    let t = text(&out);
+    assert!(t.contains("忘れるの指示が無いので"), "{t}");
+
+    let tmp = TempDir::new("cli-doctor-deep-forget-left");
+    let data = tmp.path().join("data");
+    v05_root_with(&data, true);
+    let before = files(&data);
+    let out = evorag(tmp.path(), &["doctor", "--deep"]);
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{t}");
+    assert!(t.contains("忘れるの指示 1 件について"), "{t}");
+    assert!(
+        t.contains("(1) ターンの本文: 残り 1 件、確かめられない 0 件"),
+        "{t}"
+    );
+    assert!(t.contains("evorag repair"), "{t}");
+    assert!(!t.contains("架空の町"), "values must not be shown: {t}");
+    assert_eq!(files(&data), before, "doctor --deep must not write");
 }
 
 /// `--deep` の `--help` の文は、UI の言語のカタログから当てる (07 §5)。

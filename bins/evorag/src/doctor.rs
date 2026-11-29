@@ -323,7 +323,8 @@ pub fn run_deep(c: &Catalog, cfg: &crate::config::Config, data_root: &Path) -> E
         .prompt_language()
         .unwrap_or_else(|| cfg.prompt_language());
     let mismatched = derive_lines(c, &copy, lang, cfg.memory_role().is_some());
-    if mismatched {
+    let left = forget_lines(c, &copy, cfg.storage.backup_dir.as_deref(), lang);
+    if mismatched || left {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
@@ -428,6 +429,107 @@ fn derive_lines(
         },
         &[],
     );
+    true
+}
+
+/// 忘れた値の残りの走査 (03 §10.1) を、進み具合と置き場所ごとの件数の行にして示す。残りか確かめられないものが
+/// ある・走査できなければ真。
+fn forget_lines(
+    c: &Catalog,
+    copy: &evorag_core::deep::RootCopy,
+    backup_dir: Option<&Path>,
+    lang: evorag_types::PromptLanguage,
+) -> bool {
+    use evorag_core::deep::{Leftovers, ScanError, forget_scan};
+    let scan = match forget_scan(copy, backup_dir, lang) {
+        Ok(scan) => scan,
+        Err(ScanError::DirectivesUnreadable) => {
+            say(c, MessageKey::DoctorDeepForgetDirectivesUnreadable, &[]);
+            return true;
+        }
+        Err(e @ ScanError::Read(_)) => {
+            say(
+                c,
+                MessageKey::DoctorDeepFailed,
+                &[("detail", &e.to_string())],
+            );
+            return true;
+        }
+    };
+    if scan.forgets == 0 {
+        say(c, MessageKey::DoctorDeepForgetNone, &[]);
+        return false;
+    }
+    say(
+        c,
+        MessageKey::DoctorDeepForgetStart,
+        &[("count", &scan.forgets.to_string())],
+    );
+    if scan.key_missing {
+        say(c, MessageKey::DoctorDeepForgetKeyUnavailable, &[]);
+    }
+    let place = |key: MessageKey, l: &Leftovers| {
+        say(
+            c,
+            key,
+            &[
+                ("left", &l.left.to_string()),
+                ("unknown", &l.unknown.to_string()),
+            ],
+        );
+    };
+    place(MessageKey::DoctorDeepForgetTurns, &scan.turns);
+    place(MessageKey::DoctorDeepForgetJournal, &scan.journal);
+    place(MessageKey::DoctorDeepForgetLedgers, &scan.ledgers);
+    place(MessageKey::DoctorDeepForgetUnits, &scan.units);
+    place(MessageKey::DoctorDeepForgetChunks, &scan.chunks);
+    place(MessageKey::DoctorDeepForgetIndex, &scan.index);
+    place(MessageKey::DoctorDeepForgetQuarantine, &scan.quarantine);
+    let b = &scan.backups;
+    say(
+        c,
+        MessageKey::DoctorDeepForgetBackups,
+        &[
+            ("checked", &b.checked.to_string()),
+            ("unopened", &b.unopened.to_string()),
+        ],
+    );
+    if b.checked > 0 {
+        say(
+            c,
+            MessageKey::DoctorDeepForgetBackupPlaces,
+            &[
+                ("turns", &b.turns.left.to_string()),
+                ("turns_unknown", &b.turns.unknown.to_string()),
+                ("ledgers", &b.ledgers.left.to_string()),
+                ("ledgers_unknown", &b.ledgers.unknown.to_string()),
+                ("quarantine", &b.quarantine.left.to_string()),
+                ("quarantine_unknown", &b.quarantine.unknown.to_string()),
+            ],
+        );
+    }
+    if scan.old_root > 0 {
+        say(
+            c,
+            MessageKey::DoctorDeepForgetOldRoot,
+            &[("count", &scan.old_root.to_string())],
+        );
+    }
+    if !scan.found() {
+        say(c, MessageKey::DoctorDeepForgetOk, &[]);
+        return false;
+    }
+    // 次にすること (03 §10.1 の終了コード): データ根の中は次の起動の当て直しと導き直し (直らなければ repair)、
+    // 退避は backups purge、古い根は reset --old。
+    if scan.in_root() {
+        say(c, MessageKey::DoctorDeepForgetNextRestart, &[]);
+    }
+    if scan.backups.any() {
+        say(c, MessageKey::DoctorDeepForgetNextBackups, &[]);
+    }
+    if scan.old_root > 0 {
+        say(c, MessageKey::DoctorDeepForgetNextOldRoot, &[]);
+    }
     true
 }
 
