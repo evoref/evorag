@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::derive::{CacheStats, Counts};
 use crate::unit::{Anchor, AnchorKind, UnitBody, UnitTense};
@@ -154,4 +156,86 @@ fn values_that_lose_their_private_mark_get_a_value_only_private() {
     assert_eq!(body.op(), DirectiveOp::Private);
     assert_eq!(body.scope.as_deref(), Some("value_only"));
     assert_eq!(body.origin(), DirectiveOrigin::Delete);
+}
+
+fn plan_with(range: std::ops::Range<usize>) -> ForgetPlan {
+    ForgetPlan {
+        directive: DirectiveBody::new(DirectiveOp::Forget),
+        turns: vec![RedactedTurn {
+            id: id(10),
+            rev_before: 0,
+            rev_after: 1,
+            ranges: std::iter::once(range).collect(),
+            text: String::new(),
+        }],
+        ledgers: Vec::new(),
+        forgotten: vec![id(1)],
+        unredacted: Vec::new(),
+    }
+}
+
+/// 計画のハッシュは、伏せ字の範囲・消える単位・影響するほかの単位・足す `end` で変わり、同じ入力なら同じ。指示の
+/// ID と掃除の数は覆わない (04 §7.1 の「計画のハッシュは、実行で変わるものだけを覆う」)。
+#[test]
+fn the_plan_hash_covers_what_the_execution_changes() {
+    let base = plan_with(3..9);
+    let end = PlannedEnd {
+        entity: "self".into(),
+        aspect: PlannedAspect::Dict("residence".into()),
+        vks: vec!["ab".repeat(32)],
+        turn: Some(id(10)),
+        origin: DirectiveOrigin::User,
+    };
+    let h = plan_hash(&base, &[], std::slice::from_ref(&end));
+    assert_eq!(h, plan_hash(&base, &[], std::slice::from_ref(&end)));
+    assert_ne!(
+        h,
+        plan_hash(&plan_with(3..10), &[], std::slice::from_ref(&end)),
+        "ranges"
+    );
+    assert_ne!(
+        h,
+        plan_hash(&base, &[id(2)], std::slice::from_ref(&end)),
+        "affected"
+    );
+    assert_ne!(h, plan_hash(&base, &[], &[]), "ends");
+    let mut other_id = base.clone();
+    other_id.directive.cause = Some(id(99));
+    assert_eq!(
+        h,
+        plan_hash(&other_id, &[], std::slice::from_ref(&end)),
+        "ids are not covered"
+    );
+    let mut keep = base;
+    keep.directive.redact = true;
+    assert_ne!(
+        h,
+        plan_hash(&keep, &[], std::slice::from_ref(&end)),
+        "the mode"
+    );
+}
+
+/// 置き換えの履歴の値 (`Superseded`) の行は値の行ではない (04 §7.1 の番号)。
+#[test]
+fn a_superseded_row_is_not_a_value_row() {
+    let before = derived(vec![unit(
+        1,
+        "residence",
+        "港南台",
+        UnitState::Superseded,
+        &[10],
+    )]);
+    let turns = BTreeMap::new();
+    let resolve = |s: &str| s.to_owned();
+    let world = ForgetWorld {
+        key: &KEY,
+        marker: "[伏せ字]",
+        before: &before,
+        directives: &[],
+        ledgers: &[],
+        turns: &turns,
+        resolve: &resolve,
+    };
+    let planned = plan_forget(&world, &before.units[0], ForgetOptions::default(), id(99)).unwrap();
+    assert!(matches!(planned, Planned::NotAValue), "{planned:?}");
 }

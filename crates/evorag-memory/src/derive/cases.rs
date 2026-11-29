@@ -26,7 +26,10 @@ use crate::apply::ValueKeys;
 use crate::b3::{Dictionary, Rules};
 use crate::corrections::{CORRECTION_V1, find_holes};
 use crate::directive::{DirectiveBody, DirectiveOp, DirectiveOrigin, PrivateScope, TurnSpan};
-use crate::govern::{plan_ends, plan_lost_privates};
+use crate::govern::{
+    ForgetOptions, ForgetWorld, Planned, TurnView, affected_units, plan_ends, plan_forget,
+    plan_lost_privates,
+};
 use crate::import_v04::{EndedValue, V04Ended};
 use crate::ledger::{ByteRange, CALL_SEGMENT, CorrInput, LedgerBody, LedgerOutput, SentenceSpan};
 use crate::ledger_select::{
@@ -76,7 +79,7 @@ const ELSEWHERE: &[&str] = &["AT02", "AT05", "FI02"];
 const IGNORED_OPS: &[&str] = &["restart"];
 
 /// 比べない期待の項目。
-const IGNORED_EXPECT: &[&str] = &["ledgers"];
+const IGNORED_EXPECT: &[&str] = &["ledgers", "scan"];
 
 /// `counts` で比べる訂正の理由 (04 §6 の括弧の中の名前と効き方)。
 const CORRECTION_REASONS: &[CorrectionReason] = &[
@@ -156,6 +159,8 @@ struct Turn {
     text: String,
     tz: Option<i32>,
     long: Vec<Range<usize>>,
+    /// 改訂の番号 (伏せ字のたびに上がる、04 §7.3)。
+    rev: u32,
 }
 
 /// 期待と比べる単位の形 (書いた項目だけ)。
@@ -186,6 +191,12 @@ struct Run {
     key_unavailable: bool,
     /// 前の期待の段のときの指示の数 (期待の `directives` は、その後に足された指示と比べる)。
     directives_seen: usize,
+    /// `modes` の事例の、今の型 (`redact`・`keep`)。
+    mode: Option<String>,
+    /// 直前の忘れるの見本の、影響するほかの単位 (`<entity>/<aspect>`)。
+    affected: Vec<String>,
+    /// 直前の操作が中止された。
+    aborted: bool,
 }
 
 /// 台帳の候補の要素を wire の形に (長い名前 → `s`・`l`・`e`・`a`・`v`・`m`・`tn`)。
@@ -257,6 +268,7 @@ impl Run {
             text,
             tz: parse_tz(str_of(t, "tz").unwrap_or("+09:00")),
             long,
+            rev: 0,
         });
     }
 
@@ -472,6 +484,132 @@ impl Run {
         self.fail("the delete ends do not settle".to_owned());
     }
 
+    /// `forget` の段 (04 §7.1): 今の入力で導いた結果から行の単位を選び、計画を作って当て (伏せ字・指示・台帳の掃除)、
+    /// 導き直して `end` を足す (返るものが無くなるまで)。中止なら何も変えない。
+    fn forget(&mut self, op: &Table) {
+        let target = op["target"].as_table().expect("target");
+        let entity = str_of(target, "entity").unwrap_or("self").to_owned();
+        let aspect = str_of(target, "aspect").expect("aspect").to_owned();
+        let value = str_of(target, "value").expect("value").to_owned();
+        let redact = op
+            .get("redact")
+            .and_then(Value::as_bool)
+            .unwrap_or(self.mode.as_deref() != Some("keep"));
+        let options = ForgetOptions {
+            redact,
+            history: op.get("history").and_then(Value::as_bool).unwrap_or(false),
+            echo: op.get("echo").and_then(Value::as_bool).unwrap_or(true),
+        };
+        self.derive(None);
+        let Some(before) = self.last.clone() else {
+            return;
+        };
+        let Some(unit) = before
+            .units
+            .iter()
+            .find(|u| u.body.entity == entity && u.body.aspect == aspect && u.body.value == value)
+            .cloned()
+        else {
+            self.fail(format!("no unit {entity}/{aspect}={value} to forget"));
+            return;
+        };
+        // 応答の `reply_to` は、同じセッションの直前の発話。
+        let mut order: Vec<&Turn> = self.turns.iter().collect();
+        order.sort_by_key(|t| t.id);
+        let mut last_user: BTreeMap<Id, Id> = BTreeMap::new();
+        let mut views: BTreeMap<Id, TurnView<'_>> = BTreeMap::new();
+        for t in order {
+            let reply_to = match t.speaker {
+                Speaker::User => {
+                    last_user.insert(t.session, t.id);
+                    None
+                }
+                Speaker::Assistant => last_user.get(&t.session).copied(),
+            };
+            views.insert(
+                t.id,
+                TurnView {
+                    id: t.id,
+                    reply_to,
+                    rev: t.rev,
+                    text: Some(&t.text),
+                },
+            );
+        }
+        let rules = Rules::bundled();
+        let resolve = |s: &str| rules.resolve_entity(s);
+        let ledgers: Vec<(Id, LedgerBody)> = self
+            .ledgers
+            .iter()
+            .map(|(id, b, _)| (*id, b.clone()))
+            .collect();
+        let world = ForgetWorld {
+            key: &KEY,
+            marker: "[伏せ字]",
+            before: &before,
+            directives: &self.directives,
+            ledgers: &ledgers,
+            turns: &views,
+            resolve: &resolve,
+        };
+        let id = {
+            let latest = self.turns.iter().map(|t| t.id).max().expect("turns");
+            id_at(latest.timestamp().as_millis() + 1, self.seq + 1)
+        };
+        let planned = plan_forget(&world, &unit, options, id);
+        drop(views);
+        let plan = match planned {
+            Ok(Planned::Ready(p)) => *p,
+            Ok(Planned::Aborted(_)) => {
+                self.aborted = true;
+                return;
+            }
+            Ok(Planned::NotAValue) => {
+                self.fail("the row is not a value row".to_owned());
+                return;
+            }
+            Err(e) => {
+                self.fail(format!("the forget could not be planned: {e}"));
+                return;
+            }
+        };
+        self.aborted = false;
+        self.seq += 1;
+        self.directives.push((id, plan.directive.clone()));
+        for t in &plan.turns {
+            if let Some(turn) = self.turns.iter_mut().find(|x| x.id == t.id) {
+                turn.text.clone_from(&t.text);
+                turn.rev = t.rev_after;
+            }
+        }
+        for l in &plan.ledgers {
+            if let Some(x) = self.ledgers.iter_mut().find(|(i, _, _)| *i == l.id) {
+                x.1 = l.body.clone();
+            }
+        }
+        for _ in 0..8 {
+            self.derive(None);
+            let Some(after) = self.last.clone() else {
+                return;
+            };
+            let ends = plan_ends(&before, &after, &KEY, DirectiveOrigin::User);
+            if ends.is_empty() {
+                self.affected = affected_units(&before, &after, &plan.forgotten)
+                    .into_iter()
+                    .map(|u| format!("{}/{}", u.body.entity, u.body.aspect))
+                    .collect();
+                return;
+            }
+            for e in ends {
+                let mut b = e.body();
+                b.cause = Some(id);
+                let eid = self.next_id();
+                self.directives.push((eid, b));
+            }
+        }
+        self.fail("the forget ends do not settle".to_owned());
+    }
+
     /// 足された指示 (README の `directives`。前の期待の段の後に足されたもの、`end` を除く) を比べる。
     fn compare_directives(&mut self, want: &[Value]) {
         let added: Vec<DirectiveBody> = self.directives[self.directives_seen..]
@@ -516,7 +654,7 @@ impl Run {
                         session: t.session,
                         prev: last.insert(t.session, t.id),
                         speaker: t.speaker,
-                        rev: 0,
+                        rev: t.rev,
                         text: &t.text,
                         tz_offset: t.tz,
                         long_inputs: &t.long,
@@ -672,6 +810,47 @@ impl Run {
         if let Some(want) = e.get("directives").and_then(Value::as_array) {
             self.compare_directives(want);
         }
+        if let Some(want) = e.get("turns").and_then(Value::as_array) {
+            for w in want {
+                let w = w.as_table().expect("a turn");
+                let id = self.names[str_of(w, "id").expect("id")];
+                let Some((text, rev)) = self
+                    .turns
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| (t.text.clone(), t.rev))
+                else {
+                    self.fail(format!("no turn {id}"));
+                    continue;
+                };
+                if str_of(w, "text").is_some_and(|want| want != text) {
+                    self.fail(format!("turn text {text:?}"));
+                }
+                if w.get("rev")
+                    .and_then(Value::as_integer)
+                    .is_some_and(|want| want != i64::from(rev))
+                {
+                    self.fail(format!("turn rev {rev}"));
+                }
+            }
+        }
+        if let Some(a) = e
+            .get("plan")
+            .and_then(Value::as_table)
+            .and_then(|p| p.get("affected"))
+            .and_then(Value::as_array)
+        {
+            let want: BTreeSet<&str> = a.iter().filter_map(Value::as_str).collect();
+            let have: BTreeSet<&str> = self.affected.iter().map(String::as_str).collect();
+            if want != have {
+                self.fail(format!("affected {have:?}"));
+            }
+        }
+        if let Some(want) = e.get("aborted").and_then(Value::as_bool)
+            && want != self.aborted
+        {
+            self.fail(format!("aborted {}", self.aborted));
+        }
         // 純粋な導出は LLM に要求を出さない。
         if let Some(n) = e.get("requests").and_then(Value::as_integer)
             && n != 0
@@ -740,6 +919,10 @@ impl Run {
                 "profile",
                 "directives",
                 "requests",
+                "turns",
+                "plan",
+                "aborted",
+                "mode",
             ];
             if !known.contains(&k.as_str()) && !IGNORED_EXPECT.contains(&k.as_str()) {
                 self.fail(format!("the runner does not compare `{k}`"));
@@ -988,6 +1171,7 @@ impl Run {
                 }
                 "import_v04" => self.import(op),
                 "delete_session" => self.delete_session(op),
+                "forget" => self.forget(op),
                 "private" => self.private(op),
                 "forget_key" => {
                     self.key_unavailable =
@@ -1000,7 +1184,17 @@ impl Run {
                 }
                 k => self.fail(format!("the runner does not run op `{k}`")),
             }
+        } else if let Some(t) = s.get("tamper").and_then(Value::as_table) {
+            // 改訂の番号を変えずに本文を書き換える (記録と本文が食い違う、04 §7.3 の値の鍵の検査)。
+            let id = self.names[str_of(t, "id").expect("id")];
+            let text = str_of(t, "text").expect("text").to_owned();
+            if let Some(turn) = self.turns.iter_mut().find(|x| x.id == id) {
+                turn.text = text;
+            }
         } else if let Some(e) = s.get("expect").and_then(Value::as_table) {
+            if str_of(e, "mode").is_some_and(|m| Some(m) != self.mode.as_deref()) {
+                return;
+            }
             self.expect(e);
         } else {
             self.fail(format!("unknown step {s:?}"));
@@ -1039,8 +1233,14 @@ fn derive_cases_of_m5_3_run() {
 
 /// M5.4 の事例のうち、純粋な導出と計画 (`govern`) で決まるもの (セッションの削除で足す `end` と「この値だけ」の private)。
 const CASES_M5_4: &[(&str, &str)] = &[
+    ("forget.toml", "FG20"),
+    ("forget.toml", "FG21"),
+    ("forget.toml", "FG22"),
     ("forget.toml", "FG23"),
     ("forget.toml", "FG24"),
+    ("forget.toml", "FG53"),
+    ("forget.toml", "FG54"),
+    ("forget.toml", "FG55"),
     ("governance.toml", "GV06"),
 ];
 
@@ -1059,16 +1259,30 @@ fn derive_cases_of_m5_4_run() {
             .find(|c| str_of(c, "id") == Some(id))
             .unwrap_or_else(|| panic!("no case {id}"));
         assert_eq!(str_of(case, "stage"), Some("M5.4"), "{id}");
-        let mut run = Run {
-            case: (*id).to_owned(),
-            current: "m0".to_owned(),
-            language: str_of(case, "lang").map(|l| PromptLanguage::parse(l).expect("a language")),
-            ..Run::default()
+        // `modes` の事例は、伏せ字にする型としない型の 2 回流す (README の `modes`)。
+        let modes: Vec<Option<String>> = match case.get("modes").and_then(Value::as_array) {
+            Some(m) => m.iter().map(|v| v.as_str().map(str::to_owned)).collect(),
+            None => vec![None],
         };
-        for s in case["step"].as_array().expect("steps") {
-            run.step(s.as_table().expect("a step is a table"));
+        for mode in modes {
+            let mut run = Run {
+                case: format!(
+                    "{id}{}",
+                    mode.as_deref()
+                        .map(|m| format!("[{m}]"))
+                        .unwrap_or_default()
+                ),
+                current: "m0".to_owned(),
+                language: str_of(case, "lang")
+                    .map(|l| PromptLanguage::parse(l).expect("a language")),
+                mode,
+                ..Run::default()
+            };
+            for s in case["step"].as_array().expect("steps") {
+                run.step(s.as_table().expect("a step is a table"));
+            }
+            problems.extend(run.problems);
         }
-        problems.extend(run.problems);
     }
     assert!(problems.is_empty(), "{problems:#?}");
 }
