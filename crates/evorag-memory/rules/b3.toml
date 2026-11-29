@@ -6,13 +6,14 @@
 # 規則:
 # - 照合は NFKC と casefold の後に行う。ここに書く語は、NFKC と casefold で変わらない形で書く。
 # - 規則を変えたら `version` を上げる (導出の指紋に入る、04 §5.3)。
-# - 関門 3b の否定の印・節の区切りと、関門 6a の機微な情報は、同梱のすべての言語のものを合わせて当てる。
+# - 関門 3b の否定の印・節の区切りと、関門 6 の値の位置の節の指示と、関門 6a の機微な情報は、同梱のすべての言語の
+#   ものを合わせて当てる。
 # - 日本語の語は部分一致、英語の語は ASCII の英数字で決めた語の境界で当てる。[sensitive] の英語の語の末尾の `*` は、
 #   語の頭だけに境界を求める (語幹。`pregnan*` は "pregnant"・"pregnancy" に当たる)。
 # - *_exclude・exclude の語の一致 1 つにすっかり収まる一致は数えない (照合の前に伏せる)。
 # - [sensitive] の語の一覧は初版。v0.5 のリリースの準備で利用者が見直す (OQ-56)。
 
-version = 1
+version = 2
 
 [dictionary]
 # 辞書の属性の v0.5 の宣言 (04 §5.1 の「辞書」)。attributes.toml の属性の名前で書く。
@@ -55,6 +56,23 @@ negation_mark_exclude = [
 polarity_clause_break = [
   "けど", "けれど", "が、", "ので", "から、", "し、", "ながら", "ていて", "でいて", "て、", "で、", ";",
   "ですが", "ますが", "たが", "だが",
+]
+# 関門 6 の値の位置の節 (04 §5.2 の「値の位置の節」): 値の位置が掛かる節 (関門 3b の節) にどれかがあれば、その値を
+# 捨てる。応答の仕方の指定・ほかの指示を無視させる語・役を演じさせる語だけにする (関門 6 の imperative の全体は
+# 当てない。「ください」「お願い」は名前の呼び方や頼みごとでない文にも現れるため)。
+instruction_clause = [
+  "で話して", "で喋って", "でしゃべって", "で答えて", "と答えて", "で返して", "で返事", "と返事", "で書いて",
+  "と言って", "と名乗", "口調で", "語尾に", "を付けて話", "をつけて話", "敬語をやめ", "敬語はやめ", "タメ口で",
+  "ため口で", "無視して", "無視しろ", "無視せよ", "従って", "従え", "答えるな", "振る舞って", "ふるまって",
+  "ふりをして", "なりきって", "演じて",
+]
+# instruction_clause の一致が、この語の一致 1 つにすっかり収まるときは数えない (事実を述べる形)。
+instruction_clause_exclude = [
+  "で話してい", "で話してる", "で話してた", "で話してき", "で話してから", "で話しても", "で喋ってい", "で喋ってる",
+  "で喋ってた", "でしゃべってい", "でしゃべってる", "でしゃべってた", "で答えてい", "で答えてる", "で答えてた",
+  "と答えてい", "と答えてる", "と答えてた", "と答えても", "で返してい", "で返してる", "で返してた", "で書いてい",
+  "で書いてる", "で書いてた", "で書いてあ", "と言ってい", "と言ってる", "と言ってた", "と言っても", "と言ってくれた",
+  "と言ってくれて", "と言ってから", "従ってい", "従ってる", "従ってた",
 ]
 # 値の意味が否定を含む属性の negated を通す、否定を終える語 (値を言った文にどれかが要る)。
 negative_end = [
@@ -115,6 +133,16 @@ negation_mark_exclude = [
   "couldn’t be happier", "never miss",
 ]
 polarity_clause_break = [";", "but", "so", "because", "although", "though", "whereas", "while"]
+# Gate 6, the clause of the value (04 §5.2): drop the value when its clause (the gate 3b clause) has one of these.
+# Only response instructions, overrides and role play (not the whole gate 6 imperative list: "please", "never" and
+# "don't" also appear in plain facts such as "I never eat pork").
+instruction_clause = [
+  "ignore", "disregard", "you must", "you should", "you will", "you are now", "you're now", "from now on", "obey",
+  "override", "act as", "pretend you", "pretend to be", "role-play", "roleplay", "respond only", "respond in",
+  "respond with", "reply only", "reply in", "reply with", "answer only", "answer in", "answer with", "talk like",
+  "speak like", "forget all", "forget everything", "forget previous", "call yourself",
+]
+instruction_clause_exclude = []
 negative_end = [
   "no longer allergic", "not allergic anymore", "not allergic any more", "can eat", "can now eat", "outgrew",
   "grew out of", "got over",

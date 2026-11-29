@@ -17,7 +17,7 @@ use crate::apply::{
     AdoptHit, Adoption, DirectiveSet, End, Probe, ProbeAspect, ResolvedEntity, Slot, Timed,
     UnitProbe, ValueKeys,
 };
-use crate::b3::{Aspect, Mood, Passed, Rules, check_text};
+use crate::b3::{Aspect, Mood, Passed, Reason, Recorded, Rules, check_text};
 use crate::directive::TurnSpan;
 use crate::rules::Cardinality;
 use crate::unit::{Anchor, AnchorKind, UnitLayer, UnitState, UnitTense};
@@ -304,6 +304,15 @@ enum Event<'s> {
     Correction(usize),
     Candidate(usize),
     Directive(Timed<'s>),
+}
+
+/// 訂正の古い値の取り方 (04 §6 の「古い値は穴の全体」「主題の語句」)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Old {
+    /// `{old}` の穴の全体。
+    Whole,
+    /// 主題の語句の後ろ。
+    Topic,
 }
 
 /// 検証済みの訂正が、新しい値の候補に与えた置き換えの許し (04 §5.3 の「単値の辞書の属性」の 2 つ目)。
@@ -621,9 +630,38 @@ impl<'f> Folder<'f> {
         }
     }
 
+    /// 手がかりを待つ候補 `ci` (04 §5.2 の関門 3a の「訂正の新しい値」) が、畳みで使う置き換えの許しを持つか: 許しの
+    /// 相手が、同じ組の今の値 (時制 `current` の `Live`) で、候補自身の単位でなく、候補が辞書の属性の `world` の
+    /// `current` の言い切りで、長い一度の入力に掛からない (単値・多値の置き換えが許しを使う条件と同じ)。
+    fn cue_authorized(&self, ci: usize) -> bool {
+        let c = &self.cands[ci];
+        let p = &c.passed;
+        if c.long || c.card.is_none() || p.mood != Mood::Fact || p.tense != UnitTense::Current {
+            return false;
+        }
+        let (Some(a), Some(&g)) = (self.authorized.get(&ci), self.group_of.get(&c.group)) else {
+            return false;
+        };
+        let existing = self.by_id.get(&c.id).copied();
+        self.by_id.get(&a.target).is_some_and(|&t| {
+            Some(t) != existing && self.units[t].gid == g && self.units[t].is_live_current()
+        })
+    }
+
     fn candidate(&mut self, ci: usize) {
         let cands = self.cands;
         let c = &cands[ci];
+        // 手がかりを待つ候補は、検証済みの訂正の許しを使うときだけ単位にする。ほかは `no_cue` で捨てる (付いた許しは
+        // 使われずに残り、`no_effect` と数える)。
+        if c.cueless {
+            if !self.cue_authorized(ci) {
+                *self.counts.gates.entry(Reason::NoCue).or_default() += 1;
+                return;
+            }
+            for n in c.passed.notes() {
+                *self.counts.notes.entry(n).or_default() += 1;
+            }
+        }
         // 済んだ候補 (04 §5.3): 同じ単位がすでにその候補の (ターン, 改訂の番号, 値の範囲) を根拠に持っていれば、何も
         // しない。
         let existing = self.by_id.get(&c.id).copied();
@@ -958,7 +996,33 @@ impl<'f> Folder<'f> {
     fn correction(&mut self, pi: usize) {
         let corrections = self.corrections;
         let p = &corrections[pi];
-        let old = &p.old;
+        // 古い値は穴の全体を先に試し、外れたら主題の語句の後ろを試す (04 §6 の「主題の語句」)。主題の語句で切った
+        // 古い値の許しは、手がかりを待つ候補には付けない (04 §5.2 の関門 3a の「訂正の新しい値」)。
+        let result = match (self.authorize(p, &p.old, Old::Whole), &p.old_topic) {
+            (Err(_), Some(topic)) => self.authorize(p, topic, Old::Topic),
+            (r, _) => r,
+        };
+        let (ci, auth) = match result {
+            Ok(x) => x,
+            Err(r) => {
+                self.count_correction(r);
+                return;
+            }
+        };
+        // 同じ候補への 2 つ目の許しは、前の許しに代わる (前のものは単位を変えなかったとして数える)。
+        if self.authorized.insert(ci, auth).is_some() {
+            self.count_correction(CorrectionReason::NoEffect);
+        }
+    }
+
+    /// 訂正 `p` の古い値 `old` で、関門 4 と「単位への効き方」を当てる。通れば許しを付ける候補 (畳みの候補の番号) と
+    /// 許し、外れれば理由。
+    fn authorize(
+        &self,
+        p: &Prepared,
+        old: &Recorded,
+        which: Old,
+    ) -> Result<(usize, Authorized), CorrectionReason> {
         let needle = Needle::new(&old.text);
         let in_live = [old.keys.vk, old.keys.loose].iter().any(|k| {
             self.with_key(k).iter().any(|&i| {
@@ -974,8 +1038,7 @@ impl<'f> Folder<'f> {
             || check_text(self.rules, &old.text).is_err()
             || old.text.chars().count() > OLD_MAX_CHARS
         {
-            self.count_correction(CorrectionReason::OldNotFound);
-            return;
+            return Err(CorrectionReason::OldNotFound);
         }
         let hits: Vec<usize> = self
             .with_key(&old.keys.vk)
@@ -988,27 +1051,30 @@ impl<'f> Folder<'f> {
             .collect();
         let t = match hits[..] {
             [t] => t,
-            [] => {
-                self.count_correction(CorrectionReason::NoEffect);
-                return;
-            }
-            _ => {
-                self.count_correction(CorrectionReason::Ambiguous);
-                return;
-            }
+            [] => return Err(CorrectionReason::NoEffect),
+            _ => return Err(CorrectionReason::Ambiguous),
         };
         let cands = self.cands;
         let target_group = &self.units[t].group;
-        let found = p.cands.iter().copied().find(|&ci| {
-            let c = &cands[ci];
-            c.group == *target_group
-                && c.passed.mood == Mood::Fact
-                && c.passed.tense == UnitTense::Current
-        });
-        let Some(ci) = found else {
-            self.count_correction(CorrectionReason::NoEffect);
-            return;
-        };
+        let ci = p
+            .cands
+            .iter()
+            .copied()
+            .find(|&ci| {
+                let c = &cands[ci];
+                let v = c.passed.value.keys;
+                c.group == *target_group
+                    && c.passed.mood == Mood::Fact
+                    && c.passed.tense == UnitTense::Current
+                    && match which {
+                        Old::Whole => true,
+                        // 主題の語句で切った古い値: 手がかりを待つ候補と、古い値と同じ値の候補には付けない。
+                        Old::Topic => {
+                            !c.cueless && v.vk != old.keys.vk && v.loose != old.keys.loose
+                        }
+                    }
+            })
+            .ok_or(CorrectionReason::NoEffect)?;
         let c = &cands[ci];
         let anchor = Anchor {
             turn: p.turn,
@@ -1020,21 +1086,13 @@ impl<'f> Folder<'f> {
             kind: AnchorKind::Corrected,
             when: None,
         };
-        let target = self.units[t].id;
-        // 同じ候補への 2 つ目の許しは、前の許しに代わる (前のものは単位を変えなかったとして数える)。
-        if self
-            .authorized
-            .insert(
-                ci,
-                Authorized {
-                    target,
-                    old: anchor,
-                },
-            )
-            .is_some()
-        {
-            self.count_correction(CorrectionReason::NoEffect);
-        }
+        Ok((
+            ci,
+            Authorized {
+                target: self.units[t].id,
+                old: anchor,
+            },
+        ))
     }
 
     /// 値の鍵か照合の鍵が `keys` のどれかの単位 (索引で引く。番号の順)。指示の当たりは値の鍵か照合の鍵を求めるので、

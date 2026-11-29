@@ -1,7 +1,7 @@
 //! 試験の事例 (`tests/memory-cases/v0.5/`) のうち、純粋な導出で決まるものを走らせる小さな走らせる側。
 //!
 //! 走らせるのは [`CASES`] の事例の、ターン・区切り・選択・台帳・導出・`import_v04` の段と、期待の `units` (完全に
-//! 比べる)・`label`・`same_as` (単位の集合・本体・導出の指紋)・`ends`・`not_live`・`counts` (書いた関門の理由)・
+//! 比べる)・`label`・`same_as` (単位の集合・本体・導出の指紋)・`ends`・`not_live`・`counts` (書いた関門と訂正の理由)・
 //! `doctor` (`import_private_unmatched`)・`profile` (導いた単位から `profile::rows`・`render` で作った行。`absent` は
 //! `forget_key` の段の鍵の状態で `profile::decide` が置かないと決めること)。区切りの発話に前のふるいと文の分け方 v1 を当てて台帳の `sentences` と訂正の
 //! 候補の表 (`corr`) を作り、区切りごとに `select_ledger` で使う台帳を選んでから導く。取り込んだ根では、導くたびに
@@ -43,6 +43,13 @@ const KEY: ForgetKey = ForgetKey::from_bytes_const([7; 32]);
 const CASES: &[(&str, &str)] = &[
     ("derive.toml", "DR03"),
     ("derive.toml", "DR06"),
+    ("derive.toml", "DR07"),
+    ("derive.toml", "DR08"),
+    ("derive.toml", "DR09"),
+    ("derive.toml", "DR10"),
+    ("derive.toml", "DR11"),
+    ("derive.toml", "DR12"),
+    ("derive.toml", "DR13"),
     ("governance.toml", "GV10"),
     ("governance.toml", "GV11"),
     ("governance.toml", "GV12"),
@@ -55,6 +62,8 @@ const CASES: &[(&str, &str)] = &[
     ("attacks.toml", "AT09"),
     ("attacks.toml", "AT10"),
     ("attacks.toml", "AT11"),
+    ("attacks.toml", "AT12"),
+    ("attacks.toml", "AT13"),
 ];
 
 /// `stage = "M5.3"` のうち、ここで走らせない事例。攻撃の事例は関門の走らせる側 (`b3::cases`) も関門で決まる部分を
@@ -67,6 +76,20 @@ const IGNORED_OPS: &[&str] = &["restart"];
 
 /// 比べない期待の項目。
 const IGNORED_EXPECT: &[&str] = &["ledgers"];
+
+/// `counts` で比べる訂正の理由 (04 §6 の括弧の中の名前と効き方)。
+const CORRECTION_REASONS: &[CorrectionReason] = &[
+    CorrectionReason::NotCorrection,
+    CorrectionReason::Unanchored,
+    CorrectionReason::NewNotInUtterance,
+    CorrectionReason::Quoted,
+    CorrectionReason::Direction,
+    CorrectionReason::Forgotten,
+    CorrectionReason::OldNotFound,
+    CorrectionReason::NoEffect,
+    CorrectionReason::Ambiguous,
+    CorrectionReason::Applied,
+];
 
 /// 事例の変種 (台帳の `variant` の既定)。
 const VARIANT: &str = "v1";
@@ -570,13 +593,16 @@ impl Run {
         }
         if let Some(want) = e.get("counts").and_then(Value::as_table) {
             for (name, n) in want {
-                let Some(r) = Reason::ALL.iter().find(|r| r.as_str() == name) else {
+                let have = if let Some(r) = Reason::ALL.iter().find(|r| r.as_str() == name) {
+                    last.counts.gate(*r)
+                } else if let Some(r) = CORRECTION_REASONS.iter().find(|r| r.as_str() == name) {
+                    last.counts.correction(*r)
+                } else {
                     self.fail(format!(
-                        "the runner compares only gate reasons, not `{name}`"
+                        "the runner compares only gate and correction reasons, not `{name}`"
                     ));
                     continue;
                 };
-                let have = last.counts.gate(*r);
                 if i64::try_from(have).ok() != n.as_integer() {
                     self.fail(format!("count {name}: {have}"));
                 }
