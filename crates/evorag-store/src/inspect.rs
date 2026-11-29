@@ -121,6 +121,25 @@ pub fn journal_revs(
     journal::put_revs(root, kind, field)
 }
 
+/// データ根の外へ写した DB のファイル `copy` の `meta` を読む (`doctor --deep` が、写しをストアとして開く前の
+/// `journal.last_seq` を覚えるため。ストアとして開くと、写しの側でジャーナルの印を書いて値が変わる、03 §10.1)。
+/// 読むだけで開き、読むだけでは開けない (修復が要る) ときは、写しを書き込みで開いて修復してから読む (ストアとして
+/// 開くときも同じ修復をする)。データ根と退避のファイルそのものには使わない (書き込みで開くと書き換わるため)。
+/// 開けない・`meta` を読めないときは `None`。
+#[must_use]
+pub fn copy_meta(copy: &Path) -> Option<std::collections::BTreeMap<String, String>> {
+    if !copy.is_file() {
+        return None;
+    }
+    if let Ok(db) = ReadOnlyDatabase::open(copy) {
+        let m = read_meta_db_any(&db).ok();
+        let _ = db.close();
+        return m;
+    }
+    let db = redb::Database::open(copy).ok()?;
+    read_meta_db_any(&db).ok()
+}
+
 /// データ根の DB の `meta` を、何も書かずに読むだけで開いて読む (`evorag update rollback` のデータの案内、
 /// 12 §7.2 の rollback の 3)。
 ///

@@ -34,6 +34,8 @@ struct Plan {
     /// 根拠のターンが無い単位がある (v0.5 の根)。単位は 1 件ずつ消さず、導出の指紋を消して全件を導き直す
     /// (03 §4.2 の規則 12)。単位の副索引を読めなかったときも、導き直す側に倒す。
     units: bool,
+    /// 根拠のターン (副索引 `src`) が DB に無い単位の数 (`doctor --deep` が数える、03 §10.1)。
+    sourceless_units: usize,
     /// 記録の無い単位を指す副索引の項目 (項目, 値, 単位の ID)。消す。
     unit_lookups: Vec<StaleLookup>,
 }
@@ -134,7 +136,8 @@ fn plan(store: &Store, ids: &dyn IdGen, now: Timestamp) -> Option<Plan> {
         p.units = !segments.is_empty() || !ledgers.is_empty();
         match unit_lookups(&r, &turns) {
             Some((missing_turn, stale)) => {
-                p.units |= missing_turn;
+                p.units |= !missing_turn.is_empty();
+                p.sourceless_units = missing_turn.len();
                 p.unit_lookups = stale;
             }
             None => p.units = true,
@@ -152,18 +155,18 @@ fn plan(store: &Store, ids: &dyn IdGen, now: Timestamp) -> Option<Plan> {
     Some(p)
 }
 
-/// 単位の副索引を見る: 記録のある単位が DB に無いターンを根拠に持つか (1 つ目) と、記録の無い単位を指す項目
+/// 単位の副索引を見る: DB に無いターンを根拠に持つ、記録のある単位 (1 つ目) と、記録の無い単位を指す項目
 /// (2 つ目)。読めなければ `None`。
 fn unit_lookups(
     r: &evorag_store::ReadTxn<'_>,
     turns: &HashSet<Id>,
-) -> Option<(bool, Vec<StaleLookup>)> {
+) -> Option<(HashSet<Id>, Vec<StaleLookup>)> {
     let units = ids_of(r, evorag_memory::KIND_UNIT)?;
     let all = LookupRange::Between {
         from: None,
         to: None,
     };
-    let mut missing_turn = false;
+    let mut missing_turn = HashSet::new();
     let mut stale = Vec::new();
     for field in [
         evorag_memory::LOOKUP_UNIT_SRC,
@@ -180,11 +183,39 @@ fn unit_lookups(
             } else if field == evorag_memory::LOOKUP_UNIT_SRC
                 && matches!(e.value, OwnedPart::Id(t) if !turns.contains(&t))
             {
-                missing_turn = true;
+                missing_turn.insert(e.id);
             }
         }
     }
     Some((missing_turn, stale))
+}
+
+/// 出典の無い派生の記録を数える (`doctor --deep` の記録の整合、03 §10.1)。起動のたびの突き合わせと同じ見つけ方
+/// (`plan`) で、チャンクだけは `sync_chunks` の見つけ方 (本体の出典のターンが DB に無い) で数える。何も書かない。
+/// 読めなければ `None`。
+pub(crate) fn sourceless(store: &Store) -> Option<crate::deep::Sourceless> {
+    let p = plan(store, &**store.ids(), store.clock().now())?;
+    let r = store.read().ok()?;
+    let turns = ids_of(&r, KIND_TURN)?;
+    let mut chunks = 0usize;
+    r.for_each(KIND_CHUNK, |x| {
+        if let Read::Ok(e) = x
+            && let Ok(b) = e.body_as::<evorag_memory::ChunkBody>()
+            && !turns.contains(&b.turn)
+        {
+            chunks += 1;
+        }
+        true
+    })
+    .ok()?;
+    Some(crate::deep::Sourceless {
+        chunks,
+        embeddings: p.embeddings.len(),
+        feedback: p.feedback.len(),
+        segments: p.segments.len(),
+        ledgers: p.ledgers.len(),
+        units: p.sourceless_units,
+    })
 }
 
 /// 出典の無い区切りと台帳。

@@ -322,13 +322,132 @@ pub fn run_deep(c: &Catalog, cfg: &crate::config::Config, data_root: &Path) -> E
     let lang = copy
         .prompt_language()
         .unwrap_or_else(|| cfg.prompt_language());
+    let broken = integrity_lines(c, &copy);
     let mismatched = derive_lines(c, &copy, lang, cfg.memory_role().is_some());
     let left = forget_lines(c, &copy, cfg.storage.backup_dir.as_deref(), lang);
-    if mismatched || left {
+    if broken || mismatched || left {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// 記録の整合 (03 §10.1) を、進み具合と項目ごとの件数の行にして示す。食い違いがある・確かめられない・調べられなければ
+/// 真。ジャーナルの壊れた行と欠けた組は知らせだけにする (記録への影響は、無い記録と逆転として数える)。
+fn integrity_lines(c: &Catalog, copy: &evorag_core::deep::RootCopy) -> bool {
+    use evorag_core::deep::integrity_check;
+    say(c, MessageKey::DoctorDeepIntegrityStart, &[]);
+    let check = match integrity_check(copy) {
+        Ok(check) => check,
+        Err(e) => {
+            say(
+                c,
+                MessageKey::DoctorDeepFailed,
+                &[("detail", &e.to_string())],
+            );
+            return true;
+        }
+    };
+    let n = |v: usize| v.to_string();
+    let r = &check.store.records;
+    let total = |m: &std::collections::BTreeMap<String, usize>| m.values().sum::<usize>();
+    say(
+        c,
+        MessageKey::DoctorDeepIntegrityRecords,
+        &[
+            ("corrupt", &n(total(&r.corrupt))),
+            ("unreadable", &n(total(&r.unreadable))),
+            ("bad_keys", &n(r.bad_keys)),
+        ],
+    );
+    let kinds: std::collections::BTreeSet<&String> =
+        r.corrupt.keys().chain(r.unreadable.keys()).collect();
+    for kind in kinds {
+        let get =
+            |m: &std::collections::BTreeMap<String, usize>| n(m.get(kind).copied().unwrap_or(0));
+        say(
+            c,
+            MessageKey::DoctorDeepIntegrityRecordKind,
+            &[
+                ("kind", kind),
+                ("corrupt", &get(&r.corrupt)),
+                ("unreadable", &get(&r.unreadable)),
+            ],
+        );
+    }
+    let l = &check.store.links;
+    say(
+        c,
+        MessageKey::DoctorDeepIntegrityLinks,
+        &[
+            ("dangling", &n(l.dangling)),
+            ("unowned", &n(l.unowned)),
+            ("unpaired", &n(l.unpaired)),
+            ("missing", &n(l.missing)),
+            ("extra", &n(l.extra)),
+        ],
+    );
+    let k = &check.store.lookups;
+    say(
+        c,
+        MessageKey::DoctorDeepIntegrityLookups,
+        &[
+            ("stale", &n(k.stale)),
+            ("missing", &n(k.missing)),
+            ("extra", &n(k.extra)),
+        ],
+    );
+    match &check.journal {
+        Some(j) => {
+            say(
+                c,
+                MessageKey::DoctorDeepIntegrityJournal,
+                &[
+                    ("missing", &n(total(&j.missing))),
+                    ("inverted", &n(j.inverted)),
+                ],
+            );
+            for (kind, count) in &j.missing {
+                say(
+                    c,
+                    MessageKey::DoctorDeepIntegrityJournalKind,
+                    &[("kind", kind), ("count", &n(*count))],
+                );
+            }
+            if j.bad_lines + j.incomplete_groups > 0 {
+                say(
+                    c,
+                    MessageKey::DoctorDeepIntegrityJournalLines,
+                    &[
+                        ("bad", &n(j.bad_lines)),
+                        ("groups", &n(j.incomplete_groups)),
+                    ],
+                );
+            }
+        }
+        None => say(c, MessageKey::DoctorDeepIntegrityJournalUnknown, &[]),
+    }
+    let s = &check.sourceless;
+    say(
+        c,
+        MessageKey::DoctorDeepIntegritySourceless,
+        &[
+            ("chunks", &n(s.chunks)),
+            ("embeddings", &n(s.embeddings)),
+            ("blobs", &n(check.store.orphan_blobs)),
+            ("feedback", &n(s.feedback)),
+            ("segments", &n(s.segments)),
+            ("ledgers", &n(s.ledgers)),
+            ("units", &n(s.units)),
+        ],
+    );
+    if !check.found() {
+        say(c, MessageKey::DoctorDeepIntegrityOk, &[]);
+        return false;
+    }
+    // 次にすること (03 §10.1 の終了コード): 多くは次の起動の当て直しと導き直しで直る。直らなければ repair。
+    say(c, MessageKey::DoctorDeepIntegrityNext, &[]);
+    true
 }
 
 /// 導出のし直しの照合 (03 §10.1) を、進み具合と結果の行にして示す。食い違いがある・照合できなければ真。

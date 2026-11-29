@@ -559,7 +559,7 @@ impl Writer {
     }
 }
 
-fn part(p: &OwnedPart) -> Part<'_> {
+pub(crate) fn part(p: &OwnedPart) -> Part<'_> {
     match p {
         OwnedPart::Str(s) => Part::Str(s),
         OwnedPart::Bytes(b) => Part::Bytes(b),

@@ -205,6 +205,38 @@ fn doctor_deep_reports_leftovers_of_forgotten_values() {
     assert_eq!(files(&data), before, "doctor --deep must not write");
 }
 
+/// 記録の整合に食い違いが無ければそのことを示し、副索引を失った根では項目の件数と次にすることを示して 1 で終わり、
+/// データ根のファイルを変えない。
+///
+/// verifies: 03 §10.1 (記録の整合、終了コード 1), AC-FR-207-2 (書き込みをしない)
+#[test]
+fn doctor_deep_reports_integrity_problems() {
+    let tmp = TempDir::new("cli-doctor-deep-integrity");
+    let data = tmp.path().join("data");
+    v05_root(&data);
+    let out = evorag(tmp.path(), &["doctor", "--deep"]);
+    let t = text(&out);
+    assert!(t.contains("記録の整合: 食い違いはありません"), "{t}");
+
+    // セッションの更新時刻の副索引を失った根。
+    let lost = evorag_store::testutil::raw_remove_lookups(&data, evorag_memory::KIND_SESSION);
+    assert_eq!(lost, 1);
+    let before = files(&data);
+    let out = evorag(tmp.path(), &["doctor", "--deep"]);
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{t}");
+    assert!(
+        t.contains(
+            "副索引: 指す記録が無い 0 件、記録から作れるのに無い 1 件、記録から作れない 0 件"
+        ),
+        "{t}"
+    );
+    assert!(t.contains("記録の整合: 食い違いがあります"), "{t}");
+    assert!(t.contains("evorag repair"), "{t}");
+    assert!(!t.contains("架空の題"), "values must not be shown: {t}");
+    assert_eq!(files(&data), before, "doctor --deep must not write");
+}
+
 /// `--deep` の `--help` の文は、UI の言語のカタログから当てる (07 §5)。
 #[test]
 fn doctor_deep_has_help() {
