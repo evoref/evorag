@@ -27,6 +27,7 @@ pub(crate) mod backup;
 mod call;
 pub(crate) mod derive;
 mod flow;
+pub(crate) mod forget;
 pub(crate) mod keys;
 mod save;
 mod snapshot;

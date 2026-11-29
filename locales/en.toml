@@ -44,6 +44,7 @@ bad_number = "Number \"{n}\" is not in the list shown (facts are F1, history H1,
 busy = "Cannot forget while a reply is being generated. Wait for the reply to finish or stop it, then type /forget again."
 outdated = "Nothing was done because the records changed after the preview was shown. Check the new preview and press Enter again."
 aborted = "Forgetting was cancelled because the text could not be redacted. Neither messages nor facts were changed. Check the warning in the preview (you can also delete only the fact without redacting)."
+old_root_kept = "Cannot forget while the old data root from before the import is still kept (it would still hold the value). Dispose of the old root first, then type /forget again."
 blocked = "Not done: with this choice the text cannot be redacted. Turn off \"Redact the source message\" in the choices to delete only the fact and leave the message as it is."
 counting = "Still counting for the preview. Press Enter when it is done."
 in_progress = "A fact is being forgotten. Wait a moment until it is done, then send again. Your text is kept."
