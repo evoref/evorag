@@ -1243,8 +1243,16 @@ impl Core {
             query,
             self.inner.vector_query().as_ref(),
             limit,
+            units_check(&self.inner).as_ref(),
         )
         .await
+    }
+
+    /// 試験のため: 帯の往復の詳細と同じ経路で読んだ、往復 `target` の本文 (`[非表示]` の置き換えの後、05 §5.2)。
+    #[doc(hidden)]
+    pub fn masked_exchange(&self, target: Id) -> Option<Vec<String>> {
+        recall::exchange_turns(&self.inner.store, target, self.inner.language)
+            .map(|ts| ts.into_iter().map(|t| t.body.text).collect())
     }
 
     /// 試験のため: ターンの本体 (添えたもの・観測値を見る)。
@@ -2123,6 +2131,11 @@ fn reject(inner: &Inner, key: MessageKey) {
 }
 
 /// 書き手に送り、結果を待つ。
+/// 想起が、導出が今の入力で済んでいるかを確かめるためのもの (v0.5 の根だけ、04 §7.5 の「想起での private」)。
+pub(crate) fn units_check(inner: &Inner) -> Option<ledgers::derive::UnitsCheck> {
+    (!old_engine(inner)).then(|| ledgers::derive::UnitsCheck::of(inner))
+}
+
 async fn write(inner: &Inner, ops: Vec<WriteOp>) -> Result<(), String> {
     write_with(inner, WriteRequest::conversation(ops)).await
 }
@@ -4054,6 +4067,8 @@ async fn generate(
     // 当たりを判定する (05 §4.5): (a) 本文が下書きと同じ、(b) 本文は違うが枠が同じ、(c) 枠が違う。
     let prefetched = inner.pre.take(session).filter(|_| extra.is_empty());
     let (memory, prefetch_kind) = if memory_on(inner, session) {
+        // v0.5 の根で、後継の値がまだ単位になっていないかもしれない往復を除くため (04 §7.5)。
+        let units_check = units_check(inner);
         let attach = async |large: bool| {
             recall::attach(
                 &inner.store,
@@ -4070,12 +4085,18 @@ async fn generate(
                 &inner.rerank_mode(),
                 inner.vector_query().as_ref(),
                 &extra,
+                units_check.as_ref(),
             )
             .await
         };
         // 添える直前のふるい分け (05 §3.4): 先読みの枠のターンが今も添えられるか。
         let usable = |p: &precompute::Prefetched| {
-            recall::still_attachable(&inner.store, &p.attached.attached, inner.language)
+            recall::still_attachable(
+                &inner.store,
+                &p.attached.attached,
+                inner.language,
+                units_check.as_ref(),
+            )
         };
         match prefetched {
             Some(p) if p.draft == text && usable(&p) => (Some(p.attached), "a"),

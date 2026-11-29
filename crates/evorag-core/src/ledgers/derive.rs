@@ -229,6 +229,21 @@ pub(crate) fn units_current(inner: &Inner, r: &ReadTxn<'_>) -> bool {
     recorded_matches(r, &Choice::of(inner))
 }
 
+/// 導出が今の入力で済んでいるかを、後で別の読み取りの中で確かめるための今の選択 (想起が、材料を読むのと同じ
+/// 読み取りで確かめる、04 §7.5 の「想起での private」)。
+pub(crate) struct UnitsCheck(Choice);
+
+impl UnitsCheck {
+    pub(crate) fn of(inner: &Inner) -> Self {
+        Self(Choice::of(inner))
+    }
+
+    /// 読み取り `r` で、記録した導出の成分が今と合うか ([`recorded_matches`])。
+    pub(crate) fn current(&self, r: &ReadTxn<'_>) -> bool {
+        recorded_matches(r, &self.0)
+    }
+}
+
 /// 起動時の軽い検査 (04 §4 の「要る作り直しは状態から求める」、§5.3): 記録した成分が今と合えば、導き直さない。
 /// 合わない・記録が無い・読めなければ、裏の処理で導き直す。起動の後の突き合わせの中で呼ぶ。このプロセスでまだ
 /// 一度も [`touch`] されていないときだけ、導き終えたものとする (起動の前に入った変更を取りこぼさないため)。合えば

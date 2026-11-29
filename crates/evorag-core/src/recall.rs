@@ -301,7 +301,35 @@ fn current_only_facts(store: &Store, current: Id) -> HashSet<Id> {
 /// すべて (04 §2)。区切りの鍵は、区切りのすべての往復の発話のターンのうち読めるもの (今のセッションの区切りは無し、
 /// 04 §5.5)。単位の鍵と事実の鍵は、今の状態で鍵を持つ単位 (事実) の根拠 (出典) のターンのうち、今のセッション
 /// `current` に無いもの (新しい順、04 §5.5、05 §3.2)。
-fn hit_turns(rtx: &evorag_store::ReadTxn<'_>, id: Id, current: Id) -> Vec<Id> {
+/// 単位の鍵の当たりで、単位が private かを決める材料 (04 §5.5・§7.5)。記録の印だけでなく、今の指示の集合でも
+/// 確かめる (指示を足してから導き直すまでの間に、private にした単位の鍵を使わないため)。
+enum UnitGate {
+    /// 指示を読めない (単位の鍵の当たりを使わない)。
+    Unreadable,
+    /// 解かれていない private の指示が無い (記録の印で決める)。
+    Plain,
+    Directives(Box<crate::masking::UnitPrivacy>),
+}
+
+impl UnitGate {
+    fn load(rtx: &evorag_store::ReadTxn<'_>, lang: PromptLanguage) -> Self {
+        match crate::masking::UnitPrivacy::load(rtx, lang) {
+            Ok(Some(p)) => Self::Directives(Box::new(p)),
+            Ok(None) => Self::Plain,
+            Err(()) => Self::Unreadable,
+        }
+    }
+
+    fn private(&self, id: Id, body: &UnitBody) -> bool {
+        match self {
+            Self::Unreadable => true,
+            Self::Plain => body.private,
+            Self::Directives(p) => p.is_private(id, body),
+        }
+    }
+}
+
+fn hit_turns(rtx: &evorag_store::ReadTxn<'_>, id: Id, current: Id, gate: &UnitGate) -> Vec<Id> {
     if let Ok(Some(Read::Ok(e))) = rtx.get(KIND_CHUNK, id) {
         return e
             .body_as::<ChunkBody>()
@@ -339,6 +367,7 @@ fn hit_turns(rtx: &evorag_store::ReadTxn<'_>, id: Id, current: Id) -> Vec<Id> {
         return e
             .body_as::<UnitBody>()
             .ok()
+            .filter(|b| !gate.private(id, b))
             .and_then(|b| {
                 evorag_memory::unit_keys::unit_key(id, &b, evorag_memory::b3::Dictionary::bundled())
             })
@@ -465,14 +494,16 @@ fn turn_hits(
     store: &Store,
     hits: &[evorag_retrieval::recall::Hit],
     current: Id,
+    lang: PromptLanguage,
 ) -> Vec<evorag_retrieval::recall::Hit> {
     let Ok(rtx) = store.read() else {
         return Vec::new();
     };
+    let gate = UnitGate::load(&rtx, lang);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for h in hits {
-        for turn in hit_turns(&rtx, h.id, current) {
+        for turn in hit_turns(&rtx, h.id, current, &gate) {
             if seen.insert(turn) {
                 out.push(evorag_retrieval::recall::Hit { id: turn, ..*h });
             }
@@ -722,12 +753,18 @@ struct Exchange {
 
 /// 語彙の上位のターンを往復にまとめ、上位 `limit` 往復にする (05 §3.3 の 2)。本文には `[非表示]` の置き換えを
 /// 当てる (リランクの要求にも private の値を送らない、04 §7.5)。
-fn exchanges(store: &Store, ranked: &[Id], limit: usize, lang: PromptLanguage) -> Vec<Exchange> {
+fn exchanges(
+    store: &Store,
+    ranked: &[Id],
+    limit: usize,
+    lang: PromptLanguage,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
+) -> Vec<Exchange> {
     let Ok(rtx) = store.read() else {
         return Vec::new();
     };
     // 伏せる値を確かめられなければ、リランクにも送らない (今回は添えない)。
-    let Some(hide) = crate::masking::Hide::load(&rtx, lang) else {
+    let Some(hide) = crate::masking::Hide::load_for_recall(&rtx, lang, check) else {
         return Vec::new();
     };
     let mut session_turns: HashMap<Id, Vec<Turn>> = HashMap::new();
@@ -754,6 +791,10 @@ fn exchanges(store: &Store, ranked: &[Id], limit: usize, lang: PromptLanguage) -
             TurnRole::User => *id,
             _ => other.unwrap_or(*id),
         };
+        // 後継の値がまだ単位になっていないかもしれない往復は、リランクにも帯にも出さない (04 §7.5)。
+        if hide.unsettled(&rtx, rep, b.session) {
+            continue;
+        }
         if out.iter().any(|x| x.rep == rep) {
             continue;
         }
@@ -931,14 +972,20 @@ pub async fn embed_query(
 }
 
 /// ベクトルの当たり (チャンク) を、ターンの順位にする (チャンクの最も良い順位をターンの順位にする)。
-fn vector_turns(store: &Store, rows: &[(evorag_index::vec::VecRow, f32)], current: Id) -> Vec<Id> {
+fn vector_turns(
+    store: &Store,
+    rows: &[(evorag_index::vec::VecRow, f32)],
+    current: Id,
+    lang: PromptLanguage,
+) -> Vec<Id> {
     let Ok(rtx) = store.read() else {
         return Vec::new();
     };
+    let gate = UnitGate::load(&rtx, lang);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (row, _) in rows {
-        for turn in hit_turns(&rtx, row.id, current) {
+        for turn in hit_turns(&rtx, row.id, current, &gate) {
             if seen.insert(turn) {
                 out.push(turn);
             }
@@ -969,6 +1016,7 @@ pub(crate) async fn eval_exchanges(
     query: &str,
     vectors: Option<&VectorQuery>,
     limit: usize,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
 ) -> Vec<Vec<Id>> {
     let Some(index) = index else {
         return Vec::new();
@@ -983,7 +1031,7 @@ pub(crate) async fn eval_exchanges(
         &RecallConfig::default(),
     );
     let mut lists: Vec<Vec<Id>> = vec![
-        turn_hits(store, &r.candidates, session)
+        turn_hits(store, &r.candidates, session, PromptLanguage::Ja)
             .iter()
             .map(|h| h.id)
             .collect(),
@@ -995,10 +1043,10 @@ pub(crate) async fn eval_exchanges(
             .index
             .snapshot()
             .search(&qv, CANDIDATES, &|row| current_only.skips_row(row));
-        lists.push(vector_turns(store, &rows, session));
+        lists.push(vector_turns(store, &rows, session, PromptLanguage::Ja));
     }
     // ID だけを返すので、置き換えの言語はどちらでもよい。
-    exchanges(store, &rrf(&lists), limit, PromptLanguage::Ja)
+    exchanges(store, &rrf(&lists), limit, PromptLanguage::Ja, check)
         .into_iter()
         .map(|x| x.turns.iter().map(|t| t.envelope.id).collect())
         .collect()
@@ -1033,6 +1081,7 @@ fn user_texts(store: &Store, session: Id, upto: Id, lang: PromptLanguage) -> Vec
 }
 
 /// 引いて、添えるターンを自動で選ぶ (05 §3.3〜§3.5)。
+#[allow(clippy::too_many_arguments)]
 async fn select(
     store: &Store,
     index: Option<&LexIndex>,
@@ -1041,6 +1090,7 @@ async fn select(
     user_turn: Id,
     mode: &RerankMode,
     vectors: Option<&VectorQuery>,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
 ) -> Selection {
     let mut users = user_texts(store, session, user_turn, lang).into_iter();
     let query = users.next().unwrap_or_default();
@@ -1055,6 +1105,7 @@ async fn select(
         mode,
         vectors,
         RESPONSE_DEADLINES,
+        check,
     )
     .await
 }
@@ -1070,6 +1121,7 @@ async fn select_for(
     mode: &RerankMode,
     vectors: Option<&VectorQuery>,
     deadlines: Deadlines,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
 ) -> Selection {
     let mut obs = RecallObs::default();
     let t = tuning();
@@ -1114,8 +1166,8 @@ async fn select_for(
         return none(RecallDecision::Skip, obs);
     }
     // 索引の単位はチャンク。ターンにまとめる (05 §2.4)。
-    r.hits = turn_hits(store, &r.hits, session);
-    r.candidates = turn_hits(store, &r.candidates, session);
+    r.hits = turn_hits(store, &r.hits, session, lang);
+    r.candidates = turn_hits(store, &r.candidates, session, lang);
     {
         let lex: Vec<Id> = r.candidates.iter().map(|h| h.id).collect();
         obs.candidates = candidate_obs(store, std::slice::from_ref(&lex), &lex);
@@ -1158,7 +1210,7 @@ async fn select_for(
                     .index
                     .snapshot()
                     .search(&qv, CANDIDATES, &|row| current_only.skips_row(row));
-                lists.push(vector_turns(store, &rows, session));
+                lists.push(vector_turns(store, &rows, session, lang));
             }
             // 問いの埋め込みが締切に間に合わない: その要求だけ語彙の候補で (05 §3.5)。
             None => obs
@@ -1169,7 +1221,7 @@ async fn select_for(
     let ranked = rrf(&lists);
     obs.candidates = candidate_obs(store, &lists, &ranked);
     let top_n = if widen { t.count_top.max(u.top) } else { u.top };
-    let ex = exchanges(store, &ranked, top_n, lang);
+    let ex = exchanges(store, &ranked, top_n, lang, check);
     if ex.is_empty() {
         return none(RecallDecision::Abstain, obs);
     }
@@ -1267,13 +1319,15 @@ pub async fn attach(
     mode: &RerankMode,
     vectors: Option<&VectorQuery>,
     extra: &[Id],
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
 ) -> Attached {
-    let mut sel = select(store, index, lang, session, user_turn, mode, vectors).await;
+    let mut sel = select(store, index, lang, session, user_turn, mode, vectors, check).await;
     for id in extra {
         if !sel.hits.contains(id) {
             sel.hits.push(*id);
         }
     }
+    drop_unsettled(store, &mut sel.hits, lang, check);
     sel.obs.user_attached = extra.to_vec();
     if sel.hits.is_empty() {
         return Attached {
@@ -1346,12 +1400,13 @@ pub async fn draft_attach(
     base: u32,
     mode: &RerankMode,
     vectors: Option<&VectorQuery>,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
 ) -> Attached {
     // 送ると、今の最後の発話が「直前の発話」になる。
     let previous = user_texts(store, session, Id::from_bytes([0xff; 16]), lang)
         .into_iter()
         .next();
-    let sel = select_for(
+    let mut sel = select_for(
         store,
         index,
         lang,
@@ -1361,8 +1416,10 @@ pub async fn draft_attach(
         mode,
         vectors,
         PRECOMPUTE_DEADLINES,
+        check,
     )
     .await;
+    drop_unsettled(store, &mut sel.hits, lang, check);
     if sel.hits.is_empty() {
         return Attached {
             quote: None,
@@ -1383,17 +1440,64 @@ pub async fn draft_attach(
 
 /// 先読みで作った引用のターンを、今も添えてよいか (添える直前のふるい分け、05 §3.4)。DB に無い・忘れるの
 /// 指示と合わないターンがあれば偽。
-pub fn still_attachable(store: &Store, ids: &[Id], lang: PromptLanguage) -> bool {
+pub fn still_attachable(
+    store: &Store,
+    ids: &[Id],
+    lang: PromptLanguage,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
+) -> bool {
     let Ok(rtx) = store.read() else {
         return false;
     };
-    let Some(hide) = crate::masking::Hide::load(&rtx, lang) else {
+    let Some(hide) = crate::masking::Hide::load_for_recall(&rtx, lang, check) else {
         return false;
     };
     ids.iter().all(|id| match rtx.get(KIND_TURN, *id) {
-        Ok(Some(Read::Ok(e))) => !hide.excluded(&e),
+        Ok(Some(Read::Ok(e))) => {
+            !hide.excluded(&e)
+                && e.body_as::<TurnBody>()
+                    .is_ok_and(|b| !hide.unsettled(&rtx, exchange_user(*id, &b), b.session))
+        }
         _ => false,
     })
+}
+
+/// 選んだ当たりから、後継の値がまだ単位になっていないかもしれないターン (とその往復) を除く (添える直前の
+/// ふるい分け、04 §7.5・05 §3.4)。伏せる値を確かめられなければ、すべて除く。
+fn drop_unsettled(
+    store: &Store,
+    hits: &mut Vec<Id>,
+    lang: PromptLanguage,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
+) {
+    if hits.is_empty() || check.is_none() {
+        return;
+    }
+    let Ok(rtx) = store.read() else {
+        hits.clear();
+        return;
+    };
+    let Some(hide) = crate::masking::Hide::load_for_recall(&rtx, lang, check) else {
+        hits.clear();
+        return;
+    };
+    hits.retain(|id| {
+        let Ok(Some(Read::Ok(e))) = rtx.get(KIND_TURN, *id) else {
+            return false;
+        };
+        let Ok(b) = e.body_as::<TurnBody>() else {
+            return false;
+        };
+        !hide.unsettled(&rtx, exchange_user(*id, &b), b.session)
+    });
+}
+
+/// ターン `id` (本体 `b`) の往復の発話のターン (区切りの `pairs` が持つもの)。応答は、その発話。
+fn exchange_user(id: Id, b: &TurnBody) -> Id {
+    match b.role {
+        TurnRole::User => id,
+        _ => b.reply_to.unwrap_or(id),
+    }
 }
 
 /// 1 ターンを窓にした引用の本文 (v0.4、05 §3.4)。`scores` はそのターンの文ごとの点数。
