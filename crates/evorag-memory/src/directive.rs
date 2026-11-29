@@ -85,7 +85,7 @@ impl DirectiveOp {
 }
 
 /// 指示を足した経路 (04 §7.5 の `origin`)。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DirectiveOrigin {
     /// 利用者の操作。無い・知らない値も、こちらとして読む。
     User,
