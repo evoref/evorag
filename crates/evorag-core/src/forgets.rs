@@ -406,6 +406,7 @@ async fn after_change(inner: &Arc<Inner>, gone: HashSet<Id>) {
     crate::ledgers::touch(inner);
     crate::ledgers::derive::touch(inner);
     crate::ledgers::keys::touch(inner);
+    crate::ledgers::unit_keys::touch(inner);
 }
 
 /// ジャーナルの層 (04 §7.2): 伏せ字の後の行のあるターンの、それより前の行を除く書き直し。書き直しが済んで

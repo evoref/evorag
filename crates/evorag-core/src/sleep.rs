@@ -115,6 +115,9 @@ pub(crate) enum Step {
     /// 使う台帳の `keys` から区切りの鍵を作り、索引に合わせる (04 §5.5、04 §4 の手順 5、v0.5 の根)。導出の後に
     /// 置く (導出で private の印を付けた単位の値をふるう)。鍵の埋め込みは、次の回の埋め込みの手順が作る。
     SegmentKeys,
+    /// 記録した単位から単位の鍵を作り、語彙の索引に合わせる (04 §5.5、04 §4 の手順 5、v0.5 の根)。区切りの鍵の後に
+    /// 置く。
+    UnitKeys,
     /// 導き終えた後にプロファイルを作り直し、変わっていて差し替えの時機が来ていれば次のターンの分を先に処理させる
     /// (04 §4 の手順 6・§5.4、v0.5 の根)。区切りの鍵の後に置く。LLM の要求は `/tokenize` だけ。
     Profile,
@@ -165,6 +168,9 @@ fn next_sleep(inner: &Inner, skip: &HashMap<Step, Instant>) -> Option<Step> {
     }
     if !waiting(Step::SegmentKeys) && crate::ledgers::keys::needed(inner) {
         return Some(Step::SegmentKeys);
+    }
+    if !waiting(Step::UnitKeys) && crate::ledgers::unit_keys::needed(inner) {
+        return Some(Step::UnitKeys);
     }
     if !waiting(Step::Profile) && crate::profile::needed(inner) {
         return Some(Step::Profile);
@@ -279,6 +285,7 @@ pub(crate) fn remaining_steps(inner: &Inner) -> Vec<String> {
         (Step::Ledgers, crate::ledgers::needed(inner)),
         (Step::Derive, crate::ledgers::derive::needed(inner)),
         (Step::SegmentKeys, crate::ledgers::keys::needed(inner)),
+        (Step::UnitKeys, crate::ledgers::unit_keys::needed(inner)),
         (Step::Profile, crate::profile::needed(inner)),
         (Step::Notes, crate::notes::needed(inner)),
         (Step::Extract, crate::extraction::needed(inner)),
@@ -418,6 +425,7 @@ async fn run_step(inner: &Arc<Inner>, step: Step, generation: u64) -> Option<boo
             }
             Step::Ledgers | Step::Derive => false,
             Step::SegmentKeys => crate::ledgers::keys::sync(inner).await,
+            Step::UnitKeys => crate::ledgers::unit_keys::sync(inner).await,
             Step::Profile => crate::profile::run(inner).await,
             Step::Backup => {
                 // ファイルの写しは落とせないので、待つ (LLM の要求は出さない)。

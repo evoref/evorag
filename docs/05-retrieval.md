@@ -67,6 +67,7 @@ index/
         vec.i8                 ← N × 次元の int8 と、行ごとの scale (vec-…/ だけ)
         lex.bin                ← bi-gram の語彙表と posting (chunk-lex/ だけ)
     segment-keys.json          ← v0.5 の根の区切りの鍵の指紋 (区切りの ID → 指紋。04 §5.5 の「入れ替える時機と仕方」)
+    unit-keys.json             ← v0.5 の根の単位の鍵の指紋 (単位の ID → 指紋。04 §5.5 の「単位の鍵の索引への入れ方」)
   cartridge/<CartridgeId>@<version>/   ← 同じ形 (chunk-lex/ と vec-<embed の model_key>/、v0.9)
 ```
 

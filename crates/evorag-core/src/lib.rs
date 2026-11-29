@@ -316,6 +316,8 @@ struct Inner {
     ledgers: Mutex<ledgers::State>,
     /// 区切りの鍵を索引に入れる手順の状態 (04 §5.5、v0.5 の根)。
     segment_keys: Mutex<ledgers::keys::State>,
+    /// 単位の鍵を索引に入れる手順の状態 (04 §5.5、v0.5 の根)。
+    unit_keys: Mutex<ledgers::unit_keys::State>,
     /// 全件の導出の手順の状態 (04 §5.3、v0.5 の根。関門の結果の覚えを含む)。
     derive: Mutex<ledgers::derive::State>,
     /// 事実の抽出の手順の状態 (04 §5.2.1)。
@@ -704,6 +706,7 @@ impl Core {
             notes: Mutex::new(notes::State::default()),
             ledgers: Mutex::new(ledgers::State::default()),
             segment_keys: Mutex::new(ledgers::keys::State::default()),
+            unit_keys: Mutex::new(ledgers::unit_keys::State::default()),
             derive: Mutex::new(ledgers::derive::State::default()),
             extraction: Mutex::new(extraction::State::default()),
             correction: Mutex::new(correction::State::default()),
@@ -786,6 +789,8 @@ impl Core {
             // なかったときも突き合わせ、前の起動の鍵を外す (区切りの鍵の手順は、導出が今の入力で済んでいなければ
             // 鍵をすべて外す。古い単位の private の印でふるった鍵を残さないため)。
             ledgers::keys::sync(&worker).await;
+            // 単位の鍵も同じく合わせる (導出が今の入力で済んでいなければ、すべて外す、04 §5.5)。
+            ledgers::unit_keys::sync(&worker).await;
             tracing::debug!(derived, "segment keys checked at startup");
             // 事実の表 (v0.4 の比べる台の根) とプロファイル (v0.5 の根) を作っておく (最初の応答の経路で数えない
             // ように、04 §5.4)。
@@ -1115,6 +1120,20 @@ impl Core {
             .into_iter()
             .filter(|(id, _)| in_lex.contains(id))
             .collect()
+    }
+
+    /// 試験のため: 語彙の索引に入れた単位の鍵の単位の ID (ID の順、04 §5.5)。
+    #[doc(hidden)]
+    pub fn indexed_unit_keys(&self) -> Vec<Id> {
+        let in_lex = self
+            .inner
+            .index
+            .as_deref()
+            .map(|ix| ix.snapshot().ids_where(recall::is_unit_key))
+            .unwrap_or_default();
+        let mut ids: Vec<Id> = in_lex.into_iter().collect();
+        ids.sort();
+        ids
     }
 
     /// 試験のため: 今の埋め込みのモデルのベクトルの索引に行のある区切り (区切りの鍵の行、04 §5.5)。
@@ -2392,6 +2411,7 @@ async fn delete(inner: &Arc<Inner>) {
     // 消したセッションの台帳が無くなったので導き直す (04 §7.1 の表の「単位は全件を導き直す」)。
     ledgers::derive::touch(inner);
     ledgers::keys::touch(inner);
+    ledgers::unit_keys::touch(inner);
     // 削除の後は、次のターンの前に事実の表とプロファイルを作り直す (04 §5.4 の「作り直す時機」)。
     fact_table::invalidate(inner);
     profile::invalidate(inner);
@@ -2488,9 +2508,10 @@ pub(crate) async fn run_cleanup_jobs(inner: &Arc<Inner>) -> bool {
         for job in jobs {
             all &= run_cleanup_job(&worker, &job, false).await;
         }
-        // 整理の job は区切りの ID も索引から除くので、その後に区切りの鍵を入れ直す (04 §5.5)。
+        // 整理の job は区切りと単位の ID も索引から除くので、その後に区切りの鍵と単位の鍵を入れ直す (04 §5.5)。
         if ran {
             ledgers::keys::touch(&worker);
+            ledgers::unit_keys::touch(&worker);
         }
         // 忘れるの退避の写し直し (03 §7.3)。残っている job をまとめて 1 回の写しにする。
         if !forgets::run_backup_jobs(&worker).await {
@@ -3002,9 +3023,11 @@ async fn sync_chunks(inner: &Arc<Inner>, rebuild: bool) -> Vec<Id> {
         if rebuild {
             ix.replace_all(docs)?;
         } else {
-            // 区切りの鍵の項目は、区切りの鍵の入れ替えが指紋で合わせる (ここで除くと、起動のたびにすべての区切りの
+            // 区切りの鍵と単位の鍵の項目は、それぞれの入れ替えが指紋で合わせる (ここで除くと、起動のたびにすべての
             // 鍵を入れ替えることになる、04 §5.5)。
-            let have = ix.snapshot().ids_where(|d| !recall::is_segment_key(d));
+            let have = ix
+                .snapshot()
+                .ids_where(|d| !recall::is_segment_key(d) && !recall::is_unit_key(d));
             let want: std::collections::HashSet<Id> = docs.iter().map(|d| d.id).collect();
             let extra: std::collections::HashSet<Id> = have.difference(&want).copied().collect();
             if !extra.is_empty() {
