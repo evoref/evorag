@@ -122,7 +122,12 @@ const VARIANT: &str = "v1";
 const REPLY: &str = "承知しました。";
 
 fn cases_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/memory-cases/v0.5")
+    // nextest が写しの中で走らせるとき (CI の no-network) は、実行時の値が写しの場所を指す (ビルド時の値は runner の
+    // 作業フォルダを指し、試験の利用者から読めない)。
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+        .join("../../tests/memory-cases/v0.5")
 }
 
 fn load(file: &str, id: &str) -> Table {
