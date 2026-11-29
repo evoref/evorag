@@ -44,9 +44,19 @@ pub(crate) struct Tasks {
     generation: AtomicU64,
     /// 先読みした枠 (いちばん新しいもの 1 つ)。
     prefetched: Mutex<Option<Prefetched>>,
+    /// 試験のための観測の点 (コアと共有する)。
+    points: Arc<crate::points::Points>,
 }
 
 impl Tasks {
+    /// コアと観測の点を共有して作る。
+    pub(crate) fn with_points(points: Arc<crate::points::Points>) -> Self {
+        Self {
+            points,
+            ..Self::default()
+        }
+    }
+
     fn replace(slot: &Mutex<Option<tokio::task::JoinHandle<()>>>, t: tokio::task::JoinHandle<()>) {
         if let Some(old) = slot.lock().unwrap_or_else(|e| e.into_inner()).replace(t) {
             old.abort();
@@ -92,6 +102,7 @@ impl Tasks {
     /// キャッシュの消去を求める)。
     pub(crate) fn bump(&self) -> Option<tokio::task::JoinHandle<()>> {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.points.mark("generation_bumped");
         self.prefetched
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -104,6 +115,20 @@ impl Tasks {
     }
 
     /// 先読みした枠を取り出す (このセッションの、今の世代のものだけ)。
+    /// 試験のため: 先読みした枠の本文 (下書きと引用。無ければ空)。
+    pub(crate) fn texts(&self) -> Vec<String> {
+        self.prefetched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|p| {
+                let mut out = vec![p.draft.clone()];
+                out.extend(p.attached.quote.clone());
+                out
+            })
+            .unwrap_or_default()
+    }
+
     pub(crate) fn take(&self, session: Id) -> Option<Prefetched> {
         let p = self
             .prefetched

@@ -404,6 +404,8 @@ async fn run_step(inner: &Arc<Inner>, step: Step, generation: u64) -> Option<boo
     }
     inner.working.store(true, Ordering::SeqCst);
     let work = async {
+        // 手順の要求が飛んでいる間の印 (落とすと外れる。忘れるが、止まったことを確かめる、04 §7.2)。
+        let _in_flight = inner.activity.request();
         match step {
             Step::Probe => {
                 crate::probe_unprobed(inner).await;

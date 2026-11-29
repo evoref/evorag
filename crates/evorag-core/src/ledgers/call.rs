@@ -416,7 +416,11 @@ impl Calling<'_> {
             };
             let request = &call.requests[i];
             let req = super::chat_request(request, &self.call.extra, self.call.slot);
-            let ended = match stream(&*self.call.client, req, stop).await {
+            // 要求が飛んでいる間の印 (忘れるが、止まったことを確かめる、04 §7.2)。
+            let in_flight = inner.activity.request();
+            let streamed = stream(&*self.call.client, req, stop).await;
+            drop(in_flight);
+            let ended = match streamed {
                 Streamed::Stopped { text } => Ended::Read {
                     reading: b2::read_output(request, &text, StreamEnd::Stopped),
                     stopped: true,
