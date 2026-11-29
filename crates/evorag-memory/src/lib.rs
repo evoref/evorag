@@ -22,6 +22,7 @@ mod fold;
 mod fold_cases;
 mod forget;
 mod gates;
+pub mod govern;
 mod import_v04;
 mod kinds;
 mod ledger;

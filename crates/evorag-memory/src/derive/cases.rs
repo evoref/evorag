@@ -25,7 +25,8 @@ use super::*;
 use crate::apply::ValueKeys;
 use crate::b3::{Dictionary, Rules};
 use crate::corrections::{CORRECTION_V1, find_holes};
-use crate::directive::{DirectiveBody, DirectiveOp, TurnSpan};
+use crate::directive::{DirectiveBody, DirectiveOp, DirectiveOrigin, PrivateScope, TurnSpan};
+use crate::govern::{plan_ends, plan_lost_privates};
 use crate::import_v04::{EndedValue, V04Ended};
 use crate::ledger::{ByteRange, CALL_SEGMENT, CorrInput, LedgerBody, LedgerOutput, SentenceSpan};
 use crate::ledger_select::{
@@ -35,7 +36,7 @@ use crate::prefilter::{MODE_CHAT, PREFILTER_V1, Screened, prefilter};
 use crate::profile::{self, History, KeyState, PROFILE_BUDGET, Place, SwapPoint};
 use crate::sentences::{SPLITTER_V1, split_v1};
 use crate::unit::{UnitState, UnitTense, WhenBasis};
-use crate::value_key::{ForgetKey, value_key};
+use crate::value_key::{ForgetKey, aspect_key, value_key};
 
 const KEY: ForgetKey = ForgetKey::from_bytes_const([7; 32]);
 
@@ -183,6 +184,8 @@ struct Run {
     language: Option<PromptLanguage>,
     /// `forget_key` の段で鍵を使えなくした。
     key_unavailable: bool,
+    /// 前の期待の段のときの指示の数 (期待の `directives` は、その後に足された指示と比べる)。
+    directives_seen: usize,
 }
 
 /// 台帳の候補の要素を wire の形に (長い名前 → `s`・`l`・`e`・`a`・`v`・`m`・`tn`)。
@@ -413,6 +416,93 @@ impl Run {
         ));
     }
 
+    /// `private` の段: 利用者の `/private` (後継まで効く、04 §7.5)。位置は今までのターンの後 (指示の ID)。
+    fn private(&mut self, op: &Table) {
+        let target = op["target"].as_table().expect("target");
+        let mut b = DirectiveBody::new(DirectiveOp::Private);
+        b.entity = Some(str_of(target, "entity").unwrap_or("self").to_owned());
+        b.entity_raw = b.entity.clone();
+        b.aspect = Some(str_of(target, "aspect").expect("aspect").to_owned());
+        b.vks = ValueKeys::of(&KEY, str_of(target, "value").expect("value")).to_hex();
+        b.norm = Some(1);
+        b.scope = Some(PrivateScope::Successors.name().to_owned());
+        let id = self.next_id();
+        self.directives.push((id, b));
+    }
+
+    /// `delete_session` の段 (04 §7.1 の「セッションの削除」): セッションのターンと、その区切りの台帳を除いて導き直し、
+    /// 前の結果と比べて足す `end` (§7.4) と「この値だけ」の private (§7.5) を足す (返るものが無くなるまで導き直す)。
+    fn delete_session(&mut self, op: &Table) {
+        let name = str_of(op, "session").expect("session");
+        let session = self.sessions[name];
+        self.derive(None);
+        let Some(before) = self.last.clone() else {
+            return;
+        };
+        let gone: BTreeSet<Id> = self
+            .turns
+            .iter()
+            .filter(|t| t.session == session)
+            .map(|t| t.id)
+            .collect();
+        self.turns.retain(|t| t.session != session);
+        self.segments
+            .retain(|_, pairs| !pairs.iter().any(|t| gone.contains(t)));
+        self.ledgers
+            .retain(|(_, b, _)| b.segment.is_none_or(|t| !gone.contains(&t)));
+        for _ in 0..8 {
+            self.derive(None);
+            let Some(after) = self.last.clone() else {
+                return;
+            };
+            let ends = plan_ends(&before, &after, &KEY, DirectiveOrigin::Delete);
+            let privates = plan_lost_privates(&before, &after, &KEY, DirectiveOrigin::Delete);
+            if ends.is_empty() && privates.is_empty() {
+                return;
+            }
+            for b in ends
+                .iter()
+                .map(|e| e.body())
+                .chain(privates.iter().map(|p| p.body()))
+            {
+                let id = self.next_id();
+                self.directives.push((id, b));
+            }
+        }
+        self.fail("the delete ends do not settle".to_owned());
+    }
+
+    /// 足された指示 (README の `directives`。前の期待の段の後に足されたもの、`end` を除く) を比べる。
+    fn compare_directives(&mut self, want: &[Value]) {
+        let added: Vec<DirectiveBody> = self.directives[self.directives_seen..]
+            .iter()
+            .map(|(_, b)| b.clone())
+            .filter(|b| b.op() != DirectiveOp::End)
+            .collect();
+        if added.len() != want.len() {
+            self.fail(format!(
+                "{} directives added, want {}",
+                added.len(),
+                want.len()
+            ));
+        }
+        for w in want {
+            let w = w.as_table().expect("a directive");
+            let vk = value_key(&KEY, str_of(w, "value").expect("value")).to_hex();
+            let found = added.iter().any(|b| {
+                b.op().name() == Some(str_of(w, "op").expect("op"))
+                    && b.entity.as_deref() == Some(str_of(w, "entity").unwrap_or("self"))
+                    && b.aspect.as_deref() == str_of(w, "aspect")
+                    && b.vks.contains(&vk)
+                    && str_of(w, "scope").is_none_or(|s| b.scope.as_deref() == Some(s))
+                    && b.origin().name() == str_of(w, "origin").unwrap_or("user")
+            });
+            if !found {
+                self.fail(format!("no directive {w:?}"));
+            }
+        }
+    }
+
     fn turn_inputs(&self) -> BTreeMap<Id, TurnInput<'_>> {
         let mut order: Vec<&Turn> = self.turns.iter().collect();
         order.sort_by_key(|t| t.id);
@@ -579,6 +669,15 @@ impl Run {
         if let Some(want) = e.get("ends").and_then(Value::as_array) {
             self.compare_ends(want);
         }
+        if let Some(want) = e.get("directives").and_then(Value::as_array) {
+            self.compare_directives(want);
+        }
+        // 純粋な導出は LLM に要求を出さない。
+        if let Some(n) = e.get("requests").and_then(Value::as_integer)
+            && n != 0
+        {
+            self.fail(format!("{n} requests, but the runner makes none"));
+        }
         if let Some(want) = e.get("not_live").and_then(Value::as_array) {
             for w in want.iter().filter_map(Value::as_str) {
                 let live = units.iter().any(|u| {
@@ -631,12 +730,22 @@ impl Run {
         }
         for k in e.keys() {
             let known = [
-                "units", "same_as", "label", "ends", "not_live", "counts", "doctor", "profile",
+                "units",
+                "same_as",
+                "label",
+                "ends",
+                "not_live",
+                "counts",
+                "doctor",
+                "profile",
+                "directives",
+                "requests",
             ];
             if !known.contains(&k.as_str()) && !IGNORED_EXPECT.contains(&k.as_str()) {
                 self.fail(format!("the runner does not compare `{k}`"));
             }
         }
+        self.directives_seen = self.directives.len();
     }
 
     /// プロファイルの行を比べる (README の `profile`): 属性と entity の組の並びは順で、同じ組の中は集合で比べる。
@@ -723,6 +832,9 @@ impl Run {
         for w in want {
             let w = w.as_table().expect("an end");
             let aspect = str_of(w, "aspect").expect("aspect");
+            // 自由記述の属性の組の `end` は、属性の鍵 (`aspect_mac`) で持つ (04 §7.4)。
+            let free = w.get("free").and_then(Value::as_bool) == Some(true);
+            let mac = aspect_key(&KEY, aspect).to_hex();
             let vk = value_key(&KEY, str_of(w, "value").expect("value")).to_hex();
             let origin = str_of(w, "origin").unwrap_or("user");
             let turn = str_of(w, "turn").expect("turn");
@@ -733,8 +845,11 @@ impl Run {
                 } else {
                     self.name_of(at)
                 };
-                b.aspect.as_deref() == Some(aspect)
-                    && b.vks.contains(&vk)
+                (if free {
+                    b.aspect_mac.as_deref() == Some(mac.as_str())
+                } else {
+                    b.aspect.as_deref() == Some(aspect)
+                }) && b.vks.contains(&vk)
                     && b.origin().name() == origin
                     && at_name == turn
             });
@@ -872,6 +987,8 @@ impl Run {
                     self.previous = Some(old);
                 }
                 "import_v04" => self.import(op),
+                "delete_session" => self.delete_session(op),
+                "private" => self.private(op),
                 "forget_key" => {
                     self.key_unavailable =
                         op.get("available").and_then(Value::as_bool) == Some(false);
@@ -906,6 +1023,42 @@ fn derive_cases_of_m5_3_run() {
             .find(|c| str_of(c, "id") == Some(id))
             .unwrap_or_else(|| panic!("no case {id}"));
         assert_eq!(str_of(case, "stage"), Some("M5.3"), "{id}");
+        let mut run = Run {
+            case: (*id).to_owned(),
+            current: "m0".to_owned(),
+            language: str_of(case, "lang").map(|l| PromptLanguage::parse(l).expect("a language")),
+            ..Run::default()
+        };
+        for s in case["step"].as_array().expect("steps") {
+            run.step(s.as_table().expect("a step is a table"));
+        }
+        problems.extend(run.problems);
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// M5.4 の事例のうち、純粋な導出と計画 (`govern`) で決まるもの (セッションの削除で足す `end` と「この値だけ」の private)。
+const CASES_M5_4: &[(&str, &str)] = &[
+    ("forget.toml", "FG23"),
+    ("forget.toml", "FG24"),
+    ("governance.toml", "GV06"),
+];
+
+/// セッションの削除で今の値が消えても前の値は `end` (origin = delete) で終わり、後継でなくなった値には「この値だけ」の
+/// private が足される。
+///
+/// verifies: AC-FR-317-1, AC-FR-318-3 (FG23・FG24: 削除で前の値が Live に戻らない), 04 §7.1 (GV06: 削除で後継で
+/// なくなる値の private)
+#[test]
+fn derive_cases_of_m5_4_run() {
+    let mut problems = Vec::new();
+    for (file, id) in CASES_M5_4 {
+        let all = cases(file);
+        let case = all
+            .iter()
+            .find(|c| str_of(c, "id") == Some(id))
+            .unwrap_or_else(|| panic!("no case {id}"));
+        assert_eq!(str_of(case, "stage"), Some("M5.4"), "{id}");
         let mut run = Run {
             case: (*id).to_owned(),
             current: "m0".to_owned(),
