@@ -128,6 +128,34 @@ pub(crate) fn stats(inner: &Inner) -> LedgerStats {
     }
 }
 
+/// 試験のため: 今の記録と呼ぶ先で、呼び直すかの判定 (04 §5.2.1 の `needs_call`) が真の区切りの ID (最初の往復の順)。
+/// 手順 2 と同じ読み取りで決め、何も書かない。呼ぶ先が無い (呼び出しを止めている) ときは空。
+pub(crate) fn segments_to_call(inner: &Inner) -> Vec<Id> {
+    let MemoryRoute::Call(c) = crate::memory_role::resolve(inner).1 else {
+        return Vec::new();
+    };
+    let target = Target::of(&c);
+    let unsent = state(inner).unsent.clone();
+    let previous = inner
+        .store
+        .read()
+        .ok()
+        .and_then(|r| save::previous_key(&r, inner));
+    let judge = snapshot::Judge {
+        target: &target,
+        previous,
+        unsent: &unsent,
+    };
+    snapshot::read(
+        &inner.store,
+        inner.language,
+        inner.clock.now().as_millis(),
+        Some(&judge),
+    )
+    .map(|s| s.work.iter().map(|w| w.id).collect())
+    .unwrap_or_default()
+}
+
 /// 要るか (状態から求める。突き合わせていない変更があるか、末尾の区切りが閉じる時刻が来たか)。v0.5 の根で、
 /// 起動時の突き合わせが済んだときだけ。`memory.forget_key` が使えなくても、区切りを決める (手順 2。LLM を使わない)
 /// ために動き、呼び出し (手順 3) だけを止める (04 §5.2.1 の「止めるとき」)。
