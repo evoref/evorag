@@ -164,7 +164,7 @@ pub(crate) fn warm_next(inner: &Arc<Inner>, session: Id) {
         let reserve = context::reserve_for_output(n_ctx, worker.reserve);
         // 今の応答までを履歴に入れる (まだ無い発話より後の ID で切る)。
         let conv = crate::conversation(&worker, session, Id::from_bytes([0xff; 16]));
-        // 次のターンと同じシステムプロンプト (置いている事実の表を含む)。
+        // 次のターンと同じシステムプロンプト (置いている事実の表かプロファイルを含む)。
         let defaults = *worker.answer.lock().unwrap_or_else(|e| e.into_inner());
         let (system, _) = crate::system_for_next(&worker, session, &defaults, &conv).await;
         // 今の発話の枠は空にする (次の発話の見出しまでが同じ先頭になる)。
@@ -223,8 +223,8 @@ fn start_idle(inner: &Arc<Inner>, text: String) {
         let reserve = context::reserve_for_output(n_ctx, worker.reserve);
         let conv = crate::conversation(&worker, session, Id::from_bytes([0xff; 16]));
         let defaults = *worker.answer.lock().unwrap_or_else(|e| e.into_inner());
-        let (system, table) = crate::system_for_next(&worker, session, &defaults, &conv).await;
-        let budgets = context::frame_budgets(n_ctx, reserve, table.is_some());
+        let (system, framed) = crate::system_for_next(&worker, session, &defaults, &conv).await;
+        let budgets = context::frame_budgets(n_ctx, reserve, framed);
         let attached = recall::draft_attach(
             &worker.store,
             worker.index.as_deref(),

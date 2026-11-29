@@ -87,7 +87,8 @@ const HISTORY_FLOOR: usize = 2000;
 pub(crate) struct FrameBudgets {
     /// 想起の引用 (順 6)。
     pub recall: usize,
-    /// 事実の表 (順 4)。表を置かないときは 0 (使わない枠の予算は履歴に回す)。
+    /// 順 4 (v0.5 の根ではプロファイル、v0.4 の比べる台の根では事実の表)。置かないときは 0 (使わない枠の予算は
+    /// 履歴に回す)。
     pub facts: usize,
 }
 
@@ -98,7 +99,7 @@ pub(crate) fn frame_budgets(n_ctx: usize, reserve: usize, with_facts: bool) -> F
     let mut b = FrameBudgets {
         recall: RECALL_BUDGET,
         facts: if with_facts {
-            evorag_memory::TABLE_BUDGET
+            evorag_memory::profile::PROFILE_BUDGET
         } else {
             0
         },

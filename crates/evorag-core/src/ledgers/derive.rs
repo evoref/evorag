@@ -223,6 +223,12 @@ pub(super) fn recorded_matches(r: &ReadTxn<'_>, choice: &Choice) -> bool {
     components(choice, &versions, directives, &[]).stamp_counted(count, max) == rec.stamp
 }
 
+/// 単位が今の入力で導き終えてあるか ([`recorded_matches`] を今の選択で)。プロファイル (`crate::profile`) が、
+/// 導出で付けた private の印を信じてよいかを確かめる (04 §5.4。区切りの鍵と同じフェイルクローズ、§5.5)。
+pub(crate) fn units_current(inner: &Inner, r: &ReadTxn<'_>) -> bool {
+    recorded_matches(r, &Choice::of(inner))
+}
+
 /// 起動時の軽い検査 (04 §4 の「要る作り直しは状態から求める」、§5.3): 記録した成分が今と合えば、導き直さない。
 /// 合わない・記録が無い・読めなければ、裏の処理で導き直す。起動の後の突き合わせの中で呼ぶ。このプロセスでまだ
 /// 一度も [`touch`] されていないときだけ、導き終えたものとする (起動の前に入った変更を取りこぼさないため)。合えば
@@ -855,7 +861,8 @@ fn batches(
     Ok(out)
 }
 
-/// 導き終えた (指紋が今の入力と合う)。区切りの鍵を、その単位の private の印でふるい直させる (04 §5.5)。
+/// 導き終えた (指紋が今の入力と合う)。区切りの鍵を、その単位の private の印でふるい直させ (04 §5.5)、プロファイルを
+/// 作り直させる (04 §4 の手順 6、§5.4)。
 fn settled(inner: &Inner, version: u64) {
     let mut st = state(inner);
     if st.version == version {
@@ -863,6 +870,7 @@ fn settled(inner: &Inner, version: u64) {
     }
     drop(st);
     super::keys::touch(inner);
+    crate::profile::touch(inner);
 }
 
 /// 手順を動かす。利用者が操作したら段の間で止め、`None` を返す。終えたら、進んだか (単位か指紋を書いた・入力が
