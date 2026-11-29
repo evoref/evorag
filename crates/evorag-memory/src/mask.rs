@@ -25,6 +25,7 @@ use crate::facts::load_facts;
 use crate::fold::{FactSet, FactState, Source};
 use crate::forget::TurnForgets;
 use crate::read::MemoryError;
+use crate::unit::Anchor;
 use crate::value_key::{Edges, Haystack, Needle, Placed, Widen};
 
 /// `[非表示]` の印 (プロンプトの言語で選ぶ、04 §7.5)。
@@ -55,8 +56,33 @@ struct PrivateValue {
     sources: Vec<Source>,
 }
 
+/// v0.5 の根の private の単位 1 つ (値と根拠。04 §7.5 の「想起での private」)。どの単位が private かは呼ぶ側が
+/// 決める (記録の印か、今の指示の集合での当たり)。
+#[derive(Debug, Clone)]
+pub struct PrivateUnit {
+    forms: Needle,
+    anchors: Vec<Anchor>,
+}
+
+impl PrivateUnit {
+    #[must_use]
+    pub fn new(value: &str, anchors: &[Anchor]) -> Self {
+        Self {
+            forms: Needle::new(value),
+            anchors: anchors.to_vec(),
+        }
+    }
+
+    /// 値も根拠も持たない (呼ぶ側が、読めない単位の印として作ったもの)。
+    #[must_use]
+    pub fn is_unknown(&self) -> bool {
+        self.forms.is_empty() && self.anchors.is_empty()
+    }
+}
+
 /// v0.5 の根の、解かれていない `private` の指示 (`directive`)。指示は値の文字列を持たないので、`vks` に当たる部分
-/// 文字列と、根拠の位置 (`at`) で伏せる (08 §2.6 の M5.1〜M5.3 の扱い。M5.4 で新しい当て方に替える)。
+/// 文字列と、根拠の位置 (`at`) で伏せる (08 §2.6 の M5.1〜M5.3 の扱い)。M5.4 からは、単位による伏せ方
+/// ([`PrivateUnit`]) と重ねる (取り込んだ指示がどの単位にも当たらないときのため、04 §7.5 の「伏せ方の細目」)。
 #[derive(Debug, Clone)]
 struct DirectivePrivates {
     key: ForgetKey,
@@ -214,6 +240,20 @@ impl Masker {
     /// 往復 `exchange` の `i` 番目のターンの、伏せる範囲 (本文のバイト位置。重なりうる)。
     #[must_use]
     pub fn ranges(&self, exchange: &[TurnText<'_>], i: usize) -> Vec<Range<usize>> {
+        self.ranges_with(exchange, i, &[])
+    }
+
+    /// [`Self::ranges`] に、往復のターンを根拠に持つ private の単位 `units` の範囲を足したもの (04 §7.5 の
+    /// 「想起での private」)。単位の根拠の文の中の値の一致を伏せ、根拠のどれかの改訂の番号が今のターンと合えば、
+    /// 往復のすべてのターンで値の一致を伏せる。根拠の文の中に値の一致が無いとき、根拠の改訂の番号が今と違って後の
+    /// 伏せ字で写したときは、根拠の文の全体を伏せる (写せなければ本文の全体)。
+    #[must_use]
+    pub fn ranges_with(
+        &self,
+        exchange: &[TurnText<'_>],
+        i: usize,
+        units: &[PrivateUnit],
+    ) -> Vec<Range<usize>> {
         let Some(t) = exchange.get(i) else {
             return Vec::new();
         };
@@ -247,14 +287,61 @@ impl Masker {
             }
             out.extend(hits);
         }
+        let redactions = self.directive_privates.as_ref().map(|p| &p.redactions);
+        for u in units {
+            let current = u
+                .anchors
+                .iter()
+                .any(|a| exchange.iter().any(|x| x.id == a.turn && x.rev == a.rev));
+            let hits = if current && !u.forms.is_empty() {
+                value_hits(&hay, &u.forms)
+            } else {
+                Vec::new()
+            };
+            for a in u.anchors.iter().filter(|a| a.turn == t.id) {
+                let sentence = a.s_start as usize..a.s_end as usize;
+                if a.rev == t.rev {
+                    let span = widen(t.text, sentence);
+                    if !hits
+                        .iter()
+                        .any(|h| h.start < span.end && span.start < h.end)
+                    {
+                        out.push(span);
+                    }
+                } else {
+                    match redactions.and_then(|r| r.remap(t.id, a.rev, sentence, t.rev)) {
+                        Some(r) => out.push(widen(t.text, r)),
+                        None => out.push(0..t.text.len()),
+                    }
+                }
+            }
+            out.extend(hits);
+        }
         out
     }
 
     /// 往復の各ターンの本文に、`marker` の置き換えを当てたもの (`exchange` の順)。
     #[must_use]
     pub fn mask(&self, exchange: &[TurnText<'_>], marker: &str) -> Vec<String> {
+        self.mask_with(exchange, marker, &[])
+    }
+
+    /// [`Self::mask`] に、private の単位 `units` の置き換えを足したもの ([`Self::ranges_with`])。
+    #[must_use]
+    pub fn mask_with(
+        &self,
+        exchange: &[TurnText<'_>],
+        marker: &str,
+        units: &[PrivateUnit],
+    ) -> Vec<String> {
         (0..exchange.len())
-            .map(|i| apply_ranges(exchange[i].text, &self.ranges(exchange, i), marker))
+            .map(|i| {
+                apply_ranges(
+                    exchange[i].text,
+                    &self.ranges_with(exchange, i, units),
+                    marker,
+                )
+            })
             .collect()
     }
 }
@@ -456,5 +543,71 @@ mod tests {
         let inside = vec![1..2, 2..4];
         assert_eq!(apply_ranges("あいう", &inside, "*"), "*う");
         assert_eq!(apply_ranges("abc", &[], "*"), "abc");
+    }
+
+    fn anchor(turn: Id, rev: u32, value: Range<u32>, sentence: Range<u32>) -> Anchor {
+        Anchor {
+            turn,
+            rev,
+            start: value.start,
+            end: value.end,
+            s_start: sentence.start,
+            s_end: sentence.end,
+            kind: crate::unit::AnchorKind::Said,
+            when: None,
+        }
+    }
+
+    /// private の単位は、根拠のある往復の発話と応答で値の一致を伏せる。根拠の文に値の一致が無ければ根拠の文の全体を、
+    /// 根拠の改訂の番号が今と違えば (写せないので) 本文の全体を伏せる。根拠の無い往復では伏せない (04 §7.5)。
+    ///
+    /// verifies: 04 §7.5 (想起での private)
+    #[test]
+    fn a_private_unit_is_hidden_by_its_anchors() {
+        let m = Masker::new(&FactSet::default(), TurnForgets::default(), "[伏せ字]");
+        let user = "汐見坂に住んでいます。よろしく";
+        let answer = "汐見坂はいい所ですね";
+        let end = user.find('。').unwrap() as u32 + 3;
+        let v = "汐見坂".len() as u32;
+        let unit = PrivateUnit::new("汐見坂", &[anchor(id(1), 0, 0..v, 0..end)]);
+        let exchange = [
+            TurnText {
+                id: id(1),
+                rev: 0,
+                text: user,
+            },
+            TurnText {
+                id: id(2),
+                rev: 0,
+                text: answer,
+            },
+        ];
+        let masked = m.mask_with(&exchange, "[非表示]", std::slice::from_ref(&unit));
+        assert_eq!(masked[0], "[非表示]に住んでいます。よろしく");
+        assert_eq!(masked[1], "[非表示]はいい所ですね");
+        // 根拠の文に値の一致が無い (言い換えた) ときは、根拠の文の全体を伏せる。
+        let said = "坂の上に住んでいます。よろしく";
+        let end2 = said.find('。').unwrap() as u32 + 3;
+        let other = PrivateUnit::new("汐見坂", &[anchor(id(1), 0, 0..3, 0..end2)]);
+        let ex = [TurnText {
+            id: id(1),
+            rev: 0,
+            text: said,
+        }];
+        assert_eq!(m.mask_with(&ex, "*", &[other]), ["*よろしく"]);
+        // 根拠の改訂の番号が今と違い、写せないときは本文の全体を伏せる。
+        let stale = [TurnText {
+            id: id(1),
+            rev: 1,
+            text: user,
+        }];
+        assert_eq!(m.mask_with(&stale, "*", std::slice::from_ref(&unit)), ["*"]);
+        // 根拠の無い往復では伏せない。
+        let elsewhere = [TurnText {
+            id: id(3),
+            rev: 0,
+            text: answer,
+        }];
+        assert_eq!(m.mask_with(&elsewhere, "*", &[unit]), [answer]);
     }
 }

@@ -127,7 +127,7 @@ pub use ledger_select::{
 };
 pub use lexical::{Signals, evidence_language, signals};
 pub use mask::{
-    Masker, REDACTION_MARKERS, TurnText, apply_ranges, hidden_marker, redaction_marker,
+    Masker, PrivateUnit, REDACTION_MARKERS, TurnText, apply_ranges, hidden_marker, redaction_marker,
 };
 pub use note::{
     NOTE_ANSWER_CHARS, NOTE_KEY_CHARS, NOTE_KEYS, NOTE_RULES, NOTE_USER_CHARS, NoteExchange,

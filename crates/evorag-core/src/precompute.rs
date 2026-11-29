@@ -238,6 +238,7 @@ fn start_idle(inner: &Arc<Inner>, text: String) {
             conv.next_source,
             &mode,
             vectors.as_ref(),
+            crate::units_check(&worker).as_ref(),
         )
         .await;
         // 枠の先読みは、応答の接続先がループバックのときだけ。添えるものが無ければ、次のターンの分のまま。
