@@ -133,7 +133,7 @@ fn sentences_are_numbered_through_the_segment_and_replies_are_framed() {
     );
     assert_eq!(
         (inputs.prefilter, inputs.splitter, inputs.correction),
-        (1, 1, 3)
+        (2, 1, 3)
     );
     assert_eq!(inputs.forgets_seen, Some(id(9)));
     assert!(inputs.role_fallback);
@@ -214,7 +214,8 @@ fn a_reply_cannot_close_its_frame_or_pose_as_a_numbered_sentence() {
 fn a_correction_candidate_numbers_a_short_utterance_and_carries_the_previous_answer() {
     let u1 = "大阪に住んでいます。";
     let r1 = "大阪はいいところですね。";
-    let u2 = "いや、京都";
+    // 内容の単位が 2 (しきい値 3 未満) の短い発話。
+    let u2 = "いや、堺";
     let pairs = [
         pair(text(1, u1), Some(text(2, r1))),
         pair(text(3, u2), None),
@@ -222,7 +223,7 @@ fn a_correction_candidate_numbers_a_short_utterance_and_carries_the_previous_ans
     let candidates = [Candidate {
         turn: id(3),
         pattern: "違う、{new}",
-        new: range_of(u2, "京都"),
+        new: range_of(u2, "堺"),
         old: None,
         previous: Some(text(2, r1)),
     }];
@@ -232,8 +233,8 @@ fn a_correction_candidate_numbers_a_short_utterance_and_carries_the_previous_ans
     let r = &call.requests[0];
     assert_eq!(
         r.user,
-        "[1] 大阪に住んでいます。\n[参照のみ]\n大阪はいいところですね。\n[/参照のみ]\n[2] いや、京都\n\n\
-         訂正の候補:\n(候補 1) 文 [2]、型「違う、{new}」、新しい側「京都」\n直前の応答:\n[参照のみ]\n大阪はいいところですね。\n[/参照のみ]"
+        "[1] 大阪に住んでいます。\n[参照のみ]\n大阪はいいところですね。\n[/参照のみ]\n[2] いや、堺\n\n\
+         訂正の候補:\n(候補 1) 文 [2]、型「違う、{new}」、新しい側「堺」\n直前の応答:\n[参照のみ]\n大阪はいいところですね。\n[/参照のみ]"
     );
     assert_eq!(
         r.schema()["properties"]["corrections"]["items"]["properties"]["id"]["enum"],
@@ -249,7 +250,7 @@ fn a_correction_candidate_numbers_a_short_utterance_and_carries_the_previous_ans
         (c.id, c.turn, c.pattern.as_str(), c.old),
         (1, id(3), "違う、{new}", None)
     );
-    assert_eq!(&u2[c.new.start as usize..c.new.end as usize], "京都");
+    assert_eq!(&u2[c.new.start as usize..c.new.end as usize], "堺");
     // 直前の応答は区切りの応答と同じターンなので、refs に 1 つだけ。
     assert_eq!(
         call.inputs_for(&[0], &CallerInputs::default()).refs.len(),

@@ -14,7 +14,7 @@ use crate::directive::{DirectiveBody, DirectiveOp, PrivateScope, TurnSpan};
 use crate::import_v04::{EndedValue, V04Ended};
 use crate::ledger::{ByteRange, CALL_SEGMENT, CorrInput, LedgerBody, LedgerOutput, SentenceSpan};
 use crate::ledger_select::{Stage, StoredLedger};
-use crate::prefilter::{MODE_CHAT, PREFILTER_V1, Screened, prefilter};
+use crate::prefilter::{MODE_CHAT, PREFILTER_V2, Screened, prefilter};
 use crate::sentences::{SPLITTER_V1, split_v1};
 use crate::unit::{AnchorKind, UnitBody, UnitState, UnitTense, WhenBasis};
 use crate::value_key::{ForgetKey, aspect_key, normalize_v1};
@@ -162,7 +162,7 @@ impl World {
             status: "complete".to_owned(),
             ..LedgerBody::default()
         };
-        body.inputs.prefilter = PREFILTER_V1;
+        body.inputs.prefilter = PREFILTER_V2;
         body.inputs.splitter = SPLITTER_V1;
         body.inputs.correction = CORRECTION_V1;
         body.inputs.corr = corr;
