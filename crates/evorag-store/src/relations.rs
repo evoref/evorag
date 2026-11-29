@@ -25,7 +25,7 @@ fn check_rel(rel: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn link_key(a: Id, rel: &str, b: Id) -> Vec<u8> {
+pub(crate) fn link_key(a: Id, rel: &str, b: Id) -> Vec<u8> {
     let mut k = KeyBuf::new();
     k.id(a).str(rel).id(b);
     k.into_bytes()
@@ -41,7 +41,7 @@ fn reverse(rel: &str) -> String {
     format!("{REVERSE}{rel}")
 }
 
-fn lookup_key(kind: &str, field: &str, value: &Part<'_>, id: Id) -> Vec<u8> {
+pub(crate) fn lookup_key(kind: &str, field: &str, value: &Part<'_>, id: Id) -> Vec<u8> {
     let mut k = KeyBuf::new();
     k.str(kind).str(field).push(value).id(id);
     k.into_bytes()

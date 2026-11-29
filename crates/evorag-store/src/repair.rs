@@ -392,7 +392,7 @@ fn link_owner(k: &[u8]) -> Option<(Id, String)> {
 }
 
 /// 副索引の項目の種類・項目・ID。読めないキーは `None`。
-fn lookup_owner(k: &[u8]) -> Option<(String, String, Id)> {
+pub(crate) fn lookup_owner(k: &[u8]) -> Option<(String, String, Id)> {
     match key::decode(k).ok()?.as_slice() {
         [
             OwnedPart::Str(kind),

@@ -1,4 +1,4 @@
-//! `doctor --deep` の導出のし直しの照合と忘れた値の残りの走査 (03 §10.1、AC-FR-207-2)。llama-server は記録の再生で
+//! `doctor --deep` の記録の整合・導出のし直しの照合・忘れた値の残りの走査 (03 §10.1、AC-FR-207-2)。llama-server は記録の再生で
 //! 置き換える (09 §3.3)。会話の文と値は架空のもの。
 
 use std::collections::BTreeMap;
@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use evorag_core::deep::{
-    DeriveCheck, FingerprintState, ForgetScan, LayerDiff, Leftovers, RootCopy, SelectionBasis,
-    derive_check, forget_scan,
+    DeriveCheck, FingerprintState, ForgetScan, IntegrityCheck, JournalDiff, LayerDiff, Leftovers,
+    LinkFaults, LookupFaults, RootCopy, SelectionBasis, Sourceless, derive_check, forget_scan,
+    integrity_check,
 };
 use evorag_core::{Core, CoreConfig, MemoryConfig, PromptLanguage, RootFormat};
 use evorag_llm::Generation;
@@ -16,12 +17,15 @@ use evorag_memory::{
     AssistantTurn, KIND_SESSION, KIND_TURN, KIND_UNIT, ModelProbeBody, TurnState, UnitBody,
     UnitLayer, Writes,
 };
-use evorag_store::testutil::{TempDir, raw_set_meta};
+use evorag_store::testutil::{
+    TempDir, raw_corrupt_record, raw_put_envelope, raw_put_link, raw_put_lookup, raw_remove_links,
+    raw_remove_lookups, raw_remove_record, raw_set_meta,
+};
 use evorag_store::{
     Envelope, OpenOptions, Read, Store, WriteOp, WriteRequest, Writer, WriterHandle, meta,
 };
 use evorag_types::api::{Command, Event, UnitAspect, UnitRef, UnitRow};
-use evorag_types::{Clock, Id, ManualClock, Timestamp, UuidV7Gen};
+use evorag_types::{Clock, Id, IdGen, ManualClock, Timestamp, UuidV7Gen};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 const NOW: i64 = 1_795_000_000_000;
@@ -667,4 +671,190 @@ async fn the_forget_scan_finds_leftovers_without_writing() {
     );
     assert!(stale.backups.ledgers.left >= 1, "{stale:?}");
     assert!(leftover_copies().is_empty(), "{:?}", leftover_copies());
+}
+
+/// 写しを作って、記録の整合を調べる (写しは落とすと消える)。
+fn integrity(root: &Path) -> IntegrityCheck {
+    let copy = RootCopy::open(root).expect("a copy");
+    integrity_check(&copy).expect("checked")
+}
+
+/// 導き終えた根では記録の整合に食い違いが無い。壊れた記録・参照先の無い関係・失った関係・記録の無い副索引の項目・失った副索引・
+/// 出典のターンの無いチャンク・ジャーナルにあって DB に無い記録・ジャーナルより小さい改訂の番号のターンを 1 つずつ
+/// 植えると、それぞれの項目に 1 件ずつ数え、ほかの項目は増えない。データ根のファイルは中身も更新時刻も変わらず、
+/// 写しは残らない。
+///
+/// verifies: 03 §10.1 (記録の整合), AC-FR-207-2 (書き込みをしない)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_integrity_check_counts_planted_problems_without_writing() {
+    let _serial = SERIAL.lock().await;
+    let dir = TempDir::new("doctor-deep-integrity");
+    let root = dir.path().to_path_buf();
+    let (session, user, setting) = {
+        let seed = Seed::open(&root, NOW - 90 * MIN, 1);
+        seed.probe();
+        let a = seed.session("住まい");
+        let u = seed.pair(a, "私は京都に住んでいます。", "いい街ですね。");
+        // ジャーナルに書く種類で、関係も副索引も持たない記録 (設定) を 1 件。
+        let settings =
+            evorag_memory::load_settings(&seed.store.read().expect("read")).expect("settings");
+        let ops = seed
+            .writes()
+            .set_setting(&settings, "style", "auto")
+            .expect("a setting");
+        let WriteOp::Put(e) = &ops[0] else {
+            panic!("a put of the setting");
+        };
+        let id = e.id;
+        seed.write(ops);
+        (a, u, id)
+    };
+    let llm = chat(&[output(&["京都"], &[unit(1, "residence", "京都")])]);
+    let (core, _rx, _) = Core::start(config(&root, NOW), Arc::new(llm))
+        .await
+        .expect("start");
+    core.hold(false);
+    core.settle().await;
+    core.settle_background().await;
+    core.shutdown().await;
+
+    // (a) 導き終えた根。
+    let before = files(&root);
+    let clean = integrity(&root);
+    assert_same(&root, &before);
+    assert!(leftover_copies().is_empty(), "{:?}", leftover_copies());
+    assert!(!clean.found(), "{clean:?}");
+    assert_eq!(clean.journal, Some(JournalDiff::default()), "{clean:?}");
+    // 調べた根は、区切り・台帳・単位を持つ (導き終えている)。
+    assert_eq!(check(&root).stored, 1);
+
+    // (b) 植える。まず書き手を通して、ターンの改訂の番号を 1 に上げた行をジャーナルと DB に書き、DB だけを元の記録
+    // (番号 0) に戻す (DB の番号がジャーナルの行より小さい)。
+    let (probe, ghost, ts) = {
+        let seed = Seed::open(&root, NOW + MIN, 5);
+        let original = seed.get(KIND_TURN, user);
+        let mut raised = original.clone();
+        let mut body: serde_json::Value = raised.body_as().expect("a body");
+        body[evorag_memory::TURN_REV_FIELD] = 1.into();
+        raised.set_body(&body).expect("set the body");
+        seed.write(vec![WriteOp::Put(raised)]);
+        let mut probe = None;
+        seed.store
+            .read()
+            .expect("read")
+            .for_each(evorag_memory::KIND_MODEL_PROBE, |x| {
+                if let Read::Ok(e) = x {
+                    probe = Some(e.id);
+                }
+                true
+            })
+            .expect("probes");
+        drop(seed);
+        raw_put_envelope(&root, &original);
+        (
+            probe.expect("a probe"),
+            seed_id(NOW + 2 * MIN),
+            Timestamp::from_millis(NOW + 2 * MIN),
+        )
+    };
+    // 壊れた記録 (派生で、関係も副索引も持たない点検の結果)。
+    raw_corrupt_record(&root, evorag_memory::KIND_MODEL_PROBE, probe);
+    // 参照先の無い関係 (ターンから、どの記録でもない ID へ)。
+    raw_put_link(&root, user, evorag_memory::REL_REPLY_TO, ghost);
+    // 記録の無い単位を指す副索引の項目 (架空の値)。
+    raw_put_lookup(
+        &root,
+        KIND_UNIT,
+        evorag_memory::LOOKUP_UNIT_EA,
+        "架空",
+        ghost,
+    );
+    // 失った関係 (発話のターンからセッションへ。順向きと逆向きの行)。
+    assert_eq!(
+        raw_remove_links(&root, user, evorag_memory::REL_IN_SESSION),
+        2
+    );
+    // 失った副索引 (セッションの更新時刻)。
+    let lost = raw_remove_lookups(&root, KIND_SESSION);
+    assert_eq!(lost, 1);
+    // 出典のターンの無いチャンク (ターンだけを消して、チャンクを残した形)。
+    let mut chunk = Envelope::new(
+        seed_id(NOW + 3 * MIN),
+        evorag_memory::KIND_CHUNK,
+        1,
+        ts,
+        "0.5.0",
+    );
+    chunk
+        .set_body(&evorag_memory::ChunkBody {
+            turn: ghost,
+            session,
+            start: 0,
+            end: 1,
+            rules: 1,
+            src_rev: None,
+        })
+        .expect("a chunk body");
+    raw_put_envelope(&root, &chunk);
+    // ジャーナルにあって DB に無い記録 (削除の行を書かずに消した設定)。
+    raw_remove_record(&root, evorag_memory::KIND_SETTING, setting);
+
+    let before = files(&root);
+    let planted = integrity(&root);
+    assert_same(&root, &before);
+    assert!(leftover_copies().is_empty(), "{:?}", leftover_copies());
+    assert!(planted.found());
+    let s = &planted.store;
+    assert_eq!(
+        s.records.corrupt,
+        BTreeMap::from([(evorag_memory::KIND_MODEL_PROBE.to_owned(), 1)]),
+        "{planted:?}"
+    );
+    assert!(s.records.unreadable.is_empty(), "{planted:?}");
+    assert_eq!(s.records.bad_keys, 0);
+    assert_eq!(
+        s.links,
+        LinkFaults {
+            dangling: 1,
+            missing: 1,
+            ..LinkFaults::default()
+        },
+        "{planted:?}"
+    );
+    assert_eq!(
+        s.lookups,
+        LookupFaults {
+            stale: 1,
+            missing: 1,
+            extra: 0
+        },
+        "{planted:?}"
+    );
+    assert_eq!(s.orphan_blobs, 0);
+    assert_eq!(
+        planted.journal,
+        Some(JournalDiff {
+            missing: BTreeMap::from([(evorag_memory::KIND_SETTING.to_owned(), 1)]),
+            inverted: 1,
+            bad_lines: 0,
+            incomplete_groups: 0,
+        }),
+        "{planted:?}"
+    );
+    assert_eq!(
+        planted.sourceless,
+        Sourceless {
+            chunks: 1,
+            ..Sourceless::default()
+        },
+        "{planted:?}"
+    );
+    // 2 回目も同じ結果で、データ根は変わらない。
+    assert_eq!(integrity(&root), planted);
+    assert_same(&root, &before);
+}
+
+/// 試験で植える記録の ID (時刻 `at` の UUID v7)。
+fn seed_id(at: i64) -> Id {
+    UuidV7Gen::with_seed(Arc::new(ManualClock::new(Timestamp::from_millis(at))), 77).next_id()
 }

@@ -10,6 +10,7 @@ pub mod forget;
 pub mod fsutil;
 pub mod import_v04;
 pub mod inspect;
+pub mod integrity;
 mod journal;
 mod json;
 pub mod key;

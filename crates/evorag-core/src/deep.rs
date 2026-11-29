@@ -5,15 +5,20 @@
 //! 種類と形式でストアとして開いて調べる。写しは調べ終えたら消す。
 //!
 //! 調べることごとに 1 つの関数にする (03 §10.1 の表の行)。
+//! - 記録の整合 ([`integrity_check`])。ジャーナルは、データ根のものを読むだけで DB の写しと比べる。
 //! - 導出のし直しの照合 ([`derive_check`])。
 //! - 忘れた値の残りの走査 ([`forget_scan`])。ジャーナルと索引と退避は、データ根のものを読むだけで調べる (ジャーナルは
 //!   読むだけ、語彙の索引と退避の DB は一時のフォルダに写してから開く)。
-//! - 記録の整合は、M5.4 の続きの PR で足す。
 //!
 //! 結果は ID と件数だけで、値と本文を持たない (NFR-502)。
 
+mod integrity;
 mod scan;
 
+pub use integrity::{
+    Integrity, IntegrityCheck, IntegrityError, JournalDiff, LinkFaults, LookupFaults, RecordFaults,
+    Sourceless, integrity_check,
+};
 pub use scan::{BackupLeftovers, ForgetScan, Leftovers, ScanError, forget_scan};
 
 use std::path::{Path, PathBuf};
@@ -145,6 +150,9 @@ pub struct RootCopy {
     dir: PathBuf,
     /// 写しの元のデータ根 (ジャーナル・索引・退避を読むだけで調べる)。
     source: PathBuf,
+    /// 写しをストアとして開く前の `journal.last_seq` (無ければ 0)。ストアとして開くと、写しの側でジャーナルの印を
+    /// 書いて値が変わるため、開く前に読んでおく。`meta` を読めなければ `None`。
+    journal_seq: Option<u64>,
     _lock: Option<DataRootLock>,
 }
 
@@ -165,6 +173,7 @@ impl RootCopy {
             store: None,
             dir,
             source: data_root.to_path_buf(),
+            journal_seq: None,
             _lock: lock,
         };
         // 写しは会話を含むので、ほかの利用者が読めないフォルダとファイルにする。
@@ -174,6 +183,11 @@ impl RootCopy {
         let copy = root.join(DB_FILE);
         fsutil::prepare_private_file(&copy)?;
         std::fs::copy(&file, &copy)?;
+        out.journal_seq = evorag_store::inspect::copy_meta(&copy).map(|m| {
+            m.get(meta::JOURNAL_LAST_SEQ)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0)
+        });
         let clock = Arc::new(SystemClock);
         let (kinds, plan) = evorag_memory::v05_root();
         let (store, _) = Store::open_with(

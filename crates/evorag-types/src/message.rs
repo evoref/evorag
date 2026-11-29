@@ -1200,6 +1200,27 @@ message_keys! {
     DoctorDeepNoDatabase => "doctor.deep_no_database",
     /// 引数: `detail`。
     DoctorDeepFailed => "doctor.deep_failed",
+    /// 記録の整合 (03 §10.1)。
+    DoctorDeepIntegrityStart => "doctor.deep_integrity_start",
+    /// 引数: `corrupt`、`unreadable`、`bad_keys`。
+    DoctorDeepIntegrityRecords => "doctor.deep_integrity_records",
+    /// 種類ごとの壊れた記録。引数: `kind`、`corrupt`、`unreadable`。
+    DoctorDeepIntegrityRecordKind => "doctor.deep_integrity_record_kind",
+    /// 引数: `dangling`、`unowned`、`unpaired`、`missing`、`extra`。
+    DoctorDeepIntegrityLinks => "doctor.deep_integrity_links",
+    /// 引数: `stale`、`missing`、`extra`。
+    DoctorDeepIntegrityLookups => "doctor.deep_integrity_lookups",
+    /// 引数: `missing`、`inverted`。
+    DoctorDeepIntegrityJournal => "doctor.deep_integrity_journal",
+    /// 種類ごとの、ジャーナルにあって DB に無い記録。引数: `kind`、`count`。
+    DoctorDeepIntegrityJournalKind => "doctor.deep_integrity_journal_kind",
+    /// ジャーナルの壊れた行と欠けた組 (知らせ)。引数: `bad`、`groups`。
+    DoctorDeepIntegrityJournalLines => "doctor.deep_integrity_journal_lines",
+    DoctorDeepIntegrityJournalUnknown => "doctor.deep_integrity_journal_unknown",
+    /// 引数: `chunks`、`embeddings`、`blobs`、`feedback`、`segments`、`ledgers`、`units`。
+    DoctorDeepIntegritySourceless => "doctor.deep_integrity_sourceless",
+    DoctorDeepIntegrityOk => "doctor.deep_integrity_ok",
+    DoctorDeepIntegrityNext => "doctor.deep_integrity_next",
     DoctorDeepDeriveStart => "doctor.deep_derive_start",
     DoctorDeepDeriveSelectionRecorded => "doctor.deep_derive_selection_recorded",
     DoctorDeepDeriveSelectionNoSelection => "doctor.deep_derive_selection_no_selection",
