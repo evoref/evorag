@@ -14,8 +14,14 @@
 //! **依存の規則**: このモジュールは、旧エンジンのモジュール (`facts`・`fold`・`correction`・`note`・`extract`・
 //! `table`・`forget`・`mask`・`view`・`gates`) に依存しない (旧エンジンは v0.5 の判定の前に外す、08 §2.6)。
 
+mod forget;
 #[cfg(test)]
 mod tests;
+
+pub use forget::{
+    ForgetError, ForgetOptions, ForgetPlan, ForgetWarning, ForgetWorld, Planned, RedactedTurn,
+    ScrubbedLedger, TurnView, affected_units, plan_forget, plan_hash,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 
