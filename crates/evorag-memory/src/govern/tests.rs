@@ -315,3 +315,157 @@ fn a_superseded_free_unit_is_still_a_value_row() {
     assert_eq!(plan.forgotten, [id(1)]);
     assert_eq!(plan.turns[0].text, "[伏せ字]は先月やめました。");
 }
+
+fn set_of(directives: Vec<(Id, DirectiveBody)>) -> crate::apply::DirectiveSet {
+    crate::apply::DirectiveSet::new(directives, "[伏せ字]", |s: &str| s.to_owned())
+}
+
+fn values(g: &evorag_types::api::UnitGroup) -> Vec<String> {
+    g.rows
+        .iter()
+        .map(|r| match r {
+            evorag_types::api::UnitRow::Value { value, .. } => value.clone(),
+            evorag_types::api::UnitRow::Vacant { .. } => "(vacant)".into(),
+            evorag_types::api::UnitRow::RuleOnly { .. } => "(rule)".into(),
+        })
+        .collect()
+}
+
+/// 辞書の属性の組の行: 今の値 → `Contested` の順。今の値が無く履歴か `Contested` があれば、今の値が消えた行も振る。
+/// 値が無く後継まで効く private の指示だけが残る属性にも行を振る (04 §7.1 の「番号を振る行」)。
+///
+/// verifies: 04 §7.1 (番号を振る行), 07 §3 (`/memory`)
+#[test]
+fn the_unit_list_numbers_value_vacant_and_rule_only_rows() {
+    let mut contested = unit(2, "residence", "汐見坂", UnitState::Contested, &[20]);
+    contested.body.against = Some(id(1));
+    let units = vec![
+        unit(1, "residence", "港南台", UnitState::Live, &[10]),
+        contested,
+        unit(3, "occupation", "会社員", UnitState::Superseded, &[30]),
+    ];
+    let first = unit(9, "dietary", "くるみ", UnitState::Live, &[5]);
+    let rule = private_body(&KEY, &first, PrivateScope::Successors);
+    let set = set_of(vec![(id(40), rule)]);
+    let groups = unit_groups(&units, &set, crate::b3::Dictionary::bundled(), &KEY);
+    let by_aspect = |a: &str| {
+        groups
+            .iter()
+            .find(|g| g.aspect == evorag_types::api::UnitAspect::Dict(a.into()))
+            .unwrap_or_else(|| panic!("no {a} group in {groups:?}"))
+    };
+    assert_eq!(values(by_aspect("residence")), ["港南台", "汐見坂"]);
+    assert_eq!(
+        values(by_aspect("occupation")),
+        ["(vacant)"],
+        "only history"
+    );
+    assert_eq!(by_aspect("occupation").history, 1);
+    assert_eq!(
+        values(by_aspect("dietary")),
+        ["(rule)"],
+        "a successor rule only"
+    );
+}
+
+/// 自由記述の属性の単位は、過去形で終えたものも単位ごとに値の行。出来事は日付の新しい順。
+#[test]
+fn free_units_are_value_rows_and_episodes_come_by_date() {
+    let mut ended = unit(
+        1,
+        "通っているジム",
+        "北口ジム",
+        UnitState::Superseded,
+        &[10],
+    );
+    ended.body.free = true;
+    let episode = |n: u64, value: &str, day: &str| {
+        let mut u = unit(n, "event", value, UnitState::Live, &[n]);
+        u.body.layer = UnitLayer::Episode;
+        u.body.state = None;
+        u.body.when = Some(crate::unit::UnitWhen {
+            from: Some(day.into()),
+            to: None,
+            basis: crate::unit::WhenBasis::Stated,
+        });
+        u
+    };
+    let units = vec![
+        ended,
+        episode(2, "引っ越し", "2026-03-01"),
+        episode(3, "旅行", "2026-05-01"),
+    ];
+    let groups = unit_groups(
+        &units,
+        &set_of(Vec::new()),
+        crate::b3::Dictionary::bundled(),
+        &KEY,
+    );
+    assert_eq!(groups.len(), 2, "{groups:?}");
+    assert_eq!(
+        values(&groups[0]),
+        ["北口ジム"],
+        "an ended free unit is a value row"
+    );
+    assert_eq!(
+        values(&groups[1]),
+        ["旅行", "引っ越し"],
+        "the newest date first"
+    );
+}
+
+/// private の理由は、利用者が選んだ値・後継の規則で private になった値・削除で足した指示で private の値を見分ける
+/// (04 §7.5 の「private の理由の表示」)。
+#[test]
+fn private_reasons_tell_chosen_successor_and_kept_after_delete() {
+    use evorag_types::api::PrivateCause;
+    let chosen = unit(1, "dietary", "くるみ", UnitState::Live, &[10]);
+    let later = unit(2, "dietary", "落花生", UnitState::Live, &[30]);
+    let kept = unit(3, "residence", "港南台", UnitState::Live, &[15]);
+    let mut delete = private_body(&KEY, &kept, PrivateScope::ValueOnly);
+    delete.origin = DirectiveOrigin::Delete.name().to_owned();
+    delete.at = None;
+    let set = set_of(vec![
+        (
+            id(20),
+            private_body(&KEY, &chosen, PrivateScope::Successors),
+        ),
+        (id(50), delete),
+    ]);
+    let info = |u| private_info(&set, &KEY, u).expect("private");
+    assert_eq!(
+        info(&chosen).causes,
+        [PrivateCause::Chosen {
+            scope: evorag_types::api::PrivateScope::Successors
+        }]
+    );
+    assert_eq!(info(&later).causes, [PrivateCause::Successor]);
+    assert_eq!(info(&kept).causes, [PrivateCause::KeptAfterDelete]);
+}
+
+/// 行の参照は、表示したときの状態の種類と時制で今もある単位だけを指す。履歴は置き換えた時刻の新しい順。
+///
+/// verifies: 04 §7.1 (番号: 指した行が変わっていたら実行しない), 04 §7.4 (`/memory history`)
+#[test]
+fn a_row_reference_finds_only_the_same_state_and_history_is_newest_first() {
+    let live = unit(1, "residence", "港南台", UnitState::Live, &[10]);
+    let r = unit_ref(&live);
+    let mut moved = live.clone();
+    moved.body.state = Some(UnitState::Superseded);
+    assert!(find_unit(std::slice::from_ref(&live), &r).is_some());
+    assert!(
+        find_unit(std::slice::from_ref(&moved), &r).is_none(),
+        "the row changed"
+    );
+    let mut a = unit(2, "residence", "汐見坂", UnitState::Superseded, &[20]);
+    a.body.state_at = Some(100);
+    let mut b = unit(3, "residence", "霧ヶ丘", UnitState::Superseded, &[30]);
+    b.body.state_at = Some(200);
+    let group = evorag_types::api::FactGroupKey {
+        subject: evorag_types::api::FactSubject::User,
+        attribute: "residence".into(),
+    };
+    let hist = unit_history(&[a, b, live], &set_of(Vec::new()), &KEY, &group);
+    let vals: Vec<&str> = hist.iter().map(|h| h.value.as_str()).collect();
+    assert_eq!(vals, ["霧ヶ丘", "汐見坂"]);
+}

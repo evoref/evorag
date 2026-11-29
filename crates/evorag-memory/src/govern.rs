@@ -18,12 +18,14 @@ mod forget;
 mod ops;
 #[cfg(test)]
 mod tests;
+mod view;
 
 pub use forget::{
     ForgetError, ForgetOptions, ForgetPlan, ForgetWarning, ForgetWorld, Planned, RedactedTurn,
     ScrubbedLedger, TurnView, affected_units, plan_forget, plan_hash,
 };
 pub use ops::{adopt_body, private_body, privates_on, release_body};
+pub use view::{find_unit, private_info, released_with, unit_groups, unit_history, unit_ref};
 
 use std::collections::{BTreeMap, BTreeSet};
 
