@@ -9,6 +9,7 @@ pub mod draft;
 pub mod forget;
 pub mod input;
 pub mod markdown;
+pub mod old_root;
 pub mod render;
 pub mod run;
 pub mod slash;

@@ -244,11 +244,13 @@ fn band_lines(app: &App, t: &TurnView, width: usize, lines: &mut Vec<Line<'stati
 /// `/private` の確認の画面の本文 (07 §3): 消しはしないこと、今のセッションのこれまでのやり取りには残ること、
 /// llama-server には今の値を送らなくなるだけであること、多値の属性では兄弟の値が対象にならないこと、
 /// `llm.allow_remote` の構成では発話の本文が外の機械に出うること。効く範囲を選べ、既定のまま Enter で実行する。
+/// 示す範囲は `scopes` (単位の参照の選べる範囲。「後継まで」は辞書の属性の `world` だけ、04 §7.5) だけ。
 pub fn private_confirm_text(
     app: &App,
     label: &str,
     multi: bool,
     scope: evorag_types::api::PrivateScope,
+    scopes: &[evorag_types::api::PrivateScope],
 ) -> String {
     use evorag_types::api::PrivateScope;
     let c = &app.catalog;
@@ -269,6 +271,9 @@ pub fn private_confirm_text(
         ),
         (PrivateScope::ValueOnly, MessageKey::UiPrivateScopeValueOnly),
     ] {
+        if !scopes.contains(&s) {
+            continue;
+        }
         let cursor = if s == scope { "▶" } else { " " };
         text.push_str(&format!("\n{cursor} {}", c.key(k)));
     }
@@ -479,21 +484,27 @@ pub fn draw(app: &App, f: &mut Frame) {
             );
         }
         Mode::ConfirmPrivate {
+            target,
             label,
             multi,
             scope,
-            ..
         } => {
             let r = centered(area, 78, 20);
             f.render_widget(Clear, r);
             f.render_widget(
-                Paragraph::new(private_confirm_text(app, label, *multi, *scope))
-                    .wrap(Wrap { trim: false })
-                    .block(
-                        Block::new()
-                            .borders(Borders::ALL)
-                            .title(app.catalog.key(MessageKey::UiPrivateTitle)),
-                    ),
+                Paragraph::new(private_confirm_text(
+                    app,
+                    label,
+                    *multi,
+                    *scope,
+                    target.private_scopes(),
+                ))
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::new()
+                        .borders(Borders::ALL)
+                        .title(app.catalog.key(MessageKey::UiPrivateTitle)),
+                ),
                 r,
             );
         }
@@ -533,6 +544,21 @@ pub fn draw(app: &App, f: &mut Frame) {
                         Block::new()
                             .borders(Borders::ALL)
                             .title(format!(" {} ", app.catalog.key(MessageKey::UiForgetTitle))),
+                    ),
+                r,
+            );
+        }
+        Mode::ConfirmDeleteOldRoot(ask) => {
+            // `/delete` の前に古い根の処分を求める (04 §7.1、07 §3)。
+            let r = centered(area, 78, 18);
+            f.render_widget(Clear, r);
+            f.render_widget(
+                Paragraph::new(app.old_root_text(ask))
+                    .wrap(Wrap { trim: false })
+                    .block(
+                        Block::new()
+                            .borders(Borders::ALL)
+                            .title(format!(" {} ", app.catalog.key(MessageKey::UiOldRootTitle))),
                     ),
                 r,
             );

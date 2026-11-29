@@ -248,6 +248,65 @@ message_keys! {
     UiFactsDoneRevert => "ui.facts.done_revert",
     UiFactsDoneUnblock => "ui.facts.done_unblock",
     UiFactsSlowNext => "ui.facts.slow_next",
+    // v0.5 の単位の一覧 (07 §3 の `/memory`、04 §7.1)。行の形は事実の一覧のキーを使い回し、違う分だけを足す。
+    /// 出来事 (`episode`) の行の前の見出し。
+    UiUnitsEpisodes => "ui.units.episodes",
+    /// 出来事の行。引数: `n`・`when`・`subject`・`attr`・`value`・`marks`。
+    UiUnitsEpisodeRow => "ui.units.episode_row",
+    /// 出来事の日付の範囲。引数: `from`・`to`。
+    UiUnitsDateRange => "ui.units.date_range",
+    /// 終わりだけが分かる日付。引数: `to`。
+    UiUnitsDateUntil => "ui.units.date_until",
+    UiUnitsDateNone => "ui.units.date_none",
+    /// 日付の決め方の印 (相対の日付を発話のときから解いた)。
+    UiUnitsDateRelative => "ui.units.date_relative",
+    /// 日付の決め方の印 (発話のときの日付)。
+    UiUnitsDateUtterance => "ui.units.date_utterance",
+    /// 日付の決め方の印 (UTC からのずれが無いターンの日付)。
+    UiUnitsDateNoOffset => "ui.units.date_no_offset",
+    /// 値の行の印 (自由記述の属性の `world` の単位で、状態が `Superseded`)。
+    UiUnitsMarkSuperseded => "ui.units.mark_superseded",
+    /// 導出が今の入力で済んでいない (行や private の印が変わりうる)。
+    UiUnitsNoteDeriving => "ui.units.note_deriving",
+    /// まだ台帳の無い区切りがある。引数: `n`。
+    UiUnitsNotePending => "ui.units.note_pending",
+    /// 取り込んだ古い根が残っている。引数: `path`。
+    UiUnitsNoteOldRoot => "ui.units.note_old_root",
+    /// 忘れた単位の一覧で、自由記述の属性 (名前を示さない、04 §7.5)。
+    UiUnitsFreeAspect => "ui.units.free_aspect",
+    /// 忘れた単位の一覧の行。引数: `n`・`label`・`at`・`how`・`sessions`。
+    UiUnitsForgottenRow => "ui.units.forgotten_row",
+    /// 忘れた単位の一覧で、entity も属性も持たない指示。
+    UiUnitsForgottenNoLabel => "ui.units.forgotten_no_label",
+    /// 置き換えた時刻の分からない履歴の行。引数: `n`・`value`・`marks`。
+    UiUnitsHistoryRowUndated => "ui.units.history_row_undated",
+    /// 中止の理由: 根拠の文に値の跡がまったく無い (F11)。
+    UiForgetWarnNoTrace => "ui.forget.warn_no_trace",
+    /// まとめて忘れる単位の見出し (2 件以上のとき)。引数: `n`。
+    UiForgetForgotten => "ui.forget.forgotten",
+    // 古い根の処分を先に求める (04 §7.1、07 §3 の `/forget`・`/delete`)。
+    UiOldRootTitle => "ui.old_root.title",
+    /// 忘れるの確認の先頭。引数: `path`。
+    UiOldRootForgetHead => "ui.old_root.forget_head",
+    /// 削除の前の確認の先頭。引数: `path`。
+    UiOldRootDeleteHead => "ui.old_root.delete_head",
+    /// 取り込みで除いたターンの数。引数: `n`。
+    UiOldRootExcluded => "ui.old_root.excluded",
+    UiOldRootDisposable => "ui.old_root.disposable",
+    /// 前の処分が途中で止まっている (`*.deleting-*`)。
+    UiOldRootResume => "ui.old_root.resume",
+    UiOldRootChoiceForget => "ui.old_root.choice_forget",
+    UiOldRootChoiceDelete => "ui.old_root.choice_delete",
+    UiOldRootChoiceCancel => "ui.old_root.choice_cancel",
+    UiOldRootChoiceClose => "ui.old_root.choice_close",
+    UiOldRootDisposing => "ui.old_root.disposing",
+    /// 引数: `n` (一緒に消した古い根の退避の数)。
+    UiOldRootDisposed => "ui.old_root.disposed",
+    /// 処分の後に、忘れるの見本を求め直した。
+    UiOldRootThenForget => "ui.old_root.then_forget",
+    /// 確認の画面を閉じたが、処分は続いている。
+    UiOldRootContinues => "ui.old_root.continues",
+    UiOldRootHint => "ui.old_root.hint",
     UiPanelHint => "ui.panel.hint",
     UiPrivateTitle => "ui.private.title",
     /// 引数: `label` (主語・属性・値)。

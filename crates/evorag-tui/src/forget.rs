@@ -6,14 +6,16 @@
 //! - 実行したときに見本が古くなっていたら、コアは新しい見本を返す。画面は、それに置き換えて、もう一度 Enter を
 //!   待つ。
 //! - 忘れた後は、新しい一覧に番号を結び付け直し、`broken/` にファイルがあれば消すかを尋ねる (04 §7.2)。
+//! - 取り込んだ古い根が残っているときは、画面の先頭で古い根の処分を先に求める (04 §7.1、`old_root`)。
 
 use evorag_types::MessageKey;
 use evorag_types::api::{
-    Command, Event, FactKey, FactRow, FactSubject, ForgetOptions, ForgetPreview, ForgetWarning,
-    Role,
+    Command, Event, ForgetOptions, Role, UnitForgetPreview, UnitForgetWarning, UnitLabel, UnitRef,
+    UnitRow,
 };
 
-use crate::app::{Action, App, Key, Mode, fact_rows};
+use crate::app::{Action, App, Key, Mode, unit_rows};
+use crate::old_root::{OldRootAsk, OldRootThen};
 
 /// 確認の画面の選択の行 (表示の順)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,12 +66,14 @@ impl Choice {
 /// `/forget` の確認の画面の状態。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForgetConfirm {
-    pub target: FactKey,
-    /// 対象の行 (主語・属性・値)。
+    pub target: UnitRef,
+    /// 対象の行 (entity・属性・値)。
     pub label: String,
     pub options: ForgetOptions,
     /// 今の選択の見本。届くまでは `None` (「数えています」)。
-    pub preview: Option<ForgetPreview>,
+    pub preview: Option<UnitForgetPreview>,
+    /// 取り込んだ古い根が残っている (実行の前に処分を求める、04 §7.1)。
+    pub old_root: Option<OldRootAsk>,
     /// 選択の欄を開いている (畳んで置くのが既定)。
     pub choices_open: bool,
     /// 選択の欄で選んでいる行 ([`Choice::ALL`] の位置)。
@@ -83,12 +87,13 @@ pub struct ForgetConfirm {
 }
 
 impl ForgetConfirm {
-    pub fn new(target: FactKey, label: String) -> Self {
+    pub fn new(target: UnitRef, label: String) -> Self {
         Self {
             target,
             label,
             options: ForgetOptions::default(),
             preview: None,
+            old_root: None,
             choices_open: false,
             row: 0,
             promise_open: false,
@@ -97,8 +102,8 @@ impl ForgetConfirm {
         }
     }
 
-    fn preview_command(&self) -> Action {
-        Action::Command(Command::PreviewForget {
+    pub(crate) fn preview_command(&self) -> Action {
+        Action::Command(Command::PreviewUnitForget {
             target: self.target.clone(),
             options: self.options,
         })
@@ -114,12 +119,17 @@ impl App {
             self.notice(m);
             return Vec::new();
         }
-        match self.fact_row(n) {
-            Some((g, r @ FactRow::Value { .. })) => {
+        // 値の行 (今の値・`Contested` の値・自由記述の属性と出来事の単位) にだけ当てる (04 §7.1)。
+        match self.unit_row(n) {
+            Some((g, r @ UnitRow::Value { .. })) => {
                 let label = self.row_label(&g, &r);
-                let FactRow::Value { key, .. } = r else {
+                let UnitRow::Value { key, .. } = r else {
                     return Vec::new();
                 };
+                if !key.forgettable() {
+                    self.not_allowed();
+                    return Vec::new();
+                }
                 let confirm = ForgetConfirm::new(key, label);
                 let ask = confirm.preview_command();
                 self.mode = Mode::ConfirmForget(Box::new(confirm));
@@ -148,6 +158,9 @@ impl App {
                     // 実行は取り消せない。結果は後で知らせる。
                     let m = self.catalog.key(MessageKey::UiForgetContinues);
                     self.notice(m);
+                } else if f.old_root.as_ref().is_some_and(|a| a.disposing) {
+                    let m = self.catalog.key(MessageKey::UiOldRootContinues);
+                    self.notice(m);
                 }
                 return out;
             }
@@ -166,6 +179,14 @@ impl App {
                 f.preview = None;
                 out.push(f.preview_command());
             }
+            Key::Enter { newline: false } if !f.sending && f.old_root.is_some() => {
+                // 古い根が残っている間は忘れずに、先に処分を求める (04 §7.1)。
+                if let Some(ask) = f.old_root.as_mut()
+                    && let Some(a) = self.old_root_enter(ask)
+                {
+                    out.push(a);
+                }
+            }
             Key::Enter { newline: false } if !f.sending => {
                 match f.preview.as_ref().map(|p| &p.plan) {
                     None => {
@@ -177,7 +198,7 @@ impl App {
                         self.notice(m);
                     }
                     Some(Ok(hash)) => {
-                        out.push(Action::Command(Command::ForgetFact {
+                        out.push(Action::Command(Command::ForgetUnit {
                             target: f.target.clone(),
                             options: f.options,
                             plan: hash.clone(),
@@ -208,7 +229,7 @@ impl App {
         }
     }
 
-    /// 後で尋ねることにした `broken/` の問いを開く (事実の一覧の窓を開いたとき)。
+    /// 後で尋ねることにした `broken/` の問いを開く (単位の一覧の窓を開いたとき)。
     pub(crate) fn ask_pending_broken(&mut self) {
         if let Some(n) = self.pending_broken.take() {
             self.mode = Mode::ConfirmBroken { n };
@@ -218,15 +239,21 @@ impl App {
     /// 忘れるの見本・結果と、伏せたターンのイベント。扱ったら `true`。
     pub(crate) fn on_forget_event(&mut self, ev: &Event) -> bool {
         match ev {
-            Event::ForgetPreviewInfo { preview } => {
+            Event::UnitForgetPreviewInfo { preview } => {
                 if let Mode::ConfirmForget(f) = &mut self.mode
                     && f.target == preview.target
                     && f.options == preview.options
                 {
+                    // 見本の知らせで古い根の問いを開く。問いを開いた後の状態 (見つからないなど) は、そのまま使う。
+                    match (&preview.old_root, &f.old_root) {
+                        (Some(n), None) => f.old_root = Some(OldRootAsk::new(n.clone())),
+                        (None, Some(a)) if !a.disposing => f.old_root = None,
+                        _ => {}
+                    }
                     f.preview = Some(preview.clone());
                 }
             }
-            Event::ForgetRejected {
+            Event::UnitForgetRejected {
                 error,
                 preview,
                 list,
@@ -234,12 +261,23 @@ impl App {
                 self.forget_pending = false;
                 let m = self.catalog.message(error);
                 self.notice(m.clone());
+                // 古い根が残っていた: 確認の画面を閉じずに古い根の状態を照会し、処分を求める (04 §7.1)。
+                if error.key == MessageKey::ForgetOldRootKept
+                    && let Mode::ConfirmForget(f) = &mut self.mode
+                {
+                    f.sending = false;
+                    self.outbox.push(Action::Command(Command::ShowOldRoot));
+                    return true;
+                }
                 // 見本が古くなっていた・伏せ字にできなくなった: 新しい見本に置き換えて、もう一度 Enter を待つ。
                 if let (Some(p), Mode::ConfirmForget(f)) = (preview, &mut self.mode)
                     && f.target == p.target
                 {
                     f.options = p.options;
                     f.preview = Some(p.clone());
+                    if f.old_root.is_none() {
+                        f.old_root = p.old_root.clone().map(OldRootAsk::new);
+                    }
                     f.sending = false;
                     return true;
                 }
@@ -248,11 +286,11 @@ impl App {
                 }
                 if let Some(list) = list {
                     // 「一覧が更新されました」と出し、新しい一覧を出す (04 §7.1)。
-                    self.facts.history = None;
-                    self.show_facts(list.clone(), Some(m));
+                    self.units.history = None;
+                    self.show_units(list.clone(), Some(m));
                 }
             }
-            Event::FactForgotten {
+            Event::UnitForgotten {
                 list,
                 redacted,
                 journal_pending,
@@ -283,14 +321,14 @@ impl App {
                     let m = self.catalog.key(MessageKey::CliForgetJournalPending);
                     self.notice(m);
                 }
-                // 番号が変わるので、新しい一覧を出し、番号をそれに結び付ける。履歴と忘れた事実の番号は使えなくする。
-                self.facts.history = None;
-                self.facts.forgotten = None;
+                // 番号が変わるので、新しい一覧を出し、番号をそれに結び付ける。履歴と忘れた単位の番号は使えなくする。
+                self.units.history = None;
+                self.units.forgotten = None;
                 match list {
-                    Some(list) => self.show_facts(list.clone(), Some(done)),
+                    Some(list) => self.show_units(list.clone(), Some(done)),
                     None => {
                         // 一覧を読み直せなかった: 前の番号は使えなくし、開き直すよう案内する (忘れるは済んでいる)。
-                        self.facts.list = None;
+                        self.units.list = None;
                         let m = self.catalog.key(MessageKey::UiForgetListUnreadable);
                         self.notice(m);
                     }
@@ -342,42 +380,61 @@ impl App {
         true
     }
 
-    /// 影響するほかの事実の行: 最後に表示した一覧にあれば、その番号を添える。
-    fn affected_label(&self, key: &FactKey) -> String {
-        let numbered = self.facts.list.as_ref().and_then(|list| {
-            fact_rows(list)
+    /// 見本に示す単位の行: 最後に表示した一覧にあれば、その番号を添える。無ければ entity・属性・値。
+    fn unit_label(&self, label: &UnitLabel) -> String {
+        let numbered = self.units.list.as_ref().and_then(|list| {
+            unit_rows(list)
                 .into_iter()
                 .enumerate()
-                .find(|(_, (_, r))| matches!(r, FactRow::Value { key: k, .. } if k == key))
+                .find(|(_, (_, r))| matches!(r, UnitRow::Value { key: k, .. } if *k == label.key))
                 .map(|(i, (g, r))| format!("F{} {}", i + 1, self.row_label(g, r)))
         });
         numbered.unwrap_or_else(|| {
-            let subject = match &key.subject {
-                FactSubject::User => self.catalog.key(MessageKey::UiFactsSelf),
-                FactSubject::Named(n) => n.clone(),
-            };
-            self.catalog
-                .fact_label(&subject, &self.catalog.attribute(&key.attribute))
+            let head = self.catalog.fact_label(
+                &self.subject_label(&label.key.entity),
+                &self.aspect_label(&label.key.aspect),
+            );
+            format!("{head}: {}", label.value)
         })
     }
 
     /// 確認の画面の本文 (07 §3)。
     pub fn forget_text(&self, f: &ForgetConfirm) -> String {
         let c = &self.catalog;
-        let mut lines = vec![c.with(MessageKey::UiForgetTarget, &[("label", &f.label)])];
+        let mut lines = Vec::new();
+        // 古い根が残っていれば、画面の先頭で処分を求める (07 §3 の `/forget` の「古い根」)。
+        if let Some(ask) = &f.old_root {
+            lines.extend(self.old_root_lines(ask, OldRootThen::Forget));
+            lines.push(String::new());
+        }
+        lines.push(c.with(MessageKey::UiForgetTarget, &[("label", &f.label)]));
         lines.push(String::new());
         match &f.preview {
             None => lines.push(c.key(MessageKey::UiForgetCounting)),
             Some(p) => {
                 match &p.plan {
-                    Err(w) => {
-                        let reason = c.key(match w {
-                            ForgetWarning::UnreadableTurn => MessageKey::UiForgetWarnUnreadable,
-                            ForgetWarning::StaleSource => MessageKey::UiForgetWarnStale,
-                            ForgetWarning::ValueMismatch => MessageKey::UiForgetWarnValue,
-                            ForgetWarning::MismatchedTurn => MessageKey::UiForgetWarnMismatched,
-                        });
-                        lines.push(c.with(MessageKey::UiForgetWarning, &[("reason", &reason)]));
+                    Err(ws) => {
+                        // 当たった理由を、種類ごとに 1 つずつ並べる (同じ理由のターンが複数あっても 1 つ)。
+                        let mut reasons: Vec<String> = Vec::new();
+                        for w in ws {
+                            let r = c.key(match w {
+                                UnitForgetWarning::UnreadableTurn(_) => {
+                                    MessageKey::UiForgetWarnUnreadable
+                                }
+                                UnitForgetWarning::StaleAnchor(_) => MessageKey::UiForgetWarnStale,
+                                UnitForgetWarning::ValueMismatch(_) => {
+                                    MessageKey::UiForgetWarnValue
+                                }
+                                UnitForgetWarning::NoTrace(_) => MessageKey::UiForgetWarnNoTrace,
+                            });
+                            if !reasons.contains(&r) {
+                                reasons.push(r);
+                            }
+                        }
+                        lines.push(c.with(
+                            MessageKey::UiForgetWarning,
+                            &[("reason", &c.join_comma(&reasons))],
+                        ));
                     }
                     Ok(_) => {
                         lines.push(c.key(if p.options.redact {
@@ -406,32 +463,31 @@ impl App {
                         }
                     }
                 }
+                // 同じ entity の同値類で、値の鍵が当たる単位をまとめて忘れる (まとめる履歴を含む)。
+                if p.forgotten.len() > 1 {
+                    lines.push(c.with(
+                        MessageKey::UiForgetForgotten,
+                        &[("n", &p.forgotten.len().to_string())],
+                    ));
+                    for u in &p.forgotten {
+                        lines.push(format!("  {}", self.unit_label(u)));
+                    }
+                }
                 let counts = [
                     (p.history_values, MessageKey::UiForgetHistory),
                     (p.skipped_unreadable, MessageKey::UiForgetSkipped),
-                    (p.unredacted_sources, MessageKey::UiForgetUnredacted),
-                    (p.source_outside, MessageKey::UiForgetSourceOutside),
-                    (p.whole_turns, MessageKey::UiForgetWhole),
-                    (p.mismatched_turns, MessageKey::UiForgetMismatched),
+                    (p.unredacted_sources.len(), MessageKey::UiForgetUnredacted),
                 ];
-                if p.other_turns > 0 {
-                    lines.push(c.with(
-                        MessageKey::UiForgetOthers,
-                        &[
-                            ("turns", &p.other_turns.to_string()),
-                            ("matches", &p.other_matches.to_string()),
-                        ],
-                    ));
-                }
                 for (n, k) in counts {
                     if n > 0 {
                         lines.push(c.with(k, &[("n", &n.to_string())]));
                     }
                 }
+                // 影響するほかの単位: 値が伏せ字に掛かるので、導き直すと消える (04 §7.1)。
                 if !p.affected.is_empty() {
                     lines.push(c.key(MessageKey::UiForgetAffected));
                     for a in &p.affected {
-                        lines.push(format!("  {}", self.affected_label(a)));
+                        lines.push(format!("  {}", self.unit_label(a)));
                     }
                 }
             }
@@ -464,6 +520,8 @@ impl App {
         lines.push(String::new());
         lines.push(c.key(if f.sending {
             MessageKey::UiForgetSending
+        } else if f.old_root.is_some() {
+            MessageKey::UiOldRootHint
         } else if f.choices_open {
             MessageKey::UiForgetHintOpen
         } else {
