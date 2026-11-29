@@ -57,7 +57,7 @@ use evorag_store::{
     Envelope, OpenError, OpenOptions, Read, Store, WriteOp, WriteRequest, Writer, WriterHandle,
     meta,
 };
-use evorag_types::api::{Command, Event, MemoryState, RecallState, RoleStatus};
+use evorag_types::api::{Command, Event, MemoryState, OldRootState, RecallState, RoleStatus};
 use evorag_types::{Clock, Id, IdGen, Message, MessageKey};
 use tokio::sync::{mpsc, oneshot};
 
@@ -2283,6 +2283,37 @@ async fn handle_command(inner: &Arc<Inner>, cmd: Command) {
             plan,
         } => forget_ops::run(inner, target, options, plan),
         Command::DiscardBroken => forget_ops::discard_broken(inner),
+        // 単位への統治の操作 (04 §7、M5.4)。中身はこの後の段で入れる。それまでは開発中の版として断る (v0.5 の根の
+        // 事実への操作と同じ文言)。
+        Command::ShowUnits
+        | Command::ShowUnitHistory { .. }
+        | Command::ShowForgottenUnits
+        | Command::SetUnitPrivate { .. }
+        | Command::UnsetUnitPrivate { .. }
+        | Command::AcceptUnit { .. }
+        | Command::RevertUnit { .. }
+        | Command::UnblockUnit { .. } => emit(
+            inner,
+            Event::UnitOpRejected {
+                error: Message::new(MessageKey::FactsDevelopmentBuild),
+                list: None,
+            },
+        ),
+        Command::PreviewUnitForget { .. } | Command::ForgetUnit { .. } => emit(
+            inner,
+            Event::UnitForgetRejected {
+                error: Message::new(MessageKey::FactsDevelopmentBuild),
+                preview: None,
+                list: None,
+            },
+        ),
+        Command::ShowOldRoot | Command::DisposeOldRoot { .. } => emit(
+            inner,
+            Event::OldRootRejected {
+                error: Message::new(MessageKey::FactsDevelopmentBuild),
+                state: OldRootState::NotImported,
+            },
+        ),
         _ => {}
     }
 }
