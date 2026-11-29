@@ -350,6 +350,20 @@ async fn sending_while_generating_is_rejected_and_shutdown_saves_the_partial_rep
     assert_eq!(turns[1].text, "考え");
 }
 
+/// 終了 (`shutdown`) が戻った後は、すぐにデータ根を開き直せる。止めた手順の中の切り離した仕事 (落とせない読み取り)
+/// がストアを持っていても、それが手放すまで待ってから戻る (戻った直後に根を開くと `Lock(InUse)` で断られていた)。
+///
+/// verifies: 03 §9 (データ根のロック), 02 §3 (終了)
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_releases_the_data_root_lock_before_returning() {
+    let dir = TempDir::new("core-shutdown-lock");
+    let llm = cassette(8192, "");
+    let (core, _rx) = start(dir.path(), &llm).await;
+    core.spawn_detached_reader(Duration::from_millis(500));
+    core.shutdown().await;
+    evorag_store::lock::DataRootLock::acquire(dir.path()).expect("the lock is free after shutdown");
+}
+
 /// 07 §6.1: プロンプトの言語は最初の起動で記録し、後で設定を変えても変わらない。
 /// verifies: AC-FR-909-1, AC-FR-909-2
 #[tokio::test(flavor = "multi_thread")]

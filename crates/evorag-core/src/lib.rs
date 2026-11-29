@@ -448,6 +448,8 @@ impl Activity {
 pub struct Core {
     inner: Arc<Inner>,
     commands: mpsc::UnboundedSender<Command>,
+    /// 複製の数を数える (終了のときに、複製の外が持つ `inner` の参照だけを待つ、[`Core::shutdown`])。
+    clones: Arc<()>,
 }
 
 fn llm_message(e: &LlmError) -> Message {
@@ -746,7 +748,11 @@ impl Core {
         // 忘れるの当て直し (04 §7.2 の「起動の順」): 書き手を作った後、照会と命令を受け付ける前。`Core` を返す
         // のはこの後なので、照会と命令は当て直しを終えてから届く。
         forgets::startup(&inner).await;
-        let core = Self { inner, commands };
+        let core = Self {
+            inner,
+            commands,
+            clones: Arc::new(()),
+        };
         let worker = core.inner.clone();
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
@@ -1163,6 +1169,17 @@ impl Core {
         self.inner.activity.touch();
     }
 
+    /// 試験のため: ストアを持ったまま `d` の間走り続ける、切り離した仕事を 1 つ出す (落とせない `spawn_blocking` の
+    /// 読み取りの代わり。終了のときに、その仕事がストアとデータ根のロックを手放すまで待つことを確かめる)。
+    #[doc(hidden)]
+    pub fn spawn_detached_reader(&self, d: std::time::Duration) {
+        let inner = self.inner.clone();
+        drop(tokio::task::spawn_blocking(move || {
+            let _read = inner.store.read();
+            std::thread::sleep(d);
+        }));
+    }
+
     /// 利用者が画面の外で入力している (外部のエディタ) 間は、裏の処理を出さない (06 §4)。
     pub fn hold(&self, on: bool) {
         self.inner
@@ -1371,8 +1388,29 @@ impl Core {
         if let Some(t) = thread {
             let _ = tokio::task::spawn_blocking(move || t.join()).await;
         }
+        // 止めた手順の中の切り離した仕事 (落とせない `spawn_blocking` の読み取りなど) が `Inner` の写しを持っている
+        // 間は、ストアとデータ根のロックが残る。戻る前に手放すため、写しが無くなるまで待つ (待ちすぎないように上限を
+        // 置く。上限を過ぎたら、仕事が終わったときに手放される)。呼び手が持つ `Core` の複製の分は待たない (複製を
+        // 落とすまでストアは残る)。
+        let started = std::time::Instant::now();
+        let background = |core: &Self| {
+            Arc::strong_count(&core.inner).saturating_sub(Arc::strong_count(&core.clones))
+        };
+        while background(&self) > 0 {
+            if started.elapsed() >= SHUTDOWN_RELEASE_WAIT {
+                tracing::warn!(
+                    refs = background(&self),
+                    "background work still holds the store; the data root lock is released when it ends"
+                );
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 }
+
+/// 終了のときに、切り離した仕事がストアを手放すのを待つ上限 ([`Core::shutdown`])。
+const SHUTDOWN_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Inner {
     /// 今の接続先と能力と名前の写し。
