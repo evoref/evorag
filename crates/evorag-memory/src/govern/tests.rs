@@ -271,3 +271,47 @@ fn private_off_finds_every_private_on_the_row() {
     let off = release_body(DirectiveOp::PrivateOff, id(20));
     assert_eq!(off.target, Some(id(20)));
 }
+
+/// 自由記述の属性の `world` の単位は、過去形で終えた (`Superseded` の) ものも値の行で、忘れるの計画を作れる
+/// (04 §7.1 の番号: 自由記述の属性の単位は置き換えが無いので、単位ごとに値の行)。
+#[test]
+fn a_superseded_free_unit_is_still_a_value_row() {
+    let mut u = unit(
+        1,
+        "通っているジム",
+        "北口ジム",
+        UnitState::Superseded,
+        &[10],
+    );
+    u.body.free = true;
+    u.body.anchors[0].end = u32::try_from("北口ジム".len()).unwrap();
+    u.body.anchors[0].s_end = u32::try_from("北口ジムは先月やめました。".len()).unwrap();
+    let before = derived(vec![u]);
+    let text = "北口ジムは先月やめました。";
+    let mut turns = BTreeMap::new();
+    turns.insert(
+        id(10),
+        TurnView {
+            id: id(10),
+            reply_to: None,
+            rev: 0,
+            text: Some(text),
+        },
+    );
+    let resolve = |s: &str| s.to_owned();
+    let world = ForgetWorld {
+        key: &KEY,
+        marker: "[伏せ字]",
+        before: &before,
+        directives: &[],
+        ledgers: &[],
+        turns: &turns,
+        resolve: &resolve,
+    };
+    let planned = plan_forget(&world, &before.units[0], ForgetOptions::default(), id(99)).unwrap();
+    let Planned::Ready(plan) = planned else {
+        panic!("{planned:?}")
+    };
+    assert_eq!(plan.forgotten, [id(1)]);
+    assert_eq!(plan.turns[0].text, "[伏せ字]は先月やめました。");
+}
