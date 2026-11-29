@@ -295,6 +295,14 @@ async fn current(inner: &Arc<Inner>) -> Option<Option<Profile>> {
         .map(|b| b.profile.clone())
 }
 
+/// 試験のため: 次のターンに置くプロファイルの単位の ID (行の順)。[`current`] と同じ選び方で、置けるものが無ければ
+/// `None`、作れたが行が無ければ空。
+pub(crate) async fn current_units(inner: &Arc<Inner>) -> Option<Vec<Id>> {
+    current(inner)
+        .await
+        .map(|p| p.map(|p| p.units).unwrap_or_default())
+}
+
 /// 次のターンに置くものの選び (05 §4.1 の「プロファイルの差し替え」)。要求を組み立てる前に作り、組み立てて古い
 /// 発言を省いたと分かったら [`Pick::compacted`] で決め直し、応答の要求を送るときに [`Pick::commit`] で覚える。
 pub(crate) struct Pick {

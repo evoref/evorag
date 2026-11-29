@@ -1095,6 +1095,54 @@ impl Core {
         out
     }
 
+    /// 試験のため: 種類 `kind` の読める記録 (ID の順。事例の走らせる側が、置き場所の状態を比べる、09 §3.5.2)。
+    #[doc(hidden)]
+    pub fn records(&self, kind: &str) -> Vec<evorag_store::Envelope> {
+        let mut out = Vec::new();
+        if let Ok(r) = self.inner.store.read() {
+            let _ = r.for_each(kind, |x| {
+                if let Read::Ok(e) = x {
+                    out.push(e);
+                }
+                true
+            });
+        }
+        out.sort_by_key(|e| e.id);
+        out
+    }
+
+    /// 試験のため: 次のターンに置くプロファイルの単位の ID (行の順、04 §5.4)。置けるものが無ければ `None`、作れたが
+    /// 行が無ければ空。
+    #[doc(hidden)]
+    pub async fn profile_units(&self) -> Option<Vec<Id>> {
+        profile::current_units(&self.inner).await
+    }
+
+    /// 試験のため: 語彙の索引に入れた単位の鍵の本文 (「属性 値」、単位の ID の順、04 §5.5)。
+    #[doc(hidden)]
+    pub fn indexed_unit_key_texts(&self) -> Vec<String> {
+        self.indexed_unit_keys()
+            .into_iter()
+            .filter_map(|id| ledgers::unit_keys::indexed_text(&self.inner, id))
+            .collect()
+    }
+
+    /// 試験のため: 呼び直すかの判定 (04 §5.2.1 の `needs_call`) が真の区切りの ID (何も書かない)。
+    #[doc(hidden)]
+    pub fn segments_to_call(&self) -> Vec<Id> {
+        ledgers::segments_to_call(&self.inner)
+    }
+
+    /// 試験のため: 語彙の索引に入っている文書の ID (チャンク・鍵の項目)。
+    #[doc(hidden)]
+    pub fn lexical_ids(&self) -> std::collections::HashSet<Id> {
+        self.inner
+            .index
+            .as_deref()
+            .map(|ix| ix.snapshot().ids_where(|_| true))
+            .unwrap_or_default()
+    }
+
     /// 試験のため: 記録した区切り (本体、ID の順)。
     #[doc(hidden)]
     pub fn segment_bodies(&self) -> Vec<evorag_memory::SegmentBody> {

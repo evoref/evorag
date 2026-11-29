@@ -985,6 +985,9 @@ async fn execute_forget(
     drop((facts, index));
     // 導出の指紋は消してあるので、すぐ導き直して書く (単位は同じ依頼で書いてある)。
     catch_up(inner).await;
+    // 伏せ字にしたターンのチャンクを、今の改訂の番号で作り直す (前の番号のチャンクは同じ依頼で消してある。09 §3.5.2
+    // の「検索の鍵と語彙・ベクトルの索引」の行)。本文の変わらないターン (`[非表示]` の範囲だけ) は何もしない。
+    crate::index_turns(inner, turns.clone());
     Forgot::Done {
         turns,
         journal_pending,

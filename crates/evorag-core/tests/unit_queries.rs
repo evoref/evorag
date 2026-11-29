@@ -868,3 +868,76 @@ async fn deleting_the_restating_session_keeps_the_successor_private() {
 fn llm_again() -> ReplayClient {
     chat(&[output(&["汐見坂"], &[unit(1, "residence", "汐見坂")])])
 }
+
+/// 忘れるで伏せ字にしたターンのチャンクは、起動し直さなくても今の改訂の番号で作り直され、語彙の索引に入る
+/// (前の番号のチャンクは索引から除かれる)。
+///
+/// verifies: 09 §3.5.2 (検索の鍵と語彙・ベクトルの索引の行), 04 §7.2 (索引), 04 §7.3
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redacted_utterance_is_chunked_again_at_its_new_revision() {
+    let dir = TempDir::new("unit-forget-rechunk");
+    let root = dir.path().to_path_buf();
+    let later = {
+        let seed = Seed::open(&root, NOW - 90 * MIN, 1);
+        seed.probe();
+        let b = seed.session("引っ越し");
+        seed.pair(b, "先月、汐見坂に引っ越しました。", "新しい街ですね。")
+    };
+    let llm = chat(&[output(&["引っ越し"], &[unit(1, "residence", "汐見坂")])]);
+    let (core, mut rx) = start(&root, NOW, &llm).await;
+    run_background(&core).await;
+    let chunks_of = |core: &Core| -> Vec<(Id, u32)> {
+        core.records(evorag_memory::KIND_CHUNK)
+            .into_iter()
+            .filter_map(|e| {
+                let b = e.body_as::<evorag_memory::ChunkBody>().ok()?;
+                (b.turn == later).then_some((e.id, b.src_rev.unwrap_or(0)))
+            })
+            .collect()
+    };
+    let before = chunks_of(&core);
+    assert!(!before.is_empty() && before.iter().all(|(_, r)| *r == 0));
+    core.command(Command::ShowUnits);
+    let Event::UnitsInfo { list } =
+        event_of(&mut rx, |e| matches!(e, Event::UnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    let target = value_rows(&list, "residence")[0].0.clone();
+    let options = evorag_types::api::ForgetOptions {
+        redact: true,
+        history: false,
+        echo: true,
+        others: false,
+    };
+    core.command(Command::PreviewUnitForget {
+        target: target.clone(),
+        options,
+    });
+    let Event::UnitForgetPreviewInfo { preview } = event_of(&mut rx, |e| {
+        matches!(e, Event::UnitForgetPreviewInfo { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    core.command(Command::ForgetUnit {
+        target,
+        options,
+        plan: preview.plan.expect("a plan"),
+    });
+    event_of(&mut rx, |e| matches!(e, Event::UnitForgotten { .. })).await;
+    core.settle().await;
+    let after = chunks_of(&core);
+    let lexical = core.lexical_ids();
+    core.shutdown().await;
+    assert!(!after.is_empty(), "the redacted utterance has chunks again");
+    assert!(
+        after.iter().all(|(id, r)| *r == 1 && lexical.contains(id)),
+        "{after:?}"
+    );
+    assert!(
+        before.iter().all(|(id, _)| !lexical.contains(id)),
+        "{before:?}"
+    );
+}
