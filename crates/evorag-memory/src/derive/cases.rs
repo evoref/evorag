@@ -1325,6 +1325,8 @@ const CASES_M5_4: &[(&str, &str)] = &[
     ("forget.toml", "FG55"),
     ("forget.toml", "FG30"),
     ("forget.toml", "FG31"),
+    ("governance.toml", "GV02"),
+    ("governance.toml", "GV03"),
     ("governance.toml", "GV04"),
     ("governance.toml", "GV05"),
     ("governance.toml", "GV06"),
