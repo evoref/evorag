@@ -598,3 +598,91 @@ async fn imported_private_and_forgotten_values_stay_hidden_in_recall_and_on_scre
         );
     }
 }
+
+/// 取り込んだ古い根: 照会で「残っている・処分できる」と示し、残っている間は忘れるを断る。処分すると古い根の
+/// フォルダが消え、照会は「処分した」になる (`evorag reset --old` と同じ関数)。
+///
+/// verifies: 04 §7.1 (古い根の処分を先に求める), 03 §10.2
+#[tokio::test(flavor = "multi_thread")]
+async fn the_old_root_is_shown_refuses_forgets_and_is_disposed() {
+    use evorag_types::api::{OldRootState, OldRootStatus, UnitAspect, UnitLayer, UnitRef};
+    let (_tmp, root, lock) = imported_fixture("v05-old-root");
+    let (core, mut rx, _) = Core::start_locked(
+        config(&root, RootFormat::V05),
+        Arc::new(cassette(0)),
+        Some(lock),
+    )
+    .await
+    .expect("start");
+    core.settle().await;
+    core.command(Command::ShowOldRoot);
+    let Event::OldRootInfo { state } =
+        until(&mut rx, |e| matches!(e, Event::OldRootInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    let OldRootState::Kept(notice) = state else {
+        panic!("the old root is kept: {state:?}");
+    };
+    assert_eq!(notice.status, OldRootStatus::Disposable);
+    let old = PathBuf::from(&notice.path);
+    assert!(old.join("evorag.redb").is_file(), "{}", old.display());
+
+    // 古い根が残っている間は、忘れるを断る (古い根に値が残るため)。
+    core.command(Command::ForgetUnit {
+        target: UnitRef {
+            unit: Id::from_bytes([1; 16]),
+            layer: UnitLayer::World,
+            entity: FactSubject::User,
+            aspect: UnitAspect::Dict("residence".into()),
+            vk: String::new(),
+            state: Some(FactStatus::Live),
+            tense: FactTense::Current,
+        },
+        options: ForgetOptions {
+            redact: true,
+            history: false,
+            echo: true,
+            others: false,
+        },
+        plan: evorag_types::api::ForgetPlanHash::new(String::new()),
+    });
+    let Event::UnitForgetRejected { error, .. } =
+        until(&mut rx, |e| matches!(e, Event::UnitForgetRejected { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(error.key, MessageKey::ForgetOldRootKept);
+    // セッションの削除も断る。
+    core.command(Command::OpenSession {
+        id: "01a1dc8a-17c0-7000-a698-4080bab12a02"
+            .parse()
+            .expect("an id"),
+    });
+    until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
+    core.command(Command::DeleteSession);
+    let Event::Rejected { error } = until(&mut rx, |e| matches!(e, Event::Rejected { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(error.key, MessageKey::DeleteOldRootKept);
+
+    core.command(Command::DisposeOldRoot { missing_ok: false });
+    let ev = until(&mut rx, |e| {
+        matches!(
+            e,
+            Event::OldRootDisposed { .. } | Event::OldRootRejected { .. }
+        )
+    })
+    .await;
+    assert!(matches!(ev, Event::OldRootDisposed { .. }), "{ev:?}");
+    assert!(!old.exists(), "the old root is removed");
+    core.command(Command::ShowOldRoot);
+    let Event::OldRootInfo { state } =
+        until(&mut rx, |e| matches!(e, Event::OldRootInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    core.shutdown().await;
+    assert_eq!(state, OldRootState::Disposed);
+}
