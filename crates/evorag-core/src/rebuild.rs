@@ -248,6 +248,9 @@ fn rebuild(
                 .map_err(|e| RebuildError::Write(e.to_string()))?;
             }
         }
+        // v0.5 の根の単位は、導出の指紋を消して、次の起動で台帳と指示から全件を導き直させる (03 §10 の「派生
+        // データの誤り」。LLM を呼ばない。v0.4 の根では使われないキー)。
+        ops.push(WriteOp::SetDeriveFingerprint(None));
         submit(ops)?;
     }
     // 索引のフォルダを消してから、語彙の索引を作り直す。ベクトルの索引は次の起動で、埋め込みの記録から

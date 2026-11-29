@@ -186,15 +186,37 @@ enum Owned {
     },
 }
 
+/// 導出に使った選択の記録 (`memory.derive_fingerprint` の JSON の `selection`、03 §3.1.1・04 §5.3)。`doctor --deep`
+/// が、llama-server に繋がずに同じ選択で導き直すため (03 §10.1)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct RecordedChoice {
+    current: RecordedCurrent,
+    build_info: String,
+    previous: Option<String>,
+}
+
+/// 記録する今の選択 (`kind` が `ready` か `fallback`)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RecordedCurrent {
+    Ready {
+        model_key: String,
+    },
+    Fallback {
+        intended: Option<String>,
+        called: String,
+    },
+}
+
 impl Choice {
     pub(super) fn of(inner: &Inner) -> Self {
-        let previous = inner
-            .store
-            .read()
-            .ok()
-            .and_then(|r| super::save::previous_key(&r, inner));
         match crate::memory_role::resolve(inner).1 {
             MemoryRoute::Call(c) => {
+                let previous = inner
+                    .store
+                    .read()
+                    .ok()
+                    .and_then(|r| super::save::previous_key(&r, inner));
                 let t = super::Target::of(&c);
                 let current = if t.fallback {
                     Owned::Fallback {
@@ -210,29 +232,67 @@ impl Choice {
                     previous,
                 }
             }
-            _ => {
-                let role = if inner.memory_configured() {
-                    evorag_memory::ROLE_MEMORY
-                } else {
-                    evorag_memory::ROLE_CHAT
-                };
-                let recorded = inner
-                    .store
-                    .read()
-                    .ok()
-                    .and_then(|r| evorag_memory::load_bindings(&r).ok())
-                    .and_then(|b| {
-                        b.by_role
-                            .get(role)
-                            .map(|b| b.body.current.model_key.clone())
-                    })
-                    .unwrap_or_default();
-                Self {
-                    current: Owned::Ready(recorded),
+            _ => match inner.store.read() {
+                Ok(r) => Self::fallback(&r, inner.memory_configured()),
+                Err(_) => Self {
+                    current: Owned::Ready(String::new()),
                     build_info: String::new(),
-                    previous,
-                }
-            }
+                    previous: None,
+                },
+            },
+        }
+    }
+
+    /// 呼ぶ先が決まっていないときの選択: 区切りの呼び出しの役割 (`llm.memory` を設定した (`memory_configured`)
+    /// ときは memory、しないときは chat) の記録のモデルを今の選択とし、`build_info` は空にする。`Inner` を使わない
+    /// (llama-server に繋がない `doctor --deep` も使う、03 §10.1)。
+    pub(super) fn fallback(r: &ReadTxn<'_>, memory_configured: bool) -> Self {
+        Self {
+            current: Owned::Ready(super::save::role_model_of(r, memory_configured)),
+            build_info: String::new(),
+            previous: super::save::previous_of(r, memory_configured),
+        }
+    }
+
+    /// 導出の記録 (`memory.derive_fingerprint` の `selection`、03 §3.1.1) に書いた選択から戻す。
+    pub(super) fn from_recorded(r: &RecordedChoice) -> Self {
+        let current = match &r.current {
+            RecordedCurrent::Ready { model_key } => Owned::Ready(model_key.clone()),
+            RecordedCurrent::Fallback { intended, called } => Owned::Fallback {
+                intended: intended.clone(),
+                called: called.clone(),
+            },
+        };
+        Self {
+            current,
+            build_info: r.build_info.clone(),
+            previous: r.previous.clone(),
+        }
+    }
+
+    /// 導出の記録に書く形。
+    pub(super) fn recorded(&self) -> RecordedChoice {
+        let current = match &self.current {
+            Owned::Ready(model_key) => RecordedCurrent::Ready {
+                model_key: model_key.clone(),
+            },
+            Owned::Fallback { intended, called } => RecordedCurrent::Fallback {
+                intended: intended.clone(),
+                called: called.clone(),
+            },
+        };
+        RecordedChoice {
+            current,
+            build_info: self.build_info.clone(),
+            previous: self.previous.clone(),
+        }
+    }
+
+    /// 選んだ役割のモデル (縮退の間は意図した model_key。無ければ呼んだ model_key)。
+    pub(super) fn intended_model(&self) -> &str {
+        match &self.current {
+            Owned::Ready(model_key) => model_key,
+            Owned::Fallback { intended, called } => intended.as_deref().unwrap_or(called),
         }
     }
 
@@ -877,6 +937,38 @@ pub(crate) fn counts(inner: &Inner) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 導出の記録に書く選択は、JSON を通して同じ選択に戻る (03 §3.1.1 の `selection`、03 §10.1)。
+    ///
+    /// verifies: 03 §3.1.1 (`memory.derive_fingerprint` の `selection`)
+    #[test]
+    fn the_recorded_selection_round_trips() {
+        for choice in [
+            Choice {
+                current: Owned::Ready("m1".into()),
+                build_info: "b1".into(),
+                previous: Some("m0".into()),
+            },
+            Choice {
+                current: Owned::Fallback {
+                    intended: None,
+                    called: "chat".into(),
+                },
+                build_info: String::new(),
+                previous: None,
+            },
+        ] {
+            let json = serde_json::to_string(&choice.recorded()).expect("json");
+            let back: RecordedChoice = serde_json::from_str(&json).expect("read back");
+            let again = Choice::from_recorded(&back);
+            assert_eq!(again.recorded(), choice.recorded(), "{json}");
+            assert_eq!(again.intended_model(), choice.intended_model());
+            assert_eq!(
+                format!("{:?}", again.current()),
+                format!("{:?}", choice.current())
+            );
+        }
+    }
 
     #[test]
     fn the_fingerprint_follows_the_ledger_and_the_key_texts() {

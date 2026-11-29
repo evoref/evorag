@@ -16,7 +16,9 @@ use evorag_memory::{DirectiveBody, DirectiveOrigin, LedgerBody, TurnRole, turn_r
 use evorag_types::Id;
 use evorag_types::api::{UnitLabel, UnitRef};
 
-use super::derive::{OldUnit, Snapshot, derive_from, read_all, revs_of, turn_inputs, unit_diff};
+use super::derive::{
+    Basis, OldUnit, Snapshot, derive_from, read_all, revs_of, turn_inputs, unit_diff,
+};
 use super::keys::Choice;
 use crate::Inner;
 
@@ -121,19 +123,22 @@ pub(crate) fn plan(
         .clone();
     let snap = read_all(&inner.store).ok_or("the records could not be read")?;
     let choice = Choice::of(inner);
+    let basis = Basis {
+        key: &key,
+        lang: inner.language,
+        choice: &choice,
+    };
     let revs = revs_of(&snap.turns);
     let turns = turn_inputs(&snap.turns, &snap.chains);
     let mut cache = GateCache::default();
     let before = derive_from(
-        inner,
-        &choice,
+        &basis,
         &snap.ledgers,
         &turns,
         &snap.directives,
         &revs,
         &mut cache,
-    )
-    .ok_or("the forget key is unavailable")?;
+    );
     let Some(unit) = find_unit(&before.units, target).cloned() else {
         return Ok(Outcome::Missing);
     };
@@ -197,15 +202,13 @@ pub(crate) fn plan(
     let mut planned_ends: Vec<PlannedEnd> = Vec::new();
     for _ in 0..END_ROUNDS {
         let after = derive_from(
-            inner,
-            &choice,
+            &basis,
             &by_segment,
             &turns_after,
             &directives,
             &revs_after,
             &mut cache,
-        )
-        .ok_or("the forget key is unavailable")?;
+        );
         let found = plan_ends(&before, &after, &key, DirectiveOrigin::User);
         if found.is_empty() {
             let affected: Vec<DerivedUnit> = affected_units(&before, &after, &plan.forgotten)
