@@ -300,6 +300,48 @@ fn corrections_are_removed_by_turn_or_by_range_strings() {
     assert_eq!(only.inputs.input_hash, None);
 }
 
+/// 古い値の穴が主題の語句を含む (「出身は霧ヶ丘」) 訂正の候補も、範囲の文字列の部分文字列で忘れた値に当てて除く
+/// (全体の鍵だけでは当たらず、値の写しが台帳に残るため。事例 FG02 をコアの経路で走らせて見つけた)。
+///
+/// verifies: 04 §7.2 (台帳の掃除の 3: 範囲の文字列の語句か部分文字列)
+#[test]
+fn corrections_are_removed_when_the_value_is_inside_the_range() {
+    let a1 = id(1);
+    let t1 = "出身は霧ヶ丘じゃなくて白樺台です。";
+    let mut l = ledger(a1, t1, &[], &[]);
+    let range = |n: &str| {
+        let s = t1.find(n).expect("in text");
+        ByteRange {
+            start: to_u32(s),
+            end: to_u32(s + n.len()),
+        }
+    };
+    l.inputs.corr = vec![CorrInput {
+        id: 1,
+        turn: a1,
+        rev: 0,
+        pattern: "p".into(),
+        new: range("白樺台"),
+        old: Some(range("出身は霧ヶ丘")),
+        extra: UnknownFields::new(),
+    }];
+    l.output
+        .set_section(
+            LedgerOutput::CORRECTIONS,
+            &[LedgerCorrectionOut {
+                id: 1,
+                verdict: LedgerVerdict::Accept,
+            }],
+        )
+        .expect("corrections");
+    // 忘れるの根拠は別のターン (候補の発話は対象のターンではない): 範囲の文字列だけで当たる。
+    let s = set(vec![(10, forget("霧ヶ丘", &[id(98)]))]);
+    let r = scrub(&mut l, &s, None, &texts(&[(a1, 0, t1)]));
+    assert!(l.inputs.corr.is_empty(), "{:?}", l.inputs.corr);
+    assert!(l.output.corrections().items.is_empty());
+    assert_eq!((r.corrections, r.corr), (1, 1));
+}
+
 /// verifies: 04 §7.2 (unblock で印を解いた指示は、根拠のターンの ID が unblock より前の要素にだけ当て続ける。keys は区切りの最初のターンで比べる)
 #[test]
 fn unblocked_forgets_apply_only_to_earlier_evidence() {
