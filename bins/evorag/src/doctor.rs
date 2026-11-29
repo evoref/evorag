@@ -273,6 +273,164 @@ pub fn run(
     ExitCode::SUCCESS
 }
 
+/// `evorag doctor --deep` (03 §10.1)。読むだけの点検 ([`run`]) の後に呼ぶ。データ根のロックを取ったまま DB を
+/// データ根の外に写し、写しで調べる (データ根には書かない)。値と本文は出さない (ID と件数だけ、NFR-502)。
+/// 食い違いが無ければ 0、見つかった・調べられなければ 1、ロックを取れなければ 2。
+pub fn run_deep(c: &Catalog, cfg: &crate::config::Config, data_root: &Path) -> ExitCode {
+    use evorag_core::deep::{CopyError, RootCopy};
+    say(c, MessageKey::DoctorDeepStart, &[]);
+    // v0.4 の根は調べない (取り込みを案内する、03 §12.4)。見分けは何も書かない。
+    let v04 = evorag_store::root_probe::probe_root(data_root)
+        .ok()
+        .and_then(|p| p.v04());
+    if v04.is_some() {
+        say(c, MessageKey::DoctorDeepNeedsImport, &[]);
+        return ExitCode::from(1);
+    }
+    let copy = match RootCopy::open(data_root) {
+        Ok(copy) => copy,
+        Err(CopyError::NoDatabase) => {
+            say(c, MessageKey::DoctorDeepNoDatabase, &[]);
+            return ExitCode::SUCCESS;
+        }
+        Err(CopyError::Lock(evorag_store::lock::LockError::InUse { pid })) => {
+            return crate::data_root_in_use(c, data_root, pid);
+        }
+        Err(e @ CopyError::Lock(_)) => {
+            eprintln!(
+                "{}",
+                c.with(
+                    MessageKey::CliDataRootUnusable,
+                    &[("detail", &e.to_string())]
+                )
+            );
+            return ExitCode::from(2);
+        }
+        Err(CopyError::Open(OpenError::NeedsImport { .. } | OpenError::NeedsV04Open { .. })) => {
+            say(c, MessageKey::DoctorDeepNeedsImport, &[]);
+            return ExitCode::from(1);
+        }
+        Err(e) => {
+            say(
+                c,
+                MessageKey::DoctorDeepFailed,
+                &[("detail", &e.to_string())],
+            );
+            return ExitCode::from(1);
+        }
+    };
+    let lang = copy
+        .prompt_language()
+        .unwrap_or_else(|| cfg.prompt_language());
+    let mismatched = derive_lines(c, &copy, lang, cfg.memory_role().is_some());
+    if mismatched {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// 導出のし直しの照合 (03 §10.1) を、進み具合と結果の行にして示す。食い違いがある・照合できなければ真。
+fn derive_lines(
+    c: &Catalog,
+    copy: &evorag_core::deep::RootCopy,
+    lang: evorag_types::PromptLanguage,
+    memory_role_configured: bool,
+) -> bool {
+    use evorag_core::deep::{DeriveCheckError, FingerprintState, SelectionBasis, derive_check};
+    say(c, MessageKey::DoctorDeepDeriveStart, &[]);
+    let check = match derive_check(copy.store(), lang, memory_role_configured) {
+        Ok(check) => check,
+        Err(DeriveCheckError::KeyUnavailable) => {
+            say(c, MessageKey::DoctorDeepDeriveKeyUnavailable, &[]);
+            return true;
+        }
+        Err(DeriveCheckError::DirectivesUnreadable) => {
+            say(c, MessageKey::DoctorDeepDeriveDirectivesUnreadable, &[]);
+            return true;
+        }
+        Err(e @ DeriveCheckError::Read(_)) => {
+            say(
+                c,
+                MessageKey::DoctorDeepFailed,
+                &[("detail", &e.to_string())],
+            );
+            return true;
+        }
+    };
+    say(
+        c,
+        match check.selection {
+            SelectionBasis::Recorded => MessageKey::DoctorDeepDeriveSelectionRecorded,
+            SelectionBasis::NoSelection => MessageKey::DoctorDeepDeriveSelectionNoSelection,
+            SelectionBasis::NoRecord => MessageKey::DoctorDeepDeriveSelectionNoRecord,
+        },
+        &[],
+    );
+    if check.selection_changed {
+        say(c, MessageKey::DoctorDeepDeriveSelectionChanged, &[]);
+    }
+    say(
+        c,
+        MessageKey::DoctorDeepDeriveUnits,
+        &[
+            ("derived", &check.derived.to_string()),
+            ("stored", &check.stored.to_string()),
+        ],
+    );
+    for (layer, d) in [("world", &check.world), ("episode", &check.episode)] {
+        say(
+            c,
+            MessageKey::DoctorDeepDeriveLayer,
+            &[
+                ("layer", layer),
+                ("missing", &d.missing.to_string()),
+                ("extra", &d.extra.to_string()),
+                ("differ", &d.differ.to_string()),
+            ],
+        );
+    }
+    if check.unreadable_extra > 0 {
+        say(
+            c,
+            MessageKey::DoctorDeepDeriveUnreadable,
+            &[("count", &check.unreadable_extra.to_string())],
+        );
+    }
+    say(
+        c,
+        match check.fingerprint {
+            FingerprintState::Matches => MessageKey::DoctorDeepDeriveFingerprintOk,
+            FingerprintState::Differs => MessageKey::DoctorDeepDeriveFingerprintDiffers,
+            FingerprintState::Missing => MessageKey::DoctorDeepDeriveFingerprintMissing,
+        },
+        &[],
+    );
+    if check.import_ends > 0 {
+        say(
+            c,
+            MessageKey::DoctorDeepDeriveImportEnds,
+            &[("count", &check.import_ends.to_string())],
+        );
+    }
+    if !check.mismatched() {
+        say(c, MessageKey::DoctorDeepDeriveOk, &[]);
+        return false;
+    }
+    // 指紋が合わない・足す `end` があれば、次の起動の導出が直す。指紋が合うのに単位が違えば、起動の軽い検査では
+    // 導き直さないので、`evorag rebuild` を案内する (03 §10.1 の細目)。
+    say(
+        c,
+        if check.fingerprint != FingerprintState::Matches || check.import_ends > 0 {
+            MessageKey::DoctorDeepDeriveMismatchRestart
+        } else {
+            MessageKey::DoctorDeepDeriveMismatchRebuild
+        },
+        &[],
+    );
+    true
+}
+
 /// モデルの点検の結果 (06 §3.3)。役割ごとに、いちばん新しいもの。
 fn show_probes(c: &Catalog, report: &evorag_store::inspect::Inspection) {
     let newest = newest_probes(report);

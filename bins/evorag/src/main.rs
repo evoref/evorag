@@ -73,7 +73,11 @@ enum Sub {
         yes: bool,
     },
     // 設定・接続・データ根・ジャーナル・退避を、読むだけで点検する
-    Doctor,
+    Doctor {
+        // 全記録を深く調べる (v0.5 の根。導出のし直しの照合)
+        #[arg(long)]
+        deep: bool,
+    },
     // 退避の操作
     Backups {
         #[command(subcommand)]
@@ -165,7 +169,10 @@ fn localized_command(c: &Catalog) -> clap::Command {
                 })
                 .mut_arg("yes", |a| a.help(h(MessageKey::CliHelpSetupYes)))
         })
-        .mut_subcommand("doctor", |s| s.about(h(MessageKey::CliHelpDoctor)))
+        .mut_subcommand("doctor", |s| {
+            s.about(h(MessageKey::CliHelpDoctor))
+                .mut_arg("deep", |a| a.help(h(MessageKey::CliHelpDoctorDeep)))
+        })
         .mut_subcommand("backups", |s| {
             s.about(h(MessageKey::CliHelpBackups))
                 .mut_subcommand("list", |s| s.about(h(MessageKey::CliHelpBackupsList)))
@@ -954,8 +961,13 @@ fn main() -> ExitCode {
             },
         );
     }
-    if let Some(Sub::Doctor) = &args.command {
-        return doctor::run(&catalog, &cfg, &config_file, &data_root, &rt, llm);
+    if let Some(Sub::Doctor { deep }) = &args.command {
+        let code = doctor::run(&catalog, &cfg, &config_file, &data_root, &rt, llm);
+        // 読むだけの点検でロックを取れなかった・失敗したときは、深く調べない。
+        if !*deep || code != ExitCode::SUCCESS {
+            return code;
+        }
+        return doctor::run_deep(&catalog, &cfg, &data_root);
     }
     if let Some(Sub::Backups { action }) = &args.command {
         return match action {

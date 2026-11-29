@@ -9,6 +9,7 @@
 //! 書き手のスレッドはここで作る (02 §4.3 の R7)。tokio の実行器の中で使う。
 
 pub mod calibration;
+pub mod deep;
 pub(crate) mod embedding;
 pub mod forget_key;
 mod old_root;

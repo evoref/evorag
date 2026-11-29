@@ -1,0 +1,434 @@
+//! `doctor --deep` の導出のし直しの照合 (03 §10.1、AC-FR-207-2 のうち導出の食い違い)。llama-server は記録の再生で
+//! 置き換える (09 §3.3)。会話の文と値は架空のもの。
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use evorag_core::deep::{
+    DeriveCheck, FingerprintState, LayerDiff, RootCopy, SelectionBasis, derive_check,
+};
+use evorag_core::{Core, CoreConfig, MemoryConfig, PromptLanguage, RootFormat};
+use evorag_llm::Generation;
+use evorag_llm::replay::ReplayClient;
+use evorag_memory::{
+    AssistantTurn, KIND_SESSION, KIND_TURN, KIND_UNIT, ModelProbeBody, TurnState, UnitBody,
+    UnitLayer, Writes,
+};
+use evorag_store::testutil::{TempDir, raw_set_meta};
+use evorag_store::{
+    Envelope, OpenOptions, Read, Store, WriteOp, WriteRequest, Writer, WriterHandle, meta,
+};
+use evorag_types::{Clock, Id, ManualClock, Timestamp, UuidV7Gen};
+
+const NOW: i64 = 1_795_000_000_000;
+const MIN: i64 = 60_000;
+
+fn chat_key() -> String {
+    let meta = evorag_llm::ModelMeta {
+        n_params: Some(1),
+        size: Some(2),
+        n_vocab: Some(3),
+        n_ctx_train: None,
+    };
+    evorag_llm::model_key("/m/chat.gguf", &meta, "chat.gguf")
+}
+
+/// 応答のモデル (記録の再生の llama-server)。`chats` は順に使う答え (B2 の呼び出しと応答の両方)。
+fn chat(chats: &[String]) -> ReplayClient {
+    ReplayClient::from_json(&format!(
+        r#"{{
+          "props": {{"build_info": "b1-test", "model_path": "/m/chat.gguf", "total_slots": 1,
+                     "default_generation_settings": {{"n_ctx": 8192}}}},
+          "models": {{"data": [{{"id": "chat.gguf", "meta": {{"n_params": 1, "size": 2, "n_vocab": 3}}}}]}},
+          "health": true,
+          "chats": [{}]
+        }}"#,
+        chats.join(", ")
+    ))
+    .expect("a cassette")
+}
+
+/// 生成を終えた答え。
+fn out(text: &str) -> String {
+    format!(
+        r#"{{"events": [{{"delta": {}}}, {{"done": {{"prompt_tokens": 120, "completion_tokens": 30}}}}]}}"#,
+        serde_json::to_string(text).expect("a string")
+    )
+}
+
+/// 単位の候補 1 つ (wire の形)。
+fn unit(s: u32, a: &str, v: &str) -> String {
+    format!(
+        r#"{{"s": {s}, "l": "world", "e": "self", "a": "{a}", "v": "{v}", "m": "fact", "tn": "current", "old": "", "when": ""}}"#
+    )
+}
+
+/// B2 の出力。
+fn output(keys: &[&str], units: &[String]) -> String {
+    out(&format!(
+        r#"{{"keys": {}, "units": [{}], "corrections": []}}"#,
+        serde_json::to_string(keys).expect("keys"),
+        units.join(", ")
+    ))
+}
+
+/// コアを起動する前・止めた後に、v0.5 の根へ直に書く口。
+struct Seed {
+    store: Arc<Store>,
+    handle: WriterHandle,
+    thread: Option<std::thread::JoinHandle<()>>,
+    clock: Arc<ManualClock>,
+    ids: Arc<UuidV7Gen>,
+}
+
+impl Seed {
+    fn open(root: &Path, at: i64, seed: u64) -> Self {
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
+        let (kinds, plan) = evorag_memory::v05_root();
+        let (store, _) = Store::open_with(
+            OpenOptions {
+                data_root: root.to_path_buf(),
+                evorag_version: "0.5.0".into(),
+                kinds,
+                clock: clock.clone(),
+                ids: Arc::new(UuidV7Gen::with_seed(clock.clone(), seed)),
+                config_file: None,
+            },
+            plan,
+        )
+        .expect("open the v0.5 root");
+        let store = Arc::new(store);
+        let (writer, handle) = Writer::new(store.clone()).expect("a writer");
+        let thread = std::thread::spawn(move || writer.run());
+        Self {
+            store,
+            handle,
+            thread: Some(thread),
+            ids: Arc::new(UuidV7Gen::with_seed(clock.clone(), seed + 100)),
+            clock,
+        }
+    }
+
+    fn writes(&self) -> Writes<'_> {
+        Writes {
+            clock: &*self.clock,
+            ids: &*self.ids,
+        }
+    }
+
+    fn write(&self, ops: Vec<WriteOp>) {
+        self.handle
+            .submit_wait(WriteRequest::conversation(ops))
+            .expect("write");
+    }
+
+    fn get(&self, kind: &str, id: Id) -> Envelope {
+        match self.store.read().expect("read").get(kind, id).expect("get") {
+            Some(Read::Ok(e)) => e,
+            other => panic!("{kind} {id} is not readable: {other:?}"),
+        }
+    }
+
+    fn session(&self, title: &str) -> Id {
+        let (id, ops) = self.writes().create_session(title).expect("a session");
+        self.write(ops);
+        id
+    }
+
+    /// 往復 1 つ (発話と完了した応答)。1 秒ずつ時計を進める。
+    fn pair(&self, session: Id, user: &str, reply: &str) {
+        self.clock.advance(1_000);
+        let s = self.get(KIND_SESSION, session);
+        let (u, ops) = self.writes().user_turn(&s, user).expect("an utterance");
+        self.write(ops);
+        self.clock.advance(1_000);
+        let s = self.get(KIND_SESSION, session);
+        let ue = self.get(KIND_TURN, u);
+        let (_, ops) = self
+            .writes()
+            .assistant_turn(
+                &s,
+                &ue,
+                AssistantTurn {
+                    state: TurnState::Completed,
+                    text: reply.into(),
+                    model_key: Some(chat_key()),
+                    generation: None,
+                    attached: Vec::new(),
+                    error: None,
+                    recall: None,
+                    obs: None,
+                },
+            )
+            .expect("a reply");
+        self.write(ops);
+    }
+
+    /// 点検の結果 (型縛りと B2 の型の点検に通った)。
+    fn probe(&self) {
+        let ops = self
+            .writes()
+            .save_probe(
+                None,
+                &ModelProbeBody {
+                    role: "chat".into(),
+                    model_key: chat_key(),
+                    build_info: "b1-test".into(),
+                    structured_ok: Some(true),
+                    thinking_off: Some(true),
+                    b2_ok: Some(true),
+                    ..ModelProbeBody::default()
+                },
+            )
+            .expect("a probe");
+        self.write(ops);
+    }
+
+    /// 読める単位 (ID の順)。
+    fn units(&self) -> Vec<(Envelope, UnitBody)> {
+        let mut found = Vec::new();
+        self.store
+            .read()
+            .expect("read")
+            .for_each(KIND_UNIT, |x| {
+                if let Read::Ok(e) = x
+                    && let Ok(b) = e.body_as::<UnitBody>()
+                {
+                    found.push((e, b));
+                }
+                true
+            })
+            .expect("units");
+        found
+    }
+
+    fn write_units(&self, ops: Vec<WriteOp>) {
+        self.handle
+            .submit_wait(evorag_memory::units_request(ops))
+            .expect("write the units");
+    }
+}
+
+impl Drop for Seed {
+    fn drop(&mut self) {
+        self.handle.shutdown();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn config(root: &Path, at: i64) -> CoreConfig {
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
+    let mut aux = evorag_llm::RequestExtra::new();
+    aux.insert(
+        "chat_template_kwargs".into(),
+        serde_json::json!({"enable_thinking": false}),
+    );
+    CoreConfig {
+        data_root: root.to_path_buf(),
+        root_format: RootFormat::V05,
+        config_file: None,
+        evorag_version: "0.5.0".into(),
+        prompt_language: PromptLanguage::Ja,
+        prompt_language_explicit: true,
+        generation: Generation::default(),
+        request_extra: Default::default(),
+        reserve_for_output: None,
+        backup_dir: None,
+        allow_unsafe_location: false,
+        probe: evorag_core::Probe::system(),
+        model_name: "test".into(),
+        ignored_config: Vec::new(),
+        embed: None,
+        rerank: None,
+        memory: MemoryConfig::default(),
+        aux_request_extra: aux,
+        probe_models: false,
+        sleep: evorag_core::SleepConfig::immediate(),
+        memory_enabled: true,
+        precompute: false,
+        clock: clock.clone(),
+        ids: Arc::new(UuidV7Gen::with_seed(clock, (at / 1_000) as u64)),
+    }
+}
+
+/// データ根のすべてのファイルの (相対パス → (中身, 更新時刻))。
+fn files(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        out: &mut BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)>,
+    ) {
+        for e in std::fs::read_dir(dir).expect("read the folder") {
+            let e = e.expect("an entry");
+            let p = e.path();
+            let m = e.metadata().expect("metadata");
+            if m.is_dir() {
+                walk(base, &p, out);
+            } else {
+                let rel = p.strip_prefix(base).expect("inside").to_path_buf();
+                let bytes = std::fs::read(&p).expect("read a file");
+                out.insert(rel, (bytes, m.modified().expect("a modification time")));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// 写しを作って照合する (写しは落とすと消える)。
+fn check(root: &Path) -> DeriveCheck {
+    let copy = RootCopy::open(root).expect("a copy");
+    assert_eq!(copy.prompt_language(), Some(PromptLanguage::Ja));
+    derive_check(copy.store(), PromptLanguage::Ja, false).expect("checked")
+}
+
+/// この試験のプロセスが残した写しの一時のフォルダ。
+fn leftover_copies() -> Vec<PathBuf> {
+    let prefix = format!("evorag-deep-{}-", std::process::id());
+    std::fs::read_dir(std::env::temp_dir())
+        .expect("the temporary folder")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// 導き終えた根では食い違いが無く、指紋が合い、記録した選択で導き直す。保存した単位の本体を 1 件書き換えると
+/// world の層の「中身が違う」が 1 件、消すと「足りない」が 1 件になる (指紋は合ったまま)。記録に選択が無ければ、
+/// 役割の記録のモデルで導き直したことを示す。データ根のファイルは中身も更新時刻も変わらず、写しは残らない。
+///
+/// verifies: 03 §10.1 (導出のし直しの照合), AC-FR-207-2 (書き込みをしない・単位を 1 件書き換えた根で導出の食い違いを示す)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_derive_check_finds_changed_and_missing_units_without_writing() {
+    let dir = TempDir::new("doctor-deep");
+    let root = dir.path().to_path_buf();
+    {
+        let seed = Seed::open(&root, NOW - 90 * MIN, 1);
+        seed.probe();
+        let a = seed.session("住まい");
+        seed.pair(a, "私は京都に住んでいます。", "いい街ですね。");
+        seed.clock.advance(20 * MIN);
+        let b = seed.session("引っ越し");
+        seed.pair(b, "先月、汐見坂に引っ越しました。", "新しい街ですね。");
+    }
+    let llm = chat(&[
+        output(&["京都"], &[unit(1, "residence", "京都")]),
+        output(&["引っ越し"], &[unit(1, "residence", "汐見坂")]),
+    ]);
+    let (core, _rx, _) = Core::start(config(&root, NOW), Arc::new(llm))
+        .await
+        .expect("start");
+    core.hold(false);
+    core.settle().await;
+    core.settle_background().await;
+    core.shutdown().await;
+
+    // (a) 導き終えた根。
+    let before = files(&root);
+    let clean = check(&root);
+    assert_eq!(files(&root), before, "the data root must not change");
+    assert!(leftover_copies().is_empty(), "{:?}", leftover_copies());
+    assert!(!clean.mismatched(), "{clean:?}");
+    assert_eq!(clean.fingerprint, FingerprintState::Matches);
+    assert_eq!(clean.selection, SelectionBasis::Recorded);
+    assert!(!clean.selection_changed);
+    assert_eq!(clean.derived, 2, "{clean:?}");
+    assert_eq!(clean.stored, 2, "{clean:?}");
+    // 2 回目も同じ結果で、データ根は変わらない。
+    assert_eq!(check(&root), clean);
+    assert_eq!(files(&root), before, "the data root must not change");
+
+    // (b) 保存した単位の本体を 1 件書き換える (架空の値)。
+    let target = {
+        let seed = Seed::open(&root, NOW + MIN, 5);
+        let (e, mut body) = seed
+            .units()
+            .into_iter()
+            .find(|(_, b)| b.layer == UnitLayer::World)
+            .expect("a world unit");
+        body.value = "架空町".into();
+        let ops =
+            evorag_memory::unit_ops(e.id, seed.clock.now(), &body, Some(&e)).expect("the unit ops");
+        seed.write_units(ops);
+        e.id
+    };
+    let before = files(&root);
+    let changed = check(&root);
+    assert_eq!(files(&root), before, "the data root must not change");
+    assert!(changed.mismatched());
+    assert_eq!(
+        changed.world,
+        LayerDiff {
+            missing: 0,
+            extra: 0,
+            differ: 1
+        },
+        "{changed:?}"
+    );
+    assert_eq!(changed.episode, LayerDiff::default());
+    assert_eq!(changed.fingerprint, FingerprintState::Matches);
+
+    // (c) その単位を消す。
+    {
+        let seed = Seed::open(&root, NOW + 2 * MIN, 6);
+        let (e, _) = seed
+            .units()
+            .into_iter()
+            .find(|(e, _)| e.id == target)
+            .expect("the changed unit");
+        seed.write_units(evorag_memory::unit_delete_ops(&e));
+    }
+    let before = files(&root);
+    let missing = check(&root);
+    assert_eq!(files(&root), before, "the data root must not change");
+    assert_eq!(
+        missing.world,
+        LayerDiff {
+            missing: 1,
+            extra: 0,
+            differ: 0
+        },
+        "{missing:?}"
+    );
+    assert_eq!(missing.stored, 1);
+
+    // (d) 選択を書く前の形の記録 (`selection` が無い) は、役割の記録のモデルで導き直す。
+    let raw = {
+        let seed = Seed::open(&root, NOW + 3 * MIN, 7);
+        seed.store
+            .meta(meta::DERIVE_FINGERPRINT)
+            .expect("meta")
+            .expect("a record")
+    };
+    let mut record: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    assert!(record.get("selection").is_some(), "{raw}");
+    record
+        .as_object_mut()
+        .expect("an object")
+        .remove("selection");
+    raw_set_meta(&root, meta::DERIVE_FINGERPRINT, &record.to_string());
+    let older = check(&root);
+    assert_eq!(older.selection, SelectionBasis::NoSelection);
+    assert!(!older.selection_changed);
+    assert!(leftover_copies().is_empty(), "{:?}", leftover_copies());
+
+    // (e) `evorag rebuild` は導出の指紋を消す (次の起動で全件を導き直す。照合の案内の「単位が違う」の直し方)。
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(NOW + 4 * MIN)));
+    evorag_core::rebuild::run(evorag_core::rebuild::RebuildOptions {
+        root_format: evorag_core::RootFormat::V05,
+        data_root: root.clone(),
+        evorag_version: "0.5.0".into(),
+        config_file: None,
+        index_only: false,
+        facts: None,
+        clock: clock.clone(),
+        ids: Arc::new(UuidV7Gen::with_seed(clock, 13)),
+    })
+    .await
+    .expect("rebuild");
+    assert_eq!(check(&root).fingerprint, FingerprintState::Missing);
+}

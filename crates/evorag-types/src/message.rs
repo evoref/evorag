@@ -1194,6 +1194,34 @@ message_keys! {
     DoctorProbeMemoryAuxThinkingOff => "doctor.probe_memory_aux_thinking_off",
     /// 要求の指定では思考を切れないモデルへの `--reasoning-budget 0` の案内 (06 §3.3)。
     DoctorProbeReasoningBudget => "doctor.probe_reasoning_budget",
+    /// `doctor --deep` (03 §10.1)。値と本文を出さない (ID と件数だけ、NFR-502)。
+    DoctorDeepStart => "doctor.deep_start",
+    DoctorDeepNeedsImport => "doctor.deep_needs_import",
+    DoctorDeepNoDatabase => "doctor.deep_no_database",
+    /// 引数: `detail`。
+    DoctorDeepFailed => "doctor.deep_failed",
+    DoctorDeepDeriveStart => "doctor.deep_derive_start",
+    DoctorDeepDeriveSelectionRecorded => "doctor.deep_derive_selection_recorded",
+    DoctorDeepDeriveSelectionNoSelection => "doctor.deep_derive_selection_no_selection",
+    DoctorDeepDeriveSelectionNoRecord => "doctor.deep_derive_selection_no_record",
+    DoctorDeepDeriveSelectionChanged => "doctor.deep_derive_selection_changed",
+    /// 引数: `derived`、`stored`。
+    DoctorDeepDeriveUnits => "doctor.deep_derive_units",
+    /// 引数: `layer` (`world`・`episode`)、`missing`、`extra`、`differ`。
+    DoctorDeepDeriveLayer => "doctor.deep_derive_layer",
+    /// 引数: `count`。
+    DoctorDeepDeriveUnreadable => "doctor.deep_derive_unreadable",
+    DoctorDeepDeriveFingerprintOk => "doctor.deep_derive_fingerprint_ok",
+    DoctorDeepDeriveFingerprintDiffers => "doctor.deep_derive_fingerprint_differs",
+    DoctorDeepDeriveFingerprintMissing => "doctor.deep_derive_fingerprint_missing",
+    /// 引数: `count`。
+    DoctorDeepDeriveImportEnds => "doctor.deep_derive_import_ends",
+    DoctorDeepDeriveKeyUnavailable => "doctor.deep_derive_key_unavailable",
+    DoctorDeepDeriveDirectivesUnreadable => "doctor.deep_derive_directives_unreadable",
+    DoctorDeepDeriveOk => "doctor.deep_derive_ok",
+    DoctorDeepDeriveMismatchRestart => "doctor.deep_derive_mismatch_restart",
+    DoctorDeepDeriveMismatchRebuild => "doctor.deep_derive_mismatch_rebuild",
+    CliHelpDoctorDeep => "cli.help.doctor_deep",
     /// `evorag setup` の memory の役割 (06 §3.2)。
     CliSetupMemoryDefault => "cli.setup.memory_default",
     /// 引数: `url`。

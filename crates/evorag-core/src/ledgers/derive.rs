@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use evorag_memory::ForgetKey;
 use evorag_memory::b3::{Dictionary, Env, Rules};
 use evorag_memory::corrections::CORRECTION_V1;
 use evorag_memory::derive::{
@@ -40,11 +41,11 @@ use evorag_memory::{
     read_ledger, select_ledger, turn_rev_checked,
 };
 use evorag_store::{Envelope, Read, ReadTxn, Store, WriteOp, WriteRequest, meta};
-use evorag_types::Id;
 use evorag_types::api::Event;
+use evorag_types::{Id, PromptLanguage};
 use serde::{Deserialize, Serialize};
 
-use super::keys::Choice;
+use super::keys::{Choice, RecordedChoice};
 use crate::Inner;
 
 /// 1 回の書き込みの依頼に入れる操作の数の目安 (`evorag rebuild` と同じ。書き手を長く塞がないため)。単位の操作は
@@ -141,6 +142,10 @@ struct Recorded {
     units: usize,
     /// 数えた理由の件数 (理由の名前 → 数。値は持たない、04 §5.3 の「数えた理由」)。
     counts: RecordedCounts,
+    /// 導出に使った選択 (今の選択・`build_info`・直前の選択。`doctor --deep` が同じ選択で導き直す、03 §10.1)。
+    /// この項目を足す前に書いた記録には無い (`None`)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection: Option<RecordedChoice>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -504,27 +509,33 @@ fn select_all<'a>(
     selected
 }
 
-/// 台帳 (区切りごと)・ターン・指示の写しから、今の選択で導く (忘れるの計画が、計画を当てた入力をメモリの上で
-/// 導き直すため、04 §7.1)。鍵が使えなければ `None`。
+/// 導出の入力のうち、写しに依らないもの (値の鍵の鍵・プロンプトの言語・選択)。
+pub(super) struct Basis<'a> {
+    pub(super) key: &'a ForgetKey,
+    pub(super) lang: PromptLanguage,
+    pub(super) choice: &'a Choice,
+}
+
+/// 台帳 (区切りごと)・ターン・指示の写しから、選択 `basis.choice` で導く (忘れるの計画が、計画を当てた入力を
+/// メモリの上で導き直すため、04 §7.1。`doctor --deep` が記録から導き直すため、03 §10.1)。`Inner` を使わない。
 pub(super) fn derive_from(
-    inner: &Inner,
-    choice: &Choice,
+    basis: &Basis<'_>,
     ledgers: &HashMap<Id, Vec<(Id, LedgerBody)>>,
     turns: &BTreeMap<Id, TurnInput<'_>>,
     directives: &[(Id, DirectiveBody)],
     revs: &HashMap<Id, u32>,
     cache: &mut GateCache,
-) -> Option<derive::Derived> {
-    let key = inner.facts_key.key()?;
+) -> derive::Derived {
+    let key = basis.key;
     let rules = Rules::bundled();
     let mut complete = BTreeSet::new();
-    let selected = select_all(ledgers, choice, revs, &mut complete);
+    let selected = select_all(ledgers, basis.choice, revs, &mut complete);
     let set = DirectiveSet::new(
         directives.iter().cloned(),
-        evorag_memory::redaction_marker(inner.language.as_str()),
+        evorag_memory::redaction_marker(basis.lang.as_str()),
         |s| rules.resolve_entity(s),
     );
-    Some(derive::derive(
+    derive::derive(
         &Inputs {
             ledgers: &selected,
             turns,
@@ -537,7 +548,7 @@ pub(super) fn derive_from(
             dates: derive::dates::date_rules(),
         },
         cache,
-    ))
+    )
 }
 
 /// 導出に渡すターン (同じセッションの 1 つ前のターンを指す形、04 §5.3)。鎖はセッションのすべてのターンの ID で
@@ -768,6 +779,7 @@ fn prepare(
         stamp,
         units: derived.units.len(),
         counts: RecordedCounts::of(&derived.counts),
+        selection: Some(choice.recorded()),
     };
     tracing::debug!(
         units = derived.units.len(),
@@ -1116,4 +1128,144 @@ pub(crate) fn session_unit_deletes(
         ops.push(WriteOp::SetDeriveFingerprint(None));
     }
     Ok(ops)
+}
+
+/// `doctor --deep` の導出のし直しの照合 (03 §10.1)。`store` (データ根の外の写し) のすべての入力を読み、生きている導出と
+/// 同じ関数 ([`derive_from`]) で導き直して、保存した単位と層ごとに比べ、今の入力の指紋を記録した指紋と比べる。選択は
+/// 記録した選択 (`selection`) を使い、記録に無ければ呼ぶ先が決まっていないときの選択 ([`Choice::fallback`]) を使う
+/// (llama-server に繋がない)。何も書かない。結果は ID と件数だけ (NFR-502)。
+pub(crate) fn deep_check(
+    store: &Store,
+    lang: PromptLanguage,
+    memory_configured: bool,
+) -> Result<crate::deep::DeriveCheck, crate::deep::DeriveCheckError> {
+    use crate::deep::{DeriveCheck, DeriveCheckError, FingerprintState, LayerDiff, SelectionBasis};
+    let read_error = |e: evorag_store::StoreError| DeriveCheckError::Read(e.to_string());
+    let r = store.read().map_err(read_error)?;
+    let key = r
+        .meta(meta::FORGET_KEY)
+        .map_err(read_error)?
+        .and_then(|h| ForgetKey::from_hex(&h))
+        .ok_or(DeriveCheckError::KeyUnavailable)?;
+    let rec = recorded(&r);
+    let role_model = super::save::role_model_of(&r, memory_configured);
+    let (choice, selection) = match rec.as_ref().map(|x| x.selection.as_ref()) {
+        Some(Some(sel)) => (Choice::from_recorded(sel), SelectionBasis::Recorded),
+        Some(None) => (
+            Choice::fallback(&r, memory_configured),
+            SelectionBasis::NoSelection,
+        ),
+        None => (
+            Choice::fallback(&r, memory_configured),
+            SelectionBasis::NoRecord,
+        ),
+    };
+    drop(r);
+    let snap = match read_snapshot(store, &|_, _, _| false) {
+        Ok(Some(s)) => s,
+        Err(Unready::Closed) => return Err(DeriveCheckError::DirectivesUnreadable),
+        Ok(None) | Err(Unready::Failed | Unready::Stopped) => {
+            return Err(DeriveCheckError::Read(
+                "the records could not be read".into(),
+            ));
+        }
+    };
+    let revs = revs_of(&snap.turns);
+    let turns = turn_inputs(&snap.turns, &snap.chains);
+    let basis = Basis {
+        key: &key,
+        lang,
+        choice: &choice,
+    };
+    let mut cache = GateCache::default();
+    let derived = derive_from(
+        &basis,
+        &snap.ledgers,
+        &turns,
+        &snap.directives,
+        &revs,
+        &mut cache,
+    );
+    let rules = Rules::bundled();
+    // `import-v04` の根で、`import.v04_ended` の表から生きている導出が足す `end` (04 §7.4。足すと単位が変わる)。
+    let import_ends = snap.import.as_ref().map_or(0, |(table, at)| {
+        let set = DirectiveSet::new(
+            snap.directives.iter().cloned(),
+            evorag_memory::redaction_marker(lang.as_str()),
+            |s| rules.resolve_entity(s),
+        );
+        derive::import_ends(&derived, table, &set, &key, *at, |s| {
+            rules.resolve_entity(s)
+        })
+        .len()
+    });
+    let versions = versions(&rules);
+    let now = derive::fingerprint(&components(
+        &choice,
+        &versions,
+        snap.directive_stamp,
+        &snap.digests,
+    ))
+    .to_hex();
+    let fingerprint = match &rec {
+        None => FingerprintState::Missing,
+        Some(x) if x.fingerprint == now => FingerprintState::Matches,
+        Some(_) => FingerprintState::Differs,
+    };
+    // 層ごとの食い違い (0 が world、1 が episode)。
+    let mut layers = [LayerDiff::default(), LayerDiff::default()];
+    let slot = |l: evorag_memory::UnitLayer| match l {
+        evorag_memory::UnitLayer::World => 0,
+        evorag_memory::UnitLayer::Episode => 1,
+    };
+    for u in &derived.units {
+        let d = &mut layers[slot(u.body.layer)];
+        match snap.units.get(&u.id) {
+            None => d.missing += 1,
+            Some(Some((_, b))) if *b == u.body => {}
+            // 本体が違う・読めない・新しい版の単位 (生きている導出は書き直す)。
+            Some(_) => d.differ += 1,
+        }
+    }
+    let ids: BTreeSet<Id> = derived.units.iter().map(|u| u.id).collect();
+    let mut unreadable_extra = 0usize;
+    for (id, old) in &snap.units {
+        if ids.contains(id) {
+            continue;
+        }
+        match old {
+            Some((_, b)) => layers[slot(b.layer)].extra += 1,
+            None => unreadable_extra += 1,
+        }
+    }
+    let [world, episode] = layers;
+    Ok(DeriveCheck {
+        world,
+        episode,
+        unreadable_extra,
+        derived: derived.units.len(),
+        stored: snap.units.len(),
+        fingerprint,
+        selection,
+        selection_changed: selection == SelectionBasis::Recorded
+            && choice.intended_model() != role_model,
+        import_ends,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 選択 (`selection`) を足す前に書いた記録も読め、選択は無いものとして扱う (03 §3.1.1)。
+    ///
+    /// verifies: 03 §3.1.1 (`memory.derive_fingerprint` の `selection`)
+    #[test]
+    fn a_record_without_the_selection_still_reads() {
+        let old = r#"{"v":1,"fingerprint":"00","stamp":{"components":{}},"units":0,"counts":{"gates":{},"notes":{},"corrections":{},"fold":{},"mismatched":0}}"#;
+        let rec: Recorded = serde_json::from_str(old).expect("an older record");
+        assert!(rec.selection.is_none());
+        let again = serde_json::to_string(&rec).expect("json");
+        assert!(!again.contains("selection"), "{again}");
+    }
 }

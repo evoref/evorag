@@ -218,14 +218,36 @@ pub(super) async fn save(
 /// 直前の選択の model_key (06 §3.1 の履歴の前の model_key。`llm.memory` を設定したときは memory の、しないときは
 /// chat の記録)。
 pub(super) fn previous_key(r: &ReadTxn<'_>, inner: &Inner) -> Option<String> {
-    let role = if inner.memory_configured() {
+    previous_of(r, inner.memory_configured())
+}
+
+/// 区切りの呼び出しの役割 (`llm.memory` を設定した (`memory_configured`) ときは memory、しないときは chat)。
+pub(super) fn call_role(memory_configured: bool) -> &'static str {
+    if memory_configured {
         evorag_memory::ROLE_MEMORY
     } else {
         evorag_memory::ROLE_CHAT
-    };
+    }
+}
+
+/// [`previous_key`] を、`llm.memory` を設定したか (`memory_configured`) から求める (`Inner` の無い `doctor --deep`
+/// が使う、03 §10.1)。
+pub(super) fn previous_of(r: &ReadTxn<'_>, memory_configured: bool) -> Option<String> {
     let bindings = evorag_memory::load_bindings(r).ok()?;
-    let b = bindings.by_role.get(role)?;
+    let b = bindings.by_role.get(call_role(memory_configured))?;
     b.body.history.last().map(|o| o.model_key.clone())
+}
+
+/// 区切りの呼び出しの役割の記録の今の model_key (06 §3.1。記録が無い・読めなければ空の文字列)。
+pub(super) fn role_model_of(r: &ReadTxn<'_>, memory_configured: bool) -> String {
+    evorag_memory::load_bindings(r)
+        .ok()
+        .and_then(|b| {
+            b.by_role
+                .get(call_role(memory_configured))
+                .map(|b| b.body.current.model_key.clone())
+        })
+        .unwrap_or_default()
 }
 
 /// 区切りを書く (閉じた区切りは `Immediate`、開いている末尾は裏の処理の結果として、03 §3.4)。呼ぶ側は、読んだ時から
