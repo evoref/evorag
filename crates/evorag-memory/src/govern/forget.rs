@@ -139,7 +139,7 @@ pub enum Planned {
     Ready(Box<ForgetPlan>),
     /// 中止 (理由は決まった順、すべて)。
     Aborted(Vec<ForgetWarning>),
-    /// 行の単位は値の行ではない (置き換えの履歴の値)。
+    /// 行の単位は値の行ではない (辞書の属性の置き換えの履歴の値)。
     NotAValue,
 }
 
@@ -174,9 +174,13 @@ pub fn plan_forget(
     options: ForgetOptions,
     id: Id,
 ) -> Result<Planned, ForgetError> {
-    // 履歴の行 (`Superseded`) は値の行ではない (§7.1 の番号: `/forget` は今の値・`Contested` の値・自由記述の属性と
-    // 出来事の単位にだけ当てる。履歴は「まとめて忘れる」で選ぶ)。
-    if target.body.layer == UnitLayer::World && target.body.state == Some(UnitState::Superseded) {
+    // 辞書の属性の置き換えの履歴の行 (`Superseded`) は値の行ではない (§7.1 の番号: `/forget` は今の値・`Contested` の
+    // 値・自由記述の属性と出来事の単位にだけ当てる。履歴は「まとめて忘れる」で選ぶ)。自由記述の属性の `world` の単位は
+    // 置き換えが無いので、過去形で終えた (`Superseded` の) ものも値の行。
+    if target.body.layer == UnitLayer::World
+        && !target.body.free
+        && target.body.state == Some(UnitState::Superseded)
+    {
         return Ok(Planned::NotAValue);
     }
     let key = world.key;
