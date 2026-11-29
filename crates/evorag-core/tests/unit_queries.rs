@@ -628,3 +628,112 @@ async fn a_forget_preview_shows_samples_and_a_plan() {
     core.shutdown().await;
     assert!(shown[0].contains("汐見坂"), "{shown:?}");
 }
+
+/// 忘れるの実行: 見本の計画のハッシュで実行すると、単位が一覧から消え、根拠の発話が伏せ字になり、台帳から値が
+/// 消え、忘れた単位の一覧に出る。導き直しの指紋も書き直す。ハッシュが違えば実行せずに新しい見本を返す。
+///
+/// verifies: 04 §7.1 (見本と計画), 04 §7.2 (即時に反映する範囲), 04 §7.3 (伏せ字)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unit_is_forgotten_with_its_utterance_redacted() {
+    let dir = TempDir::new("unit-forget");
+    let root = dir.path().to_path_buf();
+    let later = {
+        let seed = Seed::open(&root, NOW - 90 * MIN, 1);
+        seed.probe();
+        let a = seed.session("住まい");
+        seed.pair(a, "私は京都に住んでいます。", "いい街ですね。");
+        seed.clock.advance(20 * MIN);
+        let b = seed.session("引っ越し");
+        seed.pair(b, "先月、汐見坂に引っ越しました。", "新しい街ですね。")
+    };
+    let llm = chat(&[
+        output(&["京都"], &[unit(1, "residence", "京都")]),
+        output(&["汐見坂の家"], &[unit(1, "residence", "汐見坂")]),
+    ]);
+    let (core, mut rx) = start(&root, NOW, &llm).await;
+    run_background(&core).await;
+    core.command(Command::ShowUnits);
+    let Event::UnitsInfo { list } =
+        event_of(&mut rx, |e| matches!(e, Event::UnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    let target = value_rows(&list, "residence")[0].0.clone();
+    let options = evorag_types::api::ForgetOptions {
+        redact: true,
+        history: false,
+        echo: true,
+        others: false,
+    };
+    core.command(Command::PreviewUnitForget {
+        target: target.clone(),
+        options,
+    });
+    let Event::UnitForgetPreviewInfo { preview } = event_of(&mut rx, |e| {
+        matches!(e, Event::UnitForgetPreviewInfo { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    let hash = preview.plan.clone().expect("a plan");
+
+    // ハッシュが違えば実行しない。
+    core.command(Command::ForgetUnit {
+        target: target.clone(),
+        options,
+        plan: evorag_types::api::ForgetPlanHash::new("0".repeat(64)),
+    });
+    let Event::UnitForgetRejected { error, preview, .. } =
+        event_of(&mut rx, |e| matches!(e, Event::UnitForgetRejected { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(error.key.as_str(), "error.forget.outdated");
+    assert_eq!(preview.expect("a new preview").plan, Ok(hash.clone()));
+
+    core.command(Command::ForgetUnit {
+        target,
+        options,
+        plan: hash,
+    });
+    let ev = event_of(&mut rx, |e| {
+        matches!(
+            e,
+            Event::UnitForgotten { .. } | Event::UnitForgetRejected { .. }
+        )
+    })
+    .await;
+    let Event::UnitForgotten { list, redacted, .. } = ev else {
+        panic!("not forgotten: {ev:?}");
+    };
+    assert_eq!(redacted, 1);
+    let list = list.expect("a list");
+    assert!(
+        !list.notes.contains(&evorag_types::api::UnitsNote::Deriving),
+        "the fingerprint is written again: {:?}",
+        list.notes
+    );
+    let vals: Vec<String> = value_rows(&list, "residence")
+        .into_iter()
+        .map(|r| r.1)
+        .collect();
+    assert!(!vals.iter().any(|v| v == "汐見坂"), "{vals:?}");
+    let body = core.turn_body(later).expect("the turn");
+    assert!(!body.text.contains("汐見坂"), "{}", body.text);
+    for (_, l) in core.ledger_bodies() {
+        let text = serde_json::to_string(&l.output).expect("json");
+        assert!(!text.contains("汐見坂"), "{text}");
+    }
+    let found = core.eval_exchanges(later, "汐見坂", 10).await;
+    assert!(found.iter().flatten().all(|t| *t != later), "{found:?}");
+    core.command(Command::ShowForgottenUnits);
+    let Event::ForgottenUnitsInfo { items } =
+        event_of(&mut rx, |e| matches!(e, Event::ForgottenUnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0].sessions, ["引っ越し"]);
+    core.shutdown().await;
+}

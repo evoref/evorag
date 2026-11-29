@@ -639,6 +639,166 @@ fn job(
     Ok(WriteOp::Put(e))
 }
 
+/// v0.5 の根の単位の忘れるの書き込みの材料 (04 §7.2 の表の `evorag.redb` とジャーナル)。
+pub struct UnitForgetWrite<'a> {
+    pub writes: &'a crate::write::Writes<'a>,
+    /// 忘れるの指示 (先に決めた ID と本体)。
+    pub forget: (Id, &'a crate::directive::DirectiveBody),
+    /// 足す `end` の指示 (ID と本体)。
+    pub ends: &'a [(Id, crate::directive::DirectiveBody)],
+    /// 伏せ字にするターン。
+    pub turns: &'a [crate::govern::RedactedTurn],
+    /// `[非表示]` の範囲を足すターンと、読んだときの改訂の番号 (前提)。
+    pub hidden: &'a [(Id, u32)],
+    /// 掃除で変わった台帳 (ID と新しい本体)。
+    pub ledgers: &'a [(Id, &'a crate::ledger::LedgerBody)],
+    /// 索引と退避から除くほかの ID (忘れる単位・影響する単位・掃除した台帳の区切り)。
+    pub index_ids: &'a [Id],
+}
+
+/// [`unit_forget_ops`] の結果。
+#[derive(Debug)]
+pub struct UnitForgetOps {
+    /// 1 つの依頼の操作 (ジャーナルの組の行: 忘れる → `end` → 伏せ字にしたターン)。単位の書き込みと指紋は、
+    /// 呼ぶ側が後ろに足す。
+    pub ops: Vec<WriteOp>,
+    /// 索引と退避から除く ID (消す派生の記録と `index_ids`)。
+    pub index_ids: Vec<Id>,
+}
+
+/// v0.5 の根の単位の忘れるの書き込みを作る (04 §7.2)。前提 (伏せるターンの改訂の番号・掃除する台帳の本体)、
+/// 忘れると `end` の指示、ターンの伏せ字、台帳の差し替え、消す派生の記録 (伏せ字にしたターンのチャンクと埋め込み・
+/// ノート・訂正、掃除した台帳の区切りの鍵の埋め込み、隔離の記録: 対象のものと、種類 `proposal` のすべて)、
+/// 索引の整理と退避の写し直しの job、compact の印、ジャーナルの書き直し。
+///
+/// # Errors
+/// 記録を読めないとき、本体を書けないとき、掃除する台帳が読めないとき。
+pub fn unit_forget_ops(
+    tx: &ReadTxn<'_>,
+    w: &UnitForgetWrite<'_>,
+) -> Result<UnitForgetOps, MemoryError> {
+    let mut ops = Vec::new();
+    for t in w.turns {
+        ops.push(crate::write::expect_turn(t.id, t.rev_before));
+    }
+    for (turn, rev) in w.hidden {
+        ops.push(crate::write::expect_turn(*turn, *rev));
+    }
+    let mut replaced = Vec::new();
+    for (id, body) in w.ledgers {
+        let Some(Read::Ok(old)) = tx.get(crate::ledger::KIND_PROPOSAL, *id)? else {
+            return Err(MemoryError::NotFound(*id));
+        };
+        ops.push(WriteOp::ExpectBody {
+            kind: crate::ledger::KIND_PROPOSAL.into(),
+            id: *id,
+            body: Some(old.body_digest()),
+        });
+        let mut e = old.clone();
+        e.set_body(*body)?;
+        replaced.push(e);
+    }
+    ops.extend(w.writes.directive_with(w.forget.0, w.forget.1)?);
+    for (id, b) in w.ends {
+        ops.extend(w.writes.directive_with(*id, b)?);
+    }
+    for t in w.turns {
+        ops.push(WriteOp::Patch {
+            kind: KIND_TURN.into(),
+            id: t.id,
+            fields: turn_patch(&t.text, t.rev_after)?,
+            updated_at: None,
+        });
+    }
+    for e in replaced {
+        ops.extend(crate::write::ledger_embedding_deletes(tx, e.id)?);
+        ops.push(WriteOp::Put(e));
+    }
+    // 消す派生の記録。
+    let mut purge = Purge::default();
+    let redacted: BTreeSet<Id> = w.turns.iter().map(|t| t.id).collect();
+    for &turn in &redacted {
+        for (c, _) in tx.links_to(turn, REL_CHUNK_OF)? {
+            purge.with_embeddings(tx, KIND_CHUNK, c)?;
+        }
+    }
+    let touched: BTreeSet<Id> = redacted
+        .iter()
+        .copied()
+        .chain(w.hidden.iter().map(|(t, _)| *t))
+        .chain(w.forget.1.turns.iter().copied())
+        .collect();
+    for &turn in &touched {
+        for (n, _) in tx.links_to(turn, REL_NOTE_OF)? {
+            purge.with_embeddings(tx, KIND_NOTE, n)?;
+        }
+        for (c, _) in tx.links_to(turn, REL_CORRECTION_OF)? {
+            purge.add(KIND_CORRECTION, c);
+        }
+    }
+    let quarantine_of: BTreeSet<Id> = touched
+        .iter()
+        .copied()
+        .chain(purge.ids())
+        .chain(w.index_ids.iter().copied())
+        .collect();
+    for q in quarantined_of(tx, &quarantine_of)? {
+        purge.add(KIND_QUARANTINE, q);
+    }
+    // 隔離した台帳の原文は、中を読んで掃除できないので、忘れるのたびにすべて消す (04 §7.2 の「台帳の掃除」)。
+    for q in quarantined_ledgers(tx)? {
+        purge.add(KIND_QUARANTINE, q);
+    }
+    ops.extend(purge.ops());
+    let mut index_ids: Vec<Id> = purge.ids();
+    index_ids.extend(w.index_ids.iter().copied());
+    index_ids.sort_unstable();
+    index_ids.dedup();
+    ops.push(job(
+        w.writes.ids,
+        w.writes.clock.now(),
+        JOB_PURGE_INDEXES,
+        index_ids.clone(),
+        None,
+    )?);
+    ops.push(forget_backups_job(
+        w.writes.ids,
+        w.writes.clock.now(),
+        w.forget.0,
+        index_ids.clone(),
+    )?);
+    ops.push(WriteOp::SetCompactPending);
+    let journal: BTreeMap<Id, JournalCut> = w
+        .turns
+        .iter()
+        .map(|t| (t.id, JournalCut::Below(u64::from(t.rev_after))))
+        .collect();
+    if !journal.is_empty() {
+        ops.push(WriteOp::RewriteJournal(journal));
+    }
+    ops.push(WriteOp::GroupJournalLines);
+    Ok(UnitForgetOps { ops, index_ids })
+}
+
+/// 隔離した台帳の原文 (種類 `quarantine` の、元の種類が `proposal` のもの) の ID。
+fn quarantined_ledgers(tx: &ReadTxn<'_>) -> Result<Vec<Id>, MemoryError> {
+    #[derive(Deserialize)]
+    struct Orig {
+        kind: String,
+    }
+    let mut out = Vec::new();
+    tx.for_each(KIND_QUARANTINE, |r| {
+        if let Read::Ok(e) = r
+            && let Ok(o) = e.body_as::<Orig>()
+            && o.kind == crate::ledger::KIND_PROPOSAL
+        {
+            out.push(e.id);
+        }
+        true
+    })?;
+    Ok(out)
+}
+
 /// 忘れるの退避の写し直しの job (03 §7.3)。`directive` は忘れるの指示、`ids` は退避から除く ID。
 ///
 /// # Errors

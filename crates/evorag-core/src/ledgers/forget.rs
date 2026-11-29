@@ -16,7 +16,7 @@ use evorag_memory::{DirectiveBody, DirectiveOrigin, LedgerBody, TurnRole, turn_r
 use evorag_types::Id;
 use evorag_types::api::{UnitLabel, UnitRef};
 
-use super::derive::{Snapshot, derive_from, read_all, revs_of, turn_inputs};
+use super::derive::{OldUnit, Snapshot, derive_from, read_all, revs_of, turn_inputs, unit_diff};
 use super::keys::Choice;
 use crate::Inner;
 
@@ -48,7 +48,6 @@ pub(crate) struct Facts {
 }
 
 /// 実行できる計画。
-#[expect(dead_code, reason = "忘れるの実行の段 (ForgetUnit) で使う")]
 pub(crate) struct Ready {
     pub(crate) facts: Facts,
     /// 忘れるの指示の ID。
@@ -65,6 +64,48 @@ pub(crate) struct Ready {
     /// 伏せ字の前の本文 (ターンごと。見本の前の本文)。
     pub(crate) before_texts: HashMap<Id, (TurnRole, String)>,
     pub(crate) hash: String,
+    /// 今の単位 (書く差を決める)。
+    old: HashMap<Id, OldUnit>,
+    /// `[非表示]` の範囲を足すターンと、読んだときの改訂の番号。
+    hidden: Vec<(Id, u32)>,
+}
+
+impl Ready {
+    /// 忘れるの書き込み (1 つの依頼) と、コミットの直後に索引から除く ID。単位は計画を当てて導き直した結果で
+    /// 書き、導出の指紋は消す (コミットの後にすぐ導き直して書く。04 §7.2 の「core での実行」)。
+    pub(crate) fn write_ops(
+        &self,
+        inner: &Inner,
+        r: &evorag_store::ReadTxn<'_>,
+    ) -> Result<(Vec<evorag_store::WriteOp>, Vec<Id>), String> {
+        let writes = crate::writes(inner);
+        let ledgers: Vec<(Id, &LedgerBody)> =
+            self.plan.ledgers.iter().map(|l| (l.id, &l.body)).collect();
+        // 索引から除く: 忘れる単位と、導き直して消える・変わる単位の鍵 (単位の ID)、掃除した台帳の区切りの鍵。
+        let mut index_ids: Vec<Id> = self.plan.forgotten.clone();
+        index_ids.extend(self.affected.iter().map(|u| u.id));
+        index_ids.extend(self.plan.ledgers.iter().filter_map(|l| l.body.segment));
+        index_ids.sort_unstable();
+        index_ids.dedup();
+        let made = evorag_memory::unit_forget_ops(
+            r,
+            &evorag_memory::UnitForgetWrite {
+                writes: &writes,
+                forget: (self.id, &self.plan.directive),
+                ends: &self.ends,
+                turns: &self.plan.turns,
+                hidden: &self.hidden,
+                ledgers: &ledgers,
+                index_ids: &index_ids,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let mut ops = made.ops;
+        let (groups, _) = unit_diff(inner, &self.after.units, &self.old)?;
+        ops.extend(groups.into_iter().flatten());
+        ops.push(evorag_store::WriteOp::SetDeriveFingerprint(None));
+        Ok((ops, made.index_ids))
+    }
 }
 
 /// 行 `target` を忘れる計画を立てる (読み取りだけ。記録は変えない)。読めなければ `Err`。
@@ -191,6 +232,14 @@ pub(crate) fn plan(
                 })
                 .map(|t| (t.envelope.id, (t.body.role, t.body.text.clone())))
                 .collect();
+            let mut hidden: Vec<(Id, u32)> = plan
+                .directive
+                .hidden
+                .iter()
+                .map(|h| (h.turn, h.rev))
+                .collect();
+            hidden.sort_unstable();
+            hidden.dedup();
             return Ok(Outcome::Ready(Box::new(Ready {
                 facts,
                 id,
@@ -201,6 +250,8 @@ pub(crate) fn plan(
                 after,
                 before_texts,
                 hash,
+                old: snap.units.clone(),
+                hidden,
             })));
         }
         for e in found {

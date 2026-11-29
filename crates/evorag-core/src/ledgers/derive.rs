@@ -277,7 +277,7 @@ pub(crate) async fn check_at_start(inner: &Arc<Inner>) -> bool {
 }
 
 /// 今の単位 1 つ (読めた本体と封筒。本体を読めない・新しい版の単位は `None`)。
-type OldUnit = Option<(Envelope, UnitBody)>;
+pub(super) type OldUnit = Option<(Envelope, UnitBody)>;
 
 /// 読んだ記録 (導出の入力を借りる元)。
 pub(super) struct Snapshot {
@@ -292,7 +292,7 @@ pub(super) struct Snapshot {
     /// セッションごとの、すべてのターンの ID (読めないターンを含む。ID の順)。1 つ前のターンの鎖を作る。
     pub(super) chains: Vec<(Id, Vec<Id>)>,
     /// 今の単位。
-    units: HashMap<Id, OldUnit>,
+    pub(super) units: HashMap<Id, OldUnit>,
     /// `import-v04` の表と取り込んだ時点 (`import-v04` の根で、照らし終えていないときだけ)。
     import: Option<(V04Ended, Id)>,
     /// 記録した区切り (`import.v04_ended` を照らし終えたかの判定に使う)。
@@ -845,13 +845,22 @@ fn unreadable_unit_deletes(id: Id) -> Vec<WriteOp> {
 
 /// 書く操作 (単位ごとのまとまり) と、変わった単位の数。
 fn unit_writes(inner: &Inner, o: &Outcome) -> Result<(Vec<Vec<WriteOp>>, usize), String> {
+    unit_diff(inner, &o.units, &o.old)
+}
+
+/// 導いた単位 `units` と今の単位 `old` の差の書き込み (単位ごとの組。足す・書き直す・消す) と、変えた単位の数。
+pub(super) fn unit_diff(
+    inner: &Inner,
+    units: &[DerivedUnit],
+    old: &HashMap<Id, OldUnit>,
+) -> Result<(Vec<Vec<WriteOp>>, usize), String> {
     let now = inner.clock.now();
     let mut groups = Vec::new();
     let mut changed = 0usize;
-    let keep: BTreeSet<Id> = o.units.iter().map(|u| u.id).collect();
-    for u in &o.units {
+    let keep: BTreeSet<Id> = units.iter().map(|u| u.id).collect();
+    for u in units {
         let mut ops = Vec::new();
-        let previous = match o.old.get(&u.id) {
+        let previous = match old.get(&u.id) {
             Some(Some((e, b))) => {
                 if *b == u.body {
                     continue;
@@ -871,10 +880,10 @@ fn unit_writes(inner: &Inner, o: &Outcome) -> Result<(Vec<Vec<WriteOp>>, usize),
         groups.push(ops);
         changed += 1;
     }
-    let mut gone: Vec<&Id> = o.old.keys().filter(|id| !keep.contains(id)).collect();
+    let mut gone: Vec<&Id> = old.keys().filter(|id| !keep.contains(id)).collect();
     gone.sort();
     for id in gone {
-        let ops = match &o.old[id] {
+        let ops = match &old[id] {
             Some((e, _)) => evorag_memory::unit_delete_ops(e),
             None => unreadable_unit_deletes(*id),
         };

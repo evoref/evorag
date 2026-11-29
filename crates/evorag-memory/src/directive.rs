@@ -419,7 +419,16 @@ impl Writes<'_> {
     /// 本体を CBOR にできないとき。
     pub fn directive(&self, body: &DirectiveBody) -> Result<(Id, Vec<WriteOp>), BodyError> {
         let id = self.ids.next_id();
-        let ops = Record {
+        Ok((id, self.directive_with(id, body)?))
+    }
+
+    /// [`Self::directive`] を、先に決めた ID `id` で (忘れるの計画が、指示の ID を使って台帳を掃除し `end` の
+    /// きっかけを決めるため)。
+    ///
+    /// # Errors
+    /// 本体を CBOR にできないとき。
+    pub fn directive_with(&self, id: Id, body: &DirectiveBody) -> Result<Vec<WriteOp>, BodyError> {
+        Record {
             kind: KIND_DIRECTIVE,
             v: DIRECTIVE_V,
             id,
@@ -427,7 +436,6 @@ impl Writes<'_> {
             body,
             derive: derive_directive,
         }
-        .new_ops()?;
-        Ok((id, ops))
+        .new_ops()
     }
 }

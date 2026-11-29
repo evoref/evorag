@@ -314,10 +314,10 @@ pub(crate) fn preview(inner: &Arc<Inner>, target: FactKey, options: ForgetOption
 }
 
 /// 忘れるの途中の印 (`State::forgetting`)。落とすと (結果のどれでも、task が panic しても) 印を下ろす。
-struct Forgetting(Arc<Inner>);
+pub(crate) struct Forgetting(Arc<Inner>);
 
 impl Forgetting {
-    fn start(inner: &Arc<Inner>) -> Self {
+    pub(crate) fn start(inner: &Arc<Inner>) -> Self {
         inner
             .state
             .lock()
@@ -464,7 +464,7 @@ fn announce(
 
 /// セッション `session` のターンのうち、`turns` にあるものと、候補の帯にその往復を含む応答を、印の範囲と帯を
 /// 添えて読み直す (04 §7.3、05 §5.2。帯の冒頭に伏せる前の値を残さないため)。
-fn reread(inner: &Inner, session: Id, turns: &[Id]) -> Vec<TurnView> {
+pub(crate) fn reread(inner: &Inner, session: Id, turns: &[Id]) -> Vec<TurnView> {
     let Ok(r) = inner.store.read() else {
         return Vec::new();
     };
@@ -554,7 +554,7 @@ pub(crate) async fn erase_slots(inner: &Inner) {
 }
 
 /// `broken/` に残っている、壊れた DB の置き場所 (03 §8 の `broken/<日時>/`)。
-fn broken_entries(inner: &Inner) -> Vec<PathBuf> {
+pub(crate) fn broken_entries(inner: &Inner) -> Vec<PathBuf> {
     let dir = inner
         .store
         .data_root()

@@ -269,6 +269,8 @@ message_keys! {
     ForgetOutdated => "error.forget.outdated",
     /// 伏せ字にできないので中止した (理由は、一緒に返す見本の警告)。
     ForgetAborted => "error.forget.aborted",
+    /// 取り込んだ古い根が残っているので、忘れるを受け付けない (先に処分を求める、04 §7.1)。
+    ForgetOldRootKept => "error.forget.old_root_kept",
     /// 伏せ字にできない見本で Enter を押した。
     ForgetBlocked => "error.forget.blocked",
     /// 見本がまだ届いていない。

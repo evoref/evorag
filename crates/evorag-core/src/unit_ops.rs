@@ -22,7 +22,7 @@ use evorag_memory::{
 };
 use evorag_store::key::Part;
 use evorag_store::reset::ImportSource;
-use evorag_store::{LookupRange, Read, ReadTxn, WriteOp, meta};
+use evorag_store::{LookupRange, Read, ReadTxn, WriteOp, WriteRequest, meta};
 use evorag_types::api::{
     Event, FactGroupKey, FactStatus, FactSubject, ForgetOptions as ApiForgetOptions,
     ForgetPlanHash, ForgetSample, ForgottenAspect, ForgottenRef, ForgottenUnit, OldRootNotice,
@@ -779,4 +779,214 @@ pub(crate) fn preview(inner: &Arc<Inner>, target: UnitRef, options: ApiForgetOpt
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(task);
+}
+
+/// 単位を忘れる (`/forget`、04 §7.1〜§7.3)。結果は `UnitForgotten` か `UnitForgetRejected` で知らせる。
+///
+/// 命令の待ち行列の中で (task を出す前に) 忘れるの途中の印を立てる。印が立っている間は、発話と先読みを受け付け
+/// ない (04 §7.1 の「受け付けないとき」、05 §4.5)。
+pub(crate) fn forget(
+    inner: &Arc<Inner>,
+    target: UnitRef,
+    options: ApiForgetOptions,
+    plan: ForgetPlanHash,
+) {
+    let Some(opts) = forget_options(inner, options) else {
+        return;
+    };
+    // 古い根が残っている間は断る (古い根には忘れる値が残るため、04 §7.1 の「古い根の処分を先に求める」)。
+    let kept = inner
+        .store
+        .read()
+        .is_ok_and(|r| matches!(old_root(&r), OldRootState::Kept(_)));
+    if kept {
+        forget_rejected(inner, MessageKey::ForgetOldRootKept, None, None);
+        return;
+    }
+    let guard = crate::forget_ops::Forgetting::start(inner);
+    let worker = inner.clone();
+    let task = tokio::spawn(async move {
+        let done = execute_forget(&worker, &target, options, opts, plan.as_str()).await;
+        // 結果を知らせる前に印を下ろす (知らせを受けた画面がすぐに送った発話を断らないため)。
+        drop(guard);
+        match done {
+            Forgot::Done {
+                turns,
+                journal_pending,
+            } => {
+                let shown = crate::current_session(&worker)
+                    .map(|s| (s, crate::forget_ops::reread(&worker, s, &turns)));
+                if let Some((session, views)) = shown
+                    && !views.is_empty()
+                {
+                    crate::emit(
+                        &worker,
+                        Event::TurnsRedacted {
+                            session,
+                            turns: views,
+                        },
+                    );
+                }
+                let list = worker
+                    .store
+                    .read()
+                    .ok()
+                    .and_then(|r| current_list(&worker, &r));
+                crate::emit(
+                    &worker,
+                    Event::UnitForgotten {
+                        list,
+                        redacted: turns.len(),
+                        journal_pending,
+                        broken: crate::forget_ops::broken_entries(&worker).len(),
+                        slow_next_turn: true,
+                    },
+                );
+                crate::forgets::emit_state(&worker);
+                // 飛んでいる先読みを止め、止まったことを確かめてから、スロットのキャッシュの消去を求める (05 §4.5)。
+                if let Some(h) = worker.pre.bump() {
+                    let _ = h.await;
+                }
+                crate::forget_ops::erase_slots(&worker).await;
+            }
+            Forgot::Rejected { key, preview, list } => {
+                forget_rejected(&worker, key, preview.map(|p| *p), list)
+            }
+            Forgot::Failed(detail) => crate::emit(
+                &worker,
+                Event::UnitForgetRejected {
+                    error: Message::new(MessageKey::FactsNotSaved).arg("detail", detail),
+                    preview: None,
+                    list: None,
+                },
+            ),
+        }
+    });
+    inner
+        .background
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(task);
+}
+
+/// 忘れるの結果。
+enum Forgot {
+    Done {
+        /// 伏せ字にした・`[非表示]` の範囲を足したターン。
+        turns: Vec<Id>,
+        journal_pending: bool,
+    },
+    Rejected {
+        key: MessageKey,
+        preview: Option<Box<UnitForgetPreview>>,
+        list: Option<UnitList>,
+    },
+    Failed(String),
+}
+
+/// 書く依頼の操作・索引から除く ID・伏せたターン。
+type Writing = (Vec<WriteOp>, Vec<Id>, Vec<Id>);
+
+async fn execute_forget(
+    inner: &Arc<Inner>,
+    target: &UnitRef,
+    options: ApiForgetOptions,
+    opts: ForgetOptions,
+    expect: &str,
+) -> Forgot {
+    if crate::is_running(inner) {
+        return Forgot::Rejected {
+            key: MessageKey::ForgetBusy,
+            preview: None,
+            list: None,
+        };
+    }
+    // 利用者の操作として世代を進め、裏の導出と台帳の手順に段の間で手放させる (04 §4)。記録した単位を今の入力に
+    // そろえてから、ロックを取る。
+    inner.activity.touch();
+    catch_up(inner).await;
+    // 鍵の順は index_lock → facts_lock。書き手のコミットと索引から除くのを終えるまで放さない (04 §7.2)。
+    let index = inner.index_lock.clone().lock_owned().await;
+    let facts = inner.facts_lock.clone().lock_owned().await;
+    // ロックを待つ間に生成が始まっていたら受け付けない。
+    if crate::is_running(inner) {
+        return Forgot::Rejected {
+            key: MessageKey::ForgetBusy,
+            preview: None,
+            list: None,
+        };
+    }
+    // 先に済ませる処理を、ロックを取った直後に止める (書いた後に捨てるキャッシュに、書く前の結果を足させない)。
+    drop(inner.pre.stop());
+    let worker = inner.clone();
+    let t = target.clone();
+    let expect = expect.to_owned();
+    let planned =
+        tokio::task::spawn_blocking(move || -> Result<Result<Writing, Forgot>, String> {
+            let outcome = crate::ledgers::forget::plan(&worker, &t, opts)?;
+            let r = worker.store.read().map_err(|e| e.to_string())?;
+            let root = old_root(&r);
+            let ready = match outcome {
+                crate::ledgers::forget::Outcome::Missing => {
+                    return Ok(Err(Forgot::Rejected {
+                        key: MessageKey::FactsOutdated,
+                        preview: None,
+                        list: current_list(&worker, &r),
+                    }));
+                }
+                crate::ledgers::forget::Outcome::NotAValue => {
+                    return Ok(Err(Forgot::Rejected {
+                        key: MessageKey::FactsNotAllowed,
+                        preview: None,
+                        list: None,
+                    }));
+                }
+                crate::ledgers::forget::Outcome::Aborted { warnings, facts } => {
+                    return Ok(Err(Forgot::Rejected {
+                        key: MessageKey::ForgetAborted,
+                        preview: Some(Box::new(aborted_preview(
+                            &t, options, &warnings, &facts, root,
+                        ))),
+                        list: None,
+                    }));
+                }
+                crate::ledgers::forget::Outcome::Ready(ready) => ready,
+            };
+            // 見本の後に会話が増えた・裏の処理で単位が変わった: 実行せずに新しい見本を出す (利用者が見ていない範囲を
+            // 伏せないため)。
+            if ready.hash != expect {
+                return Ok(Err(Forgot::Rejected {
+                    key: MessageKey::ForgetOutdated,
+                    preview: Some(Box::new(preview_of(&worker, &t, options, &ready, root))),
+                    list: None,
+                }));
+            }
+            let (ops, gone) = ready.write_ops(&worker, &r)?;
+            let mut turns: Vec<Id> = ready.plan.turns.iter().map(|x| x.id).collect();
+            turns.extend(ready.plan.directive.hidden.iter().map(|h| h.turn));
+            turns.sort_unstable();
+            turns.dedup();
+            Ok(Ok((ops, gone, turns)))
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|p| p);
+    let (ops, gone, turns) = match planned {
+        Ok(Ok(x)) => x,
+        Ok(Err(rejected)) => return rejected,
+        Err(detail) => return Forgot::Failed(detail),
+    };
+    let outcome = match crate::write_outcome(inner, WriteRequest::conversation(ops)).await {
+        Ok(o) => o,
+        Err(e) => return Forgot::Failed(e),
+    };
+    let journal_pending =
+        crate::forgets::after_unit_forget(inner, &outcome, gone.into_iter().collect()).await;
+    drop((facts, index));
+    // 導出の指紋は消してあるので、すぐ導き直して書く (単位は同じ依頼で書いてある)。
+    catch_up(inner).await;
+    Forgot::Done {
+        turns,
+        journal_pending,
+    }
 }

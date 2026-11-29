@@ -409,6 +409,25 @@ async fn after_change(inner: &Arc<Inner>, gone: HashSet<Id>) {
     crate::ledgers::unit_keys::touch(inner);
 }
 
+/// v0.5 の根の単位の忘れるのコミットの後 (04 §7.2 の表): 索引から除き、キャッシュを捨て、退避の写し直しを
+/// 始める。呼ぶ側は、索引から除くまでロックを持つ。ジャーナルの書き直しが済んでいなければ真 (裏の処理で
+/// やり直す)。
+pub(crate) async fn after_unit_forget(
+    inner: &Arc<Inner>,
+    outcome: &evorag_store::WriteOutcome,
+    gone: HashSet<Id>,
+) -> bool {
+    let journal_pending = rewrite_failed(outcome.journal_rewrite.as_ref());
+    after_change(inner, gone).await;
+    if journal_pending {
+        let mut st = state(inner);
+        st.journal_pending = true;
+        st.recheck = true;
+    }
+    schedule_backups(inner);
+    journal_pending
+}
+
 /// ジャーナルの層 (04 §7.2): 伏せ字の後の行のあるターンの、それより前の行を除く書き直し。書き直しが済んで
 /// いなければ (入れ替えに失敗した・求められない) `true`。
 async fn rewrite_journal(inner: &Arc<Inner>) -> bool {
