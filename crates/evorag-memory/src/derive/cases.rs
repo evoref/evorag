@@ -32,7 +32,7 @@ use crate::ledger::{ByteRange, CALL_SEGMENT, CorrInput, LedgerBody, LedgerOutput
 use crate::ledger_select::{
     Current, RuleVersions as SelectVersions, SelectEnv, Selection, StoredLedger, select_ledger,
 };
-use crate::prefilter::{MODE_CHAT, PREFILTER_V1, Screened, prefilter};
+use crate::prefilter::{MODE_CHAT, PREFILTER_V2, Screened, prefilter};
 use crate::profile::{self, History, KeyState, PROFILE_BUDGET, Place, SwapPoint};
 use crate::sentences::{SPLITTER_V1, split_v1};
 use crate::unit::{UnitState, UnitTense, WhenBasis};
@@ -334,7 +334,7 @@ impl Run {
             status: str_of(l, "status").unwrap_or("complete").to_owned(),
             ..LedgerBody::default()
         };
-        body.inputs.prefilter = PREFILTER_V1;
+        body.inputs.prefilter = PREFILTER_V2;
         body.inputs.splitter = SPLITTER_V1;
         body.inputs.correction = CORRECTION_V1;
         body.inputs.corr = corr;

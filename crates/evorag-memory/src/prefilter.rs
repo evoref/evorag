@@ -25,8 +25,9 @@ pub const MODE_CHAT: &str = "chat";
 /// 前のふるいの規則の版。台帳の `inputs` の `prefilter` に書く (04 §5.2.1。版の合わない台帳は有効でない)。
 ///
 /// この関数の判定 (囲み・引用の行・送らない理由の順) か、同梱の規則の `[prefilter]` (全言語) を変えたら上げる。
-/// 規則の中身は試験 (`prefilter_rules_are_pinned`) で固定する。
-pub const PREFILTER_V1: u32 = 1;
+/// 規則の中身は試験 (`prefilter_rules_are_pinned`) で固定する。2 (2026-11-29): 日本語の短さのしきい値を内容の単位
+/// 4 から 3 にした (ひらがなの名詞の短い申告「くるみは食べられません」を送るため、04 §5.2)。
+pub const PREFILTER_V2: u32 = 2;
 
 /// 送らない理由 (04 §5.2)。並びは当てる順。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -418,7 +419,7 @@ mod tests {
         assert_eq!(p.text(), "本文");
     }
 
-    /// 同梱の規則の `[prefilter]` (全言語) を固定する。落ちたら [`PREFILTER_V1`] の代わりに版を上げ、ここの値を直す
+    /// 同梱の規則の `[prefilter]` (全言語) を固定する。落ちたら [`PREFILTER_V2`] の代わりに版を上げ、ここの値を直す
     /// (版の合わない台帳を有効でなくするため、04 §5.2.1)。
     #[test]
     fn prefilter_rules_are_pinned() {
@@ -436,10 +437,10 @@ mod tests {
         }
         let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
-            (PREFILTER_V1, got.as_str()),
+            (PREFILTER_V2, got.as_str()),
             (
-                1,
-                "66c5a189a87ca7860b7f20e476a9fd81be2b9cdecfd071fe93b3490af20367e5"
+                2,
+                "09836ef98ef9efb0b3fc14363de187c735351e5770c2444029282d1e6d1050d6"
             ),
             "the [prefilter] rules changed: raise the prefilter version"
         );
@@ -450,5 +451,22 @@ mod tests {
         assert!(is_greeting("ありがとう！"));
         assert!(is_greeting("Thank   you!!"));
         assert!(!is_greeting("ありがとう、助かった"));
+    }
+
+    /// ひらがなの名詞の短い申告は送る (内容の単位が 3)。ひらがなだけの相槌は送らない (04 §5.2 の短さのしきい値)。
+    #[test]
+    fn short_statements_with_kana_nouns_are_sent() {
+        for t in [
+            "くるみは食べられません。",
+            "えびは食べられません。",
+            "ねこを飼っています。",
+        ] {
+            assert_eq!(content_units(t), 3, "{t}");
+            assert!(matches!(prefilter(MODE_CHAT, t), Screened::Send(_)), "{t}");
+        }
+        assert!(matches!(
+            prefilter(MODE_CHAT, "そうなんですね"),
+            Screened::Skip(SkipReason::Short)
+        ));
     }
 }

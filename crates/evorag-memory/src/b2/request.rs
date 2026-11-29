@@ -23,7 +23,7 @@ use super::{
 use crate::ledger::{
     ByteRange, CorrInput, LedgerInputs, LedgerRef, SentenceSpan, Through, UnknownFields,
 };
-use crate::prefilter::{MODE_CHAT, PREFILTER_V1, Prefiltered, Screened, prefilter};
+use crate::prefilter::{MODE_CHAT, PREFILTER_V2, Prefiltered, Screened, prefilter};
 use crate::sentences::{SPLITTER_V1, split_v1};
 
 /// 要求の予算から引く余白 (トークン、04 §5.2.1 の「数え方」)。チャットのテンプレートのぶん。
@@ -1043,7 +1043,7 @@ impl Call {
             }
         }
         LedgerInputs {
-            prefilter: PREFILTER_V1,
+            prefilter: PREFILTER_V2,
             splitter: SPLITTER_V1,
             correction: self.correction_version,
             forgets_seen: caller.forgets_seen,

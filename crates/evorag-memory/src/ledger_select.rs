@@ -13,7 +13,7 @@ use evorag_types::Id;
 
 use crate::kinds::SrcRev;
 use crate::ledger::{LedgerBody, LedgerStatus};
-use crate::prefilter::PREFILTER_V1;
+use crate::prefilter::PREFILTER_V2;
 use crate::segment::SegmentBody;
 use crate::segment_plan::tail_call_due;
 use crate::sentences::SPLITTER_V1;
@@ -34,7 +34,7 @@ impl RuleVersions {
     #[must_use]
     pub const fn current(correction: u32) -> Self {
         Self {
-            prefilter: PREFILTER_V1,
+            prefilter: PREFILTER_V2,
             splitter: SPLITTER_V1,
             correction,
         }

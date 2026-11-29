@@ -57,7 +57,7 @@ fn ledger(model_key: &str, status: &str, through: u8) -> LedgerBody {
     body.sentences = (1..=through)
         .map(|n| SentenceSpan::new(u32::from(n), turn(n), 1, 0, 3))
         .collect();
-    body.inputs.prefilter = PREFILTER_V1;
+    body.inputs.prefilter = PREFILTER_V2;
     body.inputs.splitter = SPLITTER_V1;
     body.inputs.correction = CORR_V;
     body.inputs.role_model_key = Some(model_key.to_owned());
