@@ -267,6 +267,7 @@ async fn run(dir: &TempDir, embed: Arc<dyn LlmClient>) -> Run {
 /// verifies: AC-FR-402-1 (v0.2: 語彙とベクトルの候補を合わせてリランクする。埋め込みがあれば no_embed にならない)
 #[tokio::test(flavor = "multi_thread")]
 async fn vector_candidates_join_the_lexical_ones() {
+    let _serial = serial().await;
     let (sp, sc) = (score(PLANT), score(CAR));
     let dir = TempDir::new("hybrid");
     prepare(dir.path(), Some((true, sp - 0.5, sc - 1.0)), None);
@@ -282,6 +283,7 @@ async fn vector_candidates_join_the_lexical_ones() {
 /// verifies: AC-FR-402-1 (問いの埋め込みが締切に間に合わなければ、その要求だけ語彙の候補で答える)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_query_embedding_falls_back_to_lexical_candidates() {
+    let _serial = serial().await;
     let (sp, sc) = (score(PLANT), score(CAR));
     let dir = TempDir::new("hybrid-late");
     prepare(dir.path(), Some((true, sp - 0.5, sc - 1.0)), None);
@@ -297,6 +299,7 @@ async fn a_late_query_embedding_falls_back_to_lexical_candidates() {
 /// verifies: AC-FR-310-1
 #[tokio::test(flavor = "multi_thread")]
 async fn memory_shows_what_the_last_answer_used() {
+    let _serial = serial().await;
     use evorag_types::api::MemoryPlace;
     let (sp, sc) = (score(PLANT), score(CAR));
     let dir = TempDir::new("hybrid-memory");
@@ -357,6 +360,7 @@ async fn run_with(dir: &TempDir, embed: bool, rerank: bool) -> (TurnBody, Id) {
 /// 理由が観測値に残る)
 #[tokio::test(flavor = "multi_thread")]
 async fn each_missing_part_degrades_as_specified() {
+    let _serial = serial().await;
     let (sp, sc) = (score(PLANT), score(CAR));
     for (case, embed, rerank, threshold, reasons, decision) in [
         ("all", true, true, true, vec![], RecallDecision::Fire),
@@ -412,6 +416,7 @@ async fn each_missing_part_degrades_as_specified() {
 /// verifies: AC-FR-404-1 (同じ索引と問いで、RRF の順位・往復へのまとめ・添える 1 件が毎回同じ)
 #[tokio::test(flavor = "multi_thread")]
 async fn the_same_data_and_question_give_the_same_choice() {
+    let _serial = serial().await;
     let (sp, sc) = (score(PLANT), score(CAR));
     let mut seen = Vec::new();
     for round in 0..2 {
@@ -433,6 +438,26 @@ async fn the_same_data_and_question_give_the_same_choice() {
     assert_eq!(seen[0], seen[1]);
 }
 
+/// 想起の数値 (`set_tuning`) はプロセス全体に効くので、この束の試験は 1 つずつ流す (`cargo test` は同じプロセスで
+/// 並列に流す。nextest は試験ごとにプロセスを分ける)。錠を放すときに、数値を既定に戻す。
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct Serial {
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for Serial {
+    fn drop(&mut self) {
+        evorag_core::set_tuning(evorag_core::RecallTuning::default());
+    }
+}
+
+async fn serial() -> Serial {
+    let guard = SERIAL.lock().await;
+    evorag_core::set_tuning(evorag_core::RecallTuning::default());
+    Serial { _guard: guard }
+}
+
 /// 文の窓の数値を差し替える (このプロセスだけ。nextest は試験ごとにプロセスを分ける)。
 fn windows_on(floor: f64) {
     evorag_core::set_tuning(evorag_core::RecallTuning {
@@ -445,6 +470,7 @@ fn windows_on(floor: f64) {
 /// verifies: AC-FR-417-3 (2 件目の下限以上の往復は添え、下限未満は添えずに帯に出す)
 #[tokio::test(flavor = "multi_thread")]
 async fn exchanges_above_the_second_floor_are_attached_too() {
+    let _serial = serial().await;
     let (sp, sc) = (score(PLANT), score(CAR));
     assert!(sp > sc, "the plant exchange scores higher ({sp} vs {sc})");
     // しきい値は PLANT のすぐ下、帯の下限は CAR の 1 つ下。
@@ -471,6 +497,7 @@ async fn exchanges_above_the_second_floor_are_attached_too() {
 /// verifies: AC-FR-417-3 (下限がしきい値なら、しきい値未満の往復は添えずに帯に出す)
 #[tokio::test(flavor = "multi_thread")]
 async fn exchanges_below_the_second_floor_stay_in_the_band() {
+    let _serial = serial().await;
     let (sp, sc) = (score(PLANT), score(CAR));
     windows_on(0.0);
     let dir = TempDir::new("windows-floor-high");
@@ -487,6 +514,7 @@ async fn exchanges_below_the_second_floor_stay_in_the_band() {
 /// verifies: AC-FR-417-3 (最上位がしきい値未満なら、何も添えない)
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_is_attached_below_the_threshold() {
+    let _serial = serial().await;
     let sp = score(PLANT);
     windows_on(1.0);
     let dir = TempDir::new("windows-none");
@@ -499,6 +527,7 @@ async fn nothing_is_attached_below_the_threshold() {
 /// verifies: AC-FR-417-1 (同じ索引・問い・数値で、採る往復・窓・詰める順が毎回同じ)
 #[tokio::test(flavor = "multi_thread")]
 async fn windows_are_the_same_for_the_same_data() {
+    let _serial = serial().await;
     let (sp, sc) = (score(PLANT), score(CAR));
     windows_on(1.0);
     let mut seen = Vec::new();
@@ -524,6 +553,7 @@ async fn windows_are_the_same_for_the_same_data() {
 /// verifies: AC-FR-417-4 (件数・合計・一覧の意図がある問いだけ、候補と予算を広げる)
 #[tokio::test(flavor = "multi_thread")]
 async fn count_questions_widen_the_candidates() {
+    let _serial = serial().await;
     evorag_core::set_tuning(evorag_core::RecallTuning {
         windows: true,
         count_widen: true,
@@ -600,6 +630,7 @@ fn frame_of(messages: &[evorag_llm::ChatMessage]) -> Option<&str> {
 /// 当たったときは大きな予算)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prefetched_frame_is_sent_byte_for_byte_when_the_draft_is_sent() {
+    let _serial = serial().await;
     let (sp, sc) = (score(PLANT), score(CAR));
     windows_with_budgets(800, 120);
     let dir = TempDir::new("prefetch-hit");
@@ -632,6 +663,7 @@ async fn a_prefetched_frame_is_sent_byte_for_byte_when_the_draft_is_sent() {
 /// verifies: AC-FR-417-6 (先読みが無いときは小さな予算)
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_prefetch_the_small_budget_is_used() {
+    let _serial = serial().await;
     let (sp, sc) = (score(PLANT), score(CAR));
     windows_with_budgets(800, 120);
     let dir = TempDir::new("prefetch-none");
@@ -645,6 +677,7 @@ async fn without_a_prefetch_the_small_budget_is_used() {
 /// verifies: AC-FR-418-2 (削除などで先読みの世代が変わったら、前の枠を使わない)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deletion_discards_the_prefetched_frame() {
+    let _serial = serial().await;
     let (sp, sc) = (score(PLANT), score(CAR));
     windows_with_budgets(800, 120);
     let dir = TempDir::new("prefetch-delete");
@@ -676,6 +709,7 @@ async fn a_deletion_discards_the_prefetched_frame() {
 /// verifies: AC-FR-418-3 (下書きの本文は DB・ジャーナル・ログ・観測値のどこにも書かれない)
 #[tokio::test(flavor = "multi_thread")]
 async fn the_draft_is_never_written() {
+    let _serial = serial().await;
     let (sp, sc) = (score(PLANT), score(CAR));
     windows_with_budgets(800, 120);
     let dir = TempDir::new("prefetch-draft");
@@ -713,6 +747,7 @@ async fn the_draft_is_never_written() {
 /// verifies: AC-FR-418-4 (ループバック以外の chat と、電池で `reduce` のときは、枠の先読みをしない)
 #[tokio::test(flavor = "multi_thread")]
 async fn no_frame_prefetch_for_a_remote_chat_or_on_battery() {
+    let _serial = serial().await;
     let (sp, sc) = (score(PLANT), score(CAR));
     windows_with_budgets(800, 120);
     // ループバック以外の chat。
@@ -757,6 +792,7 @@ async fn no_frame_prefetch_for_a_remote_chat_or_on_battery() {
 /// verifies: AC-FR-417-6 (予算がとても小さくても、最上位の往復は狭い窓で添える)
 #[tokio::test(flavor = "multi_thread")]
 async fn the_top_exchange_is_kept_with_a_tight_window_when_the_budget_is_small() {
+    let _serial = serial().await;
     let (sp, sc) = (score(PLANT), score(CAR));
     windows_with_budgets(800, 90);
     let dir = TempDir::new("windows-tight");
