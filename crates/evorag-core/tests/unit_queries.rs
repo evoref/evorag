@@ -16,8 +16,8 @@ use evorag_store::{
     Envelope, OpenOptions, Read, Store, WriteOp, WriteRequest, Writer, WriterHandle,
 };
 use evorag_types::api::{
-    Command, Event, FactGroupKey, FactSubject, ForgottenAspect, OldRootState, UnitAspect,
-    UnitGroup, UnitRow,
+    Command, Event, FactGroupKey, FactSubject, ForgottenAspect, OldRootState, PrivateScope,
+    UnitAspect, UnitGroup, UnitRef, UnitRow, UnitRowRef,
 };
 use evorag_types::{Id, ManualClock, Timestamp, UuidV7Gen};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -365,4 +365,184 @@ async fn units_history_and_forgotten_units_are_listed() {
     );
     assert_eq!(items[0].sessions, ["住まい"]);
     assert!(!items[0].redacted);
+}
+
+/// 一覧の組の、値の行 (参照・値・private の指示)。
+fn value_rows(list: &evorag_types::api::UnitList, aspect: &str) -> Vec<(UnitRef, String, Vec<Id>)> {
+    list.groups
+        .iter()
+        .filter(|g| g.aspect == UnitAspect::Dict(aspect.into()))
+        .flat_map(|g| &g.rows)
+        .filter_map(|r| match r {
+            UnitRow::Value {
+                key,
+                value,
+                private,
+                ..
+            } => Some((
+                key.clone(),
+                value.clone(),
+                private
+                    .as_ref()
+                    .map(|p| p.directives.clone())
+                    .unwrap_or_default(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn updated(rx: &mut UnboundedReceiver<Event>) -> evorag_types::api::UnitList {
+    match event_of(rx, |e| {
+        matches!(e, Event::UnitsUpdated { .. } | Event::UnitOpRejected { .. })
+    })
+    .await
+    {
+        Event::UnitsUpdated { list, .. } => list,
+        other => panic!("the operation was rejected: {other:?}"),
+    }
+}
+
+async fn rejected_with(rx: &mut UnboundedReceiver<Event>) -> (String, bool) {
+    match event_of(rx, |e| {
+        matches!(e, Event::UnitsUpdated { .. } | Event::UnitOpRejected { .. })
+    })
+    .await
+    {
+        Event::UnitOpRejected { error, list } => (error.key.as_str().to_owned(), list.is_some()),
+        other => panic!("the operation was not rejected: {other:?}"),
+    }
+}
+
+/// 単位への操作: private を付けると一覧に印が付き、往復の値が伏せられる。指した行の指示の集合が今と違えば
+/// 「一覧が更新されました」で断る。解くと印が外れる。履歴の値は戻せて、履歴の値には private を付けられない。
+/// 忘れた単位の印は解ける。どの操作も、裏の処理を止めたままで導き直す。
+///
+/// verifies: 04 §7.1 (番号), 04 §7.5 (private・private_off・revert・unblock、指示を作る細目)
+#[tokio::test(flavor = "multi_thread")]
+async fn units_are_made_private_released_reverted_and_unblocked() {
+    let dir = TempDir::new("unit-ops");
+    let root = dir.path().to_path_buf();
+    let (first, later) = {
+        let seed = Seed::open(&root, NOW - 90 * MIN, 1);
+        seed.probe();
+        let a = seed.session("住まい");
+        let first = seed.pair(a, "私は京都に住んでいます。", "いい街ですね。");
+        seed.clock.advance(20 * MIN);
+        let b = seed.session("引っ越し");
+        let later = seed.pair(b, "先月、汐見坂に引っ越しました。", "新しい街ですね。");
+        (first, later)
+    };
+    let llm = chat(&[
+        output(&["京都"], &[unit(1, "residence", "京都")]),
+        output(&["引っ越し"], &[unit(1, "residence", "汐見坂")]),
+    ]);
+    let (core, mut rx) = start(&root, NOW, &llm).await;
+    run_background(&core).await;
+    core.command(Command::ShowUnits);
+    let Event::UnitsInfo { list } =
+        event_of(&mut rx, |e| matches!(e, Event::UnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    let rows = value_rows(&list, "residence");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let current = rows[0].0.clone();
+
+    // private: 印が付き、往復の値が伏せられる (裏の処理は止めたまま)。
+    core.command(Command::SetUnitPrivate {
+        target: current.clone(),
+        scope: PrivateScope::Successors,
+    });
+    let list = updated(&mut rx).await;
+    let rows = value_rows(&list, "residence");
+    assert_eq!(rows[0].1, "汐見坂");
+    assert_eq!(rows[0].2.len(), 1, "{rows:?}");
+    let shown = core.masked_exchange(later).expect("the exchange");
+    assert!(shown.iter().all(|t| !t.contains("汐見坂")), "{shown:?}");
+
+    // 同じ範囲の private は足さない。
+    core.command(Command::SetUnitPrivate {
+        target: rows[0].0.clone(),
+        scope: PrivateScope::ValueOnly,
+    });
+    assert_eq!(rejected_with(&mut rx).await.0, "error.facts.not_allowed");
+
+    // 確認の画面に示した指示の集合が今と違えば断り、新しい一覧を返す。
+    core.command(Command::UnsetUnitPrivate {
+        target: UnitRowRef::Value(rows[0].0.clone()),
+        directives: Vec::new(),
+    });
+    assert_eq!(
+        rejected_with(&mut rx).await,
+        ("error.facts.list_outdated".to_owned(), true)
+    );
+    core.command(Command::UnsetUnitPrivate {
+        target: UnitRowRef::Value(rows[0].0.clone()),
+        directives: rows[0].2.clone(),
+    });
+    let list = updated(&mut rx).await;
+    assert!(value_rows(&list, "residence")[0].2.is_empty(), "{list:?}");
+    let shown = core.masked_exchange(later).expect("the exchange");
+    assert!(shown[0].contains("汐見坂"), "{shown:?}");
+
+    // 履歴の値: private は付けられず、戻せる。
+    core.command(Command::ShowUnitHistory {
+        group: FactGroupKey {
+            subject: FactSubject::User,
+            attribute: "residence".into(),
+        },
+    });
+    let Event::UnitHistoryInfo { history } =
+        event_of(&mut rx, |e| matches!(e, Event::UnitHistoryInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    let old = history.items[0].key.clone();
+    core.command(Command::SetUnitPrivate {
+        target: old.clone(),
+        scope: PrivateScope::ValueOnly,
+    });
+    assert_eq!(rejected_with(&mut rx).await.0, "error.facts.not_allowed");
+    core.command(Command::RevertUnit { target: old });
+    let list = updated(&mut rx).await;
+    let vals: Vec<String> = value_rows(&list, "residence")
+        .into_iter()
+        .map(|r| r.1)
+        .collect();
+    assert_eq!(vals, ["京都"]);
+    core.shutdown().await;
+
+    // 印を解く: 忘れた単位の一覧から消える。
+    {
+        let seed = Seed::open(&root, NOW + MIN, 9);
+        let mut d = DirectiveBody::new(DirectiveOp::Forget);
+        d.entity = Some("self".into());
+        d.aspect = Some("residence".into());
+        d.vks = vec![seed.vk("汐見坂")];
+        d.norm = Some(1);
+        d.turns = vec![later];
+        let (_, ops) = seed.writes().directive(&d).expect("a directive");
+        seed.write(ops);
+    }
+    let (core, mut rx) = start(&root, NOW + 2 * MIN, &chat(&[])).await;
+    core.command(Command::ShowForgottenUnits);
+    let Event::ForgottenUnitsInfo { items } =
+        event_of(&mut rx, |e| matches!(e, Event::ForgottenUnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(items.len(), 1, "{items:?}");
+    core.command(Command::UnblockUnit {
+        target: items[0].target,
+    });
+    updated(&mut rx).await;
+    let Event::ForgottenUnitsInfo { items } =
+        event_of(&mut rx, |e| matches!(e, Event::ForgottenUnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    core.shutdown().await;
+    assert!(items.is_empty(), "{items:?}");
+    let _ = first;
 }
