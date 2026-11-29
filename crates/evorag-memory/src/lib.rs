@@ -40,6 +40,7 @@ mod segment_restore;
 mod sentences;
 mod table;
 mod unit;
+pub mod unit_keys;
 mod value_key;
 mod view;
 mod write;
