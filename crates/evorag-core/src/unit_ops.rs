@@ -5,8 +5,11 @@
 //! 一覧と食い違えば「一覧が更新されました」で新しい一覧を返す (04 §7.1 の「番号」)。旧エンジンの根
 //! ([`crate::RootFormat::V04Bench`]) では断る (事実の照会は `fact_ops.rs`)。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use evorag_memory::govern::{ForgetOptions, ForgetWarning};
 
 use evorag_memory::derive::DerivedUnit;
 use evorag_memory::govern::{
@@ -21,9 +24,10 @@ use evorag_store::key::Part;
 use evorag_store::reset::ImportSource;
 use evorag_store::{LookupRange, Read, ReadTxn, WriteOp, meta};
 use evorag_types::api::{
-    Event, FactGroupKey, FactStatus, FactSubject, ForgottenAspect, ForgottenRef, ForgottenUnit,
-    OldRootNotice, OldRootState, OldRootStatus, PrivateCause, PrivateScope as ApiScope,
-    UnitHistory, UnitList, UnitOp, UnitRef, UnitRow, UnitRowRef, UnitsNote,
+    Event, FactGroupKey, FactStatus, FactSubject, ForgetOptions as ApiForgetOptions,
+    ForgetPlanHash, ForgetSample, ForgottenAspect, ForgottenRef, ForgottenUnit, OldRootNotice,
+    OldRootState, OldRootStatus, PrivateCause, PrivateScope as ApiScope, UnitForgetPreview,
+    UnitForgetWarning, UnitHistory, UnitList, UnitOp, UnitRef, UnitRow, UnitRowRef, UnitsNote,
 };
 use evorag_types::{Id, Message, MessageKey};
 
@@ -570,4 +574,209 @@ fn directives(inner: &Inner, bodies: Vec<DirectiveBody>) -> Result<Planned, Stri
         ops.extend(o);
     }
     Ok(Planned::Write(ops))
+}
+
+fn forget_rejected(
+    inner: &Inner,
+    key: MessageKey,
+    preview: Option<UnitForgetPreview>,
+    list: Option<UnitList>,
+) {
+    crate::emit(
+        inner,
+        Event::UnitForgetRejected {
+            error: Message::new(key),
+            preview,
+            list,
+        },
+    );
+}
+
+/// 見本と実行に共通の、依頼を受け付けるかの確かめ。受け付けなければ断りを知らせて `None`。
+fn forget_options(inner: &Inner, options: ApiForgetOptions) -> Option<ForgetOptions> {
+    if crate::old_engine(inner) {
+        forget_rejected(inner, MessageKey::FactsDevelopmentBuild, None, None);
+        return None;
+    }
+    if inner.facts_key.key().is_none() {
+        forget_rejected(inner, MessageKey::FactsDisabled, None, None);
+        return None;
+    }
+    // 「ほかのターンの一致もまとめて伏せる」は、計画の関数にまだ無い。黙って無視すると伏せたと誤解させるので断る
+    // (04 §7.1 の「計画の細目」)。
+    if options.others {
+        forget_rejected(inner, MessageKey::FactsNotAllowed, None, None);
+        return None;
+    }
+    Some(ForgetOptions {
+        redact: options.redact,
+        history: options.history,
+        echo: options.echo,
+    })
+}
+
+fn warning(w: ForgetWarning) -> UnitForgetWarning {
+    match w {
+        ForgetWarning::Unreadable(t) => UnitForgetWarning::UnreadableTurn(t),
+        ForgetWarning::StaleAnchor(t) => UnitForgetWarning::StaleAnchor(t),
+        ForgetWarning::Mismatch(t) => UnitForgetWarning::ValueMismatch(t),
+        ForgetWarning::NoTrace(t) => UnitForgetWarning::NoTrace(t),
+    }
+}
+
+fn role(r: evorag_memory::TurnRole) -> evorag_types::api::Role {
+    match r {
+        evorag_memory::TurnRole::User => evorag_types::api::Role::User,
+        evorag_memory::TurnRole::Assistant => evorag_types::api::Role::Assistant,
+        _ => evorag_types::api::Role::System,
+    }
+}
+
+/// 計画から見本を作る。
+pub(crate) fn preview_of(
+    inner: &Inner,
+    target: &UnitRef,
+    options: ApiForgetOptions,
+    ready: &crate::ledgers::forget::Ready,
+    old_root: OldRootState,
+) -> UnitForgetPreview {
+    let plan = &ready.plan;
+    let mut samples: Vec<ForgetSample> = Vec::new();
+    for t in &plan.turns {
+        if let Some((r, before)) = ready.before_texts.get(&t.id) {
+            samples.push(ForgetSample {
+                turn: t.id,
+                role: role(*r),
+                before: before.clone(),
+                after: t.text.clone(),
+            });
+        }
+    }
+    let mut hidden: BTreeMap<Id, Vec<std::ops::Range<usize>>> = BTreeMap::new();
+    for h in &plan.directive.hidden {
+        hidden
+            .entry(h.turn)
+            .or_default()
+            .push(h.start as usize..h.end as usize);
+    }
+    let marker = evorag_memory::hidden_marker(inner.language.as_str());
+    for (turn, ranges) in hidden {
+        if let Some((r, before)) = ready.before_texts.get(&turn) {
+            samples.push(ForgetSample {
+                turn,
+                role: role(*r),
+                before: before.clone(),
+                after: evorag_memory::apply_ranges(before, &ranges, marker),
+            });
+        }
+    }
+    samples.sort_by_key(|s| s.turn);
+    UnitForgetPreview {
+        target: target.clone(),
+        options,
+        samples,
+        forgotten: ready
+            .forgotten
+            .iter()
+            .map(crate::ledgers::forget::label)
+            .collect(),
+        history_values: ready.facts.history_values,
+        affected: ready
+            .affected
+            .iter()
+            .map(crate::ledgers::forget::label)
+            .collect(),
+        unredacted_sources: plan.unredacted.clone(),
+        skipped_unreadable: ready.facts.skipped_unreadable,
+        old_root: match old_root {
+            OldRootState::Kept(n) => Some(n),
+            _ => None,
+        },
+        plan: Ok(ForgetPlanHash::new(ready.hash.clone())),
+    }
+}
+
+/// 中止の見本 (計画は無い)。
+fn aborted_preview(
+    target: &UnitRef,
+    options: ApiForgetOptions,
+    warnings: &[ForgetWarning],
+    facts: &crate::ledgers::forget::Facts,
+    old_root: OldRootState,
+) -> UnitForgetPreview {
+    UnitForgetPreview {
+        target: target.clone(),
+        options,
+        samples: Vec::new(),
+        forgotten: vec![crate::ledgers::forget::label(&facts.unit)],
+        history_values: facts.history_values,
+        affected: Vec::new(),
+        unredacted_sources: Vec::new(),
+        skipped_unreadable: facts.skipped_unreadable,
+        old_root: match old_root {
+            OldRootState::Kept(n) => Some(n),
+            _ => None,
+        },
+        plan: Err(warnings.iter().copied().map(warning).collect()),
+    }
+}
+
+/// 忘れるの見本を求める (`/forget` の確認の画面、04 §7.1)。記録は変えない。最後の求めにだけ答える。
+pub(crate) fn preview(inner: &Arc<Inner>, target: UnitRef, options: ApiForgetOptions) {
+    let Some(opts) = forget_options(inner, options) else {
+        return;
+    };
+    let seq = inner.forget_preview_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let latest = move |inner: &Inner| inner.forget_preview_seq.load(Ordering::SeqCst) == seq;
+    let worker = inner.clone();
+    let task = tokio::spawn(async move {
+        // 計画は、今の入力で導いた結果で立てる。見本を出す前に、記録した単位も今の入力にそろえる。
+        catch_up(&worker).await;
+        if !latest(&worker) {
+            return;
+        }
+        let w = worker.clone();
+        let t = target.clone();
+        let made = tokio::task::spawn_blocking(move || {
+            let outcome = crate::ledgers::forget::plan(&w, &t, opts)?;
+            let r = w.store.read().map_err(|e| e.to_string())?;
+            let root = old_root(&r);
+            let list = current_list(&w, &r);
+            Ok::<_, String>(match outcome {
+                crate::ledgers::forget::Outcome::Missing => Err((MessageKey::FactsOutdated, list)),
+                crate::ledgers::forget::Outcome::NotAValue => {
+                    Err((MessageKey::FactsNotAllowed, None))
+                }
+                crate::ledgers::forget::Outcome::Aborted { warnings, facts } => {
+                    Ok(aborted_preview(&t, options, &warnings, &facts, root))
+                }
+                crate::ledgers::forget::Outcome::Ready(ready) => {
+                    Ok(preview_of(&w, &t, options, &ready, root))
+                }
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+        if !latest(&worker) {
+            return;
+        }
+        match made {
+            Ok(Ok(preview)) => crate::emit(&worker, Event::UnitForgetPreviewInfo { preview }),
+            Ok(Err((key, list))) => forget_rejected(&worker, key, None, list),
+            Err(detail) => crate::emit(
+                &worker,
+                Event::UnitForgetRejected {
+                    error: Message::new(MessageKey::FactsNotSaved).arg("detail", detail),
+                    preview: None,
+                    list: None,
+                },
+            ),
+        }
+    });
+    inner
+        .background
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(task);
 }

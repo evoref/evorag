@@ -2319,7 +2319,10 @@ async fn handle_command(inner: &Arc<Inner>, cmd: Command) {
         Command::UnblockUnit { target } => {
             unit_ops::run(inner, unit_ops::OpRequest::Unblock(target));
         }
-        Command::PreviewUnitForget { .. } | Command::ForgetUnit { .. } => emit(
+        Command::PreviewUnitForget { target, options } => {
+            unit_ops::preview(inner, target, options);
+        }
+        Command::ForgetUnit { .. } => emit(
             inner,
             Event::UnitForgetRejected {
                 error: Message::new(MessageKey::FactsDevelopmentBuild),

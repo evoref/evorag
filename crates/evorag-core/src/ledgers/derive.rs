@@ -280,17 +280,17 @@ pub(crate) async fn check_at_start(inner: &Arc<Inner>) -> bool {
 type OldUnit = Option<(Envelope, UnitBody)>;
 
 /// 読んだ記録 (導出の入力を借りる元)。
-struct Snapshot {
+pub(super) struct Snapshot {
     /// すべての台帳の指紋の成分。
     digests: Vec<LedgerDigest>,
     /// 区切りの呼び出しの台帳 (区切りの ID ごと)。
-    ledgers: HashMap<Id, Vec<(Id, LedgerBody)>>,
-    directives: Vec<(Id, DirectiveBody)>,
+    pub(super) ledgers: HashMap<Id, Vec<(Id, LedgerBody)>>,
+    pub(super) directives: Vec<(Id, DirectiveBody)>,
     directive_stamp: DirectiveStamp,
     /// 台帳の根拠のターンのセッションの、読めたターン。
-    turns: Vec<Turn>,
+    pub(super) turns: Vec<Turn>,
     /// セッションごとの、すべてのターンの ID (読めないターンを含む。ID の順)。1 つ前のターンの鎖を作る。
-    chains: Vec<(Id, Vec<Id>)>,
+    pub(super) chains: Vec<(Id, Vec<Id>)>,
     /// 今の単位。
     units: HashMap<Id, OldUnit>,
     /// `import-v04` の表と取り込んだ時点 (`import-v04` の根で、照らし終えていないときだけ)。
@@ -459,10 +459,94 @@ fn read_snapshot(store: &Store, same: &SameFingerprint<'_>) -> Result<Option<Sna
     }))
 }
 
+/// すべての入力を読む (指紋を比べない。忘れるの計画が、今の入力で導くため)。
+pub(super) fn read_all(store: &Store) -> Option<Snapshot> {
+    read_snapshot(store, &|_, _, _| false).ok().flatten()
+}
+
+/// ターンの今の改訂の番号。
+pub(super) fn revs_of(turns: &[Turn]) -> HashMap<Id, u32> {
+    turns
+        .iter()
+        .filter_map(|t| Some((t.envelope.id, turn_rev_checked(&t.envelope)?)))
+        .collect()
+}
+
+/// 今の選択で、区切りごとに使う台帳を選ぶ (04 §5.2.1)。`complete` の台帳を選んだ区切りを `complete` に足す。
+fn select_all<'a>(
+    ledgers: &'a HashMap<Id, Vec<(Id, LedgerBody)>>,
+    choice: &Choice,
+    revs: &HashMap<Id, u32>,
+    complete: &mut BTreeSet<Id>,
+) -> Vec<Selected<'a>> {
+    let env = SelectEnv {
+        current: choice.current(),
+        build_info: &choice.build_info,
+        previous: choice.previous_selection(),
+        versions: RuleVersions::current(CORRECTION_V1),
+        turn_rev: |id: Id| revs.get(&id).copied(),
+    };
+    let mut segments: Vec<&Id> = ledgers.keys().collect();
+    segments.sort();
+    let mut selected: Vec<Selected<'a>> = Vec::new();
+    for seg in segments {
+        let stored: Vec<StoredLedger<'a>> = ledgers[seg]
+            .iter()
+            .map(|(id, body)| StoredLedger { id: *id, body })
+            .collect();
+        if let Some(s) = select_ledger(*seg, &stored, &env) {
+            if LedgerStatus::of(&s.ledger.body.status) == LedgerStatus::Complete {
+                complete.insert(*seg);
+            }
+            selected.push(s);
+        }
+    }
+    selected
+}
+
+/// 台帳 (区切りごと)・ターン・指示の写しから、今の選択で導く (忘れるの計画が、計画を当てた入力をメモリの上で
+/// 導き直すため、04 §7.1)。鍵が使えなければ `None`。
+pub(super) fn derive_from(
+    inner: &Inner,
+    choice: &Choice,
+    ledgers: &HashMap<Id, Vec<(Id, LedgerBody)>>,
+    turns: &BTreeMap<Id, TurnInput<'_>>,
+    directives: &[(Id, DirectiveBody)],
+    revs: &HashMap<Id, u32>,
+    cache: &mut GateCache,
+) -> Option<derive::Derived> {
+    let key = inner.facts_key.key()?;
+    let rules = Rules::bundled();
+    let mut complete = BTreeSet::new();
+    let selected = select_all(ledgers, choice, revs, &mut complete);
+    let set = DirectiveSet::new(
+        directives.iter().cloned(),
+        evorag_memory::redaction_marker(inner.language.as_str()),
+        |s| rules.resolve_entity(s),
+    );
+    Some(derive::derive(
+        &Inputs {
+            ledgers: &selected,
+            turns,
+            directives: &set,
+            env: Env {
+                dictionary: Dictionary::bundled(),
+                rules: &rules,
+                key,
+            },
+            dates: derive::dates::date_rules(),
+        },
+        cache,
+    ))
+}
+
 /// 導出に渡すターン (同じセッションの 1 つ前のターンを指す形、04 §5.3)。鎖はセッションのすべてのターンの ID で
 /// 作り、読めない・改訂の番号を読めないターンは渡さない (鎖の欠けになり、その先の訂正は `context_missing` に
 /// 倒れる)。
-fn turn_inputs<'t>(turns: &'t [Turn], chains: &[(Id, Vec<Id>)]) -> BTreeMap<Id, TurnInput<'t>> {
+pub(super) fn turn_inputs<'t>(
+    turns: &'t [Turn],
+    chains: &[(Id, Vec<Id>)],
+) -> BTreeMap<Id, TurnInput<'t>> {
     let by_id: HashMap<Id, &Turn> = turns.iter().map(|t| (t.envelope.id, t)).collect();
     let mut out = BTreeMap::new();
     for (session, ids) in chains {
@@ -579,35 +663,9 @@ fn prepare(
     let mut directive_stamp = snap.directive_stamp;
 
     // 区切りごとに使う台帳 (04 §5.2.1)。
-    let mut revs: HashMap<Id, u32> = HashMap::new();
-    for t in &snap.turns {
-        if let Some(rev) = turn_rev_checked(&t.envelope) {
-            revs.insert(t.envelope.id, rev);
-        }
-    }
-    let env = SelectEnv {
-        current: choice.current(),
-        build_info: &choice.build_info,
-        previous: choice.previous_selection(),
-        versions: RuleVersions::current(CORRECTION_V1),
-        turn_rev: |id: Id| revs.get(&id).copied(),
-    };
-    let mut segments: Vec<&Id> = snap.ledgers.keys().collect();
-    segments.sort();
-    let mut selected: Vec<Selected<'_>> = Vec::new();
+    let revs = revs_of(&snap.turns);
     let mut complete: BTreeSet<Id> = BTreeSet::new();
-    for seg in segments {
-        let stored: Vec<StoredLedger<'_>> = snap.ledgers[seg]
-            .iter()
-            .map(|(id, body)| StoredLedger { id: *id, body })
-            .collect();
-        if let Some(s) = select_ledger(*seg, &stored, &env) {
-            if LedgerStatus::of(&s.ledger.body.status) == LedgerStatus::Complete {
-                complete.insert(*seg);
-            }
-            selected.push(s);
-        }
-    }
+    let selected = select_all(&snap.ledgers, choice, &revs, &mut complete);
     let turns = turn_inputs(&snap.turns, &snap.chains);
     let lang = inner.language;
     let mut bodies = snap.directives.clone();

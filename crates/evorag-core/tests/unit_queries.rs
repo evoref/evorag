@@ -546,3 +546,85 @@ async fn units_are_made_private_released_reverted_and_unblocked() {
     assert!(items.is_empty(), "{items:?}");
     let _ = first;
 }
+
+/// 忘れるの見本: 伏せ字にするターンの前と後の本文、忘れる単位、置き換えの履歴の値の数、計画のハッシュを持つ。
+/// 「ほかのターンの一致も伏せる」は、まだ計画にないので断る。記録は変えない。
+///
+/// verifies: 04 §7.1 (見本と計画)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forget_preview_shows_samples_and_a_plan() {
+    let dir = TempDir::new("unit-forget-preview");
+    let root = dir.path().to_path_buf();
+    let later = {
+        let seed = Seed::open(&root, NOW - 90 * MIN, 1);
+        seed.probe();
+        let a = seed.session("住まい");
+        seed.pair(a, "私は京都に住んでいます。", "いい街ですね。");
+        seed.clock.advance(20 * MIN);
+        let b = seed.session("引っ越し");
+        seed.pair(b, "先月、汐見坂に引っ越しました。", "新しい街ですね。")
+    };
+    let llm = chat(&[
+        output(&["京都"], &[unit(1, "residence", "京都")]),
+        output(&["引っ越し"], &[unit(1, "residence", "汐見坂")]),
+    ]);
+    let (core, mut rx) = start(&root, NOW, &llm).await;
+    run_background(&core).await;
+    core.command(Command::ShowUnits);
+    let Event::UnitsInfo { list } =
+        event_of(&mut rx, |e| matches!(e, Event::UnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    let target = value_rows(&list, "residence")[0].0.clone();
+    let options = evorag_types::api::ForgetOptions {
+        redact: true,
+        history: false,
+        echo: true,
+        others: false,
+    };
+    core.command(Command::PreviewUnitForget {
+        target: target.clone(),
+        options,
+    });
+    let preview = match event_of(&mut rx, |e| {
+        matches!(
+            e,
+            Event::UnitForgetPreviewInfo { .. } | Event::UnitForgetRejected { .. }
+        )
+    })
+    .await
+    {
+        Event::UnitForgetPreviewInfo { preview } => preview,
+        other => panic!("no preview: {other:?}"),
+    };
+    assert!(preview.plan.is_ok(), "{:?}", preview.plan);
+    assert_eq!(preview.forgotten.len(), 1);
+    assert_eq!(preview.forgotten[0].value, "汐見坂");
+    assert_eq!(preview.history_values, 1);
+    let sample = preview
+        .samples
+        .iter()
+        .find(|s| s.turn == later)
+        .expect("the utterance is redacted");
+    assert!(sample.before.contains("汐見坂"));
+    assert!(!sample.after.contains("汐見坂"), "{}", sample.after);
+
+    core.command(Command::PreviewUnitForget {
+        target,
+        options: evorag_types::api::ForgetOptions {
+            others: true,
+            ..options
+        },
+    });
+    let Event::UnitForgetRejected { error, .. } =
+        event_of(&mut rx, |e| matches!(e, Event::UnitForgetRejected { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(error.key.as_str(), "error.facts.not_allowed");
+    // 見本は記録を変えない。
+    let shown = core.masked_exchange(later).expect("the exchange");
+    core.shutdown().await;
+    assert!(shown[0].contains("汐見坂"), "{shown:?}");
+}
