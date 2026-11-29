@@ -3,16 +3,18 @@
 //! キーとコアのイベントを受けて状態を変え、コアへの命令 (`Action`) を返す。描画は `render`。
 
 use evorag_types::api::{
-    BackgroundState, Command, Event, FactGroup, FactGroupKey, FactHistory, FactKey, FactList,
-    FactOp, FactRow, FactRowRef, FactStatus, FactSubject, FactTense, FactsUnavailable, ForgetState,
-    ForgottenFact, MemoryFallback, MemoryState, ModelRoleInfo, PrivateCause, PrivateScope,
-    RecallState, Role, RoleStatus, SessionView, StyleItem, TurnStatus, TurnView,
+    BackgroundState, Command, Event, FactGroupKey, FactStatus, FactSubject, FactTense, ForgetState,
+    ForgottenAspect, ForgottenUnit, MemoryFallback, MemoryState, ModelRoleInfo, OldRootState,
+    PrivateCause, PrivateScope, RecallState, Role, RoleStatus, SessionView, StyleItem, TurnStatus,
+    TurnView, UnitAspect, UnitDate, UnitDateBasis, UnitGroup, UnitHistory, UnitLayer, UnitList,
+    UnitOp, UnitRef, UnitRow, UnitRowRef, UnitsNote,
 };
 use evorag_types::{Id, MessageKey};
 
 use crate::catalog::Catalog;
 use crate::forget::ForgetConfirm;
 use crate::input::InputBox;
+use crate::old_root::OldRootAsk;
 use crate::slash::{self, Slash};
 
 /// キーの種類 (crossterm に依存しない形)。
@@ -123,6 +125,8 @@ pub enum Mode {
         selected: usize,
     },
     ConfirmDelete,
+    /// `/delete` の前に、取り込んだ古い根の処分を求める (04 §7.1、07 §3)。処分が済めば削除の確認に進む。
+    ConfirmDeleteOldRoot(OldRootAsk),
     Help,
     /// 出典・帯の往復の詳細の窓 (FR-110、05 §5.2)。`row` は窓の下の操作の位置。
     Detail {
@@ -141,26 +145,29 @@ pub enum Mode {
         choice: [usize; 3],
         initial: [usize; 3],
     },
-    /// スクロールできる窓 (事実の一覧・置き換えの履歴・忘れた事実の一覧、07 §3)。`scroll` は上から飛ばす行の数。
+    /// スクロールできる窓 (単位の一覧・置き換えの履歴・忘れた単位の一覧、07 §3)。`scroll` は上から飛ばす行の数。
     Panel {
         title: String,
         body: String,
         scroll: usize,
     },
-    /// `/private` の確認の画面 (07 §3、04 §7.1)。既定のまま Enter で実行できる。
+    /// `/private` の確認の画面 (07 §3、04 §7.1)。既定のまま Enter で実行できる。選べる範囲は
+    /// [`UnitRef::private_scopes`] (「後継まで」は辞書の属性の `world` だけ、04 §7.5)。
     ConfirmPrivate {
-        target: FactKey,
-        /// 対象の行 (主語・属性・値)。
+        target: UnitRef,
+        /// 対象の行 (entity・属性・値)。
         label: String,
         multi: bool,
         scope: PrivateScope,
     },
     /// `/private off` の確認の画面。ほかの行や履歴の値の印も外れるときは、それを示す (04 §7.5)。
     ConfirmPrivateOff {
-        target: FactRowRef,
+        target: UnitRowRef,
+        /// 画面に示した、解く private の指示 (命令に添える。今と違えばコアが断る)。
+        directives: Vec<Id>,
         label: String,
         others: Vec<String>,
-        /// 一緒に印が外れる履歴の値 (主語・属性・値)。
+        /// 一緒に印が外れる履歴の値 (entity・属性・値)。
         history: Vec<String>,
     },
     /// `/forget` の確認の画面 (07 §3、04 §7.1)。既定のまま Enter で実行できる。
@@ -173,47 +180,64 @@ pub enum Mode {
 
 /// 番号と行の対応 (画面が持つ、04 §7.1)。番号は最後に表示した一覧に結び付く。
 #[derive(Debug, Clone, Default)]
-pub struct FactRefs {
-    /// 最後に表示した事実の一覧 (`F` の番号)。
-    pub list: Option<FactList>,
+pub struct UnitRefs {
+    /// 最後に表示した単位の一覧 (`F` の番号)。
+    pub list: Option<UnitList>,
     /// その前に表示した一覧 (前に見てから変わった行の印に使う。プロセスの間だけ覚える)。
-    pub previous: Option<FactList>,
+    pub previous: Option<UnitList>,
     /// 最後に表示した置き換えの履歴 (`H` の番号)。
-    pub history: Option<FactHistory>,
-    /// 最後に表示した忘れた事実の一覧 (`X` の番号)。
-    pub forgotten: Option<Vec<ForgottenFact>>,
-    /// `/memory` で、事実の一覧と一緒に窓に出す想起の答え (事実の一覧が届くまで待たせる)。
+    pub history: Option<UnitHistory>,
+    /// 最後に表示した忘れた単位の一覧 (`X` の番号)。
+    pub forgotten: Option<Vec<ForgottenUnit>>,
+    /// `/memory` で、単位の一覧と一緒に窓に出す想起の答え (単位の一覧が届くまで待たせる)。
     memory: Option<String>,
-    /// `/memory` の事実の一覧を待っている。
+    /// `/memory` の単位の一覧を待っている。
     awaiting: bool,
 }
 
 /// 一覧の行を番号の順に並べる (`F1` から)。
-pub fn fact_rows(list: &FactList) -> Vec<(&FactGroup, &FactRow)> {
+pub fn unit_rows(list: &UnitList) -> Vec<(&UnitGroup, &UnitRow)> {
     list.groups
         .iter()
         .flat_map(|g| g.rows.iter().map(move |r| (g, r)))
         .collect()
 }
 
-/// 前の一覧と比べるときの行の同一性 (出典の増減・private の印の変化は数えない、04 §7.1)。
-fn same_row(a: &FactRow, b: &FactRow) -> bool {
+/// 前の一覧と比べるときの行の同一性 (根拠の増減・private の印の変化は数えない、04 §7.1)。値の行は単位の参照の
+/// すべての項目で比べる (同じ値の出来事が日付で別の単位になるため)。
+fn same_row(a: &UnitRow, b: &UnitRow) -> bool {
     match (a, b) {
-        (FactRow::Value { key: x, .. }, FactRow::Value { key: y, .. }) => x == y,
-        (FactRow::Vacant { group: x }, FactRow::Vacant { group: y })
-        | (FactRow::RuleOnly { group: x, .. }, FactRow::RuleOnly { group: y, .. }) => x == y,
+        (UnitRow::Value { key: x, .. }, UnitRow::Value { key: y, .. }) => x == y,
+        (UnitRow::Vacant { group: x }, UnitRow::Vacant { group: y })
+        | (UnitRow::RuleOnly { group: x, .. }, UnitRow::RuleOnly { group: y, .. }) => x == y,
         _ => false,
     }
 }
 
 /// 行に効いている private の指示 (`/private off` で一緒に解かれる)。
-fn row_directives(r: &FactRow) -> &[Id] {
+fn row_directives(r: &UnitRow) -> &[Id] {
     match r {
-        FactRow::Value {
+        UnitRow::Value {
             private: Some(p), ..
         } => &p.directives,
-        FactRow::RuleOnly { directives, .. } => directives,
+        UnitRow::RuleOnly { directives, .. } => directives,
         _ => &[],
+    }
+}
+
+/// `/memory history` で照会する (entity, 辞書の属性)。置き換えの履歴を持ちうる行だけ (辞書の属性の `world`。
+/// 自由記述の属性と出来事は置き換えないので履歴を持たない、04 §7.1)。
+fn history_group(r: &UnitRow) -> Option<FactGroupKey> {
+    match r {
+        UnitRow::Value { key, .. } if key.has_history() => match &key.aspect {
+            UnitAspect::Dict(a) => Some(FactGroupKey {
+                subject: key.entity.clone(),
+                attribute: a.clone(),
+            }),
+            UnitAspect::Free(_) => None,
+        },
+        UnitRow::Value { .. } => None,
+        UnitRow::Vacant { group } | UnitRow::RuleOnly { group, .. } => Some(group.clone()),
     }
 }
 
@@ -330,12 +354,16 @@ pub struct App {
     /// 次の答え方の既定の知らせで、選ぶ窓を開く (`/style` を値なしで打った)。
     style_picker: bool,
     ctrl_c_armed: bool,
-    /// 事実の一覧などの番号と行の対応。
-    pub facts: FactRefs,
+    /// 単位の一覧などの番号と行の対応。
+    pub units: UnitRefs,
     /// `/forget` の実行を送り、結果を待っている (その間は発話を送らない)。
     pub(crate) forget_pending: bool,
-    /// 確認の画面の外で忘れるが済んだときの、`broken/` の置き場所の数 (次に事実の一覧を開いたときに尋ねる)。
+    /// 確認の画面の外で忘れるが済んだときの、`broken/` の置き場所の数 (次に単位の一覧を開いたときに尋ねる)。
     pub(crate) pending_broken: Option<usize>,
+    /// `/delete` の前に古い根の状態を照会し、答えを待っている (答えで削除の確認か処分の問いを開く、04 §7.1)。
+    pub(crate) delete_check: bool,
+    /// イベントを受けて送る命令 (古い根の照会・処分の後の見本の求め直し)。`on_event` が返す。
+    pub(crate) outbox: Vec<Action>,
 }
 
 impl App {
@@ -353,40 +381,83 @@ impl App {
             pick: None,
             style_picker: false,
             ctrl_c_armed: false,
-            facts: FactRefs::default(),
+            units: UnitRefs::default(),
             forget_pending: false,
             pending_broken: None,
+            delete_check: false,
+            outbox: Vec::new(),
         }
     }
 
-    fn subject_label(&self, s: &FactSubject) -> String {
+    pub(crate) fn subject_label(&self, s: &FactSubject) -> String {
         match s {
             FactSubject::User => self.catalog.key(MessageKey::UiFactsSelf),
             FactSubject::Named(n) => n.clone(),
         }
     }
 
-    /// 行の主語・属性・値 (確認の画面と、ほかの行の表示に使う)。
-    pub(crate) fn row_label(&self, g: &FactGroup, r: &FactRow) -> String {
-        let subject = self.subject_label(&g.group.subject);
-        let attr = self.catalog.attribute(&g.attr.name);
-        match r {
-            FactRow::Value { value, .. } => {
-                format!("{}: {value}", self.catalog.fact_label(&subject, &attr))
-            }
-            _ => self.catalog.fact_label(&subject, &attr),
+    /// 単位の属性の表示 (辞書の属性はカタログの表示名、自由記述の属性は正規化した名前のまま、07 §3)。
+    pub(crate) fn aspect_label(&self, a: &UnitAspect) -> String {
+        match a {
+            UnitAspect::Dict(name) => self.catalog.attribute(name),
+            UnitAspect::Free(name) => name.clone(),
         }
     }
 
-    /// 値の行の印 (矛盾・予定・private とその理由・履歴の数)。
-    fn value_marks(&self, g: &FactGroup, r: &FactRow, first: bool) -> String {
+    /// 出来事の日付 (`from`〜`to`。決め方が発話に書いた日付でなければ、短い印を添える)。
+    fn date_text(&self, when: Option<&UnitDate>) -> String {
+        let c = &self.catalog;
+        let Some(d) = when else {
+            return c.key(MessageKey::UiUnitsDateNone);
+        };
+        let range = match (&d.from, &d.to) {
+            (Some(f), Some(t)) if f != t => {
+                c.with(MessageKey::UiUnitsDateRange, &[("from", f), ("to", t)])
+            }
+            (Some(f), _) => f.clone(),
+            (None, Some(t)) => c.with(MessageKey::UiUnitsDateUntil, &[("to", t)]),
+            (None, None) => c.key(MessageKey::UiUnitsDateNone),
+        };
+        let basis = match d.basis {
+            UnitDateBasis::Stated => String::new(),
+            UnitDateBasis::Relative => c.key(MessageKey::UiUnitsDateRelative),
+            UnitDateBasis::Utterance => c.key(MessageKey::UiUnitsDateUtterance),
+            UnitDateBasis::NoOffset => c.key(MessageKey::UiUnitsDateNoOffset),
+        };
+        format!("{range}{basis}")
+    }
+
+    /// 行の entity・属性・値 (確認の画面と、ほかの行の表示に使う)。出来事は日付も添える (同じ値の出来事を
+    /// 日付で見分ける、07 §3)。
+    pub(crate) fn row_label(&self, g: &UnitGroup, r: &UnitRow) -> String {
+        let head = self.catalog.fact_label(
+            &self.subject_label(&g.entity),
+            &self.aspect_label(&g.aspect),
+        );
+        match r {
+            UnitRow::Value { value, when, .. } if g.layer == UnitLayer::Episode => {
+                format!("{head} [{}]: {value}", self.date_text(when.as_ref()))
+            }
+            UnitRow::Value { value, .. } => format!("{head}: {value}"),
+            _ => head,
+        }
+    }
+
+    /// 値の行の印 (矛盾・今の値ではない・予定・private とその理由・履歴の数)。
+    fn value_marks(&self, g: &UnitGroup, r: &UnitRow, first: bool) -> String {
         let c = &self.catalog;
         let mut marks = String::new();
-        let FactRow::Value { key, private, .. } = r else {
+        let UnitRow::Value { key, private, .. } = r else {
             return marks;
         };
-        if key.status == FactStatus::Contested {
-            marks.push_str(&c.key(MessageKey::UiFactsMarkContested));
+        match key.state {
+            Some(FactStatus::Contested) => {
+                marks.push_str(&c.key(MessageKey::UiFactsMarkContested));
+            }
+            Some(FactStatus::Superseded) => {
+                marks.push_str(&c.key(MessageKey::UiUnitsMarkSuperseded));
+            }
+            Some(FactStatus::Live) | None => {}
         }
         if key.tense == FactTense::Planned {
             marks.push_str(&c.key(MessageKey::UiFactsMarkPlanned));
@@ -412,34 +483,60 @@ impl App {
         marks
     }
 
-    /// 事実の一覧を文にする (07 §3)。`previous` は前に表示した一覧 (変わった行に印を付ける)。
-    fn facts_text(&self, list: &FactList, previous: Option<&FactList>) -> String {
+    /// 単位の一覧を文にする (07 §3)。`previous` は前に表示した一覧 (変わった行に印を付ける)。
+    pub(crate) fn units_text(&self, list: &UnitList, previous: Option<&UnitList>) -> String {
         let c = &self.catalog;
         let mut lines = vec![c.key(MessageKey::UiFactsHeader)];
-        if let Some(n) = list.note {
+        for n in &list.notes {
             lines.push(c.key(match n {
-                FactsUnavailable::SleepTimeOff => MessageKey::UiFactsNoteSleepOff,
-                FactsUnavailable::StoppedByProbe => MessageKey::UiFactsNoteProbe,
-                FactsUnavailable::KeyUnavailable => MessageKey::UiFactsNoteKey,
-                FactsUnavailable::DevelopmentBuild => MessageKey::UiFactsNoteDevelopmentBuild,
+                UnitsNote::SleepTimeOff => MessageKey::UiFactsNoteSleepOff,
+                UnitsNote::StoppedByProbe => MessageKey::UiFactsNoteProbe,
+                UnitsNote::KeyUnavailable => MessageKey::UiFactsNoteKey,
+                UnitsNote::Deriving => MessageKey::UiUnitsNoteDeriving,
             }));
         }
-        let rows = fact_rows(list);
+        if list.pending_segments > 0 {
+            lines.push(c.with(
+                MessageKey::UiUnitsNotePending,
+                &[("n", &list.pending_segments.to_string())],
+            ));
+        }
+        if let OldRootState::Kept(n) = &list.old_root {
+            lines.push(c.with(MessageKey::UiUnitsNoteOldRoot, &[("path", &n.path)]));
+        }
+        let rows = unit_rows(list);
         if rows.is_empty() {
             lines.push(c.key(MessageKey::UiFactsEmpty));
         }
-        let before: Vec<&FactRow> = previous
-            .map(|p| fact_rows(p).into_iter().map(|(_, r)| r).collect())
+        let before: Vec<&UnitRow> = previous
+            .map(|p| unit_rows(p).into_iter().map(|(_, r)| r).collect())
             .unwrap_or_default();
-        let mut last_group: Option<&FactGroupKey> = None;
+        let mut last_group: Option<&UnitGroup> = None;
+        let mut episodes = false;
         for (i, (g, r)) in rows.iter().enumerate() {
             let n = (i + 1).to_string();
-            let subject = self.subject_label(&g.group.subject);
-            let attr = c.attribute(&g.attr.name);
-            let first = last_group != Some(&g.group);
-            last_group = Some(&g.group);
+            let subject = self.subject_label(&g.entity);
+            let attr = self.aspect_label(&g.aspect);
+            let first = !last_group.is_some_and(|l| std::ptr::eq(l, *g));
+            last_group = Some(*g);
+            // 出来事 (日付の新しい順) は見出しの下にまとめて並ぶ。
+            if g.layer == UnitLayer::Episode && !episodes {
+                episodes = true;
+                lines.push(c.key(MessageKey::UiUnitsEpisodes));
+            }
             let line = match r {
-                FactRow::Value { value, .. } => c.with(
+                UnitRow::Value { value, when, .. } if g.layer == UnitLayer::Episode => c.with(
+                    MessageKey::UiUnitsEpisodeRow,
+                    &[
+                        ("n", &n),
+                        ("when", &self.date_text(when.as_ref())),
+                        ("subject", &subject),
+                        ("attr", &attr),
+                        ("value", value),
+                        ("marks", &self.value_marks(g, r, first)),
+                    ],
+                ),
+                UnitRow::Value { value, .. } => c.with(
                     MessageKey::UiFactsRow,
                     &[
                         ("n", &n),
@@ -449,7 +546,7 @@ impl App {
                         ("marks", &self.value_marks(g, r, first)),
                     ],
                 ),
-                FactRow::Vacant { .. } => c.with(
+                UnitRow::Vacant { .. } => c.with(
                     MessageKey::UiFactsVacant,
                     &[
                         ("n", &n),
@@ -458,7 +555,7 @@ impl App {
                         ("history", &g.history.to_string()),
                     ],
                 ),
-                FactRow::RuleOnly { .. } => c.with(
+                UnitRow::RuleOnly { .. } => c.with(
                     MessageKey::UiFactsRuleOnly,
                     &[("n", &n), ("subject", &subject), ("attr", &attr)],
                 ),
@@ -476,13 +573,13 @@ impl App {
     }
 
     /// 置き換えの履歴を文にする (`H` の番号)。
-    fn history_text(&self, h: &FactHistory) -> String {
+    pub(crate) fn history_text(&self, h: &UnitHistory) -> String {
         let c = &self.catalog;
         let mut lines = vec![c.with(
             MessageKey::UiFactsHistoryTitle,
             &[
                 ("subject", &self.subject_label(&h.group.subject)),
-                ("attr", &c.attribute(&h.attr.name)),
+                ("attr", &c.attribute(&h.group.attribute)),
             ],
         )];
         if h.items.is_empty() {
@@ -494,24 +591,30 @@ impl App {
             } else {
                 String::new()
             };
-            let at = evorag_core::localtime::datetime(it.superseded_at.as_millis());
-            lines.push(c.with(
-                MessageKey::UiFactsHistoryRow,
-                &[
-                    ("n", &(i + 1).to_string()),
-                    ("value", &it.value),
-                    ("at", &at),
-                    ("marks", &marks),
-                ],
-            ));
+            let n = (i + 1).to_string();
+            lines.push(match it.superseded_at {
+                Some(at) => c.with(
+                    MessageKey::UiFactsHistoryRow,
+                    &[
+                        ("n", &n),
+                        ("value", &it.value),
+                        ("at", &evorag_core::localtime::datetime(at.as_millis())),
+                        ("marks", &marks),
+                    ],
+                ),
+                None => c.with(
+                    MessageKey::UiUnitsHistoryRowUndated,
+                    &[("n", &n), ("value", &it.value), ("marks", &marks)],
+                ),
+            });
         }
         lines.push(String::new());
         lines.push(c.key(MessageKey::UiFactsHistoryHint));
         lines.join("\n")
     }
 
-    /// 忘れた事実の一覧を文にする (`X` の番号。値は出さない、04 §7.6)。
-    fn forgotten_text(&self, items: &[ForgottenFact]) -> String {
+    /// 忘れた単位の一覧を文にする (`X` の番号。値は出さない。自由記述の属性は名前を示さない、04 §7.5)。
+    pub(crate) fn forgotten_text(&self, items: &[ForgottenUnit]) -> String {
         let c = &self.catalog;
         let mut lines = vec![c.key(MessageKey::UiFactsForgottenTitle)];
         if items.is_empty() {
@@ -531,15 +634,23 @@ impl App {
                 ));
             }
             let sessions = c.join_comma(&sessions);
+            let subject = f.entity.as_ref().map(|e| self.subject_label(e));
+            let attr = f.aspect.as_ref().map(|a| match a {
+                ForgottenAspect::Dict(name) => c.attribute(name),
+                ForgottenAspect::Free => c.key(MessageKey::UiUnitsFreeAspect),
+            });
+            let label = match (subject, attr) {
+                (Some(s), Some(a)) => c.fact_label(&s, &a),
+                (Some(x), None) | (None, Some(x)) => x,
+                (None, None) => c.key(MessageKey::UiUnitsForgottenNoLabel),
+            };
             let at = evorag_core::localtime::datetime(f.at.as_millis());
             lines.push(c.with(
-                MessageKey::UiFactsForgottenRow,
+                MessageKey::UiUnitsForgottenRow,
                 &[
                     ("n", &(i + 1).to_string()),
-                    ("subject", &self.subject_label(&f.subject)),
-                    ("attr", &c.attribute(&f.attr.name)),
+                    ("label", &label),
                     ("at", &at),
-                    ("values", &f.values.to_string()),
                     ("how", &how),
                     ("sessions", &sessions),
                 ],
@@ -561,32 +672,32 @@ impl App {
         }
     }
 
-    /// 事実の一覧を窓に出し、`F` の番号をこの一覧に結び付ける。`head` は一覧の前に置く文。
-    pub(crate) fn show_facts(&mut self, list: FactList, head: Option<String>) {
-        let previous = self.facts.list.take();
-        let text = self.facts_text(&list, previous.as_ref());
+    /// 単位の一覧を窓に出し、`F` の番号をこの一覧に結び付ける。`head` は一覧の前に置く文。
+    pub(crate) fn show_units(&mut self, list: UnitList, head: Option<String>) {
+        let previous = self.units.list.take();
+        let text = self.units_text(&list, previous.as_ref());
         let body = match head {
             Some(h) => format!("{h}\n\n{text}"),
             None => text,
         };
         if previous.is_some() {
-            self.facts.previous = previous;
+            self.units.previous = previous;
         }
-        self.facts.list = Some(list);
+        self.units.list = Some(list);
         let title = self.catalog.key(MessageKey::UiFactsTitle);
         self.open_panel(title, body);
     }
 
-    /// 最後に表示した事実の一覧の行 `n` (`F` の番号)。一覧が無い・番号が無ければ知らせて `None`。
-    pub(crate) fn fact_row(&mut self, n: usize) -> Option<(FactGroup, FactRow)> {
-        let Some(list) = &self.facts.list else {
+    /// 最後に表示した単位の一覧の行 `n` (`F` の番号)。一覧が無い・番号が無ければ知らせて `None`。
+    pub(crate) fn unit_row(&mut self, n: usize) -> Option<(UnitGroup, UnitRow)> {
+        let Some(list) = &self.units.list else {
             let m = self
                 .catalog
                 .with(MessageKey::FactsNoList, &[("list", "/memory")]);
             self.notice(m);
             return None;
         };
-        let found = fact_rows(list)
+        let found = unit_rows(list)
             .get(n - 1)
             .map(|(g, r)| ((*g).clone(), (*r).clone()));
         if found.is_none() {
@@ -603,17 +714,24 @@ impl App {
         self.notice(m);
     }
 
-    /// 事実への操作のコマンド (07 §3)。番号は最後に表示した一覧に結び付く (04 §7.1)。
-    fn fact_command(&mut self, cmd: Slash) -> Vec<Action> {
+    /// 単位への操作のコマンド (07 §3)。番号は最後に表示した一覧に結び付く (04 §7.1)。行で当てられる操作は
+    /// 単位の参照の決まり ([`UnitRef::forgettable`] など) で選ぶ。
+    fn unit_command(&mut self, cmd: Slash) -> Vec<Action> {
         let c = |cmd| vec![Action::Command(cmd)];
         match cmd {
-            Slash::MemoryHistory(n) => match self.fact_row(n) {
-                Some((g, _)) => c(Command::ShowFactHistory { group: g.group }),
+            Slash::MemoryHistory(n) => match self.unit_row(n) {
+                Some((_, r)) => match history_group(&r) {
+                    Some(group) => c(Command::ShowUnitHistory { group }),
+                    None => {
+                        self.not_allowed();
+                        Vec::new()
+                    }
+                },
                 None => Vec::new(),
             },
-            Slash::MemoryAccept(n) => match self.fact_row(n) {
-                Some((_, FactRow::Value { key, .. })) if key.status == FactStatus::Contested => {
-                    c(Command::AcceptFact { target: key })
+            Slash::MemoryAccept(n) => match self.unit_row(n) {
+                Some((_, UnitRow::Value { key, .. })) if key.acceptable() => {
+                    c(Command::AcceptUnit { target: key })
                 }
                 Some(_) => {
                     self.not_allowed();
@@ -622,7 +740,7 @@ impl App {
                 None => Vec::new(),
             },
             Slash::MemoryRevert(n) => {
-                let Some(h) = &self.facts.history else {
+                let Some(h) = &self.units.history else {
                     let m = self
                         .catalog
                         .with(MessageKey::FactsNoList, &[("list", "/memory history F1")]);
@@ -630,7 +748,7 @@ impl App {
                     return Vec::new();
                 };
                 match h.items.get(n - 1) {
-                    Some(it) => c(Command::RevertFact {
+                    Some(it) => c(Command::RevertUnit {
                         target: it.key.clone(),
                     }),
                     None => {
@@ -642,10 +760,10 @@ impl App {
                     }
                 }
             }
-            Slash::MemoryForgotten => c(Command::ShowForgotten),
+            Slash::MemoryForgotten => c(Command::ShowForgottenUnits),
             Slash::Forget(n) => self.open_forget(n),
             Slash::MemoryUnblock(n) => {
-                let Some(items) = &self.facts.forgotten else {
+                let Some(items) = &self.units.forgotten else {
                     let m = self
                         .catalog
                         .with(MessageKey::FactsNoList, &[("list", "/memory forgotten")]);
@@ -653,7 +771,7 @@ impl App {
                     return Vec::new();
                 };
                 match items.get(n - 1) {
-                    Some(f) => c(Command::UnblockFact { target: f.target }),
+                    Some(f) => c(Command::UnblockUnit { target: f.target }),
                     None => {
                         let m = self
                             .catalog
@@ -664,18 +782,23 @@ impl App {
                 }
             }
             Slash::Private(n) => {
-                match self.fact_row(n) {
-                    Some((g, r @ FactRow::Value { private: None, .. })) => {
+                match self.unit_row(n) {
+                    Some((g, r @ UnitRow::Value { private: None, .. })) => {
                         let label = self.row_label(&g, &r);
-                        let FactRow::Value { key, .. } = r else {
+                        let UnitRow::Value { key, .. } = r else {
                             return Vec::new();
                         };
-                        // 既定は「後継まで」(04 §7.5、OQ-47)。
+                        if !key.forgettable() {
+                            self.not_allowed();
+                            return Vec::new();
+                        }
+                        // 既定は選べる範囲の先頭 (辞書の属性の `world` は「後継まで」、04 §7.5、OQ-47)。
+                        let scope = key.private_scopes()[0];
                         self.mode = Mode::ConfirmPrivate {
                             target: key,
                             label,
-                            multi: g.attr.multi,
-                            scope: PrivateScope::Successors,
+                            multi: g.multi,
+                            scope,
                         };
                     }
                     Some(_) => self.not_allowed(),
@@ -684,29 +807,30 @@ impl App {
                 Vec::new()
             }
             Slash::PrivateOff(n) => {
-                let Some((g, r)) = self.fact_row(n) else {
+                let Some((g, r)) = self.unit_row(n) else {
                     return Vec::new();
                 };
                 let target = match &r {
-                    FactRow::Value {
+                    UnitRow::Value {
                         key,
                         private: Some(_),
                         ..
-                    } => FactRowRef::Value(key.clone()),
-                    FactRow::RuleOnly { group, .. } => FactRowRef::RuleOnly(group.clone()),
+                    } => UnitRowRef::Value(key.clone()),
+                    UnitRow::RuleOnly { group, .. } => UnitRowRef::RuleOnly(group.clone()),
                     _ => {
                         self.not_allowed();
                         return Vec::new();
                     }
                 };
+                // 解く指示の集合 (画面に示したもの。命令に添え、今と違えばコアが断る)。
+                let mine = row_directives(&r).to_vec();
                 // ほかの行の印も外れるときは、その行を示す (04 §7.5 の「private の解除」)。
-                let mine = row_directives(&r);
                 let others: Vec<String> = self
-                    .facts
+                    .units
                     .list
                     .as_ref()
                     .map(|list| {
-                        fact_rows(list)
+                        unit_rows(list)
                             .into_iter()
                             .enumerate()
                             .filter(|(i, (_, o))| {
@@ -718,7 +842,7 @@ impl App {
                     .unwrap_or_default();
                 // 履歴 (`Superseded`) の値の印も外れる (04 §7.5)。
                 let history: Vec<String> = self
-                    .facts
+                    .units
                     .list
                     .as_ref()
                     .map(|list| {
@@ -734,8 +858,8 @@ impl App {
                                 format!(
                                     "{}: {}",
                                     self.catalog.fact_label(
-                                        &self.subject_label(&hg.group.subject),
-                                        &self.catalog.attribute(&hg.attr.name)
+                                        &self.subject_label(&hg.entity),
+                                        &self.aspect_label(&hg.aspect)
                                     ),
                                     h.value
                                 )
@@ -746,6 +870,7 @@ impl App {
                 let label = self.row_label(&g, &r);
                 self.mode = Mode::ConfirmPrivateOff {
                     target,
+                    directives: mine,
                     label,
                     others,
                     history,
@@ -756,8 +881,8 @@ impl App {
         }
     }
 
-    /// 事実の窓・確認の画面のキー。
-    fn on_fact_key(&mut self, key: Key) -> Vec<Action> {
+    /// 単位の窓・確認の画面のキー。
+    fn on_unit_key(&mut self, key: Key) -> Vec<Action> {
         match self.mode.clone() {
             Mode::Panel {
                 title,
@@ -796,10 +921,10 @@ impl App {
                     Vec::new()
                 }
                 Key::Up | Key::Down | Key::Tab => {
-                    let scope = match scope {
-                        PrivateScope::Successors => PrivateScope::ValueOnly,
-                        PrivateScope::ValueOnly => PrivateScope::Successors,
-                    };
+                    // 選べる範囲の中だけを巡る (自由記述の属性と出来事は「この値だけ」しか無い)。
+                    let scopes = target.private_scopes();
+                    let at = scopes.iter().position(|s| *s == scope).unwrap_or(0);
+                    let scope = scopes[(at + 1) % scopes.len()];
                     self.mode = Mode::ConfirmPrivate {
                         target,
                         label,
@@ -810,18 +935,23 @@ impl App {
                 }
                 Key::Enter { .. } => {
                     self.mode = Mode::Chat;
-                    vec![Action::Command(Command::SetFactPrivate { target, scope })]
+                    vec![Action::Command(Command::SetUnitPrivate { target, scope })]
                 }
                 _ => Vec::new(),
             },
-            Mode::ConfirmPrivateOff { target, .. } => match key {
+            Mode::ConfirmPrivateOff {
+                target, directives, ..
+            } => match key {
                 Key::Esc => {
                     self.mode = Mode::Chat;
                     Vec::new()
                 }
                 Key::Enter { .. } => {
                     self.mode = Mode::Chat;
-                    vec![Action::Command(Command::UnsetFactPrivate { target })]
+                    vec![Action::Command(Command::UnsetUnitPrivate {
+                        target,
+                        directives,
+                    })]
                 }
                 _ => Vec::new(),
             },
@@ -829,66 +959,66 @@ impl App {
         }
     }
 
-    /// 事実の一覧と操作の結果のイベント。扱ったら `true`。
-    fn on_fact_event(&mut self, ev: &Event) -> bool {
+    /// 単位の一覧と操作の結果のイベント。扱ったら `true`。
+    fn on_unit_event(&mut self, ev: &Event) -> bool {
         match ev {
-            Event::FactsInfo { list } => {
-                let head = if std::mem::take(&mut self.facts.awaiting) {
-                    self.facts.memory.take()
+            Event::UnitsInfo { list } => {
+                let head = if std::mem::take(&mut self.units.awaiting) {
+                    self.units.memory.take()
                 } else {
                     None
                 };
-                self.show_facts(list.clone(), head);
+                self.show_units(list.clone(), head);
                 self.ask_pending_broken();
             }
-            Event::FactHistoryInfo { history } => {
+            Event::UnitHistoryInfo { history } => {
                 let body = self.history_text(history);
-                self.facts.history = Some(history.clone());
+                self.units.history = Some(history.clone());
                 let title = self.catalog.key(MessageKey::UiFactsTitle);
                 self.open_panel(title, body);
             }
-            Event::ForgottenInfo { items } => {
+            Event::ForgottenUnitsInfo { items } => {
                 let body = self.forgotten_text(items);
-                self.facts.forgotten = Some(items.clone());
+                self.units.forgotten = Some(items.clone());
                 let title = self.catalog.key(MessageKey::UiFactsTitle);
                 self.open_panel(title, body);
             }
-            Event::FactsUpdated {
+            Event::UnitsUpdated {
                 op,
                 list,
                 slow_next_turn,
             } => {
                 let done = self.catalog.key(match op {
-                    FactOp::Private => MessageKey::UiFactsDonePrivate,
-                    FactOp::PrivateOff => MessageKey::UiFactsDonePrivateOff,
-                    FactOp::Accept => MessageKey::UiFactsDoneAccept,
-                    FactOp::Revert => MessageKey::UiFactsDoneRevert,
-                    FactOp::Unblock => MessageKey::UiFactsDoneUnblock,
+                    UnitOp::Private => MessageKey::UiFactsDonePrivate,
+                    UnitOp::PrivateOff => MessageKey::UiFactsDonePrivateOff,
+                    UnitOp::Accept => MessageKey::UiFactsDoneAccept,
+                    UnitOp::Revert => MessageKey::UiFactsDoneRevert,
+                    UnitOp::Unblock => MessageKey::UiFactsDoneUnblock,
                 });
                 self.notice(done.clone());
                 if *slow_next_turn {
                     let m = self.catalog.key(MessageKey::UiFactsSlowNext);
                     self.notice(m);
                 }
-                // 印を解いた行は、忘れた事実の一覧から外れる (`X` の番号は使えなくする)。
-                self.facts.forgotten = None;
-                if *op == FactOp::Unblock {
+                // 印を解いた行は、忘れた単位の一覧から外れる (`X` の番号は使えなくする)。
+                self.units.forgotten = None;
+                if *op == UnitOp::Unblock {
                     return true;
                 }
                 // 番号が変わるので、新しい一覧を出し、番号をそれに結び付ける。履歴の番号は使えなくする。
-                self.facts.history = None;
-                self.show_facts(list.clone(), Some(done));
+                self.units.history = None;
+                self.show_units(list.clone(), Some(done));
             }
-            Event::FactOpRejected { error, list } => {
+            Event::UnitOpRejected { error, list } => {
                 let m = self.catalog.message(error);
                 self.notice(m.clone());
                 if let Some(list) = list {
                     // 「一覧が更新されました」と出し、同じ読み取りで作った新しい一覧を出す (04 §7.1)。
-                    self.facts.history = None;
-                    self.show_facts(list.clone(), Some(m));
-                } else if std::mem::take(&mut self.facts.awaiting) {
-                    // `/memory` の事実の一覧を出せなかった: 想起の答えだけを出す。
-                    if let Some(memory) = self.facts.memory.take() {
+                    self.units.history = None;
+                    self.show_units(list.clone(), Some(m));
+                } else if std::mem::take(&mut self.units.awaiting) {
+                    // `/memory` の単位の一覧を出せなかった: 想起の答えだけを出す。
+                    if let Some(memory) = self.units.memory.take() {
                         let title = self.catalog.key(MessageKey::UiFactsTitle);
                         self.open_panel(title, memory);
                     }
@@ -1011,9 +1141,14 @@ impl App {
             && self.streaming.as_ref().is_none_or(|s| s.reply_to != t.id)
     }
 
-    /// コアのイベントを受ける。
-    pub fn on_event(&mut self, ev: Event) {
-        if self.on_fact_event(&ev) || self.on_forget_event(&ev) {
+    /// コアのイベントを受ける。返すのは、イベントを受けて送る命令 (古い根の照会・処分の後の見本の求め直し)。
+    pub fn on_event(&mut self, ev: Event) -> Vec<Action> {
+        self.apply_event(ev);
+        std::mem::take(&mut self.outbox)
+    }
+
+    fn apply_event(&mut self, ev: Event) {
+        if self.on_unit_event(&ev) || self.on_forget_event(&ev) || self.on_old_root_event(&ev) {
             return;
         }
         match ev {
@@ -1082,6 +1217,11 @@ impl App {
             Event::Rejected { error } => {
                 let m = self.catalog.message(&error);
                 self.notice(m);
+                // 古い根が残っているので消さなかった: 古い根の状態を照会し、処分を求める (04 §7.1)。
+                if error.key == MessageKey::DeleteOldRootKept && self.session.is_some() {
+                    self.delete_check = true;
+                    self.outbox.push(Action::Command(Command::ShowOldRoot));
+                }
             }
             Event::SessionRenamed { session } => {
                 let m = self
@@ -1099,9 +1239,9 @@ impl App {
             }
             Event::MemoryInfo { report } => {
                 let text = self.memory_text(&report);
-                // `/memory` では、事実の一覧と一緒に窓に出す (一覧は通知の欄に出さない、07 §3)。
-                if self.facts.awaiting {
-                    self.facts.memory = Some(text);
+                // `/memory` では、単位の一覧と一緒に窓に出す (一覧は通知の欄に出さない、07 §3)。
+                if self.units.awaiting {
+                    self.units.memory = Some(text);
                 } else {
                     self.notice(text);
                 }
@@ -1516,9 +1656,10 @@ impl App {
             },
             Mode::Detail { .. } => self.on_detail_key(key),
             Mode::Panel { .. } | Mode::ConfirmPrivate { .. } | Mode::ConfirmPrivateOff { .. } => {
-                self.on_fact_key(key)
+                self.on_unit_key(key)
             }
             Mode::ConfirmForget(_) => self.on_forget_key(key),
+            Mode::ConfirmDeleteOldRoot(_) => self.on_old_root_key(key),
             Mode::ConfirmBroken { .. } => self.on_broken_key(key),
             Mode::Chat => self.on_chat_key(key),
         }
@@ -1763,12 +1904,14 @@ impl App {
             Slash::Rename(t) => c(Command::RenameSession { title: t }),
             Slash::Delete => {
                 if self.session.is_some() {
-                    self.mode = Mode::ConfirmDelete;
+                    // 先に古い根の状態を照会し、答えで削除の確認か、古い根の処分の問いを開く (04 §7.1)。
+                    self.delete_check = true;
+                    c(Command::ShowOldRoot)
                 } else {
                     let m = self.catalog.key(MessageKey::NoSession);
                     self.notice(m);
+                    Vec::new()
                 }
-                Vec::new()
             }
             Slash::Retry => c(Command::Retry),
             Slash::Good => c(Command::Rate {
@@ -1783,16 +1926,16 @@ impl App {
             Slash::Model(name) => c(Command::Model { name }),
             Slash::Sources(memory) => c(Command::Sources { memory }),
             Slash::Memory => {
-                // 事実の一覧はデータ根の全体のものなので、セッションを開いていなくても出す (04 §7.1)。
-                self.facts.memory = None;
-                self.facts.awaiting = true;
+                // 単位の一覧はデータ根の全体のものなので、セッションを開いていなくても出す (04 §7.1)。
+                self.units.memory = None;
+                self.units.awaiting = true;
                 if self.session.is_some() {
                     vec![
                         Action::Command(Command::Memory),
-                        Action::Command(Command::ShowFacts),
+                        Action::Command(Command::ShowUnits),
                     ]
                 } else {
-                    c(Command::ShowFacts)
+                    c(Command::ShowUnits)
                 }
             }
             Slash::BadNumber(n) => {
@@ -1807,7 +1950,7 @@ impl App {
             | Slash::MemoryUnblock(_)
             | Slash::Private(_)
             | Slash::PrivateOff(_)
-            | Slash::Forget(_)) => self.fact_command(cmd),
+            | Slash::Forget(_)) => self.unit_command(cmd),
             Slash::Style(set) => {
                 self.style_picker = set.is_none();
                 c(Command::Style { set })
@@ -2033,7 +2176,7 @@ mod tests {
             a.on_key(Key::Enter { newline: false }),
             vec![
                 Action::Command(Command::Memory),
-                Action::Command(Command::ShowFacts)
+                Action::Command(Command::ShowUnits)
             ]
         );
         type_text(&mut a, "/precepts");
@@ -2050,13 +2193,24 @@ mod tests {
             turns: vec![],
             unreadable: 0,
         });
+        // 先に古い根の状態を照会し、取り込んだ根でなければ削除の確認を開く (04 §7.1)。
         type_text(&mut a, "/delete");
-        assert!(a.on_key(Key::Enter { newline: false }).is_empty());
+        assert_eq!(
+            a.on_key(Key::Enter { newline: false }),
+            vec![Action::Command(Command::ShowOldRoot)]
+        );
+        assert_eq!(a.mode, Mode::Chat, "not before the answer");
+        a.on_event(Event::OldRootInfo {
+            state: OldRootState::NotImported,
+        });
         assert_eq!(a.mode, Mode::ConfirmDelete);
         assert!(a.on_key(Key::Char('n')).is_empty());
         assert_eq!(a.mode, Mode::Chat);
         type_text(&mut a, "/delete");
         a.on_key(Key::Enter { newline: false });
+        a.on_event(Event::OldRootInfo {
+            state: OldRootState::Disposed,
+        });
         assert_eq!(
             a.on_key(Key::Char('y')),
             vec![Action::Command(Command::DeleteSession)]
@@ -2454,22 +2608,41 @@ mod tests {
         }
     }
 
-    // 事実の一覧と事実への操作 (04 §7.1・§7.4〜§7.6、07 §3)。
+    // 単位の一覧と単位への操作 (04 §7.1・§7.4〜§7.6、07 §3)。
 
     use evorag_types::api::{
-        AttrInfo, FactGroupKey, FactHistory, FactHistoryRow, FactKey, FactList, FactRow,
-        FactRowRef, FactStatus, FactSubject, FactTense, ForgottenFact, ForgottenRef, PrivateCause,
-        PrivateInfo, PrivateScope,
+        ForgottenRef, OldRootNotice, OldRootStatus, PrivateHistoryValue, PrivateInfo,
+        UnitHistoryRow,
     };
 
-    fn fkey(attribute: &str, vk: char, status: FactStatus) -> FactKey {
-        FactKey {
-            subject: FactSubject::User,
-            attribute: attribute.into(),
+    /// 辞書の属性の `world` の単位の参照 (単位の ID は値の鍵の文字から作る)。
+    fn ukey(aspect: &str, vk: char, state: FactStatus) -> UnitRef {
+        UnitRef {
+            unit: Id::from_bytes([u8::try_from(vk).unwrap(); 16]),
+            layer: UnitLayer::World,
+            entity: FactSubject::User,
+            aspect: UnitAspect::Dict(aspect.into()),
             vk: vk.to_string().repeat(64),
-            status,
+            state: Some(state),
             tense: FactTense::Current,
-            fact: None,
+        }
+    }
+
+    /// 自由記述の属性の `world` の単位の参照。
+    fn free_key(aspect: &str, vk: char) -> UnitRef {
+        UnitRef {
+            aspect: UnitAspect::Free(aspect.into()),
+            ..ukey("unused", vk, FactStatus::Live)
+        }
+    }
+
+    /// 出来事 (`episode`) の単位の参照 (状態を持たない)。
+    fn episode_key(aspect: &str, vk: char) -> UnitRef {
+        UnitRef {
+            layer: UnitLayer::Episode,
+            aspect: UnitAspect::Free(aspect.into()),
+            state: None,
+            ..ukey("unused", vk, FactStatus::Live)
         }
     }
 
@@ -2480,30 +2653,82 @@ mod tests {
         }
     }
 
-    fn value_row(key: FactKey, value: &str, private: Option<PrivateInfo>) -> FactRow {
-        FactRow::Value {
+    fn value_row(key: UnitRef, value: &str, private: Option<PrivateInfo>) -> UnitRow {
+        UnitRow::Value {
             key,
             value: value.into(),
+            when: None,
             private,
         }
     }
 
-    fn group(attribute: &str, multi: bool, rows: Vec<FactRow>, history: usize) -> FactGroup {
-        FactGroup {
-            group: fgroup(attribute),
-            attr: AttrInfo {
-                name: attribute.into(),
-                multi,
-            },
+    fn group(attribute: &str, multi: bool, rows: Vec<UnitRow>, history: usize) -> UnitGroup {
+        UnitGroup {
+            layer: UnitLayer::World,
+            entity: FactSubject::User,
+            aspect: UnitAspect::Dict(attribute.into()),
+            multi,
             rows,
             history,
             private_history: Vec::new(),
         }
     }
 
+    fn free_group(aspect: &str, value: &str, vk: char) -> UnitGroup {
+        UnitGroup {
+            aspect: UnitAspect::Free(aspect.into()),
+            ..group(
+                "unused",
+                false,
+                vec![value_row(free_key(aspect, vk), value, None)],
+                0,
+            )
+        }
+    }
+
+    fn dated(from: Option<&str>, to: Option<&str>, basis: UnitDateBasis) -> Option<UnitDate> {
+        Some(UnitDate {
+            from: from.map(String::from),
+            to: to.map(String::from),
+            basis,
+        })
+    }
+
+    fn episode_row(aspect: &str, value: &str, vk: char, when: Option<UnitDate>) -> UnitRow {
+        UnitRow::Value {
+            key: episode_key(aspect, vk),
+            value: value.into(),
+            when,
+            private: None,
+        }
+    }
+
+    /// 出来事の組 (2026-10-01〜03 の旅行。日付は相対の日付から解いたもの)。
+    fn episode_group(aspect: &str, value: &str, vk: char) -> UnitGroup {
+        UnitGroup {
+            layer: UnitLayer::Episode,
+            aspect: UnitAspect::Free(aspect.into()),
+            ..group(
+                "unused",
+                false,
+                vec![episode_row(
+                    aspect,
+                    value,
+                    vk,
+                    dated(
+                        Some("2026-10-01"),
+                        Some("2026-10-03"),
+                        UnitDateBasis::Relative,
+                    ),
+                )],
+                0,
+            )
+        }
+    }
+
     /// 住んでいる所 (今の値と矛盾の値)、食べないもの (private の 2 行が同じ指示を共有)、ペット (今の値なし)、
-    /// 趣味 (指示だけが残る)。
-    fn sample_list() -> FactList {
+    /// 趣味 (指示だけが残る)、通っているジム (自由記述の属性)、旅行 (出来事)。
+    fn sample_list() -> UnitList {
         let shared = PrivateInfo {
             causes: vec![PrivateCause::Chosen {
                 scope: PrivateScope::Successors,
@@ -2514,14 +2739,14 @@ mod tests {
             causes: vec![PrivateCause::Successor],
             directives: vec![id(50)],
         };
-        let mut list = FactList {
+        let mut list = UnitList {
             groups: vec![
                 group(
                     "residence",
                     false,
                     vec![
-                        value_row(fkey("residence", 'a', FactStatus::Live), "大阪", None),
-                        value_row(fkey("residence", 'b', FactStatus::Contested), "東京", None),
+                        value_row(ukey("residence", 'a', FactStatus::Live), "大阪", None),
+                        value_row(ukey("residence", 'b', FactStatus::Contested), "東京", None),
                     ],
                     1,
                 ),
@@ -2529,9 +2754,9 @@ mod tests {
                     "dietary",
                     true,
                     vec![
-                        value_row(fkey("dietary", 'c', FactStatus::Live), "えび", Some(shared)),
+                        value_row(ukey("dietary", 'c', FactStatus::Live), "えび", Some(shared)),
                         value_row(
-                            fkey("dietary", 'd', FactStatus::Live),
+                            ukey("dietary", 'd', FactStatus::Live),
                             "かに",
                             Some(successor),
                         ),
@@ -2541,7 +2766,7 @@ mod tests {
                 group(
                     "pet",
                     false,
-                    vec![FactRow::Vacant {
+                    vec![UnitRow::Vacant {
                         group: fgroup("pet"),
                     }],
                     2,
@@ -2549,21 +2774,35 @@ mod tests {
                 group(
                     "hobby",
                     true,
-                    vec![FactRow::RuleOnly {
+                    vec![UnitRow::RuleOnly {
                         group: fgroup("hobby"),
                         directives: vec![id(60)],
                     }],
                     0,
                 ),
+                free_group("通っているジム", "駅前のジム", 'g'),
+                episode_group("旅行", "京都", 't'),
             ],
-            note: None,
+            notes: Vec::new(),
+            pending_segments: 0,
+            old_root: OldRootState::NotImported,
         };
         // 同じ指示で private の履歴の値。
-        list.groups[1].private_history = vec![evorag_types::api::PrivateHistoryValue {
+        list.groups[1].private_history = vec![PrivateHistoryValue {
             value: "たこ".into(),
             directives: vec![id(50)],
         }];
         list
+    }
+
+    const OLD_ROOT: &str = "D:/evorag-data-v0.4-20261101";
+
+    fn old_root(status: OldRootStatus) -> OldRootNotice {
+        OldRootNotice {
+            path: OLD_ROOT.into(),
+            excluded_turns: 2,
+            status,
+        }
     }
 
     fn panel(a: &App) -> String {
@@ -2579,8 +2818,9 @@ mod tests {
         a.on_key(Key::Enter { newline: false })
     }
 
-    /// `/memory` は、セッションが無くても事実の一覧を照会し、一覧を通知の欄ではなく窓に出す。番号は値の行のほか、
-    /// 今の値が消えた属性と指示だけが残る属性にも振り、印と理由を付ける。前に見てから変わった行に印を付ける。
+    /// `/memory` は、セッションが無くても単位の一覧を照会し、一覧を通知の欄ではなく窓に出す。番号は値の行のほか、
+    /// 今の値が消えた属性と指示だけが残る属性にも振り、印と理由を付ける。自由記述の属性は名前のまま、出来事は
+    /// 見出しの下に日付を付けて並べる。前に見てから変わった行に印を付ける。
     ///
     /// verifies: AC-FR-310-2
     #[test]
@@ -2588,11 +2828,11 @@ mod tests {
         let mut a = app();
         assert_eq!(
             run(&mut a, "/memory"),
-            vec![Action::Command(Command::ShowFacts)],
-            "no session: only the facts"
+            vec![Action::Command(Command::ShowUnits)],
+            "no session: only the units"
         );
         let notices = a.notices.len();
-        a.on_event(Event::FactsInfo {
+        a.on_event(Event::UnitsInfo {
             list: sample_list(),
         });
         assert_eq!(a.notices.len(), notices, "not in the notices");
@@ -2604,6 +2844,8 @@ mod tests {
             "F4 あなた・食べないもの: かに [private: 指示の後に言われた値]",
             "F5 あなた・ペット: (今の値なし。履歴 2 件",
             "F6 あなた・趣味: (値なし。",
+            "F7 あなた・通っているジム: 駅前のジム\n",
+            "出来事 (日付の新しい順):\n  F8 2026-10-01〜2026-10-03 (相対の日付から) あなた・旅行: 京都",
         ] {
             assert!(body.contains(want), "{want}\n{body}");
         }
@@ -2623,7 +2865,7 @@ mod tests {
             run(&mut a, "/memory"),
             vec![
                 Action::Command(Command::Memory),
-                Action::Command(Command::ShowFacts)
+                Action::Command(Command::ShowUnits)
             ]
         );
         a.on_event(Event::MemoryInfo {
@@ -2636,8 +2878,8 @@ mod tests {
             },
         });
         let mut next = sample_list();
-        next.groups[0].rows[0] = value_row(fkey("residence", 'e', FactStatus::Live), "京都", None);
-        a.on_event(Event::FactsInfo { list: next });
+        next.groups[0].rows[0] = value_row(ukey("residence", 'e', FactStatus::Live), "京都", None);
+        a.on_event(Event::UnitsInfo { list: next });
         let body = panel(&a);
         assert!(
             body.starts_with("このセッションには、まだ応答がありません。"),
@@ -2653,6 +2895,69 @@ mod tests {
         );
     }
 
+    /// 一覧の注記: 導き直している途中 (行や private の印が変わりうる)、止めている理由、残りの区切りの数、残っている
+    /// 古い根。出来事の日付は決め方の印を添え、分からなければそう示す。自由記述の属性の終えた値には印を付ける。
+    ///
+    /// verifies: 07 §3 (`/memory` の v0.5 の単位の一覧)
+    #[test]
+    fn unit_notes_dates_and_ended_free_values_are_shown() {
+        let mut a = app();
+        let mut list = sample_list();
+        list.notes = vec![UnitsNote::Deriving, UnitsNote::SleepTimeOff];
+        list.pending_segments = 3;
+        list.old_root = OldRootState::Kept(old_root(OldRootStatus::Disposable));
+        list.groups[4].rows[0] = value_row(
+            UnitRef {
+                state: Some(FactStatus::Superseded),
+                ..free_key("通っているジム", 'g')
+            },
+            "駅前のジム",
+            None,
+        );
+        list.groups[5].rows.extend([
+            episode_row(
+                "旅行",
+                "奈良",
+                'u',
+                dated(Some("2026-09-20"), None, UnitDateBasis::NoOffset),
+            ),
+            episode_row(
+                "旅行",
+                "神戸",
+                'v',
+                dated(
+                    Some("2026-09-01"),
+                    Some("2026-09-01"),
+                    UnitDateBasis::Utterance,
+                ),
+            ),
+            episode_row(
+                "旅行",
+                "姫路",
+                'w',
+                dated(None, Some("2026-08-31"), UnitDateBasis::Stated),
+            ),
+            episode_row("旅行", "宇治", 'x', None),
+        ]);
+        a.on_event(Event::UnitsInfo { list });
+        let body = panel(&a);
+        for want in [
+            "導き直している途中です。行や private の印が変わることがあります。",
+            "memory.sleep_time = false",
+            "まだ整理していない会話の区切りが 3 個あります",
+            &format!("取り込む前の古いデータ根 ({OLD_ROOT}) が残っています"),
+            "F7 あなた・通っているジム: 駅前のジム [今の値ではない]",
+            "F9 2026-09-20 (日付が 1 日ずれうる) あなた・旅行: 奈良",
+            "F10 2026-09-01 (話した日) あなた・旅行: 神戸",
+            "F11 〜2026-08-31 あなた・旅行: 姫路",
+            "F12 (日付なし) あなた・旅行: 宇治",
+        ] {
+            assert!(body.contains(want), "{want}\n{body}");
+        }
+        // 出来事の見出しは 1 つだけ。
+        assert_eq!(body.matches("出来事 (日付の新しい順)").count(), 1, "{body}");
+    }
+
     /// `/private F<n>` は確認の画面を出し、既定 (後継まで) のまま Enter で実行できる。↑↓ で「この値だけ」を選べる。
     /// 多値の属性では兄弟の値が対象にならないことを、`llm.allow_remote` の構成では外へ出うることを書く。
     ///
@@ -2662,7 +2967,7 @@ mod tests {
         let mut a = app();
         assert!(run(&mut a, "/private F1").is_empty());
         assert!(a.notices.last().unwrap().contains("/memory"), "list first");
-        a.on_event(Event::FactsInfo {
+        a.on_event(Event::UnitsInfo {
             list: sample_list(),
         });
         assert!(run(&mut a, "/private 1").is_empty());
@@ -2680,8 +2985,8 @@ mod tests {
         assert!(!multi);
         assert_eq!(
             a.on_key(Key::Enter { newline: false }),
-            vec![Action::Command(Command::SetFactPrivate {
-                target: fkey("residence", 'a', FactStatus::Live),
+            vec![Action::Command(Command::SetUnitPrivate {
+                target: ukey("residence", 'a', FactStatus::Live),
                 scope: PrivateScope::Successors,
             })]
         );
@@ -2692,22 +2997,29 @@ mod tests {
         assert!(run(&mut a, "/private F2").is_empty());
         let text = match &a.mode {
             Mode::ConfirmPrivate {
+                target,
                 label,
                 multi,
                 scope,
-                ..
-            } => crate::render::private_confirm_text(&a, label, *multi, *scope),
+            } => crate::render::private_confirm_text(
+                &a,
+                label,
+                *multi,
+                *scope,
+                target.private_scopes(),
+            ),
             other => panic!("{other:?}"),
         };
         assert!(text.contains("消しません"), "{text}");
         assert!(text.contains("これまでのやり取りには残ります"), "{text}");
         assert!(text.contains("送らなくなるだけ"), "{text}");
         assert!(text.contains("llm.allow_remote"), "{text}");
+        assert!(text.contains("あとで入る値 (既定)"), "{text}");
         a.on_key(Key::Down);
         assert_eq!(
             a.on_key(Key::Enter { newline: false }),
-            vec![Action::Command(Command::SetFactPrivate {
-                target: fkey("residence", 'b', FactStatus::Contested),
+            vec![Action::Command(Command::SetUnitPrivate {
+                target: ukey("residence", 'b', FactStatus::Contested),
                 scope: PrivateScope::ValueOnly,
             })]
         );
@@ -2716,35 +3028,93 @@ mod tests {
         assert!(a.notices.last().unwrap().contains("できません"));
         run(&mut a, "/private F5");
         assert_eq!(a.mode, Mode::Chat, "a vacant row has no value");
-        run(&mut a, "/private F9");
-        assert!(a.notices.last().unwrap().contains("F9"));
+        run(&mut a, "/private F13");
+        assert!(a.notices.last().unwrap().contains("F13"));
         // 多値の属性では、兄弟の値が対象にならないことを書く。
-        a.facts.list.as_mut().unwrap().groups[1].rows[0] =
-            value_row(fkey("dietary", 'c', FactStatus::Live), "えび", None);
+        a.units.list.as_mut().unwrap().groups[1].rows[0] =
+            value_row(ukey("dietary", 'c', FactStatus::Live), "えび", None);
         run(&mut a, "/private F3");
         let Mode::ConfirmPrivate {
+            target,
             label,
             multi: true,
             scope,
-            ..
         } = &a.mode
         else {
             panic!("{:?}", a.mode)
         };
-        let text = crate::render::private_confirm_text(&a, label, true, *scope);
+        let text =
+            crate::render::private_confirm_text(&a, label, true, *scope, target.private_scopes());
         assert!(text.contains("兄弟の値"), "{text}");
         assert!(a.on_key(Key::Esc).is_empty());
         assert_eq!(a.mode, Mode::Chat);
     }
 
-    /// `/private off` は、同じ指示を共有するほかの行も外れることを確認の画面で示す。指示だけが残る属性の行も
-    /// 解ける。private でない行には使えない (04 §7.5)。
+    /// 自由記述の属性と出来事の単位は「この値だけ」しか選べない (「後継まで」は辞書の属性の `world` だけ、04 §7.5)。
+    /// 確認の画面にも、選べる範囲だけを出す。
+    ///
+    /// verifies: 07 §3 (`/private` の v0.5 の単位への当て方)
+    #[test]
+    fn private_offers_only_the_scopes_of_the_unit() {
+        let mut a = app();
+        a.on_event(Event::UnitsInfo {
+            list: sample_list(),
+        });
+        for (line, target) in [
+            ("/private F7", free_key("通っているジム", 'g')),
+            ("/private F8", episode_key("旅行", 't')),
+        ] {
+            assert!(run(&mut a, line).is_empty());
+            let Mode::ConfirmPrivate {
+                target: shown,
+                label,
+                multi,
+                scope,
+            } = &a.mode
+            else {
+                panic!("{line}: {:?}", a.mode)
+            };
+            assert_eq!(shown, &target);
+            assert_eq!(*scope, PrivateScope::ValueOnly, "{line}");
+            let text = crate::render::private_confirm_text(
+                &a,
+                label,
+                *multi,
+                *scope,
+                shown.private_scopes(),
+            );
+            assert!(text.contains("この値だけ"), "{text}");
+            assert!(!text.contains("あとで入る値"), "{text}");
+            // ↑↓ でも「後継まで」にはならない。
+            a.on_key(Key::Down);
+            a.on_key(Key::Tab);
+            assert_eq!(
+                a.on_key(Key::Enter { newline: false }),
+                vec![Action::Command(Command::SetUnitPrivate {
+                    target,
+                    scope: PrivateScope::ValueOnly,
+                })],
+                "{line}"
+            );
+        }
+        // 出来事の確認の画面の行には、日付も示す (同じ値の出来事を見分ける)。
+        run(&mut a, "/private F8");
+        assert!(
+            matches!(&a.mode, Mode::ConfirmPrivate { label, .. }
+                if label == "あなた・旅行 [2026-10-01〜2026-10-03 (相対の日付から)]: 京都"),
+            "{:?}",
+            a.mode
+        );
+    }
+
+    /// `/private off` は、同じ指示を共有するほかの行も外れることを確認の画面で示し、示した指示の集合を添えて送る。
+    /// 指示だけが残る属性の行も解ける。private でない行には使えない (04 §7.5)。
     ///
     /// verifies: AC-FR-308-2
     #[test]
     fn private_off_lists_the_other_rows_sharing_a_directive() {
         let mut a = app();
-        a.on_event(Event::FactsInfo {
+        a.on_event(Event::UnitsInfo {
             list: sample_list(),
         });
         assert!(run(&mut a, "/private off F3").is_empty());
@@ -2752,6 +3122,7 @@ mod tests {
             label,
             others,
             history,
+            directives,
             ..
         } = &a.mode
         else {
@@ -2759,22 +3130,34 @@ mod tests {
         };
         assert_eq!(label, "あなた・食べないもの: えび");
         assert_eq!(others, &["F4 あなた・食べないもの: かに".to_owned()]);
+        assert_eq!(directives, &[id(50)]);
         // 同じ指示で private の履歴の値も、件数と行を示す。
         assert_eq!(history, &["あなた・食べないもの: たこ".to_owned()]);
         let text = crate::render::private_off_text(&a, label, others, history);
         assert!(text.contains("履歴の値 1 件"), "{text}");
         assert!(text.contains("たこ"), "{text}");
+        // 確認の画面の間に一覧が変わっても、送るのは画面に示した指示の集合 (違えばコアが断る)。
+        let mut fresh = sample_list();
+        if let UnitRow::Value {
+            private: Some(p), ..
+        } = &mut fresh.groups[1].rows[0]
+        {
+            p.directives.push(id(51));
+        }
+        a.on_event(Event::UnitsInfo { list: fresh });
         assert_eq!(
             a.on_key(Key::Enter { newline: false }),
-            vec![Action::Command(Command::UnsetFactPrivate {
-                target: FactRowRef::Value(fkey("dietary", 'c', FactStatus::Live)),
+            vec![Action::Command(Command::UnsetUnitPrivate {
+                target: UnitRowRef::Value(ukey("dietary", 'c', FactStatus::Live)),
+                directives: vec![id(50)],
             })]
         );
         run(&mut a, "/private off F6");
         assert_eq!(
             a.on_key(Key::Enter { newline: false }),
-            vec![Action::Command(Command::UnsetFactPrivate {
-                target: FactRowRef::RuleOnly(fgroup("hobby")),
+            vec![Action::Command(Command::UnsetUnitPrivate {
+                target: UnitRowRef::RuleOnly(fgroup("hobby")),
+                directives: vec![id(60)],
             })]
         );
         assert!(run(&mut a, "/private off F1").is_empty());
@@ -2782,51 +3165,74 @@ mod tests {
         assert!(a.notices.last().unwrap().contains("できません"));
     }
 
-    /// accept は矛盾の行にだけ。history は値の無い行からも届く。revert は履歴の番号 (H) を取る。
+    /// accept は矛盾の行にだけ。history は辞書の属性の `world` の行 (値の無い行を含む) にだけ当てられ、自由記述の
+    /// 属性と出来事には当てられない。revert は履歴の番号 (H) を取る。
     #[test]
     fn accept_history_and_revert_use_their_own_numbers() {
         let mut a = app();
-        a.on_event(Event::FactsInfo {
+        a.on_event(Event::UnitsInfo {
             list: sample_list(),
         });
         assert_eq!(
             run(&mut a, "/memory accept F2"),
-            vec![Action::Command(Command::AcceptFact {
-                target: fkey("residence", 'b', FactStatus::Contested),
+            vec![Action::Command(Command::AcceptUnit {
+                target: ukey("residence", 'b', FactStatus::Contested),
             })]
         );
         assert!(run(&mut a, "/memory accept F1").is_empty(), "not contested");
+        assert!(run(&mut a, "/memory accept F8").is_empty(), "an episode");
         assert!(run(&mut a, "/memory revert H1").is_empty());
         assert!(a.notices.last().unwrap().contains("/memory history"));
+        for line in ["/memory history F7", "/memory history F8"] {
+            assert!(run(&mut a, line).is_empty(), "{line}");
+            assert!(a.notices.last().unwrap().contains("できません"), "{line}");
+        }
+        assert_eq!(
+            run(&mut a, "/memory history F1"),
+            vec![Action::Command(Command::ShowUnitHistory {
+                group: fgroup("residence"),
+            })]
+        );
         assert_eq!(
             run(&mut a, "/memory history F5"),
-            vec![Action::Command(Command::ShowFactHistory {
+            vec![Action::Command(Command::ShowUnitHistory {
                 group: fgroup("pet"),
             })]
         );
-        let old = fkey("pet", 'f', FactStatus::Superseded);
-        a.on_event(Event::FactHistoryInfo {
-            history: FactHistory {
+        let old = ukey("pet", 'f', FactStatus::Superseded);
+        a.on_event(Event::UnitHistoryInfo {
+            history: UnitHistory {
                 group: fgroup("pet"),
-                attr: AttrInfo {
-                    name: "pet".into(),
-                    multi: false,
-                },
-                items: vec![FactHistoryRow {
-                    key: old.clone(),
-                    value: "柴犬".into(),
-                    superseded_at: Timestamp::from_millis(0),
-                    private: false,
-                }],
+                multi: false,
+                items: vec![
+                    UnitHistoryRow {
+                        key: old.clone(),
+                        value: "柴犬".into(),
+                        superseded_at: Some(Timestamp::from_millis(0)),
+                        private: false,
+                    },
+                    UnitHistoryRow {
+                        key: ukey("pet", 'h', FactStatus::Superseded),
+                        value: "三毛猫".into(),
+                        superseded_at: None,
+                        private: true,
+                    },
+                ],
             },
         });
-        assert!(panel(&a).contains("H1 柴犬 ("), "{}", panel(&a));
+        let body = panel(&a);
+        assert!(
+            body.starts_with("あなた・ペット の置き換えの履歴"),
+            "{body}"
+        );
+        assert!(body.contains("H1 柴犬 ("), "{body}");
+        assert!(body.contains("H2 三毛猫 [private]\n"), "{body}");
         assert_eq!(
             run(&mut a, "/memory revert 1"),
-            vec![Action::Command(Command::RevertFact { target: old })]
+            vec![Action::Command(Command::RevertUnit { target: old })]
         );
-        assert!(run(&mut a, "/memory revert H2").is_empty());
-        assert!(a.notices.last().unwrap().contains("H2"));
+        assert!(run(&mut a, "/memory revert H3").is_empty());
+        assert!(a.notices.last().unwrap().contains("H3"));
     }
 
     /// 指した行が変わっていたときは「一覧が更新されました」と出し、新しい一覧を出して番号をそれに結び付ける
@@ -2836,12 +3242,12 @@ mod tests {
     #[test]
     fn an_outdated_list_is_replaced_and_numbers_follow_the_new_one() {
         let mut a = app();
-        a.on_event(Event::FactsInfo {
+        a.on_event(Event::UnitsInfo {
             list: sample_list(),
         });
         let mut fresh = sample_list();
         fresh.groups.remove(0);
-        a.on_event(Event::FactOpRejected {
+        a.on_event(Event::UnitOpRejected {
             error: evorag_types::Message::new(MessageKey::FactsOutdated),
             list: Some(fresh),
         });
@@ -2855,8 +3261,8 @@ mod tests {
             Mode::ConfirmPrivateOff { label, .. } if label == "あなた・食べないもの: えび"
         ));
         a.mode = Mode::Chat;
-        a.on_event(Event::FactsUpdated {
-            op: evorag_types::api::FactOp::Accept,
+        a.on_event(Event::UnitsUpdated {
+            op: UnitOp::Accept,
             list: sample_list(),
             slow_next_turn: true,
         });
@@ -2868,17 +3274,17 @@ mod tests {
 
     /// 一覧の知らせが確認の画面の間に届いても、確認の画面を閉じない (番号の対応だけが新しくなる)。
     #[test]
-    fn fact_events_do_not_replace_a_confirmation() {
+    fn unit_events_do_not_replace_a_confirmation() {
         let mut a = app();
-        a.on_event(Event::FactsInfo {
+        a.on_event(Event::UnitsInfo {
             list: sample_list(),
         });
         run(&mut a, "/private F1");
         assert!(matches!(a.mode, Mode::ConfirmPrivate { .. }));
         let mut fresh = sample_list();
         fresh.groups.remove(0);
-        a.on_event(Event::FactsUpdated {
-            op: evorag_types::api::FactOp::PrivateOff,
+        a.on_event(Event::UnitsUpdated {
+            op: UnitOp::PrivateOff,
             list: fresh.clone(),
             slow_next_turn: true,
         });
@@ -2887,22 +3293,22 @@ mod tests {
             "{:?}",
             a.mode
         );
-        assert_eq!(a.facts.list.as_ref(), Some(&fresh), "the numbers follow");
-        a.on_event(Event::FactsInfo {
+        assert_eq!(a.units.list.as_ref(), Some(&fresh), "the numbers follow");
+        a.on_event(Event::UnitsInfo {
             list: sample_list(),
         });
         assert!(matches!(a.mode, Mode::ConfirmPrivate { .. }));
         // 開いていた窓は、新しい一覧に替える。
         a.mode = Mode::Chat;
-        a.on_event(Event::FactsInfo {
+        a.on_event(Event::UnitsInfo {
             list: sample_list(),
         });
         assert!(matches!(a.mode, Mode::Panel { .. }));
     }
 
-    /// `/memory` で事実の一覧を出せなかったときも、想起の答えは出す。
+    /// `/memory` で単位の一覧を出せなかったときも、想起の答えは出す。
     #[test]
-    fn the_recall_part_of_memory_shows_when_the_facts_fail() {
+    fn the_recall_part_of_memory_shows_when_the_units_fail() {
         let mut a = app();
         a.session = Some(session());
         run(&mut a, "/memory");
@@ -2915,69 +3321,87 @@ mod tests {
                 sources: Vec::new(),
             },
         });
-        a.on_event(Event::FactOpRejected {
+        a.on_event(Event::UnitOpRejected {
             error: evorag_types::Message::new(MessageKey::FactsNotSaved).arg("detail", "x"),
             list: None,
         });
         assert!(panel(&a).contains("まだ応答がありません"), "{}", panel(&a));
-        assert!(!a.facts.awaiting);
+        assert!(!a.units.awaiting);
     }
 
-    /// 忘れた事実の一覧は値を出さず、`X` の番号で印を解ける (04 §7.6)。
+    /// 忘れた単位の一覧は値を出さず (自由記述の属性は名前も出さない)、`X` の番号で印を解ける (04 §7.5)。
     #[test]
-    fn forgotten_facts_are_listed_without_values_and_unblocked_by_number() {
+    fn forgotten_units_are_listed_without_values_and_unblocked_by_number() {
         let mut a = app();
         assert!(run(&mut a, "/memory unblock X1").is_empty());
         assert!(a.notices.last().unwrap().contains("/memory forgotten"));
         assert_eq!(
             run(&mut a, "/memory forgotten"),
-            vec![Action::Command(Command::ShowForgotten)]
+            vec![Action::Command(Command::ShowForgottenUnits)]
         );
         let target = ForgottenRef { directive: id(70) };
-        a.on_event(Event::ForgottenInfo {
-            items: vec![ForgottenFact {
-                target,
-                subject: FactSubject::Named("妻".into()),
-                attr: AttrInfo {
-                    name: "hobby".into(),
-                    multi: true,
-                },
-                at: Timestamp::from_millis(0),
-                values: 2,
-                redacted: false,
-                sessions: vec!["旅行".into()],
-                deleted_turns: 1,
-            }],
+        let item = |target, entity, aspect| ForgottenUnit {
+            target,
+            entity,
+            aspect,
+            at: Timestamp::from_millis(0),
+            redacted: false,
+            sessions: vec!["旅行".into()],
+            deleted_turns: 1,
+        };
+        a.on_event(Event::ForgottenUnitsInfo {
+            items: vec![
+                item(
+                    target,
+                    Some(FactSubject::Named("妻".into())),
+                    Some(ForgottenAspect::Dict("hobby".into())),
+                ),
+                item(
+                    ForgottenRef { directive: id(71) },
+                    Some(FactSubject::User),
+                    Some(ForgottenAspect::Free),
+                ),
+                item(ForgottenRef { directive: id(72) }, None, None),
+            ],
         });
         let body = panel(&a);
         assert!(body.contains("X1 妻・趣味 ("), "{body}");
         assert!(
-            body.contains("値 2 件、発話はそのまま) 出典: 旅行、消したターン 1 件"),
+            body.contains("発話はそのまま) 根拠: 旅行、消したターン 1 件"),
             "{body}"
         );
+        assert!(body.contains("X2 あなた・自由記述の属性 ("), "{body}");
+        assert!(body.contains("X3 (名前の無い指示) ("), "{body}");
         assert_eq!(
             run(&mut a, "/memory unblock X1"),
-            vec![Action::Command(Command::UnblockFact { target })]
+            vec![Action::Command(Command::UnblockUnit { target })]
         );
-        a.on_event(Event::FactsUpdated {
-            op: evorag_types::api::FactOp::Unblock,
+        a.on_event(Event::UnitsUpdated {
+            op: UnitOp::Unblock,
             list: sample_list(),
             slow_next_turn: false,
         });
         assert_eq!(a.mode, Mode::Chat, "no list for an unblock");
-        assert!(a.facts.forgotten.is_none(), "the X numbers are gone");
+        assert!(a.units.forgotten.is_none(), "the X numbers are gone");
     }
 
     // 忘れる (`/forget`、04 §7.1〜§7.3、07 §3)。
 
     use evorag_types::api::{
-        ForgetOptions, ForgetPlanHash, ForgetPreview, ForgetSample, ForgetWarning, TurnMark,
-        TurnMarkKind,
+        ForgetOptions, ForgetPlanHash, ForgetSample, TurnMark, TurnMarkKind, UnitForgetPreview,
+        UnitForgetWarning, UnitLabel,
     };
 
-    fn forget_preview(target: FactKey, options: ForgetOptions, hash: &str) -> ForgetPreview {
-        ForgetPreview {
-            target,
+    fn label(key: UnitRef, value: &str) -> UnitLabel {
+        UnitLabel {
+            key,
+            value: value.into(),
+        }
+    }
+
+    fn forget_preview(target: UnitRef, options: ForgetOptions, hash: &str) -> UnitForgetPreview {
+        UnitForgetPreview {
+            target: target.clone(),
             options,
             samples: vec![ForgetSample {
                 turn: id(1),
@@ -2989,15 +3413,12 @@ mod tests {
                     "私は[非表示]に住んでいます".into()
                 },
             }],
-            other_turns: 2,
-            other_matches: 3,
+            forgotten: vec![label(target, "大阪")],
             history_values: 1,
-            affected: vec![fkey("dietary", 'd', FactStatus::Live)],
-            unredacted_sources: 0,
-            source_outside: 0,
-            whole_turns: 0,
-            mismatched_turns: 0,
+            affected: vec![label(ukey("dietary", 'd', FactStatus::Live), "かに")],
+            unredacted_sources: Vec::new(),
             skipped_unreadable: 1,
+            old_root: None,
             plan: Ok(ForgetPlanHash::new(hash.into())),
         }
     }
@@ -3020,14 +3441,14 @@ mod tests {
         let mut a = app();
         assert!(run(&mut a, "/forget F1").is_empty());
         assert!(a.notices.last().unwrap().contains("/memory"), "list first");
-        a.on_event(Event::FactsInfo {
+        a.on_event(Event::UnitsInfo {
             list: sample_list(),
         });
-        let target = fkey("residence", 'a', FactStatus::Live);
+        let target = ukey("residence", 'a', FactStatus::Live);
         let defaults = ForgetOptions::default();
         assert_eq!(
             run(&mut a, "/forget 1"),
-            vec![Action::Command(Command::PreviewForget {
+            vec![Action::Command(Command::PreviewUnitForget {
                 target: target.clone(),
                 options: defaults,
             })]
@@ -3042,7 +3463,7 @@ mod tests {
         assert!(a.on_key(Key::Enter { newline: false }).is_empty());
         assert!(a.notices.last().unwrap().contains("数えています"));
 
-        a.on_event(Event::ForgetPreviewInfo {
+        a.on_event(Event::UnitForgetPreviewInfo {
             preview: forget_preview(target.clone(), defaults, "h1"),
         });
         let text = a.forget_text(confirm(&a));
@@ -3052,9 +3473,12 @@ mod tests {
         );
         assert!(text.contains("後: 私は[伏せ字]に住んでいます"), "{text}");
         assert!(
-            text.contains("2 件 (3 箇所)") && text.contains("1 件"),
+            text.contains("まとめて忘れられる履歴の値: 1 件")
+                && text.contains("読めずに飛ばしたターン: 1 件"),
             "{text}"
         );
+        assert!(!text.contains("一緒に忘れる値"), "only one unit: {text}");
+        assert!(text.contains("一緒に消えるほかの行"), "{text}");
         assert!(text.contains("F4 あなた・食べないもの: かに"), "{text}");
         assert!(text.contains("? で開く"), "the promise is folded: {text}");
         a.on_key(Key::Char('?'));
@@ -3069,30 +3493,37 @@ mod tests {
         };
         assert_eq!(
             a.on_key(Key::Char(' ')),
-            vec![Action::Command(Command::PreviewForget {
+            vec![Action::Command(Command::PreviewUnitForget {
                 target: target.clone(),
                 options: kept,
             })]
         );
         assert!(confirm(&a).preview.is_none());
-        a.on_event(Event::ForgetPreviewInfo {
+        a.on_event(Event::UnitForgetPreviewInfo {
             preview: forget_preview(target.clone(), defaults, "h1"),
         });
         assert!(confirm(&a).preview.is_none(), "a stale preview is ignored");
-        a.on_event(Event::ForgetPreviewInfo {
-            preview: forget_preview(target.clone(), kept, "h2"),
-        });
+        let mut p = forget_preview(target.clone(), kept, "h2");
+        p.forgotten.push(label(
+            ukey("residence", 'z', FactStatus::Superseded),
+            "大阪府",
+        ));
+        a.on_event(Event::UnitForgetPreviewInfo { preview: p });
         let text = a.forget_text(confirm(&a));
         assert!(text.contains("[ ] 出典の発話を伏せ字にする"), "{text}");
         assert!(text.contains("そのまま残ります"), "{text}");
+        assert!(
+            text.contains("一緒に忘れる値 (2 件):\n  F1 あなた・住んでいる所: 大阪\n  あなた・住んでいる所: 大阪府"),
+            "{text}"
+        );
         // 戻して既定のまま実行する。
         a.on_key(Key::Char(' '));
-        a.on_event(Event::ForgetPreviewInfo {
+        a.on_event(Event::UnitForgetPreviewInfo {
             preview: forget_preview(target.clone(), defaults, "h1"),
         });
         assert_eq!(
             a.on_key(Key::Enter { newline: false }),
-            vec![Action::Command(Command::ForgetFact {
+            vec![Action::Command(Command::ForgetUnit {
                 target: target.clone(),
                 options: defaults,
                 plan: ForgetPlanHash::new("h1".into()),
@@ -3117,7 +3548,7 @@ mod tests {
         }));
 
         // 見本が古くなっていた: 新しい見本に置き換えて、もう一度 Enter を待つ。
-        a.on_event(Event::ForgetRejected {
+        a.on_event(Event::UnitForgetRejected {
             error: evorag_types::Message::new(MessageKey::ForgetOutdated),
             preview: Some(forget_preview(target.clone(), defaults, "h3")),
             list: None,
@@ -3126,7 +3557,7 @@ mod tests {
         assert!(a.notices.last().unwrap().contains("新しい見本"));
         assert_eq!(
             a.on_key(Key::Enter { newline: false }),
-            vec![Action::Command(Command::ForgetFact {
+            vec![Action::Command(Command::ForgetUnit {
                 target,
                 options: defaults,
                 plan: ForgetPlanHash::new("h3".into()),
@@ -3136,15 +3567,12 @@ mod tests {
         // 忘れた: 新しい一覧に番号を結び付け直し、broken/ のファイルを消すかを尋ねる。
         let mut after = sample_list();
         after.groups[0].rows.remove(0);
-        a.facts.history = Some(FactHistory {
+        a.units.history = Some(UnitHistory {
             group: fgroup("residence"),
-            attr: AttrInfo {
-                name: "residence".into(),
-                multi: false,
-            },
+            multi: false,
             items: Vec::new(),
         });
-        a.on_event(Event::FactForgotten {
+        a.on_event(Event::UnitForgotten {
             list: Some(after.clone()),
             redacted: 1,
             journal_pending: true,
@@ -3152,8 +3580,8 @@ mod tests {
             slow_next_turn: true,
         });
         assert_eq!(a.mode, Mode::ConfirmBroken { n: 2 });
-        assert_eq!(a.facts.list, Some(after));
-        assert!(a.facts.history.is_none());
+        assert_eq!(a.units.list, Some(after));
+        assert!(a.units.history.is_none());
         assert!(a.notices.iter().any(|n| n.contains("忘れました")));
         assert!(a.notices.iter().any(|n| n.contains("ジャーナル")));
         assert!(a.notices.iter().any(|n| n.contains("少し長く")));
@@ -3182,19 +3610,19 @@ mod tests {
     }
 
     /// 実行の後に Esc で確認の画面を閉じたら、忘れるは続いていると知らせる。画面の外で済んだら、ほかの画面を問い
-    /// で上書きせず、`broken/` は次に事実の一覧を開いたときに尋ねる。一覧を読み直せなければ、前の番号を使えなく
+    /// で上書きせず、`broken/` は次に単位の一覧を開いたときに尋ねる。一覧を読み直せなければ、前の番号を使えなく
     /// する。
     ///
     /// verifies: 04 §7.2 (`broken/` の行)、07 §3 (`/forget`)
     #[test]
     fn a_forget_finished_outside_the_confirmation_asks_about_broken_later() {
         let mut a = app();
-        a.on_event(Event::FactsInfo {
+        a.on_event(Event::UnitsInfo {
             list: sample_list(),
         });
-        let target = fkey("residence", 'a', FactStatus::Live);
+        let target = ukey("residence", 'a', FactStatus::Live);
         run(&mut a, "/forget F1");
-        a.on_event(Event::ForgetPreviewInfo {
+        a.on_event(Event::UnitForgetPreviewInfo {
             preview: forget_preview(target, ForgetOptions::default(), "h"),
         });
         assert_eq!(a.on_key(Key::Enter { newline: false }).len(), 1);
@@ -3202,7 +3630,7 @@ mod tests {
         assert_eq!(a.mode, Mode::Chat);
         assert!(a.notices.last().unwrap().contains("続けています"));
         a.mode = Mode::Help;
-        a.on_event(Event::FactForgotten {
+        a.on_event(Event::UnitForgotten {
             list: None,
             redacted: 1,
             journal_pending: false,
@@ -3210,11 +3638,11 @@ mod tests {
             slow_next_turn: true,
         });
         assert_eq!(a.mode, Mode::Help, "another screen is not replaced");
-        assert!(a.facts.list.is_none(), "old numbers are dropped");
+        assert!(a.units.list.is_none(), "old numbers are dropped");
         assert!(a.notices.iter().any(|n| n.contains("読み直せなかった")));
         assert!(a.notices.last().unwrap().contains("次に /memory"));
         a.mode = Mode::Chat;
-        a.on_event(Event::FactsInfo {
+        a.on_event(Event::UnitsInfo {
             list: sample_list(),
         });
         assert_eq!(a.mode, Mode::ConfirmBroken { n: 1 });
@@ -3222,22 +3650,33 @@ mod tests {
         assert_eq!(a.mode, Mode::Chat);
     }
 
-    /// 伏せ字にできない見本では実行せず、事実だけを消す選択を勧める。値の行でない行と生成中は断る。
+    /// 伏せ字にできない見本では実行せず、当たった理由を種類ごとに示して、事実だけを消す選択を勧める。値の行で
+    /// ない行と生成中は断る。自由記述の属性と出来事の単位の行は忘れられる。
     ///
     /// verifies: 04 §7.1 (中止、受け付けないとき)
     #[test]
     fn forget_refuses_a_blocked_plan_other_rows_and_generation() {
         let mut a = app();
-        a.on_event(Event::FactsInfo {
+        a.on_event(Event::UnitsInfo {
             list: sample_list(),
         });
-        let target = fkey("residence", 'b', FactStatus::Contested);
+        let target = ukey("residence", 'b', FactStatus::Contested);
         run(&mut a, "/forget F2");
         let mut p = forget_preview(target, ForgetOptions::default(), "h");
-        p.plan = Err(ForgetWarning::ValueMismatch);
-        a.on_event(Event::ForgetPreviewInfo { preview: p });
+        p.plan = Err(vec![
+            UnitForgetWarning::ValueMismatch(id(1)),
+            UnitForgetWarning::ValueMismatch(id(2)),
+            UnitForgetWarning::NoTrace(id(3)),
+        ]);
+        a.on_event(Event::UnitForgetPreviewInfo { preview: p });
         let text = a.forget_text(confirm(&a));
         assert!(text.contains("伏せ字にできません"), "{text}");
+        assert_eq!(
+            text.matches("記録した事実と合いません").count(),
+            1,
+            "{text}"
+        );
+        assert!(text.contains("値の跡が見つかりません"), "{text}");
         assert!(text.contains("事実だけを消せます"), "{text}");
         assert!(a.on_key(Key::Enter { newline: false }).is_empty());
         assert!(a.notices.last().unwrap().contains("伏せ字にできない"));
@@ -3248,6 +3687,20 @@ mod tests {
         assert_eq!(a.mode, Mode::Chat, "a vacant row has no value");
         assert!(a.notices.last().unwrap().contains("できません"));
 
+        for (line, key) in [
+            ("/forget F7", free_key("通っているジム", 'g')),
+            ("/forget F8", episode_key("旅行", 't')),
+        ] {
+            assert_eq!(
+                run(&mut a, line),
+                vec![Action::Command(Command::PreviewUnitForget {
+                    target: key,
+                    options: ForgetOptions::default(),
+                })],
+                "{line}"
+            );
+        }
+
         a.streaming = Some(Streaming {
             reply_to: id(1),
             text: String::new(),
@@ -3256,6 +3709,188 @@ mod tests {
         assert!(run(&mut a, "/forget F1").is_empty());
         assert_eq!(a.mode, Mode::Chat);
         assert!(a.notices.last().unwrap().contains("応答を生成している間"));
+    }
+
+    /// 古い根が残っているときは、忘れるの確認の画面の先頭で古い根に値が残ることと、除いたターンの数を示し、
+    /// 「古い根を消してから忘れる」と「やめる」だけを選ばせる。見つからないときは言い替えて問い直してから
+    /// `missing_ok` で送り、処分が済んだら見本を求め直す。変わっていたときは処分を断り、取り込み直しを案内する。
+    ///
+    /// verifies: AC-FR-220-1 (画面の層: `/forget`)、04 §7.1 (古い根の処分を先に求める)、07 §3
+    #[test]
+    fn forget_asks_to_dispose_of_the_old_root_first() {
+        let mut a = app();
+        let mut list = sample_list();
+        list.old_root = OldRootState::Kept(old_root(OldRootStatus::Disposable));
+        a.on_event(Event::UnitsInfo { list });
+        let target = ukey("residence", 'a', FactStatus::Live);
+        let defaults = ForgetOptions::default();
+        assert_eq!(run(&mut a, "/forget F1").len(), 1);
+        let mut p = forget_preview(target.clone(), defaults, "h1");
+        p.old_root = Some(old_root(OldRootStatus::Disposable));
+        a.on_event(Event::UnitForgetPreviewInfo { preview: p });
+        let text = a.forget_text(confirm(&a));
+        assert!(
+            text.starts_with(&format!(
+                "取り込む前のデータ ({OLD_ROOT}) には、この値が残っています。"
+            )),
+            "{text}"
+        );
+        assert!(text.contains("取り込みで除いたターン: 2 件"), "{text}");
+        assert!(text.contains("Enter: 古い根を消してから忘れる"), "{text}");
+        assert!(text.contains("Esc: やめる"), "{text}");
+        assert!(text.contains("Enter で古い根を消してから続ける"), "{text}");
+        // Enter は忘れずに、古い根の処分を送る (1 回だけ)。
+        assert_eq!(
+            a.on_key(Key::Enter { newline: false }),
+            vec![Action::Command(Command::DisposeOldRoot {
+                missing_ok: false
+            })]
+        );
+        assert!(a.on_key(Key::Enter { newline: false }).is_empty());
+        assert!(a.forget_text(confirm(&a)).contains("古い根を消しています"));
+
+        // 見つからない: 言い替えて問い直し、確かめてから missing_ok で送る。
+        let none = a.on_event(Event::OldRootRejected {
+            error: evorag_types::Message::new(MessageKey::ResetNotDataRoot).arg("path", OLD_ROOT),
+            state: OldRootState::Kept(old_root(OldRootStatus::Missing)),
+        });
+        assert!(none.is_empty());
+        let text = a.forget_text(confirm(&a));
+        assert!(text.contains("見つかりません"), "{text}");
+        assert_eq!(
+            a.on_key(Key::Enter { newline: false }),
+            vec![Action::Command(Command::DisposeOldRoot {
+                missing_ok: true
+            })]
+        );
+
+        // 処分が済んだ: 見本を求め直し、古い根の問いを外す。次の Enter で忘れる。
+        assert_eq!(
+            a.on_event(Event::OldRootDisposed { backups: 1 }),
+            vec![Action::Command(Command::PreviewUnitForget {
+                target: target.clone(),
+                options: defaults,
+            })]
+        );
+        assert!(a.notices.iter().any(|n| n.contains("退避 1 個を含む")));
+        assert!(confirm(&a).old_root.is_none());
+        assert!(confirm(&a).preview.is_none());
+        a.on_event(Event::UnitForgetPreviewInfo {
+            preview: forget_preview(target.clone(), defaults, "h2"),
+        });
+        assert_eq!(
+            a.on_key(Key::Enter { newline: false }),
+            vec![Action::Command(Command::ForgetUnit {
+                target,
+                options: defaults,
+                plan: ForgetPlanHash::new("h2".into()),
+            })]
+        );
+
+        // コアが古い根の残りで断った: 確認の画面を閉じずに古い根を照会し、問いを開く。
+        assert_eq!(
+            a.on_event(Event::UnitForgetRejected {
+                error: evorag_types::Message::new(MessageKey::ForgetOldRootKept),
+                preview: None,
+                list: None,
+            }),
+            vec![Action::Command(Command::ShowOldRoot)]
+        );
+        assert!(!confirm(&a).sending);
+        assert!(!a.forget_pending);
+        // 取り込みの後に変わっていた: 処分を断り、取り込み直しを案内する。選べるのは閉じることだけ。
+        a.on_event(Event::OldRootInfo {
+            state: OldRootState::Kept(old_root(OldRootStatus::Changed { changed: 3 })),
+        });
+        let text = a.forget_text(confirm(&a));
+        assert!(text.contains("取り込み直してください"), "{text}");
+        assert!(text.contains("Esc: 閉じる"), "{text}");
+        assert!(!text.contains("Enter: 古い根を消して"), "{text}");
+        assert!(a.on_key(Key::Enter { newline: false }).is_empty());
+        assert!(a.notices.last().unwrap().contains("ジャーナルの行が 3 件"));
+        assert!(a.on_key(Key::Esc).is_empty());
+        assert_eq!(a.mode, Mode::Chat);
+    }
+
+    /// `/delete` は先に古い根の状態を照会し、残っていれば処分の問いを開く。Enter で処分し、済んだら削除の確認に
+    /// 進む (消すのは y の後だけ)。コアが古い根の残りで削除を断ったときも、照会して問いを開く。
+    ///
+    /// verifies: AC-FR-220-1 (画面の層: `/delete`)、04 §7.1 (古い根の処分を先に求める)、07 §3
+    #[test]
+    fn delete_asks_to_dispose_of_the_old_root_first() {
+        let mut a = app();
+        a.session = Some(session());
+        assert_eq!(
+            run(&mut a, "/delete"),
+            vec![Action::Command(Command::ShowOldRoot)]
+        );
+        a.on_event(Event::OldRootInfo {
+            state: OldRootState::Kept(old_root(OldRootStatus::Disposable)),
+        });
+        let Mode::ConfirmDeleteOldRoot(ask) = &a.mode else {
+            panic!("{:?}", a.mode)
+        };
+        let text = a.old_root_text(ask);
+        assert!(
+            text.contains(&format!(
+                "取り込む前のデータ ({OLD_ROOT}) には、このセッションの会話が残っています。"
+            )),
+            "{text}"
+        );
+        assert!(text.contains("取り込みで除いたターン: 2 件"), "{text}");
+        assert!(
+            text.contains("Enter: 古い根を消してから、このセッションを消す"),
+            "{text}"
+        );
+        // 削除の y は、ここでは効かない。Esc でやめると何も送らない。
+        assert!(a.on_key(Key::Char('y')).is_empty());
+        assert!(matches!(a.mode, Mode::ConfirmDeleteOldRoot(_)));
+        assert!(a.on_key(Key::Esc).is_empty());
+        assert_eq!(a.mode, Mode::Chat);
+
+        run(&mut a, "/delete");
+        a.on_event(Event::OldRootInfo {
+            state: OldRootState::Kept(old_root(OldRootStatus::Resume)),
+        });
+        assert_eq!(
+            a.on_key(Key::Enter { newline: false }),
+            vec![Action::Command(Command::DisposeOldRoot {
+                missing_ok: false
+            })]
+        );
+        assert!(a.on_event(Event::OldRootDisposed { backups: 0 }).is_empty());
+        assert_eq!(a.mode, Mode::ConfirmDelete);
+        assert_eq!(
+            a.on_key(Key::Char('y')),
+            vec![Action::Command(Command::DeleteSession)]
+        );
+
+        // コアが古い根の残りで削除を断った: 照会して、問いを開く。
+        assert_eq!(
+            a.on_event(Event::Rejected {
+                error: evorag_types::Message::new(MessageKey::DeleteOldRootKept),
+            }),
+            vec![Action::Command(Command::ShowOldRoot)]
+        );
+        assert!(a.notices.last().unwrap().contains("セッションを消しません"));
+        a.on_event(Event::OldRootInfo {
+            state: OldRootState::Kept(old_root(OldRootStatus::Disposable)),
+        });
+        assert!(matches!(a.mode, Mode::ConfirmDeleteOldRoot(_)));
+
+        // 照会を断られたときも、届いた状態で分ける (取り込んだ根でなければ削除の確認)。
+        run(&mut a, "/delete");
+        a.on_event(Event::OldRootRejected {
+            error: evorag_types::Message::new(MessageKey::FactsDevelopmentBuild),
+            state: OldRootState::NotImported,
+        });
+        assert_eq!(a.mode, Mode::ConfirmDelete);
+        // 頼んでいない状態の知らせでは、何も開かない。
+        a.mode = Mode::Chat;
+        a.on_event(Event::OldRootInfo {
+            state: OldRootState::Kept(old_root(OldRootStatus::Disposable)),
+        });
+        assert_eq!(a.mode, Mode::Chat);
     }
 
     /// 伏せたターンが知らされたら、読み直したターン (本文・印・帯) に置き換える。伏せ字の範囲はそのまま、`[非表示]` の範囲は印に置き
@@ -3408,6 +4043,7 @@ mod tests {
         let body = match &a.mode {
             Mode::Panel { title, body, .. } => format!("{title}\n{body}"),
             Mode::ConfirmForget(fc) => a.forget_text(fc),
+            Mode::ConfirmDeleteOldRoot(ask) => a.old_root_text(ask),
             Mode::Detail { title, body, .. } => format!("{title}\n{body}"),
             _ => String::new(),
         };
@@ -3552,8 +4188,37 @@ mod tests {
         assert_english(&a, "no sessions");
 
         run(&mut a, "/delete");
+        a.on_event(Event::OldRootInfo {
+            state: OldRootState::NotImported,
+        });
         assert_eq!(a.mode, Mode::ConfirmDelete);
         assert_english(&a, "delete");
+        // 削除の前の古い根の処分の問い (処分できる・続き・見つからない・変わっていた・処分中)。
+        let notice = |status| OldRootNotice {
+            path: "D:/data-v0.4-20261101".into(),
+            excluded_turns: 2,
+            status,
+        };
+        for (status, disposing) in [
+            (OldRootStatus::Disposable, false),
+            (OldRootStatus::Resume, false),
+            (OldRootStatus::Missing, false),
+            (OldRootStatus::Changed { changed: 3 }, false),
+            (OldRootStatus::Disposable, true),
+        ] {
+            a.mode = Mode::ConfirmDeleteOldRoot(crate::old_root::OldRootAsk {
+                notice: notice(status),
+                disposing,
+            });
+            assert_english(&a, &format!("delete (old root {status:?}, {disposing})"));
+        }
+        a.mode = Mode::Chat;
+        a.on_event(Event::Rejected {
+            error: Message::new(MessageKey::DeleteOldRootKept),
+        });
+        a.on_event(Event::OldRootDisposed { backups: 1 });
+        assert_english(&a, "old root notices");
+        a.delete_check = false;
 
         run(&mut a, "/style");
         a.on_event(Event::StyleInfo {
@@ -3619,7 +4284,7 @@ mod tests {
         let memory = a.memory_text(&report);
         assert!(!evorag_types::has_cjk(&memory), "{memory}");
 
-        // 事実の一覧 (値は ASCII に置き換える)、履歴、忘れた事実。
+        // 単位の一覧 (値と自由記述の属性は ASCII に置き換える)、注記、履歴、忘れた単位。
         let mut list = sample_list();
         for (g, values) in list.groups.iter_mut().zip([
             &["Osaka", "Tokyo"][..],
@@ -3628,7 +4293,7 @@ mod tests {
             &[][..],
         ]) {
             for (r, v) in g.rows.iter_mut().zip(values) {
-                if let FactRow::Value { value, .. } = r {
+                if let UnitRow::Value { value, .. } = r {
                     *value = (*v).to_owned();
                 }
             }
@@ -3636,55 +4301,98 @@ mod tests {
                 h.value = "octopus".into();
             }
         }
+        list.groups.truncate(4);
+        list.groups.push(free_group("gym", "station gym", 'g'));
+        let mut trips = episode_group("trip", "Kyoto", 't');
+        trips.rows.extend([
+            episode_row(
+                "trip",
+                "Nara",
+                'u',
+                dated(Some("2026-09-20"), None, UnitDateBasis::NoOffset),
+            ),
+            episode_row(
+                "trip",
+                "Kobe",
+                'v',
+                dated(Some("2026-09-01"), None, UnitDateBasis::Utterance),
+            ),
+            episode_row(
+                "trip",
+                "Himeji",
+                'w',
+                dated(None, Some("2026-08-31"), UnitDateBasis::Stated),
+            ),
+            episode_row("trip", "Uji", 'x', None),
+        ]);
+        list.groups.push(trips);
+        let en_root = OldRootNotice {
+            path: "D:/data-v0.4-20261101".into(),
+            excluded_turns: 2,
+            status: OldRootStatus::Disposable,
+        };
+        list.pending_segments = 2;
+        list.old_root = OldRootState::Kept(en_root.clone());
         run(&mut a, "/memory");
         a.on_event(Event::MemoryInfo {
             report: report.clone(),
         });
-        a.on_event(Event::FactsInfo { list: list.clone() });
+        a.on_event(Event::UnitsInfo { list: list.clone() });
         assert!(matches!(a.mode, Mode::Panel { .. }), "{:?}", a.mode);
-        assert_english(&a, "facts");
+        assert_english(&a, "units");
         for note in [
-            FactsUnavailable::SleepTimeOff,
-            FactsUnavailable::StoppedByProbe,
-            FactsUnavailable::KeyUnavailable,
-            FactsUnavailable::DevelopmentBuild,
+            UnitsNote::SleepTimeOff,
+            UnitsNote::StoppedByProbe,
+            UnitsNote::KeyUnavailable,
+            UnitsNote::Deriving,
         ] {
-            let text = a.facts_text(
-                &FactList {
+            let text = a.units_text(
+                &UnitList {
                     groups: Vec::new(),
-                    note: Some(note),
+                    notes: vec![note],
+                    pending_segments: 0,
+                    old_root: OldRootState::NotImported,
                 },
                 Some(&list),
             );
             assert!(!evorag_types::has_cjk(&text), "{text}");
         }
-        let history = a.history_text(&FactHistory {
+        let history = a.history_text(&UnitHistory {
             group: fgroup("residence"),
-            attr: AttrInfo {
-                name: "residence".into(),
-                multi: false,
-            },
-            items: vec![FactHistoryRow {
-                key: fkey("residence", 'e', FactStatus::Superseded),
-                value: "Kyoto".into(),
-                superseded_at: Timestamp::from_millis(0),
-                private: true,
-            }],
+            multi: false,
+            items: vec![
+                UnitHistoryRow {
+                    key: ukey("residence", 'e', FactStatus::Superseded),
+                    value: "Kyoto".into(),
+                    superseded_at: Some(Timestamp::from_millis(0)),
+                    private: true,
+                },
+                UnitHistoryRow {
+                    key: ukey("residence", 'f', FactStatus::Superseded),
+                    value: "Nara".into(),
+                    superseded_at: None,
+                    private: false,
+                },
+            ],
         });
         assert!(!evorag_types::has_cjk(&history), "{history}");
-        let forgotten = a.forgotten_text(&[ForgottenFact {
+        let forgotten_item = |entity, aspect| ForgottenUnit {
             target: ForgottenRef { directive: id(70) },
-            subject: FactSubject::Named("wife".into()),
-            attr: AttrInfo {
-                name: "hobby".into(),
-                multi: true,
-            },
+            entity,
+            aspect,
             at: Timestamp::from_millis(0),
-            values: 2,
             redacted: true,
             sessions: vec!["trip".into(), "work".into()],
             deleted_turns: 1,
-        }]);
+        };
+        let forgotten = a.forgotten_text(&[
+            forgotten_item(
+                Some(FactSubject::Named("wife".into())),
+                Some(ForgottenAspect::Dict("hobby".into())),
+            ),
+            forgotten_item(Some(FactSubject::User), Some(ForgottenAspect::Free)),
+            forgotten_item(None, None),
+        ]);
         assert!(!evorag_types::has_cjk(&forgotten), "{forgotten}");
 
         run(&mut a, "/private 1");
@@ -3698,6 +4406,15 @@ mod tests {
             *multi = true;
         }
         assert_english(&a, "private (multi)");
+        for line in ["/private 7", "/private 8"] {
+            run(&mut a, line);
+            assert!(
+                matches!(a.mode, Mode::ConfirmPrivate { .. }),
+                "{line}: {:?}",
+                a.mode
+            );
+            assert_english(&a, line);
+        }
         run(&mut a, "/private off 3");
         assert!(
             matches!(a.mode, Mode::ConfirmPrivateOff { .. }),
@@ -3706,11 +4423,11 @@ mod tests {
         );
         assert_english(&a, "private off");
 
-        // 忘れるの確認: 数えている間・見本・選択と約束を開いたところ・伏せ字にできないとき。
+        // 忘れるの確認: 数えている間・見本・選択と約束を開いたところ・伏せ字にできないとき・古い根。
         run(&mut a, "/forget 1");
         assert_english(&a, "forget (counting)");
-        let target = fkey("residence", 'a', FactStatus::Live);
-        let mut preview = ForgetPreview {
+        let target = ukey("residence", 'a', FactStatus::Live);
+        let mut preview = UnitForgetPreview {
             target: target.clone(),
             options: ForgetOptions::default(),
             samples: vec![ForgetSample {
@@ -3719,18 +4436,21 @@ mod tests {
                 before: "I live in Osaka".into(),
                 after: "I live in [redacted]".into(),
             }],
-            other_turns: 2,
-            other_matches: 3,
+            forgotten: vec![
+                label(target.clone(), "Osaka"),
+                label(ukey("residence", 'z', FactStatus::Superseded), "Osaka-fu"),
+            ],
             history_values: 1,
-            affected: vec![fkey("dietary", 'd', FactStatus::Live)],
-            unredacted_sources: 1,
-            source_outside: 1,
-            whole_turns: 1,
-            mismatched_turns: 1,
+            affected: vec![
+                label(ukey("dietary", 'd', FactStatus::Live), "crab"),
+                label(episode_key("trip", 'y'), "Nagoya"),
+            ],
+            unredacted_sources: vec![id(3)],
             skipped_unreadable: 1,
+            old_root: None,
             plan: Ok(ForgetPlanHash::new("h1".into())),
         };
-        a.on_event(Event::ForgetPreviewInfo {
+        a.on_event(Event::UnitForgetPreviewInfo {
             preview: preview.clone(),
         });
         assert_english(&a, "forget (preview)");
@@ -3738,20 +4458,37 @@ mod tests {
         a.on_key(Key::Char('?'));
         assert_english(&a, "forget (choices and promise open)");
         for warning in [
-            ForgetWarning::UnreadableTurn,
-            ForgetWarning::StaleSource,
-            ForgetWarning::ValueMismatch,
-            ForgetWarning::MismatchedTurn,
+            UnitForgetWarning::UnreadableTurn(id(1)),
+            UnitForgetWarning::StaleAnchor(id(1)),
+            UnitForgetWarning::ValueMismatch(id(1)),
+            UnitForgetWarning::NoTrace(id(1)),
         ] {
             if let Mode::ConfirmForget(fc) = &a.mode {
                 preview.options = fc.options;
             }
-            preview.plan = Err(warning);
-            a.on_event(Event::ForgetPreviewInfo {
+            preview.plan = Err(vec![warning]);
+            a.on_event(Event::UnitForgetPreviewInfo {
                 preview: preview.clone(),
             });
             assert_english(&a, &format!("forget ({warning:?})"));
         }
+        for status in [
+            OldRootStatus::Disposable,
+            OldRootStatus::Resume,
+            OldRootStatus::Missing,
+            OldRootStatus::Changed { changed: 3 },
+        ] {
+            if let Mode::ConfirmForget(fc) = &mut a.mode {
+                fc.old_root = Some(crate::old_root::OldRootAsk::new(OldRootNotice {
+                    status,
+                    ..en_root.clone()
+                }));
+            }
+            assert_english(&a, &format!("forget (old root {status:?})"));
+        }
+        a.on_key(Key::Enter { newline: false });
+        a.on_event(Event::OldRootDisposed { backups: 1 });
+        assert_english(&a, "forget (old root disposed)");
 
         a.mode = Mode::ConfirmBroken { n: 2 };
         assert_english(&a, "broken");

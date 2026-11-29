@@ -143,8 +143,13 @@ fn event_loop(
             }
             last_save = Instant::now();
         }
+        // イベントを受けて送る命令 (古い根の照会・処分の後の見本の求め直し) も、キーと同じに行う。
+        let mut from_events = Vec::new();
         while let Ok(ev) = events.try_recv() {
-            app.on_event(ev);
+            from_events.extend(app.on_event(ev));
+        }
+        if perform(term, core, app, draft.as_deref_mut(), from_events) {
+            return Ok(());
         }
         // 入力が止まったら、想起を先に済ませてもらう (05 §4.5)。
         if idle.due(app.input.text(), Instant::now())
@@ -170,37 +175,51 @@ fn event_loop(
             for k in keys {
                 actions.extend(app.on_key(k));
             }
-            for a in actions {
-                match a {
-                    Action::Command(c) => {
-                        // 送ったら下書きを消す。
-                        if matches!(c, Command::Send { .. })
-                            && let Some(d) = draft.as_deref_mut()
-                        {
-                            d.clear();
-                        }
-                        core.command(c);
-                    }
-                    Action::OpenEditor => match draft.as_deref_mut() {
-                        Some(d) => {
-                            // 外部のエディタで書いている間は、裏の処理を出さない (06 §4)。
-                            core.hold(true);
-                            edit_outside(term, app, d);
-                            core.hold(false);
-                        }
-                        None => {
-                            let m = app
-                                .catalog
-                                .with(MessageKey::UiEditorFailed, &[("detail", "no state folder")]);
-                            app.notices.push(m);
-                        }
-                    },
-                    Action::ListSessions => app.show_sessions(core.sessions(100)),
-                    Action::Quit => return Ok(()),
-                }
+            if perform(term, core, app, draft.as_deref_mut(), actions) {
+                return Ok(());
             }
         }
     }
+}
+
+/// 画面の操作を行う。終了の操作なら `true`。
+fn perform(
+    term: &mut DefaultTerminal,
+    core: &Core,
+    app: &mut App,
+    mut draft: Option<&mut Draft>,
+    actions: Vec<Action>,
+) -> bool {
+    for a in actions {
+        match a {
+            Action::Command(c) => {
+                // 送ったら下書きを消す。
+                if matches!(c, Command::Send { .. })
+                    && let Some(d) = draft.as_deref_mut()
+                {
+                    d.clear();
+                }
+                core.command(c);
+            }
+            Action::OpenEditor => match draft.as_deref_mut() {
+                Some(d) => {
+                    // 外部のエディタで書いている間は、裏の処理を出さない (06 §4)。
+                    core.hold(true);
+                    edit_outside(term, app, d);
+                    core.hold(false);
+                }
+                None => {
+                    let m = app
+                        .catalog
+                        .with(MessageKey::UiEditorFailed, &[("detail", "no state folder")]);
+                    app.notices.push(m);
+                }
+            },
+            Action::ListSessions => app.show_sessions(core.sessions(100)),
+            Action::Quit => return true,
+        }
+    }
+    false
 }
 
 #[cfg(test)]
