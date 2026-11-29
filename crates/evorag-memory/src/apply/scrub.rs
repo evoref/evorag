@@ -19,9 +19,7 @@ use super::strings::{AllStrings, all_strings, element_strings};
 use crate::ledger::{
     ByteRange, LedgerBody, LedgerCorrection, LedgerOutput, LedgerUnit, SentenceSpan, UnknownFields,
 };
-use crate::value_key::{
-    Edges, ForgetKey, Haystack, Needle, Placed, ValueKey, Widen, loose_key, value_key,
-};
+use crate::value_key::{Edges, ForgetKey, Haystack, Needle, Placed, ValueKey, Widen, value_key};
 
 /// ターンの本文 1 つ (改訂の番号 `rev` のときのもの)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,7 +173,7 @@ const SCRUBBED_REASON: &str = "scrubbed";
 /// 2. 単位の候補のうち、`v`・`old`・`when`・`a`・`e` と知らない項目の、語句か部分文字列の値の鍵か照合の鍵が
 ///    `vks` に当たるものを除く (entity と属性は問わない)。
 /// 3. 訂正の候補の表 (`corr`) と判定 (`corrections`) を、同じ `id` の組で除く: 候補の発話が対象のターンにあるか、
-///    `old`・`new` の範囲の文字列の値の鍵か照合の鍵が `vks` に当たるもの。
+///    `old`・`new` の範囲の文字列 (その語句か部分文字列を含む) の値の鍵か照合の鍵が `vks` に当たるもの。
 /// 4. `keys` のうち、語句か部分文字列の値の鍵か照合の鍵が `vks` に当たるものを除く。対象のターンを含む台帳と、
 ///    その指示で 1〜3 の要素を除いた台帳は、`keys` をすべて除く。
 ///
@@ -286,11 +284,6 @@ fn to_u32(p: usize) -> u32 {
 
 fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
     a.start < b.end && b.start < a.end
-}
-
-/// 値か照合の形の鍵が `f` の `vks` に当たるか (§7.2 の 3 の範囲の文字列)。
-fn whole_hits(key: &ForgetKey, f: &Forget, s: &str) -> bool {
-    f.has_key(&value_key(key, s)) || f.has_key(&loose_key(key, s))
 }
 
 /// 文字列の並びの語句か部分文字列が `f` の `vks` に当たるか。集められなかった (`None`) ときは当たったとみなす。
@@ -405,7 +398,9 @@ fn corr_hits(
         return Ok(true);
     };
     Ok(ranges.iter().any(|r| match text.get(r.clone()) {
-        Some(s) => whole_hits(cx.key, f, s),
+        // 範囲の文字列の全体だけでなく、語句か部分文字列でも当てる (古い値の穴は「出身は霧ヶ丘」のように主題の語句を
+        // 含みうるので、全体の鍵では当たらず、値の写しが台帳に残るため。2・4 と同じ当て方、04 §7.2 の 3)。
+        Some(s) => strings_hit(cx.key, f, Some(&[s.to_owned()])),
         None => true,
     }))
 }
