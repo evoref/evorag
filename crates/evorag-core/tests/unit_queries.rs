@@ -737,3 +737,134 @@ async fn a_unit_is_forgotten_with_its_utterance_redacted() {
     assert_eq!(items[0].sessions, ["引っ越し"]);
     core.shutdown().await;
 }
+
+/// 開いて消し、導き直した後の一覧。
+async fn delete_and_list(
+    core: &Core,
+    rx: &mut UnboundedReceiver<Event>,
+    session: Id,
+) -> evorag_types::api::UnitList {
+    core.command(Command::OpenSession { id: session });
+    event_of(rx, |e| matches!(e, Event::SessionOpened { .. })).await;
+    core.command(Command::DeleteSession);
+    event_of(rx, |e| matches!(e, Event::SessionDeleted { .. })).await;
+    run_background(core).await;
+    core.command(Command::ShowUnits);
+    let Event::UnitsInfo { list } = event_of(rx, |e| matches!(e, Event::UnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    list
+}
+
+/// セッションの削除: 今の値を言ったセッションを消しても、置き換えられた前の値は今の値に戻らない (`end` を同じ依頼で
+/// 足す)。
+///
+/// verifies: AC-FR-317-1, AC-FR-318-3 (削除で前の値が Live に戻らない), 04 §7.1 (セッションの削除)
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_session_ends_the_previous_value() {
+    let dir = TempDir::new("unit-delete");
+    let root = dir.path().to_path_buf();
+    let moved = {
+        let seed = Seed::open(&root, NOW - 90 * MIN, 1);
+        seed.probe();
+        let a = seed.session("住まい");
+        seed.pair(a, "私は京都に住んでいます。", "いい街ですね。");
+        seed.clock.advance(10 * MIN);
+        let b = seed.session("引っ越し");
+        seed.pair(b, "先月、汐見坂に引っ越しました。", "新しい街ですね。");
+        b
+    };
+    let llm = chat(&[
+        output(&["京都"], &[unit(1, "residence", "京都")]),
+        output(&["汐見坂"], &[unit(1, "residence", "汐見坂")]),
+    ]);
+    let (core, mut rx) = start(&root, NOW, &llm).await;
+    run_background(&core).await;
+    // (a) 今の値 (汐見坂) を言ったセッションを消す: 京都は今の値に戻らない。
+    let list = delete_and_list(&core, &mut rx, moved).await;
+    let values: Vec<String> = value_rows(&list, "residence")
+        .into_iter()
+        .map(|r| r.1)
+        .collect();
+    assert!(
+        !values.iter().any(|v| v == "京都"),
+        "the previous value came back: {values:?}"
+    );
+    core.shutdown().await;
+}
+
+/// 削除で後継でなくなった private の値には、その値だけの private が残る。
+///
+/// verifies: 04 §7.5 (後継: セッションの削除で後継でなくなる値)
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_the_restating_session_keeps_the_successor_private() {
+    use evorag_types::api::PrivateCause;
+    let dir = TempDir::new("unit-delete-private");
+    let root = dir.path().to_path_buf();
+    {
+        let seed = Seed::open(&root, NOW - 90 * MIN, 1);
+        seed.probe();
+        let a = seed.session("住まい");
+        seed.pair(a, "私は京都に住んでいます。", "いい街ですね。");
+        seed.clock.advance(10 * MIN);
+        let b = seed.session("引っ越し");
+        seed.pair(b, "先月、汐見坂に引っ越しました。", "新しい街ですね。");
+    }
+    let llm = chat(&[
+        output(&["京都"], &[unit(1, "residence", "京都")]),
+        output(&["汐見坂"], &[unit(1, "residence", "汐見坂")]),
+    ]);
+    let (core, _rx) = start(&root, NOW, &llm).await;
+    run_background(&core).await;
+    core.shutdown().await;
+    // 置き換えられた京都に「後継まで」の private の指示を書き (汐見坂はその前に言ったので、まだ後継ではない)、後の
+    // セッションで汐見坂を言い直す (後継になる)。
+    let again = {
+        let seed = Seed::open(&root, NOW + MIN, 9);
+        let mut d = DirectiveBody::new(DirectiveOp::Private);
+        d.entity = Some("self".into());
+        d.aspect = Some("residence".into());
+        d.vks = vec![seed.vk("京都")];
+        d.norm = Some(1);
+        d.scope = Some(evorag_memory::PrivateScope::Successors.name().to_owned());
+        let (_, ops) = seed.writes().directive(&d).expect("a directive");
+        seed.write(ops);
+        seed.clock.advance(MIN);
+        let c = seed.session("近況");
+        seed.pair(c, "今も汐見坂に住んでいます。", "そうなんですね。");
+        c
+    };
+    let (core, mut rx) = start(&root, NOW + 10 * MIN, &llm_again()).await;
+    run_background(&core).await;
+    core.command(Command::ShowUnits);
+    let Event::UnitsInfo { list } =
+        event_of(&mut rx, |e| matches!(e, Event::UnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    let private_of = |list: &evorag_types::api::UnitList| {
+        list.groups
+            .iter()
+            .flat_map(|g| &g.rows)
+            .find_map(|r| match r {
+                UnitRow::Value { value, private, .. } if value == "汐見坂" => {
+                    Some(private.clone())
+                }
+                _ => None,
+            })
+            .flatten()
+    };
+    let before = private_of(&list).expect("the restated value is private as a successor");
+    assert_eq!(before.causes, [PrivateCause::Successor], "{before:?}");
+    // 言い直したセッションを消す: 汐見坂は後継でなくなるが、その値だけの private が残る。
+    let list = delete_and_list(&core, &mut rx, again).await;
+    core.shutdown().await;
+    let after = private_of(&list).expect("the value stays private after the delete");
+    assert_eq!(after.causes, [PrivateCause::KeptAfterDelete], "{after:?}");
+}
+
+/// 言い直しのセッションの台帳の答え。
+fn llm_again() -> ReplayClient {
+    chat(&[output(&["汐見坂"], &[unit(1, "residence", "汐見坂")])])
+}

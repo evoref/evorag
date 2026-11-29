@@ -2445,6 +2445,16 @@ async fn delete(inner: &Arc<Inner>) {
             ops.extend(
                 ledgers::derive::session_unit_deletes(&rtx, sid).map_err(|e| e.to_string())?,
             );
+            // 消した後に前の値が戻らないための `end` と、後継でなくなって private でなくなる値の「この値だけ」の
+            // private を、同じ依頼で足す (04 §7.1・§7.5)。ジャーナルは、削除の行の後に指示の行を組で書く (03 §6)。
+            let added = ledgers::forget::delete_directives(&worker, sid)?;
+            if !added.is_empty() {
+                let w = writes(&worker);
+                for (id, body) in &added {
+                    ops.extend(w.directive_with(*id, body).map_err(|e| e.to_string())?);
+                }
+                ops.push(WriteOp::GroupJournalLines);
+            }
         }
         Ok(Some(ops))
     })
