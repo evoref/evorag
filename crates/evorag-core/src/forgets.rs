@@ -716,13 +716,16 @@ fn recopy_backups(inner: &Inner) -> Result<Recopied, String> {
         }
         // 鍵が使えなければ、鍵の要らない判定 (伏せ字・ID・出典の改訂の番号) だけで写し、job は残す
         // (印に当たる事実は、鍵が使えるようになってから除く、03 §3.1.1)。
-        RecopyRules::load(&r, inner.facts_key.key().cloned(), jobs)?
+        RecopyRules::load(&r, inner.facts_key.key().cloned(), inner.language, jobs)?
     };
     if !crate::enough_space(inner) {
         return Err("not enough free space to rewrite backups".into());
     }
     let marker = redaction_marker(inner.language.as_str());
     let drop = |e: &Envelope, v: &RecopyView<'_>| rules.drops(e, v);
+    // v0.5 の根: 写しの台帳を、生きている DB のすべての忘れるの指示で掃除する (03 §7.3)。
+    let rewrite =
+        |e: &Envelope, _: &RecopyView<'_>| rules.ledger_scrub.as_ref().and_then(|s| s.rewrite(e));
     let plan = ForgetRecopy {
         remove: rules.remove.clone(),
         turns: rules.turns.clone(),
@@ -731,6 +734,12 @@ fn recopy_backups(inner: &Inner) -> Result<Recopied, String> {
         candidates: rules.candidates.clone(),
         scan_from: rules.scan_from,
         drop: &drop,
+        rewrite: rules.ledger_scrub.is_some().then_some(&rewrite),
+        drop_quarantined: if rules.v05 {
+            std::iter::once(evorag_memory::KIND_PROPOSAL.to_owned()).collect()
+        } else {
+            BTreeSet::new()
+        },
     };
     let stop = || {
         inner
@@ -751,6 +760,15 @@ fn recopy_backups(inner: &Inner) -> Result<Recopied, String> {
     if rules.key.is_none() {
         tracing::warn!(
             "memory.forget_key is not usable; the forget backup jobs are kept until facts can be matched"
+        );
+        return Ok(Recopied {
+            jobs: Vec::new(),
+            complete: false,
+        });
+    }
+    if rules.v05 && rules.ledger_scrub.is_none() {
+        tracing::warn!(
+            "the directives could not be read; the forget backup jobs are kept until the ledgers in backups can be scrubbed"
         );
         return Ok(Recopied {
             jobs: Vec::new(),
@@ -781,6 +799,10 @@ struct RecopyRules {
     kept: Vec<Id>,
     /// 再び覚えない印の鍵。無ければ、印に当たる事実を判定しない。
     key: Option<evorag_memory::ForgetKey>,
+    /// v0.5 の根か (写しの台帳を掃除する)。
+    v05: bool,
+    /// 写しの台帳を掃除する材料 (v0.5 の根で、鍵と指示を読めたとき)。
+    ledger_scrub: Option<crate::ledgers::backup::BackupScrub>,
     remove: BTreeSet<Id>,
     turns: BTreeMap<Id, Vec<Redaction>>,
     /// 指示の記録が形として正しくない伏せ字のターン (写しから記録だけを除く)。
@@ -801,10 +823,18 @@ impl RecopyRules {
     fn load(
         r: &ReadTxn<'_>,
         key: Option<evorag_memory::ForgetKey>,
+        lang: evorag_types::PromptLanguage,
         jobs: Vec<(Id, JobBody)>,
     ) -> Result<Self, String> {
-        // v0.4 の根の `fact_directive` と、v0.5 の根の `directive` の忘れるの指示 (04 §7.2、03 §7.3)。v0.5 の根の退避の
-        // 中の台帳の掃除は、まだ当てない (写し直しが記録を書き換えられるようになってから、M5.4)。
+        // v0.4 の根の `fact_directive` と、v0.5 の根の `directive` の忘れるの指示 (04 §7.2、03 §7.3)。v0.5 の根では、
+        // 退避の写しの中の台帳も、生きている DB のすべての忘れるの指示で掃除する (`ledgers/backup.rs`)。
+        let v05 = r.is_v05_root();
+        let ledger_scrub = if v05 {
+            key.clone()
+                .and_then(|k| crate::ledgers::backup::BackupScrub::load(r, lang, k))
+        } else {
+            None
+        };
         let mut bodies: Vec<(Id, FactDirectiveBody)> = Vec::new();
         evorag_memory::for_each_forget_body(r, |id, b| {
             if b.op == OP_FORGET {
@@ -907,6 +937,8 @@ impl RecopyRules {
             jobs: ok_jobs.into_iter().map(|(id, _)| *id).collect(),
             kept: kept.into_iter().map(|(id, _)| *id).collect(),
             key,
+            v05,
+            ledger_scrub,
             remove,
             turns,
             drop_turns,

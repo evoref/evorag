@@ -23,6 +23,7 @@
 //! - `derive`: 全件の導出 (B4) で単位と指紋を書く (04 §5.3、手順 4)。
 //! - `keys`: 使う台帳の `keys` から区切りの鍵を作り、語彙とベクトルの索引に入れる (04 §5.5、手順 5)。
 
+pub(crate) mod backup;
 mod call;
 pub(crate) mod derive;
 mod flow;
