@@ -93,6 +93,9 @@ jobs:
       - name: run the tests twice and compare
         shell: bash
         run: |
+          # 落ちた試験があっても 2 回とも流しきり、落ちた試験の名前を出す (`shell: bash` は -e で動くので、
+          # nextest の終了コードで止めない。試験の出力は捨てるので、名前を出さないと何が落ちたか分からない)。
+          set +e
           set -uo pipefail
           for i in 1 2; do
             cargo nextest run --workspace --locked --profile ci --no-fail-fast \
@@ -100,6 +103,7 @@ jobs:
               | grep -E '"type":"test"' | grep -E '"event":"(ok|failed|ignored)"' \
               | sed -E 's/.*"event":"([a-z]+)".*"name":"([^"]+)".*/\2 \1/' | sort > "run-$i.txt"
             echo "run $i: $(grep -c ' ok$' run-$i.txt) ok, $(grep -c ' failed$' run-$i.txt) failed"
+            grep ' failed$' "run-$i.txt" | sed "s/^/::error::failed in run $i: /"
           done
           diff run-1.txt run-2.txt && ! grep -q ' failed$' run-1.txt
         env:
