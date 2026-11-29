@@ -1215,6 +1215,17 @@ impl Core {
         }));
     }
 
+    /// 試験のため: [`Self::spawn_detached_reader`] の、`Inner` を持たずにストアの写しだけを持つ形 (ジャーナルの
+    /// 書き直しの読み取りなど。終了のときに、この仕事も待つことを確かめる)。
+    #[doc(hidden)]
+    pub fn spawn_detached_store_reader(&self, d: std::time::Duration) {
+        let store = self.inner.store.clone();
+        drop(tokio::task::spawn_blocking(move || {
+            let _read = store.read();
+            std::thread::sleep(d);
+        }));
+    }
+
     /// 利用者が画面の外で入力している (外部のエディタ) 間は、裏の処理を出さない (06 §4)。
     pub fn hold(&self, on: bool) {
         self.inner
@@ -1435,9 +1446,12 @@ impl Core {
         // 間は、ストアとデータ根のロックが残る。戻る前に手放すため、写しが無くなるまで待つ (待ちすぎないように上限を
         // 置く。上限を過ぎたら、仕事が終わったときに手放される)。呼び手が持つ `Core` の複製の分は待たない (複製を
         // 落とすまでストアは残る)。
+        // `Inner` を持たずにストアの写し (`Arc<Store>`) だけを持つ仕事 (ジャーナルの書き直しの読み取りなど) も、
+        // ロックを残すので待つ。書き手のスレッドは上で止めてあるので、残るストアの写しは `Inner` の分だけになる。
         let started = std::time::Instant::now();
         let background = |core: &Self| {
             Arc::strong_count(&core.inner).saturating_sub(Arc::strong_count(&core.clones))
+                + Arc::strong_count(&core.inner.store).saturating_sub(1)
         };
         while background(&self) > 0 {
             if started.elapsed() >= SHUTDOWN_RELEASE_WAIT {
