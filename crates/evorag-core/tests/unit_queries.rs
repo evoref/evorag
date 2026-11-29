@@ -1,0 +1,368 @@
+//! v0.5 の根の単位への照会 (07 §3 の `/memory`・`/memory history`・`/memory forgotten`、04 §7.1)。llama-server は記録の
+//! 再生で置き換える (09 §3.3)。会話の文と値は架空のもの。
+
+use std::path::Path;
+use std::sync::Arc;
+
+use evorag_core::{Core, CoreConfig, MemoryConfig, PromptLanguage, RootFormat};
+use evorag_llm::Generation;
+use evorag_llm::replay::ReplayClient;
+use evorag_memory::{
+    AssistantTurn, DirectiveBody, DirectiveOp, KIND_SESSION, KIND_TURN, ModelProbeBody, TurnState,
+    Writes,
+};
+use evorag_store::testutil::TempDir;
+use evorag_store::{
+    Envelope, OpenOptions, Read, Store, WriteOp, WriteRequest, Writer, WriterHandle,
+};
+use evorag_types::api::{
+    Command, Event, FactGroupKey, FactSubject, ForgottenAspect, OldRootState, UnitAspect,
+    UnitGroup, UnitRow,
+};
+use evorag_types::{Id, ManualClock, Timestamp, UuidV7Gen};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+const NOW: i64 = 1_795_000_000_000;
+const MIN: i64 = 60_000;
+
+fn chat_key() -> String {
+    let meta = evorag_llm::ModelMeta {
+        n_params: Some(1),
+        size: Some(2),
+        n_vocab: Some(3),
+        n_ctx_train: None,
+    };
+    evorag_llm::model_key("/m/chat.gguf", &meta, "chat.gguf")
+}
+
+/// 応答のモデル (記録の再生の llama-server)。`chats` は順に使う答え (B2 の呼び出しと応答の両方)。
+fn chat(chats: &[String]) -> ReplayClient {
+    ReplayClient::from_json(&format!(
+        r#"{{
+          "props": {{"build_info": "b1-test", "model_path": "/m/chat.gguf", "total_slots": 1,
+                     "default_generation_settings": {{"n_ctx": 8192}}}},
+          "models": {{"data": [{{"id": "chat.gguf", "meta": {{"n_params": 1, "size": 2, "n_vocab": 3}}}}]}},
+          "health": true,
+          "chats": [{}]
+        }}"#,
+        chats.join(", ")
+    ))
+    .expect("a cassette")
+}
+
+/// 生成を終えた答え。
+fn out(text: &str) -> String {
+    format!(
+        r#"{{"events": [{{"delta": {}}}, {{"done": {{"prompt_tokens": 120, "completion_tokens": 30}}}}]}}"#,
+        serde_json::to_string(text).expect("a string")
+    )
+}
+
+/// 単位の候補 1 つ (wire の形)。
+fn unit(s: u32, a: &str, v: &str) -> String {
+    format!(
+        r#"{{"s": {s}, "l": "world", "e": "self", "a": "{a}", "v": "{v}", "m": "fact", "tn": "current", "old": "", "when": ""}}"#
+    )
+}
+
+/// B2 の出力。
+fn output(keys: &[&str], units: &[String]) -> String {
+    out(&format!(
+        r#"{{"keys": {}, "units": [{}], "corrections": []}}"#,
+        serde_json::to_string(keys).expect("keys"),
+        units.join(", ")
+    ))
+}
+
+/// コアを起動する前に、v0.5 の根に会話・点検の結果・指示を書く口。
+struct Seed {
+    store: Arc<Store>,
+    handle: WriterHandle,
+    thread: Option<std::thread::JoinHandle<()>>,
+    clock: Arc<ManualClock>,
+    ids: Arc<UuidV7Gen>,
+}
+
+impl Seed {
+    fn open(root: &Path, at: i64, seed: u64) -> Self {
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
+        let (kinds, plan) = evorag_memory::v05_root();
+        let (store, _) = Store::open_with(
+            OpenOptions {
+                data_root: root.to_path_buf(),
+                evorag_version: "0.5.0".into(),
+                kinds,
+                clock: clock.clone(),
+                ids: Arc::new(UuidV7Gen::with_seed(clock.clone(), seed)),
+                config_file: None,
+            },
+            plan,
+        )
+        .expect("open the v0.5 root");
+        let store = Arc::new(store);
+        let (writer, handle) = Writer::new(store.clone()).expect("a writer");
+        let thread = std::thread::spawn(move || writer.run());
+        Self {
+            store,
+            handle,
+            thread: Some(thread),
+            ids: Arc::new(UuidV7Gen::with_seed(clock.clone(), seed + 100)),
+            clock,
+        }
+    }
+
+    fn writes(&self) -> Writes<'_> {
+        Writes {
+            clock: &*self.clock,
+            ids: &*self.ids,
+        }
+    }
+
+    fn write(&self, ops: Vec<WriteOp>) {
+        self.handle
+            .submit_wait(WriteRequest::conversation(ops))
+            .expect("write");
+    }
+
+    fn get(&self, kind: &str, id: Id) -> Envelope {
+        match self.store.read().expect("read").get(kind, id).expect("get") {
+            Some(Read::Ok(e)) => e,
+            other => panic!("{kind} {id} is not readable: {other:?}"),
+        }
+    }
+
+    fn session(&self, title: &str) -> Id {
+        let (id, ops) = self.writes().create_session(title).expect("a session");
+        self.write(ops);
+        id
+    }
+
+    /// 往復 1 つ (発話と完了した応答)。1 秒ずつ時計を進める。
+    fn pair(&self, session: Id, user: &str, reply: &str) -> Id {
+        self.clock.advance(1_000);
+        let s = self.get(KIND_SESSION, session);
+        let (u, ops) = self.writes().user_turn(&s, user).expect("an utterance");
+        self.write(ops);
+        self.clock.advance(1_000);
+        let s = self.get(KIND_SESSION, session);
+        let ue = self.get(KIND_TURN, u);
+        let (_, ops) = self
+            .writes()
+            .assistant_turn(
+                &s,
+                &ue,
+                AssistantTurn {
+                    state: TurnState::Completed,
+                    text: reply.into(),
+                    model_key: Some(chat_key()),
+                    generation: None,
+                    attached: Vec::new(),
+                    error: None,
+                    recall: None,
+                    obs: None,
+                },
+            )
+            .expect("a reply");
+        self.write(ops);
+        u
+    }
+
+    /// 点検の結果 (型縛りと B2 の型の点検に通った)。
+    fn probe(&self) {
+        let ops = self
+            .writes()
+            .save_probe(
+                None,
+                &ModelProbeBody {
+                    role: "chat".into(),
+                    model_key: chat_key(),
+                    build_info: "b1-test".into(),
+                    structured_ok: Some(true),
+                    thinking_off: Some(true),
+                    b2_ok: Some(true),
+                    ..ModelProbeBody::default()
+                },
+            )
+            .expect("a probe");
+        self.write(ops);
+    }
+
+    /// 値の鍵 (04 §5.6) の 16 進 (忘れるの鍵が無ければ作る)。
+    fn vk(&self, value: &str) -> String {
+        let key = evorag_core::forget_key::ensure(&self.store, Some(&self.handle)).expect("a key");
+        evorag_memory::value_key(key.key().expect("ready"), value).to_hex()
+    }
+}
+
+impl Drop for Seed {
+    fn drop(&mut self) {
+        self.handle.shutdown();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn config(root: &Path, at: i64) -> CoreConfig {
+    config_with(root, at, None)
+}
+
+fn config_with(root: &Path, at: i64, embed: Option<&ReplayClient>) -> CoreConfig {
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
+    let mut aux = evorag_llm::RequestExtra::new();
+    aux.insert(
+        "chat_template_kwargs".into(),
+        serde_json::json!({"enable_thinking": false}),
+    );
+    CoreConfig {
+        data_root: root.to_path_buf(),
+        root_format: RootFormat::V05,
+        config_file: None,
+        evorag_version: "0.5.0".into(),
+        prompt_language: PromptLanguage::Ja,
+        prompt_language_explicit: true,
+        generation: Generation::default(),
+        request_extra: Default::default(),
+        reserve_for_output: None,
+        backup_dir: None,
+        allow_unsafe_location: false,
+        probe: evorag_core::Probe::system(),
+        model_name: "test".into(),
+        ignored_config: Vec::new(),
+        embed: embed.map(|e| Arc::new(e.clone()) as Arc<dyn evorag_llm::LlmClient>),
+        rerank: None,
+        memory: MemoryConfig::default(),
+        aux_request_extra: aux,
+        probe_models: false,
+        sleep: evorag_core::SleepConfig::immediate(),
+        memory_enabled: true,
+        precompute: false,
+        clock: clock.clone(),
+        ids: Arc::new(UuidV7Gen::with_seed(clock, (at / 1_000) as u64)),
+    }
+}
+
+/// 裏の処理を止めて起動する。
+async fn start(root: &Path, at: i64, llm: &ReplayClient) -> (Core, UnboundedReceiver<Event>) {
+    let (core, rx, _) = Core::start(config(root, at), Arc::new(llm.clone()))
+        .await
+        .expect("start");
+    core.hold(true);
+    (core, rx)
+}
+
+/// 止めを解き、台帳・導出・プロファイルの手順が終わるまで待ってから、また止める。
+async fn run_background(core: &Core) {
+    core.hold(false);
+    core.settle().await;
+    core.settle_background().await;
+    core.hold(true);
+}
+
+async fn event_of(rx: &mut UnboundedReceiver<Event>, pred: impl Fn(&Event) -> bool) -> Event {
+    loop {
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+            .await
+            .expect("an event in time")
+            .expect("open");
+        if pred(&ev) {
+            return ev;
+        }
+    }
+}
+
+fn values(g: &UnitGroup) -> Vec<String> {
+    g.rows
+        .iter()
+        .map(|r| match r {
+            UnitRow::Value { value, .. } => value.clone(),
+            UnitRow::Vacant { .. } => "(vacant)".into(),
+            UnitRow::RuleOnly { .. } => "(rule)".into(),
+        })
+        .collect()
+}
+
+/// 一覧は記録した単位から作り、置き換えた値は履歴の照会で届く。忘れた単位の一覧は値を持たず、根拠のセッションの題名を
+/// 示す。取り込んでいない根の古い根の状態は「取り込んでいない」。
+///
+/// verifies: 04 §7.1 (番号を振る行), 04 §7.4 (`/memory history`), 04 §7.5 (忘れた単位の一覧), 07 §3
+#[tokio::test(flavor = "multi_thread")]
+async fn units_history_and_forgotten_units_are_listed() {
+    let dir = TempDir::new("unit-queries");
+    let root = dir.path().to_path_buf();
+    let first = {
+        let seed = Seed::open(&root, NOW - 90 * MIN, 1);
+        seed.probe();
+        let a = seed.session("住まい");
+        let t = seed.pair(a, "私は京都に住んでいます。", "いい街ですね。");
+        seed.clock.advance(20 * MIN);
+        let b = seed.session("引っ越し");
+        seed.pair(b, "先月、汐見坂に引っ越しました。", "新しい街ですね。");
+        t
+    };
+    let llm = chat(&[
+        output(&["京都"], &[unit(1, "residence", "京都")]),
+        output(&["引っ越し"], &[unit(1, "residence", "汐見坂")]),
+    ]);
+    let (core, mut rx) = start(&root, NOW, &llm).await;
+    run_background(&core).await;
+
+    core.command(Command::ShowUnits);
+    let Event::UnitsInfo { list } =
+        event_of(&mut rx, |e| matches!(e, Event::UnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    let residence = list
+        .groups
+        .iter()
+        .find(|g| g.aspect == UnitAspect::Dict("residence".into()))
+        .expect("a residence group");
+    assert_eq!(values(residence), ["汐見坂"]);
+    assert_eq!(residence.history, 1);
+    assert!(list.notes.is_empty(), "{:?}", list.notes);
+    assert_eq!(list.old_root, OldRootState::NotImported);
+
+    core.command(Command::ShowUnitHistory {
+        group: FactGroupKey {
+            subject: FactSubject::User,
+            attribute: "residence".into(),
+        },
+    });
+    let Event::UnitHistoryInfo { history } =
+        event_of(&mut rx, |e| matches!(e, Event::UnitHistoryInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    let vals: Vec<&str> = history.items.iter().map(|h| h.value.as_str()).collect();
+    assert_eq!(vals, ["京都"]);
+    core.shutdown().await;
+
+    // 伏せ字にしないで忘れる指示を書き (忘れるの実行の経路は後の PR で入る)、忘れた単位の一覧を出す。
+    {
+        let seed = Seed::open(&root, NOW + MIN, 9);
+        let mut d = DirectiveBody::new(DirectiveOp::Forget);
+        d.entity = Some("self".into());
+        d.aspect = Some("residence".into());
+        d.vks = vec![seed.vk("京都")];
+        d.norm = Some(1);
+        d.turns = vec![first];
+        let (_, ops) = seed.writes().directive(&d).expect("a directive");
+        seed.write(ops);
+    }
+    let (core, mut rx) = start(&root, NOW + 2 * MIN, &chat(&[])).await;
+    core.command(Command::ShowForgottenUnits);
+    let Event::ForgottenUnitsInfo { items } =
+        event_of(&mut rx, |e| matches!(e, Event::ForgottenUnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    core.shutdown().await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(
+        items[0].aspect,
+        Some(ForgottenAspect::Dict("residence".into()))
+    );
+    assert_eq!(items[0].sessions, ["住まい"]);
+    assert!(!items[0].redacted);
+}

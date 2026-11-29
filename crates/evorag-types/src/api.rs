@@ -619,6 +619,8 @@ pub enum UnitsNote {
     StoppedByProbe,
     /// `memory.forget_key` が使えない (03 §3.1.1)。単位への操作もできない。
     KeyUnavailable,
+    /// 導出が今の入力で済んでいない (裏の処理で導き直す。行や private の印が変わりうる)。
+    Deriving,
 }
 
 /// 取り込んだ古い根の状態 (04 §7.1 の「古い根の処分を先に求める」、03 §10.2)。
