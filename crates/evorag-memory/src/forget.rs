@@ -1545,6 +1545,31 @@ impl TurnForgets {
     }
 }
 
+/// 忘れると印を解くの指示の本体 (ID と、`fact_directive` の本体の形)。v0.4 の根の `fact_directive` と、v0.5 の根の
+/// `directive` ([`directive_as_fact_directive`] で写したもの) の両方を読む (v0.4 の根には `directive` が無く、v0.5 の
+/// 根には `fact_directive` が無い)。ジャーナルの層の書き直し・起動のときの当て直し・退避の写し直しの job が、v0.5 の
+/// 根の忘れるにも当たるようにする (04 §7.2、03 §6・§7.3。M5.4)。
+///
+/// # Errors
+/// 記録を読めないとき。
+pub fn for_each_forget_body(
+    tx: &ReadTxn<'_>,
+    mut f: impl FnMut(Id, FactDirectiveBody),
+) -> Result<(), MemoryError> {
+    for_each_directive_body(tx, &mut f)?;
+    tx.for_each(crate::directive::KIND_DIRECTIVE, |r| {
+        if let Read::Ok(e) = r
+            && e.v == crate::directive::DIRECTIVE_V
+            && let Ok(b) = e.body_as::<crate::directive::DirectiveBody>()
+            && let Some(b) = directive_as_fact_directive(&b)
+        {
+            f(e.id, b);
+        }
+        true
+    })?;
+    Ok(())
+}
+
 /// 最も新しい忘れるの指示の ID (読める指示のうち)。ノートの `forgets_seen` に、鍵を作る入力を読んだのと同じ
 /// 読み取りで書く。
 ///
@@ -1552,7 +1577,7 @@ impl TurnForgets {
 /// 記録を読めないとき。
 pub fn latest_forget(tx: &ReadTxn<'_>) -> Result<Option<Id>, MemoryError> {
     let mut last = None;
-    for_each_directive_body(tx, |id, b| {
+    for_each_forget_body(tx, |id, b| {
         if b.op == OP_FORGET {
             last = last.max(Some(id));
         }
@@ -1577,7 +1602,7 @@ impl ForgetScope {
     /// 記録を読めないとき。
     pub fn load(tx: &ReadTxn<'_>) -> Result<Self, MemoryError> {
         let mut out = Self::default();
-        for_each_directive_body(tx, |_, b| {
+        for_each_forget_body(tx, |_, b| {
             if b.op != OP_FORGET {
                 return;
             }
@@ -1653,7 +1678,7 @@ impl Replay {
 /// 記録を読めない・本体を書けないとき。
 pub fn replay_forgets(tx: &ReadTxn<'_>, env: &ForgetEnv<'_>) -> Result<Replay, MemoryError> {
     let mut bodies: Vec<(Id, FactDirectiveBody)> = Vec::new();
-    for_each_directive_body(tx, |id, b| {
+    for_each_forget_body(tx, |id, b| {
         if b.op == OP_FORGET {
             bodies.push((id, b));
         }
@@ -1963,7 +1988,7 @@ pub fn journal_cuts(
     rev_span: &dyn Fn(Id) -> Option<RevSpan>,
 ) -> Result<BTreeMap<Id, JournalCut>, MemoryError> {
     let mut best: BTreeMap<Id, u64> = BTreeMap::new();
-    for_each_directive_body(tx, |_, b| {
+    for_each_forget_body(tx, |_, b| {
         if b.op != OP_FORGET {
             return;
         }
@@ -2012,7 +2037,7 @@ pub fn forget_backups_for_all(
     now: Timestamp,
 ) -> Result<Vec<WriteOp>, MemoryError> {
     let mut directives = Vec::new();
-    for_each_directive_body(tx, |id, b| {
+    for_each_forget_body(tx, |id, b| {
         if b.op == OP_FORGET {
             directives.push(id);
         }
