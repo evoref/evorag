@@ -2305,17 +2305,20 @@ async fn handle_command(inner: &Arc<Inner>, cmd: Command) {
         Command::ShowForgottenUnits => unit_ops::show(inner, unit_ops::Query::Forgotten),
         // 単位への操作 (04 §7、M5.4)。中身はこの後の段で入れる。それまでは開発中の版として断る (v0.5 の根の
         // 事実への操作と同じ文言)。
-        Command::SetUnitPrivate { .. }
-        | Command::UnsetUnitPrivate { .. }
-        | Command::AcceptUnit { .. }
-        | Command::RevertUnit { .. }
-        | Command::UnblockUnit { .. } => emit(
-            inner,
-            Event::UnitOpRejected {
-                error: Message::new(MessageKey::FactsDevelopmentBuild),
-                list: None,
-            },
-        ),
+        Command::SetUnitPrivate { target, scope } => {
+            unit_ops::run(inner, unit_ops::OpRequest::Private { target, scope });
+        }
+        Command::UnsetUnitPrivate { target, directives } => {
+            unit_ops::run(
+                inner,
+                unit_ops::OpRequest::PrivateOff { target, directives },
+            );
+        }
+        Command::AcceptUnit { target } => unit_ops::run(inner, unit_ops::OpRequest::Accept(target)),
+        Command::RevertUnit { target } => unit_ops::run(inner, unit_ops::OpRequest::Revert(target)),
+        Command::UnblockUnit { target } => {
+            unit_ops::run(inner, unit_ops::OpRequest::Unblock(target));
+        }
         Command::PreviewUnitForget { .. } | Command::ForgetUnit { .. } => emit(
             inner,
             Event::UnitForgetRejected {
