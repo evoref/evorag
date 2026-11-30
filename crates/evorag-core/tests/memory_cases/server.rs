@@ -42,6 +42,8 @@ struct Hang {
     waiting: bool,
     /// ストリームを落とされた (止められた)。
     dropped: bool,
+    /// 落とされた時刻 (`sleep` の停止の `stop_within_ms`)。
+    dropped_at: Option<std::time::Instant>,
     /// 落とされたときに 1 回だけ呼ぶ関数。
     on_stop: Option<Box<dyn FnOnce() + Send>>,
     /// 放す知らせ (放すと、ストリームは本文の後で終わる)。
@@ -135,6 +137,11 @@ impl Shared {
     /// 待つ答えのストリームが落とされたか。
     pub fn hang_dropped(&self) -> bool {
         self.hang().dropped
+    }
+
+    /// 待つ答えのストリームが落とされた時刻 (落とされていなければ `None`)。
+    pub fn hang_dropped_at(&self) -> Option<std::time::Instant> {
+        self.hang().dropped_at
     }
 
     /// 落とされたときの関数を捨てる (呼ばれなかったとき。関数が持つコアの複製を手放す)。
@@ -323,6 +330,7 @@ impl Drop for Hanging {
         let f = {
             let mut h = self.state();
             h.dropped = true;
+            h.dropped_at = Some(std::time::Instant::now());
             h.on_stop.take()
         };
         if let Some(f) = f {
