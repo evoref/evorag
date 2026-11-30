@@ -224,12 +224,19 @@ fn the_lines_of_one_operation_carry_the_same_group() {
     // は、v0.5 の根を作るときに書く印の行、03 §6)。
     assert!(
         lines[1].contains(&format!(
-            ",\"grp\":{{\"id\":3,\"n\":3,\"ids\":[\"{}\",\"{}\",\"{}\"]}},\"sum\":\"",
+            ",\"grp\":{{\"id\":3,\"n\":3,\"ids\":[\"{}\",\"{}\",\"{}\"],\"copies\":[",
             ids[1], ids[2], ids[3]
         )),
         "{}",
         lines[1]
     );
+    // `copies` は位置 1 以降の、単調な項目の無い種類の封筒の写し (03 §6 の「写しで戻す行」)。
+    let copies = &lines[1][lines[1].find("\"copies\":").unwrap()..];
+    assert!(
+        copies.contains(&ids[2].to_string()) && copies.contains(&ids[3].to_string()),
+        "{copies}"
+    );
+    assert!(lines[1].ends_with("\"}") && copies.contains("]}"));
     for line in &lines[2..] {
         assert!(
             line.contains(",\"grp\":{\"id\":3,\"n\":3},\"sum\":\""),
@@ -368,9 +375,10 @@ fn an_incomplete_group_before_the_end_applies_its_readable_lines() {
     write_all(
         &store,
         vec![
+            // 真ん中の行は、写しを持たない (単調な項目のある) 種類にする。写しのある種類の欠けは、写しから戻る。
             WriteRequest::conversation(vec![
                 put(0, "組の 1"),
-                put(1, "組の 2"),
+                WriteOp::Put(turn(&store, ids[1], "組の 2", 0)),
                 put(2, "組の 3"),
                 WriteOp::GroupJournalLines,
             ]),
@@ -389,7 +397,7 @@ fn an_incomplete_group_before_the_end_applies_its_readable_lines() {
     assert_eq!(report.journal_torn_groups, 0);
     assert!(has(&store, "sample", ids[3]));
     assert!(has(&store, "sample", ids[0]) && has(&store, "sample", ids[2]));
-    assert!(!has(&store, "sample", ids[1]));
+    assert_eq!(rev_of(&store, ids[1]), None);
     // 欠けた組の記録を、当て直しの印に残す。
     assert_eq!(store.partial_groups().unwrap().ids, [ids[0], ids[2]]);
     // 欠けた組の行は消さずに残す。
@@ -685,12 +693,13 @@ fn rev_of(store: &Store, id: Id) -> Option<u64> {
     }
 }
 
-/// ジャーナルの、`needle` を含む行のチェックサムを壊す。
+/// ジャーナルの、`needle` を含む行のチェックサムを壊す。組の最初の行は、ほかの行の封筒の写し (`copies`) を持つので、
+/// 写しにだけ `needle` があっても壊さない。
 fn corrupt_line(root: &Path, needle: &str) {
     let lines: Vec<String> = journal_lines(root)
         .into_iter()
         .map(|l| {
-            if !l.contains(needle) {
+            if !in_own_envelope(&l, needle) {
                 return l;
             }
             // `sum` の最後の桁を変える (行の形は保つ)。
@@ -700,6 +709,11 @@ fn corrupt_line(root: &Path, needle: &str) {
         })
         .collect();
     write_journal_lines(root, &lines);
+}
+
+/// 行の、組の印 (`grp`) より前の部分 (行そのものの操作と封筒) に `needle` があるか。
+fn in_own_envelope(line: &str, needle: &str) -> bool {
+    line[..line.find(",\"grp\":").unwrap_or(line.len())].contains(needle)
 }
 
 /// 忘れるの組の後に起きたこと。
@@ -862,6 +876,13 @@ enum Damage {
     DeleteGroupLineCorrupt,
 }
 
+impl Damage {
+    /// 写しの無いターンの行を失うか (失うなら、欠けた組に数える。指示の行は写しから戻る、03 §6)。
+    fn loses_the_turn_line(self) -> bool {
+        matches!(self, Self::LastLineCorrupt | Self::BadLineAfterTheGroup)
+    }
+}
+
 /// DB を戻す経路。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Way {
@@ -925,7 +946,7 @@ fn damaged(root: &Path, damage: Damage) -> Damaged {
         Damage::MiddleLineMissing => {
             let kept: Vec<String> = lines
                 .into_iter()
-                .filter(|l| !l.contains(&format!("\"id\":\"{second}\"")))
+                .filter(|l| !in_own_envelope(l, &format!("\"id\":\"{second}\"")))
                 .collect();
             write_journal_lines(root, &kept);
         }
@@ -983,7 +1004,13 @@ fn a_damaged_group_applies_its_readable_lines_on_every_way_back() {
             let (store, report) = open_v05(dir.path());
             let case = format!("{damage:?} {way:?}");
             assert_eq!(report.journal_torn_groups, 0, "{case}");
-            assert_eq!(report.journal_incomplete_groups, 1, "{case}");
+            // 指示の行 (写しのある種類) の欠けは、最初の行の写しから戻すので、欠けた組に数えない (03 §6 の
+            // 「写しで戻す行」)。ターンの行の欠けは、写しが無いので数える。
+            assert_eq!(
+                report.journal_incomplete_groups,
+                usize::from(damage.loses_the_turn_line()),
+                "{case}"
+            );
             assert_eq!(
                 journal_lines(dir.path()).len(),
                 lines_before,
@@ -995,10 +1022,17 @@ fn a_damaged_group_applies_its_readable_lines_on_every_way_back() {
                         !has(&store, "sample", d.first),
                         "{case}: the delete applies"
                     );
+                    assert!(
+                        has(&store, "sample", d.second),
+                        "{case}: the directive comes back from the copy"
+                    );
                 }
                 Damage::MiddleLineMissing => {
                     assert!(has(&store, "sample", d.first), "{case}");
-                    assert!(!has(&store, "sample", d.second), "{case}");
+                    assert!(
+                        has(&store, "sample", d.second),
+                        "{case}: the directive comes back from the copy"
+                    );
                     assert_eq!(rev_of(&store, d.turn), Some(1), "{case}");
                 }
                 Damage::LastLineCorrupt | Damage::BadLineAfterTheGroup => {
@@ -1039,7 +1073,11 @@ fn a_damaged_group_applies_its_readable_lines_on_repair() {
         }
         let (store, _) = open_v05(dir.path());
         let repaired = store.repair(|_| false).unwrap();
-        assert_eq!(repaired.journal_incomplete_groups, 1, "{damage:?}");
+        assert_eq!(
+            repaired.journal_incomplete_groups,
+            usize::from(damage.loses_the_turn_line()),
+            "{damage:?}"
+        );
         assert_eq!(
             has(&store, "sample", d.first),
             damage != Damage::DeleteGroupLineCorrupt,

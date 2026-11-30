@@ -48,7 +48,7 @@ pub enum LineOp {
 }
 
 /// 組の行の印 (03 §6 の「組の行」、v0.5)。同じ組の行は、同じ `id`・`n` を持つ。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Group {
     /// 組の ID。組の最初の行の連番 (組の行は 1 回の追記で、続いた連番で書く。行の組の中の位置は `連番 - id`)。
     pub id: u64,
@@ -58,11 +58,29 @@ pub struct Group {
     /// 欠けた行が何だったかを決めるのに使う (書き直しで正しく除いた `put` の行か、03 §6)。ほかの行は持たない
     /// (ジャーナルを組の行の数の 2 乗で太らせないため)。
     pub ids: Option<Vec<Option<Id>>>,
+    /// 組の最初の行 (位置 0) だけが持つ、位置 1 以降の `put` の行のうち、単調に増える項目の無い種類 (v0.5 では
+    /// 指示の `end`・`private`) の封筒の写し (位置の順)。その行が欠けたときに、写しから同じ ID で当てる (03 §6 の
+    /// 「写しで戻す行」)。写すものが無ければ `None`。ターンの `put` は写さない (伏せ字の後の本文を 2 か所に書かない)。
+    pub copies: Option<Vec<Envelope>>,
 }
 
 impl Group {
-    /// `ops` を 1 つの組にするときの、`i` 番目の行の印。`first` は組の最初の行の連番。
-    fn line(first: u64, ops: &[LineOp], i: usize) -> Self {
+    /// `ops` を 1 つの組にするときの、`i` 番目の行の印。`first` は組の最初の行の連番、`monotonic` は単調に増える
+    /// 項目を持つ種類 (写さない)。
+    fn line(first: u64, ops: &[LineOp], i: usize, monotonic: &Monotonic) -> Self {
+        let copies = (i == 0)
+            .then(|| {
+                ops.iter()
+                    .skip(1)
+                    .filter_map(|op| match op {
+                        LineOp::Put(e) if !monotonic.contains_key(e.kind.as_str()) => {
+                            Some(e.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|c| !c.is_empty());
         Self {
             id: first,
             n: ops.len() as u64,
@@ -74,6 +92,7 @@ impl Group {
                     })
                     .collect()
             }),
+            copies,
         }
     }
 }
@@ -110,6 +129,8 @@ pub struct Scan {
     pub torn_groups: usize,
     /// 行の欠けた組 (末尾の書きかけを除く) の数。読める行は当てる (`doctor` が報告する)。
     pub incomplete_groups: usize,
+    /// 組の欠けた行のうち、組の最初の行の写しから戻して当てる行の数 (03 §6 の「写しで戻す行」)。
+    pub restored: usize,
     /// 行の欠けた組のうち、`last_seq` より後の組の `put` の行の記録の ID (当て直しの印、03 §6)。
     pub partial: Vec<Id>,
 }
@@ -301,6 +322,9 @@ fn encode(seq: u64, op: &LineOp, grp: Option<&Group>) -> Vec<u8> {
                 .collect();
             grp["ids"] = Json::Array(ids);
         }
+        if let Some(copies) = &g.copies {
+            grp["copies"] = Json::Array(copies.iter().map(envelope_to_json).collect());
+        }
         line["grp"] = grp;
     }
     seal(line.to_string())
@@ -331,7 +355,18 @@ fn decode_group(v: &Json) -> Option<Option<Group>> {
             Some(ids)
         }
     };
-    Some(Some(Group { id, n, ids }))
+    // 写しは、読めない封筒を飛ばす (写しが読めなくても、行そのものの操作は当てる。戻せない欠けは、そろわない組に
+    // なる)。
+    let copies = g
+        .get("copies")
+        .and_then(Json::as_array)
+        .map(|c| {
+            c.iter()
+                .filter_map(|e| envelope_from_json(e).ok())
+                .collect::<Vec<_>>()
+        })
+        .filter(|c| !c.is_empty());
+    Some(Some(Group { id, n, ids, copies }))
 }
 
 /// 追記する行を組にするか ([`Journal::append_group`])。
@@ -436,6 +471,9 @@ struct GroupCheck {
     torn: Option<(u64, usize)>,
     /// 行の欠けた組 (書きかけを除く)。読める行は当てる。
     partial: BTreeSet<u64>,
+    /// 写しで戻す行 (03 §6 の「写しで戻す行」): 欠けた位置の連番と、組の最初の行の写しの封筒の `put` の行。
+    /// 書きかけの組と、形の崩れた組からは戻さない。
+    restored: Vec<Line>,
 }
 
 impl GroupCheck {
@@ -451,6 +489,7 @@ impl GroupCheck {
             first: usize,
             n: u64,
             ids: Option<&'r [Option<Id>]>,
+            copies: Option<&'r [Envelope]>,
             at: BTreeSet<u64>,
             mixed: bool,
             min: u64,
@@ -465,6 +504,7 @@ impl GroupCheck {
                 first: i,
                 n: g.n,
                 ids: None,
+                copies: None,
                 at: BTreeSet::new(),
                 mixed: false,
                 min: seq,
@@ -476,6 +516,10 @@ impl GroupCheck {
             if let Some(ids) = &g.ids {
                 e.mixed |= e.ids.is_some() || pos != Some(0);
                 e.ids = Some(ids);
+            }
+            if let Some(copies) = &g.copies {
+                e.mixed |= e.copies.is_some() || pos != Some(0);
+                e.copies = Some(copies);
             }
             e.min = e.min.min(seq);
             e.max = e.max.max(seq);
@@ -514,14 +558,37 @@ impl GroupCheck {
             if Some(id) == torn {
                 continue;
             }
-            let explained = !e.mixed
-                && (0..e.n).filter(|p| !e.at.contains(p)).all(|p| {
-                    let rec = e
-                        .ids
-                        .and_then(|ids| ids.get(usize::try_from(p).ok()?).copied().flatten());
-                    let at = id.checked_add(p);
-                    matches!((rec, at), (Some(rec), Some(at)) if later.explains(rec, at))
-                });
+            if e.mixed {
+                out.partial.insert(id);
+                continue;
+            }
+            let mut explained = true;
+            for p in (0..e.n).filter(|p| !e.at.contains(p)) {
+                let rec = e
+                    .ids
+                    .and_then(|ids| ids.get(usize::try_from(p).ok()?).copied().flatten());
+                let (Some(rec), Some(at)) = (rec, id.checked_add(p)) else {
+                    explained = false;
+                    continue;
+                };
+                if later.explains(rec, at) {
+                    continue;
+                }
+                // 写しで戻す (03 §6 の「写しで戻す行」)。戻した行も欠けを説明する。
+                match e.copies.and_then(|c| c.iter().find(|x| x.id == rec)) {
+                    Some(copy) => out.restored.push(Line {
+                        seq: at,
+                        op: LineOp::Put(copy.clone()),
+                        grp: Some(Group {
+                            id,
+                            n: e.n,
+                            ids: None,
+                            copies: None,
+                        }),
+                    }),
+                    None => explained = false,
+                }
+            }
             if !explained {
                 out.partial.insert(id);
             }
@@ -556,7 +623,7 @@ impl GroupCheck {
 
 /// 行の読み方の結果。
 enum Decoded {
-    Line(Line),
+    Line(Box<Line>),
     /// チェックサムは合うが読めない (新しい版の行)。分かれば連番。
     Newer(Option<u64>),
     Bad,
@@ -590,7 +657,7 @@ fn decode_value(v: &Json) -> Decoded {
         _ => None,
     };
     match (op, decode_group(v)) {
-        (Some(op), Some(grp)) => Decoded::Line(Line { seq, op, grp }),
+        (Some(op), Some(grp)) => Decoded::Line(Box::new(Line { seq, op, grp })),
         // 知らない操作と、読めない形の組の印の行は、新しい版の行として当てない。
         _ => Decoded::Newer(Some(seq)),
     }
@@ -752,7 +819,7 @@ fn read_pass(root: &Path, keep: &dyn Fn(&LineOp) -> bool) -> io::Result<Pass> {
                     p.known += 1;
                     p.max_seq = p.max_seq.max(line.seq);
                     if keep(&line.op) {
-                        p.lines.push(line);
+                        p.lines.push(*line);
                     }
                 }
                 Decoded::Newer(seq) => {
@@ -890,6 +957,8 @@ pub(crate) struct ReadAll {
     pub bad: usize,
     /// 行の欠けた組の数 (読める行は `lines` に入れた)。
     pub incomplete_groups: usize,
+    /// 写しから戻した行の数 (`lines` に入れた、03 §6 の「写しで戻す行」)。
+    pub restored: usize,
     /// 行の欠けた組の `put` の行の記録の ID (`journal.partial_groups`、03 §6)。
     pub partial: Vec<Id>,
 }
@@ -912,6 +981,8 @@ pub(crate) fn read_all(root: &Path) -> io::Result<ReadAll> {
         }
         out.lines.push(line);
     }
+    out.restored = groups.restored.len();
+    out.lines.extend(groups.restored);
     out.lines.sort_by_key(|l| l.seq);
     Ok(out)
 }
@@ -1083,6 +1154,19 @@ impl Journal {
                 });
             }
         }
+        // 写しで戻す行 (03 §6)。DB がまだ取り込んでいない連番の分だけ当てる。
+        let restored: Vec<Line> = groups
+            .restored
+            .into_iter()
+            .filter(|l| l.seq > last_seq)
+            .collect();
+        scan.restored = restored.len();
+        // 戻した行の連番は、ファイルに無い (欠けた) 連番。組の最後の行を戻すと、読める行のどれより大きくなりうる
+        // ので、次に振る連番をその後にする (取り込んだ最後の連番より後の行を、次の取り込みが飛ばさないため)。
+        for l in &restored {
+            max_seq = max_seq.max(l.seq);
+        }
+        scan.lines.extend(restored);
         scan.lines.sort_by_key(|l| l.seq);
         metas.sort_by_key(|m| m.0);
         scan.metas = metas.into_iter().map(|(_, k, v)| (k, v)).collect();
@@ -1144,7 +1228,7 @@ impl Journal {
         let first = seq;
         let grouped = grouping == Grouping::Group && ops.len() >= 2;
         for (i, op) in ops.iter().enumerate() {
-            let grp = grouped.then(|| Group::line(first, ops, i));
+            let grp = grouped.then(|| Group::line(first, ops, i, &self.monotonic));
             data.extend_from_slice(&encode(seq, op, grp.as_ref()));
             seq += 1;
         }
@@ -1698,6 +1782,114 @@ mod tests {
         assert_eq!((scan.incomplete_groups, scan.torn_groups), (1, 0));
         assert_eq!(scan.lines.len(), 5);
         assert_eq!(scan.partial, [Id::from_bytes([1; 16])]);
+    }
+
+    /// 単調に増える項目の無い種類の封筒 (指示の例)。
+    fn directive(n: u8) -> Envelope {
+        let mut e = env(n, "");
+        e.kind = "directive".into();
+        e.body = ciborium::Value::Map(vec![("op".into(), "end".into())]);
+        e
+    }
+
+    /// 忘れるの組の形 (指示 → 指示 → 指示 → ターン) を書き、位置 `drop` の行を除いた読み方。
+    fn group_without(dir: &TempDir, drop: &[usize]) {
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
+        j.append_group(
+            NOW,
+            &[
+                LineOp::Put(directive(1)),
+                LineOp::Put(directive(2)),
+                LineOp::Put(directive(3)),
+                LineOp::Put(turn(4, "伏せ字の後", 1)),
+            ],
+        )
+        .unwrap();
+        drop_lines(dir, drop);
+    }
+
+    fn drop_lines(dir: &TempDir, drop: &[usize]) {
+        let all = std::fs::read_to_string(path(dir)).unwrap();
+        let kept: String = all
+            .split_inclusive('\n')
+            .enumerate()
+            .filter(|(i, _)| !drop.contains(i))
+            .map(|(_, l)| l)
+            .collect();
+        std::fs::write(path(dir), kept).unwrap();
+    }
+
+    /// 組の最初の行は、位置 1 以降の単調な項目の無い種類の封筒の写しを持ち (ターンは写さない)、その行が欠けると
+    /// 写しから同じ連番・同じ封筒で当てて、そろった組に数える。写しの無い行 (ターン) の欠けは、そろわない組のまま。
+    /// 組の最後の行を戻したときは、次に振る連番がその後になる。
+    ///
+    /// verifies: 03 §6 (組の印の形の `copies`、写しで戻す行)
+    #[test]
+    fn missing_directive_lines_are_restored_from_the_copies_of_the_first_line() {
+        let dir = TempDir::new("journal-copies");
+        group_without(&dir, &[]);
+        let all = std::fs::read_to_string(path(&dir)).unwrap();
+        let lines: Vec<&str> = all.lines().collect();
+        assert!(lines[0].contains("\"copies\":["), "{}", lines[0]);
+        assert!(!lines[0].contains("伏せ字の後"), "turns are not copied");
+        assert!(lines[1..].iter().all(|l| !l.contains("\"copies\"")));
+
+        // 2 行目と 3 行目 (指示) が欠けた: 写しから戻し、そろった組。
+        let dir = TempDir::new("journal-copies-directives");
+        group_without(&dir, &[1, 2]);
+        let read = read_all(dir.path()).unwrap();
+        assert_eq!((read.incomplete_groups, read.restored), (0, 2));
+        assert!(read.partial.is_empty());
+        assert_eq!(
+            read.lines.iter().map(|l| l.seq).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(read.lines[1].op, LineOp::Put(directive(2)));
+        assert_eq!(
+            summarize(dir.path(), 0, Tail::Uncommitted)
+                .unwrap()
+                .incomplete_groups,
+            0
+        );
+        let (_, scan) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
+        assert_eq!((scan.incomplete_groups, scan.restored), (0, 2));
+        assert_eq!(scan.lines[2].op, LineOp::Put(directive(3)));
+        // DB が取り込み済みの連番は、戻さない。
+        let (_, scan) = Journal::open(dir.path(), 3, mono(), Tail::Uncommitted).unwrap();
+        assert_eq!(scan.restored, 0);
+        assert_eq!(scan.lines.iter().map(|l| l.seq).collect::<Vec<_>>(), [4]);
+
+        // ターンの行が欠けた: 写しが無いので、そろわない組。
+        let dir = TempDir::new("journal-copies-turn");
+        group_without(&dir, &[3]);
+        let read = read_all(dir.path()).unwrap();
+        assert_eq!((read.incomplete_groups, read.restored), (1, 0));
+
+        // 最初の行が欠けた: 写しも無いので、そろわない組 (読める行は当てる)。
+        let dir = TempDir::new("journal-copies-first");
+        group_without(&dir, &[0]);
+        let read = read_all(dir.path()).unwrap();
+        assert_eq!((read.incomplete_groups, read.restored), (1, 0));
+        assert_eq!(read.lines.len(), 3);
+    }
+
+    /// 組の最後の行を写しから戻すと、次に追記する行の連番は戻した行より後になる (取り込んだ最後の連番より後の行を
+    /// 次の取り込みが飛ばさないため)。
+    ///
+    /// verifies: 03 §6 (写しで戻す行)
+    #[test]
+    fn restoring_the_last_line_of_a_group_moves_the_next_sequence_past_it() {
+        let dir = TempDir::new("journal-copies-last");
+        {
+            let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Unknown).unwrap();
+            j.append_group(NOW, &[LineOp::Put(directive(1)), LineOp::Put(directive(2))])
+                .unwrap();
+        }
+        drop_lines(&dir, &[1]);
+        let (mut j, scan) = Journal::open(dir.path(), 0, mono(), Tail::Unknown).unwrap();
+        assert_eq!(scan.restored, 1);
+        assert_eq!(scan.lines.last().map(|l| l.seq), Some(2));
+        assert_eq!(j.append(NOW, &[LineOp::Put(env(9, "次"))]).unwrap(), 3);
     }
 
     #[test]
