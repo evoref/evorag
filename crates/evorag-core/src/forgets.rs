@@ -314,12 +314,14 @@ async fn recheck_locked(inner: &Arc<Inner>) -> Outcome {
                             patched = replay.patched.len(),
                             retracted = replay.retracted.len(),
                             deleted = replay.deleted.len(),
+                            ledgers = replay.ledgers.len(),
                             "forgets replayed"
                         );
                         let gone: HashSet<Id> = replay
                             .deleted
                             .iter()
                             .chain(&replay.retracted)
+                            .chain(&replay.segment_keys)
                             .copied()
                             .collect();
                         after_change(inner, gone).await;

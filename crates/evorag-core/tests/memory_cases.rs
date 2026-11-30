@@ -92,19 +92,6 @@ const SKIPPED_FIELDS: &[(&str, &str, &str)] = &[
          待ってから次の段へ進む (止める・捨てる順と、枠に値が残らないことは見る)",
     ),
     (
-        "FI03",
-        "point.after_journal_group",
-        "コミットの前に止めると、次の起動はジャーナルの組 (忘れるの指示と伏せ字のターン) を取り込むが、起動時の当て直し \
-         (`forgets::recheck` → `replay_forgets`) が v0.5 の根の台帳を掃除せず (04 §7.2 の「当て直しの一覧」の 2)、\
-         `purge_indexes`・`forget_backups` の job と `compact.pending` も書かない (「記録を変えたとき」)。L1 と退避に値が\
-         残る。core の当て直しに台帳の掃除を入れるまで流さない",
-    ),
-    (
-        "FI03",
-        "point.before_txn_commit",
-        "上の point.after_journal_group と同じ (ファイルの形は同じ)",
-    ),
-    (
         "FI05",
         "units",
         "忘れるの直後に退避の写し直し (03 §7.3) が K1 の台帳を掃除し、伏せ字のターン b1 を写しから除くので、K1 から戻すと \

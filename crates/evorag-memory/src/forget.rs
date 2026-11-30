@@ -1809,6 +1809,10 @@ pub struct Replay {
     pub retracted: Vec<Id>,
     /// 消した派生の記録。
     pub deleted: Vec<Id>,
+    /// 掃除した台帳 (v0.5 の根)。
+    pub ledgers: Vec<Id>,
+    /// 掃除した台帳の区切り (区切りの鍵の項目を索引から除く。`purge_indexes` の job にも入れてある)。
+    pub segment_keys: Vec<Id>,
     /// DB の記録を変えたもの (job を書いた忘れるの指示)。
     pub directives: Vec<Id>,
 }
@@ -1829,8 +1833,10 @@ impl Replay {
 /// 4. 消す派生の記録: 伏せ字にしたターンを出典とし、出典の改訂の番号が今と合わないチャンク・ノート・埋め込み・
 ///    訂正、`vks` に当たる訂正、伏せ字にしないときの `[非表示]` の範囲を持つ往復の、指示より前に作ったノートと
 ///    訂正、伏せ字にしたターンの隔離の記録。
+/// 5. 台帳 (v0.5 の根): すべての区切りの呼び出しの台帳を掃除し (04 §7.2 の「台帳の掃除」)、変えた台帳の区切りの鍵の
+///    うち除いた鍵の埋め込みを消し、区切りの鍵を索引の掃除の job に入れ、導出の指紋を消す (全件を導き直させる)。
 ///
-/// 2〜4 はターンの本文の結果に関わらず当てる (ジャーナルの書き直しの済み具合では飛ばさない)。DB を変えるときは、
+/// 2〜5 はターンの本文の結果に関わらず当てる (ジャーナルの書き直しの済み具合では飛ばさない)。DB を変えるときは、
 /// 同じ操作の列に job と `compact.pending` を足す。呼ぶ側は、事実を書く経路のロックを `tx` を開く前から書き終える
 /// まで持つ。
 ///
@@ -1851,6 +1857,8 @@ pub fn replay_forgets(tx: &ReadTxn<'_>, env: &ForgetEnv<'_>) -> Result<Replay, M
 
     // 1. ターンの本文。今の改訂の番号 (当てた後) を覚える。
     let mut now_rev: BTreeMap<Id, u32> = BTreeMap::new();
+    // 当て直しで伏せ字にしたターンの、伏せ字の後の改訂の番号と本文 (台帳の掃除に渡す)。
+    let mut patched_texts: BTreeMap<Id, (u32, String)> = BTreeMap::new();
     let mut snaps: BTreeMap<Id, TurnSnap> = BTreeMap::new();
     for turn in forgets.turns() {
         // 合わないターンにするのは、伏せ字の指示のあるターンだけ (`[非表示]` だけのターンは本文を変えない)。
@@ -1897,6 +1905,7 @@ pub fn replay_forgets(tx: &ReadTxn<'_>, env: &ForgetEnv<'_>) -> Result<Replay, M
                 out.patched.push(turn);
                 touched.extend(forgets.directives_of(turn));
                 now_rev.insert(turn, rev);
+                patched_texts.insert(turn, (rev, text));
             }
             TurnOutcome::NeedsEarlier | TurnOutcome::Mismatch => {
                 out.mismatched.push(turn);
@@ -2076,12 +2085,31 @@ pub fn replay_forgets(tx: &ReadTxn<'_>, env: &ForgetEnv<'_>) -> Result<Replay, M
     for q in quarantined_of(tx, &quarantine_of)? {
         purge.add(KIND_QUARANTINE, q);
     }
+    // 5. 台帳 (v0.5 の根、「当て直しの一覧」の 2・4): すべての区切りの呼び出しの台帳を、読める忘れるの指示で
+    //    掃除する。掃除で除いた区切りの鍵の埋め込みを消し、区切りの鍵を索引から除き、導出の指紋を消す (全件を
+    //    導き直させる。台帳を同じ ID で書き換えても、記録した導出の成分は変わらないため)。
+    if tx.is_v05_root() {
+        let scrubbed = scrub_ledgers(tx, env, &patched_texts)?;
+        if !scrubbed.ops.is_empty() {
+            ops.extend(scrubbed.ops);
+            for e in scrubbed.embeddings {
+                purge.add(KIND_EMBEDDING, e);
+            }
+            out.ledgers = scrubbed.ledgers;
+            out.segment_keys = scrubbed.segments;
+            // どの指示が台帳を変えたかは掃除の結果から分からないので、読める忘れるの指示のすべての退避を写し直す。
+            touched.extend(bodies.iter().map(|(id, _)| *id));
+            ops.push(WriteOp::SetDeriveFingerprint(None));
+        }
+    }
+
     out.deleted = purge.ids();
     ops.extend(purge.ops());
 
     if !ops.is_empty() {
         let mut ids: Vec<Id> = out.deleted.clone();
         ids.extend(out.retracted.iter().copied());
+        ids.extend(out.segment_keys.iter().copied());
         ids.sort_unstable();
         ids.dedup();
         ops.push(job(env.ids, env.now, JOB_PURGE_INDEXES, ids.clone(), None)?);
@@ -2106,6 +2134,142 @@ fn attribute_to(purge: &Purge, before: usize, ds: &[Id], touched: &mut BTreeSet<
     if purge.records.len() > before {
         touched.extend(ds.iter().copied());
     }
+}
+
+/// 当て直しの台帳の層の結果 ([`scrub_ledgers`])。
+#[derive(Debug, Default)]
+struct ScrubbedLedgers {
+    /// 前提 (読んだときの本体) と、掃除した台帳の書き込み。
+    ops: Vec<WriteOp>,
+    /// 掃除した台帳。
+    ledgers: Vec<Id>,
+    /// 掃除した台帳の区切り。
+    segments: Vec<Id>,
+    /// 掃除で除いた区切りの鍵の埋め込み (消す)。
+    embeddings: Vec<Id>,
+}
+
+/// v0.5 の根のすべての区切りの呼び出しの台帳を、読める忘れるの指示で掃除する (04 §7.2 の「当て直しの一覧」の 2、
+/// 操作のときと同じ [`crate::apply::scrub_ledger`])。何度当てても同じ (2 回目は何も変えない)。掃除に渡す本文は、
+/// 今の DB の本文と、この当て直しで伏せ字にしたターンの伏せ字の後の本文 (`patched`)。掃除は伏せ字の前と後の
+/// どちらの本文があっても同じ結果になる。読めないターンと無いターンは「本文が無い」として渡す (掃除は当たったと
+/// みなす側に倒す)。読めない指示は当てない (読める指示だけで掃除しても、後で当てる分が増えるだけで、戻らない)。
+fn scrub_ledgers(
+    tx: &ReadTxn<'_>,
+    env: &ForgetEnv<'_>,
+    patched: &BTreeMap<Id, (u32, String)>,
+) -> Result<ScrubbedLedgers, MemoryError> {
+    use crate::apply::{DirectiveSet, ScrubContext, ScrubError, TurnTexts, scrub_ledger};
+    use crate::directive::{DirectiveBody, KIND_DIRECTIVE};
+    use crate::ledger::{KIND_PROPOSAL, LedgerRead, read_ledger};
+
+    let mut out = ScrubbedLedgers::default();
+    let mut bodies: Vec<(Id, DirectiveBody)> = Vec::new();
+    tx.for_each(KIND_DIRECTIVE, |r| {
+        if let Read::Ok(e) = r
+            && let Ok(b) = e.body_as::<DirectiveBody>()
+        {
+            bodies.push((e.id, b));
+        }
+        true
+    })?;
+    let set = DirectiveSet::new(bodies, env.marker, str::to_owned);
+    if set.forgets().is_empty() {
+        return Ok(out);
+    }
+    let mut ledgers: Vec<(Envelope, crate::ledger::LedgerBody)> = Vec::new();
+    tx.for_each(KIND_PROPOSAL, |r| {
+        if let Read::Ok(e) = r
+            && let Some(LedgerRead::Segment(body)) = read_ledger(&e)
+        {
+            ledgers.push((e, *body));
+        }
+        true
+    })?;
+    // 台帳の出典のターンの今の本文 (改訂の番号と本文)。`None` は読めない・無いターン。
+    let mut texts: BTreeMap<Id, Option<(u32, String)>> = BTreeMap::new();
+    for (_, body) in &ledgers {
+        let turns = body
+            .sources()
+            .into_iter()
+            .map(|s| s.turn)
+            .chain(body.inputs.corr.iter().map(|c| c.turn));
+        for t in turns {
+            if texts.contains_key(&t) {
+                continue;
+            }
+            let now = match tx.get(KIND_TURN, t)? {
+                Some(Read::Ok(e)) => turn_rev_checked(&e).and_then(|rev| {
+                    e.body_as::<crate::kinds::TurnBody>()
+                        .ok()
+                        .map(|b| (rev, b.text))
+                }),
+                _ => None,
+            };
+            texts.insert(t, now);
+        }
+    }
+    let mut all = TurnTexts::new();
+    for (t, now) in &texts {
+        match now {
+            Some((rev, text)) => {
+                all.insert(*t, *rev, text);
+            }
+            None => {
+                all.unreadable(*t);
+            }
+        }
+    }
+    for (t, (rev, text)) in patched {
+        if texts.contains_key(t) {
+            all.insert(*t, *rev, text);
+        }
+    }
+    for (e, mut body) in ledgers {
+        let cx = ScrubContext {
+            key: env.key,
+            directives: &set,
+            first_turn: body.segment,
+            texts: &all,
+        };
+        let scrubbed = scrub_ledger(&mut body, &cx).map_err(|err| match err {
+            ScrubError::Body(b) => MemoryError::Body(b),
+            ScrubError::TurnNotGiven(t) => MemoryError::NotFound(t),
+        })?;
+        if !scrubbed.changed() {
+            continue;
+        }
+        out.ops.push(WriteOp::ExpectBody {
+            kind: KIND_PROPOSAL.into(),
+            id: e.id,
+            body: Some(e.body_digest()),
+        });
+        let mut next = e.clone();
+        next.set_body(&body)?;
+        out.ops.push(WriteOp::Put(next));
+        // 消すのは、掃除で除いた鍵の埋め込み (と、どの鍵のものか分からない埋め込み) だけ。残った鍵の埋め込みは使い
+        // 続ける (04 §7.2 の「当て直しの一覧」の 4。残りの差は区切りの鍵の同期が除く)。
+        let removed: BTreeSet<ValueKey> = scrubbed.removed_keys.iter().copied().collect();
+        for (emb, b) in crate::read::embeddings_of(tx, e.id)? {
+            let stale = match b {
+                Some(b) if b.unit == crate::kinds::UNIT_SEGMENT_KEY => {
+                    b.vk.as_deref()
+                        .and_then(ValueKey::from_hex)
+                        .is_none_or(|v| removed.contains(&v))
+                }
+                Some(_) => false,
+                None => true,
+            };
+            if stale {
+                out.embeddings.push(emb);
+            }
+        }
+        out.ledgers.push(e.id);
+        out.segments.extend(body.segment);
+    }
+    out.segments.sort_unstable();
+    out.segments.dedup();
+    Ok(out)
 }
 
 /// 指示の伏せ字を、ターンごとの記述にする (形の正しくないものは飛ばす。DB の層は核で「合わない」として扱う)。
