@@ -75,10 +75,14 @@ pub struct ImportOptions {
     pub swap_hooks: SwapHooks,
 }
 
-/// 試験だけ: 入れ替えの改名の隙にほかのプロセスの動きを作る関数 ([`ImportOptions::swap_hooks`])。
+/// 試験だけ: 入れ替えの改名の隙にほかのプロセスの動きを作る関数と、書き込みの途中で止める関数
+/// ([`ImportOptions::swap_hooks`])。
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SwapHooks {
+    /// 新しい根の書き込みの途中 (最初の `meta` の行をコミットした後・記録を写す前。DB は書き手が開いたまま) に、
+    /// 新しい根を渡して呼ぶ (強制終了の点を作る、09 §4 の `import-v04` の途中の強制終了)。
+    pub during_write: Option<fn(&Path)>,
     /// 1 つ目の改名の後、2 つ目の改名の前に呼ぶ (改名した古い根、新しい根)。
     pub between_renames: Option<fn(&Path, &Path)>,
     /// どの改名でも、改名の直前 (Windows ではロックを放した後) に、元の場所を渡して呼ぶ。
@@ -633,6 +637,9 @@ impl NewRoot {
                 .as_ref(),
         );
         self.submit(meta_ops(old, src, opts, renamed, started, &ended)?)?;
+        if let Some(f) = opts.swap_hooks.during_write {
+            f(&self.root);
+        }
 
         let mut state = CopyState {
             selector: src.selector.clone(),
