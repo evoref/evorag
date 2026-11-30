@@ -1377,7 +1377,7 @@ fn imported_privates_that_hit_no_unit_are_reported() {
     let d = w.derive();
     assert!(find(&d, "dietary", "えび").body.private);
     assert_eq!(
-        unmatched_imported_privates(&d, &w.directive_set(), &KEY),
+        unmatched_imported_privates(&d.units, &w.directive_set(), &KEY),
         vec![miss]
     );
 }

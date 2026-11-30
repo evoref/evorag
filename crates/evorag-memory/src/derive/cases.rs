@@ -1133,7 +1133,7 @@ impl Run {
                     });
                 let ok = match w {
                     "import_private_unmatched" => {
-                        !unmatched_imported_privates(&last, &directives, &KEY).is_empty()
+                        !unmatched_imported_privates(&last.units, &directives, &KEY).is_empty()
                     }
                     _ => false,
                 };

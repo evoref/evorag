@@ -71,6 +71,8 @@ pub fn run(
         evorag_memory::kinds_v05()
     };
     kinds.sort_by_key(|k| k.name);
+    // v0.5 の根を読めたか (v0.5 から示す項目を出す、03 §10)。
+    let mut v05_opened = false;
     let report = match inspect_collect(
         data_root,
         kinds,
@@ -131,6 +133,8 @@ pub fn run(
                     MessageKey::DoctorNeedsImport,
                     &[("format", &get("format.version"))],
                 );
+            } else {
+                v05_opened = true;
             }
             let (mut unreadable, mut corrupt, mut newer) = (0, 0, 0);
             for (kind, n) in &report.census.known {
@@ -249,6 +253,9 @@ pub fn run(
     }
     show_probes(c, &report);
     show_memory(c, cfg, rt, &report, llm_state.as_ref().ok());
+    if v05_opened {
+        show_v05(c, cfg, data_root, &report);
+    }
     match report.backups.first() {
         Some(b) => say(
             c,
@@ -814,6 +821,226 @@ fn show_memory(
     };
     if fallback && chat_unusable {
         say(c, MessageKey::DoctorMemoryStopped, &[]);
+    }
+}
+
+/// v0.5 の根で示す項目 (03 §10 の `doctor` の行の「v0.5 から」)。取り込みの記録と古い根の処分の状態、導出の指紋、
+/// 台帳の数と段ごとの区切りの数と残りの区切りの数、どの単位にも当たらなかった取り込みの private の数、欠けた組の
+/// ジャーナルの行の数。データ根を読むだけで開いて求め (llama-server に繋がない)、件数と状態だけを示す (NFR-502)。
+///
+/// 続けて失敗して区切りの呼び出しを止めているか (04 §5.2.1 の「続けて失敗したとき」) は示さない: 止めは書き手の
+/// プロセスの中だけで数え、次の起動で解くので、TUI と `evorag sleep` を閉じてから動く `doctor` には残っていない
+/// (点検に通らずに止めているときは、memory の役割の行が示す)。
+fn show_v05(
+    c: &Catalog,
+    cfg: &crate::config::Config,
+    data_root: &Path,
+    report: &evorag_store::inspect::Inspection,
+) {
+    use evorag_core::root_report::{self, FingerprintState, ImportedPrivates, OldRoot};
+    use evorag_store::meta;
+    let n = |v: usize| v.to_string();
+    // 取り込みの記録と古い根の処分の状態 (取り込んだ根だけ)。
+    if let Some(source) = report.meta.get(meta::IMPORT_SOURCE) {
+        match report
+            .meta
+            .get(meta::IMPORT_REPORT)
+            .map(|r| root_report::import_summary(r))
+        {
+            Some(Some(s)) => {
+                let copied = s.kinds.values().sum::<u64>() + s.directives;
+                let excluded = s.excluded.values().sum::<u64>();
+                say(
+                    c,
+                    MessageKey::DoctorImportReport,
+                    &[
+                        ("copied", &copied.to_string()),
+                        ("directives", &s.directives.to_string()),
+                        ("without_at", &s.without_at.to_string()),
+                        ("excluded", &excluded.to_string()),
+                        ("v04_ended", &s.v04_ended.to_string()),
+                    ],
+                );
+                for (kind, count) in &s.kinds {
+                    say(
+                        c,
+                        MessageKey::DoctorImportReportKind,
+                        &[("kind", kind), ("count", &count.to_string())],
+                    );
+                }
+                for (reason, count) in &s.excluded {
+                    let label = match reason.as_str() {
+                        "turn_without_session" => {
+                            c.key(MessageKey::DoctorImportExcludedTurnWithoutSession)
+                        }
+                        "redaction_mismatch" => {
+                            c.key(MessageKey::DoctorImportExcludedRedactionMismatch)
+                        }
+                        "target_not_copied" => {
+                            c.key(MessageKey::DoctorImportExcludedTargetNotCopied)
+                        }
+                        "deleted" => c.key(MessageKey::DoctorImportExcludedDeleted),
+                        other => other.to_owned(),
+                    };
+                    say(
+                        c,
+                        MessageKey::DoctorImportReportExcluded,
+                        &[("reason", &label), ("count", &count.to_string())],
+                    );
+                }
+            }
+            Some(None) => say(c, MessageKey::DoctorImportReportUnreadable, &[]),
+            None => {}
+        }
+        match report
+            .meta
+            .get(meta::IMPORT_OLD_ROOT)
+            .map(|v| root_report::old_root_state(v))
+        {
+            Some(OldRoot::Kept) => {
+                let path = evorag_store::reset::ImportSource::parse(source)
+                    .map(|s| s.path.display().to_string())
+                    .unwrap_or_default();
+                say(c, MessageKey::DoctorImportOldRootKept, &[("path", &path)]);
+            }
+            Some(OldRoot::Disposed(at)) => {
+                say(c, MessageKey::DoctorImportOldRootDisposed, &[("at", &at)]);
+            }
+            Some(OldRoot::Unknown) | None => say(c, MessageKey::DoctorImportOldRootUnknown, &[]),
+        }
+    }
+    let lang = report
+        .meta
+        .get(meta::PROMPT_LANGUAGE)
+        .and_then(|s| evorag_types::PromptLanguage::parse(s))
+        .unwrap_or_else(|| cfg.prompt_language());
+    let now = evorag_types::Clock::now(&evorag_types::SystemClock).as_millis();
+    let memory_configured = cfg.memory_role().is_some();
+    if let Ok(Some(r)) = evorag_store::inspect::with_read(data_root, |r| {
+        root_report::report(r, lang, memory_configured, now)
+    }) {
+        // 導出の指紋 (03 §3.1.1)。
+        match r.derive {
+            Some(d) => {
+                say(
+                    c,
+                    match d.fingerprint {
+                        FingerprintState::Matches => MessageKey::DoctorDeriveFingerprintOk,
+                        FingerprintState::Differs => MessageKey::DoctorDeriveFingerprintDiffers,
+                        FingerprintState::Missing => MessageKey::DoctorDeriveFingerprintMissing,
+                    },
+                    &[],
+                );
+                if d.selection_changed {
+                    say(c, MessageKey::DoctorDeriveSelectionChanged, &[]);
+                }
+            }
+            None => say(c, MessageKey::DoctorDeriveUnreadable, &[]),
+        }
+        // 台帳の数・段ごとの区切りの数・残りの区切りの数 (04 §5.2.1)。
+        match (&r.ledgers, &r.derive) {
+            (Some(l), Some(d)) => {
+                say(
+                    c,
+                    MessageKey::DoctorLedgers,
+                    &[
+                        ("total", &n(l.total)),
+                        ("invalid", &n(l.invalid)),
+                        ("partial", &n(l.partial)),
+                        ("failed", &n(l.failed)),
+                    ],
+                );
+                for s in &l.by_selection {
+                    let model = s.file_name.clone().unwrap_or_else(|| {
+                        format!(
+                            "model_key {}",
+                            s.model_key.get(..12).unwrap_or(&s.model_key)
+                        )
+                    });
+                    say(
+                        c,
+                        if s.fallback {
+                            MessageKey::DoctorLedgersSelectionFallback
+                        } else {
+                            MessageKey::DoctorLedgersSelection
+                        },
+                        &[
+                            ("variant", &s.variant),
+                            ("model", &model),
+                            ("count", &n(s.count)),
+                        ],
+                    );
+                }
+                let st = &l.stages;
+                say(
+                    c,
+                    MessageKey::DoctorLedgersStages,
+                    &[
+                        ("segments", &n(l.segments)),
+                        ("current", &n(st.current)),
+                        ("previous", &n(st.previous)),
+                        ("latest", &n(st.latest)),
+                        ("mismatch", &n(st.version_mismatch)),
+                        ("none", &n(st.none)),
+                        ("unledgered", &n(l.closed_without_ledger)),
+                    ],
+                );
+                say(
+                    c,
+                    MessageKey::DoctorLedgersRemaining,
+                    &[
+                        ("count", &n(l.remaining)),
+                        ("needs", &n(l.needs_call)),
+                        ("redo", &n(l.remaining - l.needs_call)),
+                    ],
+                );
+                say(
+                    c,
+                    if d.basis == root_report::SelectionBasis::Recorded {
+                        MessageKey::DoctorLedgersBasisRecorded
+                    } else {
+                        MessageKey::DoctorLedgersBasisRole
+                    },
+                    &[],
+                );
+            }
+            _ => say(c, MessageKey::DoctorLedgersUnreadable, &[]),
+        }
+        // どの単位にも当たらなかった取り込みの private (04 §7.5、AC-FR-219-4)。
+        match r.imported_privates {
+            Some(ImportedPrivates::NotImported) => {}
+            Some(ImportedPrivates::Unmatched(0)) => {
+                say(c, MessageKey::DoctorImportedPrivatesNone, &[]);
+            }
+            Some(ImportedPrivates::Unmatched(count)) => {
+                say(
+                    c,
+                    MessageKey::DoctorImportedPrivates,
+                    &[("count", &n(count))],
+                );
+            }
+            Some(ImportedPrivates::NotDerived) => {
+                say(c, MessageKey::DoctorImportedPrivatesNotDerived, &[]);
+            }
+            Some(ImportedPrivates::KeyUnavailable) => {
+                say(c, MessageKey::DoctorImportedPrivatesKeyUnavailable, &[]);
+            }
+            Some(ImportedPrivates::DirectivesUnreadable) | None => {
+                say(c, MessageKey::DoctorImportedPrivatesUnreadable, &[]);
+            }
+        }
+    }
+    // 欠けた組のジャーナルの行 (03 §6 の「そろわない組」。忘れる・削除のやり直しを勧める)。
+    let partial = report
+        .meta
+        .get(meta::JOURNAL_PARTIAL_GROUPS)
+        .map_or(0, |v| root_report::partial_group_records(v));
+    if partial > 0 {
+        say(
+            c,
+            MessageKey::DoctorPartialGroups,
+            &[("count", &n(partial))],
+        );
     }
 }
 

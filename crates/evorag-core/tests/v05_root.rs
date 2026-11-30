@@ -686,3 +686,69 @@ async fn the_old_root_is_shown_refuses_forgets_and_is_disposed() {
     core.shutdown().await;
     assert_eq!(state, OldRootState::Disposed);
 }
+
+/// 読むだけで開いた v0.5 の根の報告 (`doctor` と同じ求め方、03 §10)。
+fn root_report(root: &Path) -> evorag_core::root_report::RootReport {
+    evorag_store::inspect::with_read(root, |r| {
+        evorag_core::root_report::report(r, PromptLanguage::Ja, false, NOW)
+    })
+    .expect("not in use")
+    .expect("a database")
+}
+
+/// どの単位にも当たらなかった取り込みの private: 取り込みの最初の導出の前は数えず (`doctor` は「まだ導いていない」)、
+/// 導出の後は数える。見本の解かずに残る private (えびの値だけ) は、台帳が無く単位が無いので当たらない (猫の private
+/// は解いたので数えない)。`/memory` の一覧も同じ数を持つ。取り込んでいない根では数えない。
+///
+/// verifies: 04 §7.5 (取り込んだ指示の位置: `doctor` と `/memory` で示す), AC-FR-219-4 (どの単位にも当たらなかった取り込みの private が `doctor` に示される)
+#[tokio::test(flavor = "multi_thread")]
+async fn unmatched_imported_privates_are_counted_for_doctor_and_memory() {
+    use evorag_core::root_report::ImportedPrivates;
+    let (_tmp, root, lock) = imported_fixture("v05-unmatched");
+    drop(lock);
+    // 取り込んだだけ (導出の前)。
+    assert_eq!(
+        root_report(&root).imported_privates,
+        Some(ImportedPrivates::NotDerived)
+    );
+    let lock = evorag_store::lock::DataRootLock::acquire(&root).expect("lock");
+    let (core, mut rx, _) = Core::start_locked(
+        config(&root, RootFormat::V05),
+        Arc::new(cassette(0)),
+        Some(lock),
+    )
+    .await
+    .expect("start");
+    core.settle().await;
+    core.settle_background().await;
+    core.command(Command::ShowUnits);
+    let Event::UnitsInfo { list } = until(&mut rx, |e| matches!(e, Event::UnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    core.shutdown().await;
+    assert_eq!(list.unmatched_imported_privates, 1, "{list:?}");
+    assert_eq!(
+        root_report(&root).imported_privates,
+        Some(ImportedPrivates::Unmatched(1))
+    );
+
+    // 取り込んでいない根は数えない。
+    let tmp = TempDir::new("v05-not-imported");
+    let fresh = tmp.path().join("evorag");
+    let (core, mut rx, _) = Core::start(config(&fresh, RootFormat::V05), Arc::new(cassette(0)))
+        .await
+        .expect("start");
+    core.settle().await;
+    core.command(Command::ShowUnits);
+    let Event::UnitsInfo { list } = until(&mut rx, |e| matches!(e, Event::UnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    core.shutdown().await;
+    assert_eq!(list.unmatched_imported_privates, 0);
+    assert_eq!(
+        root_report(&fresh).imported_privates,
+        Some(ImportedPrivates::NotImported)
+    );
+}

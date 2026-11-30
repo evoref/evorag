@@ -504,6 +504,13 @@ impl App {
         if let OldRootState::Kept(n) = &list.old_root {
             lines.push(c.with(MessageKey::UiUnitsNoteOldRoot, &[("path", &n.path)]));
         }
+        // どの単位にも当たらなかった取り込みの private (04 §7.5)。値は持たないので、数と直し方だけを示す。
+        if list.unmatched_imported_privates > 0 {
+            lines.push(c.with(
+                MessageKey::UiUnitsNoteUnmatchedPrivates,
+                &[("n", &list.unmatched_imported_privates.to_string())],
+            ));
+        }
         let rows = unit_rows(list);
         if rows.is_empty() {
             lines.push(c.key(MessageKey::UiFactsEmpty));
@@ -2786,6 +2793,7 @@ mod tests {
             notes: Vec::new(),
             pending_segments: 0,
             old_root: OldRootState::NotImported,
+            unmatched_imported_privates: 0,
         };
         // 同じ指示で private の履歴の値。
         list.groups[1].private_history = vec![PrivateHistoryValue {
@@ -2957,6 +2965,33 @@ mod tests {
         }
         // 出来事の見出しは 1 つだけ。
         assert_eq!(body.matches("出来事 (日付の新しい順)").count(), 1, "{body}");
+    }
+
+    /// 一覧の頭の、どの単位にも当たらなかった取り込みの private の数 (1 件以上のときだけ) と、`/private` で private に
+    /// し直す案内。英語のデータ根でも同じ形で示す。
+    ///
+    /// verifies: 07 §3 (`/memory` の単位の一覧の頭), 04 §7.5 (取り込んだ指示の位置: `/memory` で示す)
+    #[test]
+    fn unmatched_imported_privates_are_noted_on_the_unit_list() {
+        for (lang, want, marker) in [
+            (
+                "ja",
+                "v0.4 から取り込んだ private の指示のうち 2 件が、どの単位にも当たっていません。その値が一覧にあれば、/private で private にし直してください。",
+                "どの単位にも当たっていません",
+            ),
+            (
+                "en",
+                "2 private directive(s) imported from v0.4 match no unit. If those values are in the list, mark them private again with /private.",
+                "match no unit",
+            ),
+        ] {
+            let a = App::new(Catalog::load(lang), Status::default());
+            let mut list = sample_list();
+            assert!(!a.units_text(&list, None).contains(marker), "{lang}");
+            list.unmatched_imported_privates = 2;
+            let text = a.units_text(&list, None);
+            assert!(text.contains(want), "{lang}: {text}");
+        }
     }
 
     /// `/private F<n>` は確認の画面を出し、既定 (後継まで) のまま Enter で実行できる。↑↓ で「この値だけ」を選べる。
@@ -4367,6 +4402,7 @@ mod tests {
                     notes: vec![note],
                     pending_segments: 0,
                     old_root: OldRootState::NotImported,
+                    unmatched_imported_privates: 0,
                 },
                 Some(&list),
             );

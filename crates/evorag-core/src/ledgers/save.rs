@@ -324,6 +324,19 @@ pub(super) fn role_model_of(r: &ReadTxn<'_>, memory_configured: bool) -> String 
         .unwrap_or_default()
 }
 
+/// 区切りの呼び出しの役割の記録の今の `build_info` (06 §3.1。記録が無い・読めなければ空の文字列)。`doctor` が、
+/// llama-server に繋がずに呼ぶ先の `build_info` の代わりに使う (03 §10)。
+pub(super) fn role_build_info_of(r: &ReadTxn<'_>, memory_configured: bool) -> String {
+    evorag_memory::load_bindings(r)
+        .ok()
+        .and_then(|b| {
+            b.by_role
+                .get(call_role(memory_configured))
+                .map(|b| b.body.current.build_info.clone())
+        })
+        .unwrap_or_default()
+}
+
 /// 区切りを書く (閉じた区切りは `Immediate`、開いている末尾は裏の処理の結果として、03 §3.4)。呼ぶ側は、読んだ時から
 /// 単位を書く経路のロックを持つ (読んでから書くまでに消したセッションの区切りを書き戻さないため)。書けなければ偽。
 pub(super) async fn write_segments(
