@@ -123,6 +123,87 @@ pub enum Command {
     /// 古い根を処分する (03 §10.2 と同じ関数、07 §3)。`missing_ok` は、古い根が見つからないことを利用者が確かめた
     /// とき。答えは [`Event::OldRootDisposed`] か [`Event::OldRootRejected`]。
     DisposeOldRoot { missing_ok: bool },
+    /// 裏の処理を前景で、待機の時間を待たずに残りが無くなるまで流す (`evorag sleep`、07 §5・04 §4 の「手動の
+    /// 実行」)。手順・冪等・失敗の扱いは裏の処理と同じ。`memory.sleep_time` と電池の設定には縛られない (尋ねるのは
+    /// 画面の側)。進み具合は [`Event::SleepProgress`]、終えたら [`Event::SleepFinished`] が届く。流している間は、
+    /// 裏の処理の回は手順を動かさない。
+    Sleep,
+    /// 前景の実行を止める (利用者の中止の操作。04 §4 の「譲る」と同じく、飛んでいる裏の要求を 1 秒以内に止め、
+    /// 書き終えた台帳と結果を残す)。止めると [`Event::SleepFinished`] の結果は [`SleepOutcome::Stopped`]。
+    StopSleep,
+}
+
+/// 前景の実行 (`evorag sleep`) の手順の名前 (進み具合と残りの行に出す、07 §5・04 §4 の手順)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum SleepStep {
+    /// モデルの性質の点検 (06 §3.3)。
+    Probe,
+    /// リランカーのしきい値の較正 (05 §3.7)。
+    Calibrate,
+    /// 忘れるの当て直しの残り (04 §7.2)。
+    Forget,
+    /// チャンクの埋め込み (04 §4 の手順 1)。
+    Embed,
+    /// 区切りを決め、区切りごとの 1 回の呼び出しで台帳を書く (04 §4 の手順 2・3)。
+    Ledgers,
+    /// 全件の導出 (04 §4 の手順 4)。
+    Derive,
+    /// 区切りの鍵と単位の鍵を索引に合わせる (04 §4 の手順 5)。
+    Index,
+    /// プロファイル (04 §4 の手順 6)。
+    Profile,
+    /// 済まなかった整理の job (03 §7.3)。
+    Cleanup,
+    /// 自動の退避 (03 §7.1)。
+    Backup,
+    /// 旧エンジンの根 (v0.4 の比べる台) だけの手順 (ノート・抽出・訂正の検証・事実の表)。
+    Legacy,
+}
+
+/// 前景の実行の終わり方 (07 §5 の終了コードの 0 と 1)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SleepOutcome {
+    /// 残りが無くなった。
+    Done,
+    /// 利用者が止めた (書き終えたものは残っている)。
+    Stopped,
+    /// 手順の一部が終わらなかった (失敗して、まだ要る手順がある)。
+    Failed,
+    /// データ根の置き場所の空きが足りないので、手順を始めなかった・止めた (03 §8)。
+    LowSpace,
+}
+
+/// 前景の実行のまとめ (07 §5: 区切りの数・作った台帳の数・生成トークン数・時間、残り)。件数と時間だけを持ち、
+/// 本文と値は持たない (NFR-502)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SleepSummary {
+    pub outcome: SleepOutcome,
+    /// 区切りの呼び出し (B2) の要求を送った区切りの数。
+    pub segments: u64,
+    /// 書いた台帳の数 (止めて途中まで書いた `partial` を含む)。
+    pub ledgers: u64,
+    /// 書いた台帳の生成トークン数の合計。
+    pub output_tokens: u64,
+    pub elapsed_ms: u64,
+    /// まだ要る手順 (終えたときに残っていたもの。区切りの呼び出しは [`Self::remaining_segments`] も見る)。
+    pub remaining: Vec<SleepStep>,
+    /// 呼び直すかの判定に当たる区切りの残りの数 (区切りの呼び出しを出せないときは `None`)。
+    pub remaining_segments: Option<u64>,
+    /// 区切りの呼び出しを出す先の状態 (止めている・点検を待っているなら、区切りは呼ばれない、06 §2.1)。
+    pub memory: MemoryState,
+}
+
+impl SleepSummary {
+    /// `evorag sleep` の終了コード (07 §5): 残りが無くなったら 0、止めた・手順の一部が失敗したら 1。開くときの
+    /// 失敗 (2・3・6) は前景の実行の前に決まるので、ここには無い。
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        match self.outcome {
+            SleepOutcome::Done => 0,
+            SleepOutcome::Stopped | SleepOutcome::Failed | SleepOutcome::LowSpace => 1,
+        }
+    }
 }
 
 /// 忘れるの選択 (04 §7.1 の確認の画面)。既定は [`ForgetOptions::default`]。
@@ -1225,6 +1306,18 @@ pub enum Event {
     },
     /// 古い根を処分しなかった (変わっていた・見つからない・消せない)。理由の文は件数や場所を引数に持つ。
     OldRootRejected { error: Message, state: OldRootState },
+    /// 前景の実行 (`Command::Sleep`) の進み具合。手順を始めたときと、区切りを 1 つ呼び終えたときに届く。
+    /// `remaining` は手順の残りの件数 (区切りの呼び出しは残りの区切りの数、埋め込みは残りのチャンクの数。数えない
+    /// 手順は `None`)。`steps` は残っている手順の数、`elapsed_ms` は始めてからの時間。件数だけを持ち、本文と値は
+    /// 持たない (NFR-502)。
+    SleepProgress {
+        step: SleepStep,
+        remaining: Option<u64>,
+        steps: u32,
+        elapsed_ms: u64,
+    },
+    /// 前景の実行を終えた (残りが無くなった・止めた・一部が失敗した)。
+    SleepFinished { summary: SleepSummary },
 }
 
 #[cfg(test)]

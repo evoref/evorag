@@ -38,10 +38,11 @@
 //!   `reset` の点は、本体の試験の口 (`SwapHooks`・`RunHooks`) で止める。`points` の無い事例の `crash = "<点>"` の段も、
 //!   その点の回として同じように流す。台帳の書き込みの前後の点は、偽のサーバが出力を途中まで流して待つ間
 //!   (`call_in_flight`) か、本体の観測の点 (`ledger_before_write`・`ledger_commit`) で止める。
-//! - **`sleep` の停止** (`interrupt`): 本体に `evorag sleep` の命令がまだ無いので、同じ段取りをコアの口で模す (コアを
-//!   起動し直し、止めを解き、最初の区切りの呼び出しを逐次表示の途中で待たせる)。`ctrl_c` は利用者の中止の操作
-//!   (`hold(true)`) を送ってストリームが落とされるまでの時間を測り、07 §5 の規則で終了コードをコアの状態から決める。
-//!   `kill` は点 `call_in_flight` の `crash` の段として子のプロセスで流す。
+//! - **`sleep` の停止** (`interrupt`): `evorag sleep` と同じコアの口で流す (コアを起動し直し、前景の実行
+//!   `Command::Sleep` を始め、最初の区切りの呼び出しを逐次表示の途中で待たせる)。`ctrl_c` は `evorag sleep` が Ctrl+C で
+//!   送る中止の操作 (`Command::StopSleep`) を送ってストリームが落とされるまでの時間を測り、終了コードを `evorag sleep`
+//!   と同じ関数 (`SleepSummary::exit_code`) で前景の実行のまとめから決める。`kill` は点 `call_in_flight` の `crash` の段
+//!   として子のプロセスで流す。
 //!
 //! 失敗の文は事例の ID と、違った期待の項目を示す。値は事例のファイルにある文字列のほかは出さない。
 
@@ -128,12 +129,6 @@ const SKIPPED_FIELDS: &[(&str, &str, &str)] = &[
         "extra_call.S1",
         "事例の時機: S1 は末尾を開いたまま (`closed = false`) なので、セッション A の `send` の発話が S1 に入り、L2 の段の \
          裏の処理が S1 を呼び直す。事例にその台帳の段が無いので、出力の無い答えで終える",
-    ),
-    (
-        "FI10",
-        "exit",
-        "本体の口が無い: `evorag sleep` の命令がまだ無い (08 の M5.2 の残り)。走らせる側が 07 §5 の規則をコアの状態に \
-         当てて決めた値は、命令の終了コードを確かめたことにならないので比べない。命令を入れる PR で、CLI の経路で比べる",
     ),
     (
         "FI10",
@@ -1354,14 +1349,13 @@ impl Run {
         false
     }
 
-    /// `sleep` の `interrupt` (`evorag sleep` の途中の停止と強制終了、09 §4)。本体に `evorag sleep` の命令がまだ無いので、
-    /// 同じ段取りをコアの口で模す: 別のプロセスとして起動し直し (開くときの手順、07 §5)、止めを解いて裏の処理を
-    /// 流し、最初の区切りの呼び出しを逐次表示の途中で待たせる (事例にこの呼び出しの出力が無いので、本文を流さない)。
+    /// `sleep` の `interrupt` (`evorag sleep` の途中の停止と強制終了、09 §4)。`evorag sleep` と同じコアの口で流す: 別の
+    /// プロセスとして起動し直し (開くときの手順、07 §5)、前景の実行 (`Command::Sleep`) を始め、最初の区切りの呼び出しを
+    /// 逐次表示の途中で待たせる (事例にこの呼び出しの出力が無いので、本文を流さない)。
     ///
-    /// - `ctrl_c`: 利用者の中止の操作 (`hold(true)`。04 §4 の「譲る」と同じく、手順が自分で要求を止めて、止めた
-    ///   ところまでを書く) を送り、ストリームが落とされるまでの時間 (`stop_within_ms`) を測る。手順が終えるのを
-    ///   待ってから、07 §5 の終了コード (`exit`) をコアの状態から決めて閉じる (止めたか、呼ぶ区切りが残れば 1、
-    ///   ほかは 0)。
+    /// - `ctrl_c`: `evorag sleep` が Ctrl+C で送るのと同じ中止の操作 (`Command::StopSleep`) を送り、ストリームが落と
+    ///   されるまでの時間 (`stop_within_ms`) を測る。前景の実行の終わり (`SleepFinished`) を待ち、終了コード (`exit`)
+    ///   を `evorag sleep` と同じ関数 (`SleepSummary::exit_code`) で決めて閉じる。
     /// - `kill`: 子のプロセスで、受信中に強制終了する (点 `call_in_flight` の `crash` の段として流す。[`crash_step`])。
     async fn sleep_interrupted(&mut self, how: &str) {
         self.exit = None;
@@ -1393,7 +1387,19 @@ impl Run {
             .cloned()
             .and_then(|p| self.needle(&p));
         let n = self.requests();
-        if !self.hang_call(needle, String::new()).await {
+        self.shared
+            .push_hanging(needle, String::new(), Box::new(|| {}));
+        // 裏の処理の回は止めたまま (`hold`)。前景の実行は待機・止めを見ずに流す (07 §5)。
+        self.core().command(Command::Sleep);
+        let mut waited = 0;
+        while !self.shared.hang_waiting() && waited < 1_000 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waited += 1;
+        }
+        if !self.shared.hang_waiting() {
+            self.shared.clear();
+            self.shared.clear_on_stop();
+            self.core().command(Command::StopSleep);
             self.fail(format!("sleep: the core did not call {seg}"));
             return;
         }
@@ -1401,11 +1407,8 @@ impl Run {
         if how == "kill" {
             crash::reached();
         }
-        // ここまでに出たイベントを読んでから、手順の休みを数え始める。
-        self.drain();
-        let rested = self.live().rested;
         let asked = std::time::Instant::now();
-        self.core().hold(true);
+        self.core().command(Command::StopSleep);
         let mut waited = 0;
         while !self.shared.hang_dropped() && waited < 500 {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1416,24 +1419,23 @@ impl Run {
             .hang_dropped_at()
             .map(|t| t.saturating_duration_since(asked).as_millis());
         let live = self.live();
-        let ended = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            while live.rested <= rested {
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
                 match live.rx.recv().await {
+                    Some(Event::SleepFinished { summary }) => return Some(summary),
                     Some(ev) => live.note(&ev),
-                    None => return false,
+                    None => return None,
                 }
             }
-            true
         })
         .await
-        .unwrap_or(false);
-        if !ended {
-            self.fail("sleep: the stopped step did not end");
+        .ok()
+        .flatten();
+        match finished {
+            Some(summary) => self.exit = Some(i64::from(summary.exit_code())),
+            None => self.fail("sleep: the foreground run did not finish"),
         }
         self.core().settle().await;
-        let stopped = self.shared.hang_dropped();
-        let remaining = self.core().segments_to_call().len();
-        self.exit = Some(i64::from(stopped || remaining > 0));
         self.close().await;
     }
 

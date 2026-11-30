@@ -1655,3 +1655,60 @@ async fn a_rejected_b2_probe_is_saved_as_failed() {
     assert!(matches!(core.memory_route(), MemoryRoute::Stopped));
     core.shutdown().await;
 }
+
+/// 前景の実行 (`evorag sleep`、`Command::Sleep`) は、待機の時間・`memory.sleep_time = false`・電池の `stop` を見ずに、
+/// 裏の処理と同じ手順で区切りを呼んで台帳を書き、残りが無くなって `Done` で終える。進み具合は区切りの残りの数と
+/// 経過の時間、まとめは呼んだ区切り・書いた台帳・生成トークン数で、件数だけを持つ。
+///
+/// verifies: FR-319, 04 §4 (手動の実行), 07 §5 (evorag sleep の進み具合・まとめ・`memory.sleep_time`・電池)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_foreground_sleep_runs_without_idle_time_and_ends_when_nothing_is_left() {
+    use evorag_types::api::{SleepOutcome, SleepStep};
+    let dir = TempDir::new("b2-foreground");
+    let root = dir.path().join("a");
+    seed_basic(&root);
+    let llm = chat(&[out(&basic_output())]);
+    let mut cfg = config(
+        &root,
+        NOW,
+        MemoryConfig::default(),
+        evorag_core::SleepConfig {
+            enabled: false,
+            idle: Duration::from_secs(3_600),
+            on_battery: evorag_core::OnBattery::Stop,
+        },
+    );
+    cfg.probe.power = || evorag_core::power::Power::Battery;
+    let (core, mut rx, _) = Core::start(cfg, Arc::new(llm.clone()))
+        .await
+        .expect("start");
+    core.command(Command::Sleep);
+    let mut progress = Vec::new();
+    let summary = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match rx.recv().await.expect("events") {
+                Event::SleepProgress {
+                    step, remaining, ..
+                } => progress.push((step, remaining)),
+                Event::SleepFinished { summary } => return summary,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the foreground sleep ends");
+    assert_eq!(summary.outcome, SleepOutcome::Done, "{summary:?}");
+    assert_eq!(summary.exit_code(), 0);
+    assert_eq!((summary.segments, summary.ledgers), (1, 1), "{summary:?}");
+    assert_eq!(summary.output_tokens, 30, "{summary:?}");
+    assert!(summary.remaining.is_empty(), "{summary:?}");
+    assert_eq!(summary.remaining_segments, Some(0), "{summary:?}");
+    assert!(
+        progress.contains(&(SleepStep::Ledgers, Some(1)))
+            && progress.contains(&(SleepStep::Ledgers, Some(0))),
+        "{progress:?}"
+    );
+    assert_eq!(llm.requests().len(), 1, "one call for the segment");
+    assert_eq!(core.ledger_bodies().len(), 1);
+    core.shutdown().await;
+}

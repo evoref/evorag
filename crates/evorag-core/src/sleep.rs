@@ -10,13 +10,19 @@
 //! 接続ごと閉じるので、llama-server の処理も止まる (06 §4)。止めたところまでの結果は、作り直せるものだけを
 //! 残し、次の機会に続ける。電池で `on_battery = "stop"` のときと、空きが足りないときは、どちらも動かない。
 //! 要る手順は状態から求める (記録の有無を見る。job が無いことを「要らない」とみなさない)。
+//!
+//! **前景の実行** (`evorag sleep`、07 §5・04 §4 の「手動の実行」、[`start_foreground`]): 同じ手順を同じ関数
+//! ([`run_step`]) で、待機の時間・`memory.sleep_time`・電池の設定を見ずに、残りが無くなるまで続けて流す。「譲る」の
+//! 相手は利用者の中止の操作 (`Command::StopSleep` と、ほかの操作) で、止めたら手順が裏の処理と同じく飛んでいる
+//! 要求を落とし、止めたところまでを書いて終える。流している間は、裏の回 ([`run`]) は手順を動かさない (手順の鍵
+//! `Foreground::steps` を前景の実行が持つ)。
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use evorag_types::api::{BackgroundState, Event};
+use evorag_types::api::{BackgroundState, Event, SleepOutcome, SleepStep, SleepSummary};
 
 use crate::power::Power;
 use crate::{Inner, emit, is_running};
@@ -279,6 +285,14 @@ pub(crate) fn remaining_steps(inner: &Inner) -> Vec<String> {
     if !inner.sleep.enabled {
         return Vec::new();
     }
+    needed_steps(inner)
+        .into_iter()
+        .map(|s| format!("{s:?}"))
+        .collect()
+}
+
+/// 要る sleep-time の手順 (待たせているものも含む。起動の後の点検と退避は数えない。`memory.sleep_time` を見ない)。
+fn needed_steps(inner: &Inner) -> Vec<Step> {
     [
         (Step::Forget, crate::forgets::needed(inner)),
         (Step::Embed, crate::embedding::needed(inner)),
@@ -294,7 +308,7 @@ pub(crate) fn remaining_steps(inner: &Inner) -> Vec<String> {
     ]
     .into_iter()
     .filter(|(_, needed)| *needed)
-    .map(|(s, _)| format!("{s:?}"))
+    .map(|(s, _)| s)
     .collect()
 }
 
@@ -340,43 +354,300 @@ fn resting(inner: &Inner) -> BackgroundState {
 /// 裏の処理を回す。終了のときに止める (task を abort して待つ)。
 pub(crate) async fn run(inner: Arc<Inner>) {
     loop {
-        // 待たせている手順 (共有して、待ち合わせの判定でも見る)。
-        let backoff = inner
-            .backoff
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        // 操作の世代を、動かすと決める前に覚える (決めた後の操作を取りこぼさないため)。
-        let generation = inner.activity.generation();
-        match next(&inner, &backoff) {
-            Ok(step) => {
-                set_state(&inner, BackgroundState::Working);
-                let result = run_step(&inner, step, generation).await;
-                tracing::info!(?step, ?result, "background step");
-                set_state(&inner, resting(&inner));
-                show_pending(&inner);
-                if let Some(progressed) = result {
-                    // 終えたのに、進まずにまだ要る (保存できなかったなど) なら、しばらく待たせる。
-                    // 少しでも進んだ手順は待たせない (残りは次の回で続ける)。
-                    if !progressed && next(&inner, &backoff) == Ok(step) {
-                        tracing::warn!(?step, "background step still needed; backing off");
-                        inner
-                            .backoff
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(step, Instant::now());
-                    }
-                    continue;
-                }
-            }
-            Err(BackgroundState::Idle) => set_state(&inner, resting(&inner)),
-            Err(state) => set_state(&inner, state),
+        if round(&inner).await {
+            continue;
         }
         // 1 秒ごとに見直す。利用者の操作と、役割の変化 (`kick`) でも見直す。
         tokio::select! {
             () = tokio::time::sleep(Duration::from_secs(1)) => {}
             () = inner.activity.kicked() => {}
         }
+    }
+}
+
+/// 裏の処理の 1 回り。手順を動かし終えて、すぐに見直すなら真。前景の実行を始めたコアでは動かさない。
+async fn round(inner: &Arc<Inner>) -> bool {
+    if inner.foreground.active.load(Ordering::SeqCst) {
+        return false;
+    }
+    // 手順を動かす間は手順の鍵を持つ (前景の実行と同時に手順を動かさない)。
+    let Ok(_steps) = inner.foreground.steps.try_lock() else {
+        return false;
+    };
+    // 待たせている手順 (共有して、待ち合わせの判定でも見る)。
+    let backoff = inner
+        .backoff
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    // 操作の世代を、動かすと決める前に覚える (決めた後の操作を取りこぼさないため)。
+    let generation = inner.activity.generation();
+    match next(inner, &backoff) {
+        Ok(step) => {
+            set_state(inner, BackgroundState::Working);
+            let result = run_step(inner, step, generation).await;
+            tracing::info!(?step, ?result, "background step");
+            set_state(inner, resting(inner));
+            show_pending(inner);
+            if let Some(progressed) = result {
+                // 終えたのに、進まずにまだ要る (保存できなかったなど) なら、しばらく待たせる。
+                // 少しでも進んだ手順は待たせない (残りは次の回で続ける)。
+                if !progressed && next(inner, &backoff) == Ok(step) {
+                    tracing::warn!(?step, "background step still needed; backing off");
+                    inner
+                        .backoff
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(step, Instant::now());
+                }
+                return true;
+            }
+        }
+        Err(BackgroundState::Idle) => set_state(inner, resting(inner)),
+        Err(state) => set_state(inner, state),
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 前景の実行 (`evorag sleep`、07 §5)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// 前景の実行の状態。
+#[derive(Default)]
+pub(crate) struct Foreground {
+    /// 前景の実行を始めた (このコアでは、裏の回は手順を動かさない。`evorag sleep` は終えたら閉じる)。
+    active: std::sync::atomic::AtomicBool,
+    /// 流している (2 つ目の命令は受け付けない)。
+    running: std::sync::atomic::AtomicBool,
+    /// 手順を動かす間に持つ鍵 (裏の回と前景の実行が、同時に手順を動かさないため)。
+    steps: tokio::sync::Mutex<()>,
+    /// 始めた時刻 (進み具合の経過の時間)。
+    started: std::sync::Mutex<Option<Instant>>,
+    /// 流している task (終了のときに、止めさせてから待つ)。
+    task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Foreground {
+    /// 流している task を取り出す (終了のとき)。
+    pub(crate) fn take_task(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.task.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+/// 前景の実行を始める (`Command::Sleep`)。終えたら [`Event::SleepFinished`] を知らせる。流している間の 2 つ目の
+/// 命令は受け付けない (終えたときの知らせは 1 つ)。
+pub(crate) fn start_foreground(inner: &Arc<Inner>) {
+    if inner.foreground.running.swap(true, Ordering::SeqCst) {
+        tracing::warn!("a foreground sleep is already running");
+        return;
+    }
+    let worker = inner.clone();
+    let task = tokio::spawn(async move {
+        let summary = foreground(&worker).await;
+        tracing::info!(
+            outcome = ?summary.outcome,
+            segments = summary.segments,
+            ledgers = summary.ledgers,
+            output_tokens = summary.output_tokens,
+            elapsed_ms = summary.elapsed_ms,
+            remaining = ?summary.remaining,
+            remaining_segments = ?summary.remaining_segments,
+            "foreground sleep finished"
+        );
+        worker.foreground.running.store(false, Ordering::SeqCst);
+        emit(&worker, Event::SleepFinished { summary });
+    });
+    *inner
+        .foreground
+        .task
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(task);
+}
+
+/// 前景の実行の手順の名前。
+fn step_name(step: Step) -> SleepStep {
+    match step {
+        Step::Probe => SleepStep::Probe,
+        Step::Calibrate => SleepStep::Calibrate,
+        Step::Forget => SleepStep::Forget,
+        Step::Embed => SleepStep::Embed,
+        Step::Ledgers => SleepStep::Ledgers,
+        Step::Derive => SleepStep::Derive,
+        Step::SegmentKeys | Step::UnitKeys => SleepStep::Index,
+        Step::Profile => SleepStep::Profile,
+        Step::Cleanup => SleepStep::Cleanup,
+        Step::Backup => SleepStep::Backup,
+        Step::Notes | Step::Extract | Step::Verify | Step::FactTable => SleepStep::Legacy,
+    }
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// 前景の実行の進み具合を知らせる (流している間だけ)。
+fn progress(inner: &Inner, step: SleepStep, remaining: Option<usize>) {
+    if !inner.foreground.running.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(started) = *inner
+        .foreground
+        .started
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+    else {
+        return;
+    };
+    let steps = u32::try_from(foreground_remaining(inner).len()).unwrap_or(u32::MAX);
+    emit(
+        inner,
+        Event::SleepProgress {
+            step,
+            remaining: remaining.map(|n| u64::try_from(n).unwrap_or(u64::MAX)),
+            steps,
+            elapsed_ms: millis(started.elapsed()),
+        },
+    );
+}
+
+/// 区切りの呼び出しの手順の進み具合 (残りの区切りの数。区切りを読んだ後と、区切りを 1 つ終えるたび)。
+pub(crate) fn ledger_progress(inner: &Inner, remaining: usize) {
+    progress(inner, SleepStep::Ledgers, Some(remaining));
+}
+
+/// まだ要る手順 (起動の後の点検と、退避・整理も含む。待たせているものも含む。`memory.sleep_time` を見ない)。
+fn foreground_remaining(inner: &Inner) -> Vec<SleepStep> {
+    let started = inner.startup_done.load(Ordering::SeqCst);
+    let checks = [
+        (
+            Step::Probe,
+            inner.background_checks && crate::needs_probe(inner),
+        ),
+        (
+            Step::Calibrate,
+            inner.background_checks && crate::needs_calibration(inner),
+        ),
+    ];
+    let tail = [
+        (Step::Cleanup, started && crate::cleanup_needed(inner)),
+        (
+            Step::Backup,
+            started && inner.store.daily_backup_due(inner.backup_dir.as_deref()),
+        ),
+    ];
+    let mut out: Vec<SleepStep> = Vec::new();
+    let needed = checks
+        .into_iter()
+        .filter(|(_, n)| *n)
+        .map(|(s, _)| s)
+        .chain(needed_steps(inner))
+        .chain(tail.into_iter().filter(|(_, n)| *n).map(|(s, _)| s));
+    for s in needed {
+        let name = step_name(s);
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// 次に動かす手順 (起動の後の点検を先に。待たせている手順を除く)。
+fn next_foreground(inner: &Inner, skip: &HashMap<Step, Instant>) -> Option<Step> {
+    next_check(inner, skip).or_else(|| next_sleep(inner, skip))
+}
+
+/// 前景の実行の本体。終わり方とまとめを返す。
+async fn foreground(inner: &Arc<Inner>) -> SleepSummary {
+    let started = Instant::now();
+    // 利用者の中止の操作で止める (始める前の世代を覚え、変わったら止める。手順にも同じ世代を渡す)。
+    let generation = inner.activity.generation();
+    *inner
+        .foreground
+        .started
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(started);
+    inner.foreground.active.store(true, Ordering::SeqCst);
+    let stopped = || inner.activity.generation() != generation;
+    // 裏の回が動かしている手順と、起動の後の突き合わせ (索引・ベクトルの索引を開く・退避) を終えるまで待つ (落とすと
+    // 途中の結果を失うので、譲らせずに待つ)。待つ間も中止の操作で止める。
+    let mut steps_lock = None;
+    while !stopped() {
+        if steps_lock.is_none() {
+            steps_lock = inner.foreground.steps.try_lock().ok();
+        }
+        if steps_lock.is_some() && inner.startup_done.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let base = crate::ledgers::counters(inner);
+    let mut skip: HashMap<Step, Instant> = HashMap::new();
+    let mut outcome = None;
+    loop {
+        if stopped() || steps_lock.is_none() {
+            outcome = Some(SleepOutcome::Stopped);
+            break;
+        }
+        // 空きが足りないときは、裏の処理と同じく動かさない (03 §8)。
+        if !crate::has_space(inner) {
+            tracing::warn!("the foreground sleep stops: low disk space");
+            outcome = Some(SleepOutcome::LowSpace);
+            break;
+        }
+        let Some(step) = next_foreground(inner, &skip) else {
+            break;
+        };
+        if step != Step::Ledgers {
+            // 区切りの呼び出しは、区切りを読んだ後に手順が残りの数を知らせる。
+            let items = if step == Step::Embed {
+                crate::embedding::remaining(inner)
+            } else {
+                None
+            };
+            progress(inner, step_name(step), items);
+        }
+        set_state(inner, BackgroundState::Working);
+        let result = run_step(inner, step, generation).await;
+        tracing::info!(?step, ?result, "foreground step");
+        set_state(inner, BackgroundState::Idle);
+        show_pending(inner);
+        match result {
+            None => {
+                outcome = Some(SleepOutcome::Stopped);
+                break;
+            }
+            // 終えたのに、進まずにまだ要る (失敗した・繋がらない) 手順は、裏の処理と同じく待たせる (同じ失敗を
+            // 繰り返さない)。待たせた手順が残れば、手順の一部が失敗したとして終える。
+            Some(false) if next_foreground(inner, &skip) == Some(step) => {
+                tracing::warn!(?step, "foreground step still needed; it is left for later");
+                skip.insert(step, Instant::now());
+            }
+            Some(_) => {}
+        }
+    }
+    drop(steps_lock);
+    let remaining = foreground_remaining(inner);
+    let (memory, route) = crate::memory_role::resolve(inner);
+    let remaining_segments = matches!(route, crate::MemoryRoute::Call(_))
+        .then(|| u64::try_from(crate::ledgers::segments_to_call(inner).len()).unwrap_or(u64::MAX));
+    // 区切りの呼び出しを出せない (memory の役割を止めている・点検に通らない) ときは、呼ぶ区切りが残っているかも
+    // 判定できないので、片付け終えたとは言わない (07 §5 の 1。まとめに memory の状態を示す)。
+    let outcome = outcome.unwrap_or(if remaining.is_empty() && remaining_segments == Some(0) {
+        SleepOutcome::Done
+    } else {
+        SleepOutcome::Failed
+    });
+    let now = crate::ledgers::counters(inner);
+    SleepSummary {
+        outcome,
+        segments: now.called.saturating_sub(base.called),
+        ledgers: now.written.saturating_sub(base.written),
+        output_tokens: now.output_tokens.saturating_sub(base.output_tokens),
+        elapsed_ms: millis(started.elapsed()),
+        remaining,
+        remaining_segments,
+        memory,
     }
 }
 

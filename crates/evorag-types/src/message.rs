@@ -1157,6 +1157,50 @@ message_keys! {
     CliHelpReset => "cli.help.reset",
     CliHelpResetOld => "cli.help.reset_old",
     CliHelpResetYes => "cli.help.reset_yes",
+    CliHelpSleep => "cli.help.sleep",
+    CliHelpSleepYes => "cli.help.sleep_yes",
+    /// `evorag sleep` (07 §5): 始めた (止め方を示す)。
+    CliSleepStarted => "cli.sleep.started",
+    /// `evorag sleep`: 電池で動いている (続けるかを尋ねる)。
+    CliSleepAskBattery => "cli.sleep.ask_battery",
+    /// `evorag sleep`: 電池の問いに y 以外を答えた (何も変えずに 1 で終わる)。
+    CliSleepDeclined => "cli.sleep.declined",
+    /// `evorag sleep`: 進み具合の 1 行 (件数を数えない手順)。引数: `elapsed`・`step`・`steps`。
+    CliSleepProgress => "cli.sleep.progress",
+    /// `evorag sleep`: 進み具合の 1 行 (残りの件数のある手順)。引数: `elapsed`・`step`・`count`・`steps`。
+    CliSleepProgressCount => "cli.sleep.progress_count",
+    /// `evorag sleep`: 止める操作を受けた (書き終えたものを残してから終わる)。
+    CliSleepStopping => "cli.sleep.stopping",
+    /// `evorag sleep`: 残りが無くなった。引数: `segments`・`ledgers`・`tokens`・`elapsed`。
+    CliSleepDone => "cli.sleep.done",
+    /// `evorag sleep`: 止めた。引数: `segments`・`ledgers`・`tokens`・`elapsed`。
+    CliSleepStopped => "cli.sleep.stopped",
+    /// `evorag sleep`: 手順の一部が終わらなかった。引数: `segments`・`ledgers`・`tokens`・`elapsed`。
+    CliSleepFailed => "cli.sleep.failed",
+    /// `evorag sleep`: 空きが足りないので止めた。引数: `segments`・`ledgers`・`tokens`・`elapsed`。
+    CliSleepLowSpace => "cli.sleep.low_space",
+    /// `evorag sleep`: 残っている手順。引数: `steps` (`ui.sep.comma` で並べた手順の名前)。
+    CliSleepRemaining => "cli.sleep.remaining",
+    /// `evorag sleep`: 呼び直すかの判定に当たる区切りの残り。引数: `count`。
+    CliSleepRemainingSegments => "cli.sleep.remaining_segments",
+    /// `evorag sleep`: 区切りの呼び出しを止めている (モデルの点検に通らない、06 §2.1)。
+    CliSleepMemoryStopped => "cli.sleep.memory_stopped",
+    /// `evorag sleep`: 区切りの呼び出しが、モデルの点検を待っている (点検が終わらなかった)。
+    CliSleepMemoryPending => "cli.sleep.memory_pending",
+    /// `evorag sleep`: 続きは次の `evorag sleep` か TUI の裏の処理で進む。
+    CliSleepContinueLater => "cli.sleep.continue_later",
+    /// `evorag sleep` の手順の名前 (進み具合と残りの行)。
+    CliSleepStepProbe => "cli.sleep.step.probe",
+    CliSleepStepCalibrate => "cli.sleep.step.calibrate",
+    CliSleepStepForget => "cli.sleep.step.forget",
+    CliSleepStepEmbed => "cli.sleep.step.embed",
+    CliSleepStepLedgers => "cli.sleep.step.ledgers",
+    CliSleepStepDerive => "cli.sleep.step.derive",
+    CliSleepStepIndex => "cli.sleep.step.index",
+    CliSleepStepProfile => "cli.sleep.step.profile",
+    CliSleepStepCleanup => "cli.sleep.step.cleanup",
+    CliSleepStepBackup => "cli.sleep.step.backup",
+    CliSleepStepLegacy => "cli.sleep.step.legacy",
     /// `/model` の memory の役割で、`llm.memory` を設定していない (chat と同じモデルを使う、06 §2.1)。
     UiRoleStatusSameAsChat => "ui.role_status.same_as_chat",
     /// 状態の行: memory の役割を使えず、chat で区切りの呼び出しをしている (06 §2.1)。

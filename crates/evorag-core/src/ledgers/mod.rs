@@ -61,6 +61,24 @@ pub(crate) struct State {
     consecutive: u32,
     /// 呼び出しを止めた呼ぶ先と理由。呼ぶ先 (model_key・`build_info`・要求の付け足し) が変われば試し直す。
     halted: Option<(HaltKey, HaltReason)>,
+    /// このプロセスの間の数 (前景の実行のまとめ、07 §5)。
+    counters: Counters,
+}
+
+/// 区切りの呼び出しの数 (このプロセスの間。前景の実行は、始めた時との差をまとめに出す、07 §5)。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Counters {
+    /// B2 の要求を 1 つ以上送った区切りの数。
+    pub(crate) called: u64,
+    /// 書いた台帳の数 (止めて途中まで書いた `partial` を含む)。
+    pub(crate) written: u64,
+    /// 書いた台帳の生成トークン数の合計。
+    pub(crate) output_tokens: u64,
+}
+
+/// 今の数。
+pub(crate) fn counters(inner: &Inner) -> Counters {
+    state(inner).counters
 }
 
 fn state(inner: &Inner) -> std::sync::MutexGuard<'_, State> {
@@ -337,7 +355,9 @@ pub(crate) async fn run(inner: &Arc<Inner>, generation: u64) -> Option<bool> {
         target: &target,
         forgets_seen: snap.forgets_seen,
     };
-    for work in &snap.work {
+    // 前景の実行の進み具合 (残りの区切りの数、07 §5)。
+    crate::sleep::ledger_progress(inner, snap.work.len());
+    for (i, work) in snap.work.iter().enumerate() {
         // 読んだ後に会話・指示・呼ぶ先が変わったら、読み直す (読んだ時の本文を使い回さない)。
         if state(inner).version != version {
             return Some(true);
@@ -379,6 +399,7 @@ pub(crate) async fn run(inner: &Arc<Inner>, generation: u64) -> Option<bool> {
             Done::Busy | Done::Retry | Done::Halted => return Some(false),
             Done::Unreachable => return target_lost(inner, &call),
         }
+        crate::sleep::ledger_progress(inner, snap.work.len() - i - 1);
     }
     state(inner).clean = Some(version);
     Some(progressed)
