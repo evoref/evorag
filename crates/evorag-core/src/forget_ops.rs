@@ -334,6 +334,22 @@ impl Drop for Forgetting {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .forgetting = false;
+        // 印が下りるのを待つ台帳の保存を起こす (04 §7.2 の「止めた区切りの呼び出しの台帳」)。
+        self.0.forget_done.notify_waiters();
+    }
+}
+
+/// 忘れるの途中の印が下りるまで待つ (ロックを持たずに呼ぶ)。
+pub(crate) async fn until_not_forgetting(inner: &Inner) {
+    loop {
+        let done = inner.forget_done.notified();
+        tokio::pin!(done);
+        // 印を見る前に待つ準備をする (見てから待つまでの間に下りた知らせを取りこぼさない)。
+        done.as_mut().enable();
+        if !crate::forgetting(inner) {
+            return;
+        }
+        done.await;
     }
 }
 

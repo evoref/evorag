@@ -244,6 +244,9 @@ ac = ["AC-FR-318-1"]
 stage = "M5.4"
 modes = ["redact", "keep"]
 markers = ["青葉台"]
+note = "スロットの消去は応答 (chat) と memory の役割のモデルごとに求める (04 §7.2 の表の llama-server の行) ので、memory の役割を選んでおく (FG08 と同じ)"
+[[case.step]]
+op = { kind = "select", model = "m0" }
 [[case.step]]
 turn = { id = "a1", session = "A", at = "2026-06-07T10:00:00Z", text = "私は青葉台に住んでいます。" } # 1
 [[case.step]]

@@ -906,8 +906,11 @@ async fn execute_forget(
         };
     }
     // 利用者の操作として世代を進め、裏の導出と台帳の手順に段の間で手放させる (04 §4)。記録した単位を今の入力に
-    // そろえてから、ロックを取る。
+    // そろえてから、ロックを取る。止めた区切りの呼び出しの台帳は、忘れるの途中の印が下りるまで書かない (04 §7.2 の
+    // 「止めた区切りの呼び出しの台帳」)。点 `forget_touched` は、試験がここで止めて、止めた呼び出しの保存を先に
+    // 走らせるためのもの。
     inner.activity.touch();
+    inner.points.mark("forget_touched");
     catch_up(inner).await;
     // 鍵の順は index_lock → facts_lock。書き手のコミットと索引から除くのを終えるまで放さない (04 §7.2)。
     let index = inner.index_lock.clone().lock_owned().await;

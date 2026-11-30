@@ -120,7 +120,17 @@ pub(super) async fn save(
     first: Option<Id>,
     target: Target,
 ) -> Saved {
-    let lock = inner.facts_lock.clone().lock_owned().await;
+    // 忘れるの途中は、印が下りてから書く (止めた呼び出しの台帳を、忘れるのコミットの後に、書く前の確かめと掃除に
+    // 通す。先に書かせると、伏せ字にしたときに捨てるか、忘れるの掃除を受けて残すかが、時機で変わる。04 §7.2 の
+    // 「止めた区切りの呼び出しの台帳」)。ロックを取る間に印が立ったときは、放して待ち直す。
+    let lock = loop {
+        crate::forget_ops::until_not_forgetting(inner).await;
+        let lock = inner.facts_lock.clone().lock_owned().await;
+        if !crate::forgetting(inner) {
+            break lock;
+        }
+        drop(lock);
+    };
     let worker = inner.clone();
     let task = tokio::spawn(async move {
         let _lock = lock;
