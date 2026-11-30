@@ -133,6 +133,12 @@ pub(crate) fn needed(inner: &Inner) -> bool {
     })
 }
 
+/// 埋め込みの残りの件数 (前景の実行の進み具合、07 §5)。埋め込みのモデルが無ければ `None`。
+pub(crate) fn remaining(inner: &Inner) -> Option<usize> {
+    let (_, key) = embedder(inner)?;
+    Some(missing(inner, &key).0.len())
+}
+
 /// 作り直しの進み具合 (足りないものが多いときだけ。百分率)。
 pub(crate) fn rebuilding(inner: &Inner) -> Option<u8> {
     let (_, key) = embedder(inner)?;

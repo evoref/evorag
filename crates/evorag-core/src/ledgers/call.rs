@@ -378,6 +378,8 @@ impl Calling<'_> {
         let mut tokens = LedgerTokens::default();
         let mut flow = Flow::default();
         let mut next = flow.start(call.requests.len());
+        // 要求を送ったか (前景の実行のまとめの区切りの数、07 §5)。
+        let mut sent = false;
         let (stopped, gave_up) = loop {
             let i = match next {
                 Next::Send(i) => i,
@@ -416,6 +418,10 @@ impl Calling<'_> {
             };
             let request = &call.requests[i];
             let req = super::chat_request(request, &self.call.extra, self.call.slot);
+            if !sent {
+                sent = true;
+                state(inner).counters.called += 1;
+            }
             // 要求が飛んでいる間の印 (忘れるが、止まったことを確かめる、04 §7.2)。
             let in_flight = inner.activity.request();
             let streamed = stream(&*self.call.client, req, stop).await;
@@ -496,8 +502,16 @@ impl Calling<'_> {
             }
         };
         let first = work.body.pairs.first().copied();
+        let output_tokens = u64::from(body.tokens.output);
         let saved = save(inner, body, first, self.target.clone()).await;
-        state(inner).server_errors.remove(&work.id);
+        {
+            let mut st = state(inner);
+            st.server_errors.remove(&work.id);
+            if saved == Saved::Written {
+                st.counters.written += 1;
+                st.counters.output_tokens += output_tokens;
+            }
+        }
         match (saved, stopped) {
             (_, true) => Done::Stopped,
             (Saved::Written, false) => Done::Written,

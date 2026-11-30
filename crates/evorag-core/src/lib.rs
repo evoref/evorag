@@ -284,6 +284,8 @@ struct Inner {
     /// 裏の処理 (sleep-time) の task (終了のときに止める)。
     sleep_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     sleep: sleep::SleepConfig,
+    /// 前景の実行 (`evorag sleep`、07 §5) の状態。
+    foreground: sleep::Foreground,
     /// 利用者の操作 (裏の処理を止め、アイドルの判定に使う、04 §4)。
     activity: Activity,
     /// 裏の処理の状態 (状態の行)。
@@ -751,6 +753,7 @@ impl Core {
             aux_task: Mutex::new(None),
             sleep_task: Mutex::new(None),
             sleep: cfg.sleep,
+            foreground: sleep::Foreground::default(),
             activity: Activity::new(),
             background_state: Mutex::new(evorag_types::api::BackgroundState::Idle),
             working: std::sync::atomic::AtomicBool::new(false),
@@ -1528,6 +1531,12 @@ impl Core {
         if let Some((stop, task)) = command_loop {
             let _ = stop.send(());
             let _ = task.await;
+        }
+        // 前景の実行は、落とさずに止めさせてから待つ (止めた区切りの呼び出しの台帳を書かせる、04 §5.2.1 の「止められた
+        // とき」)。
+        if let Some(t) = self.inner.foreground.take_task() {
+            self.inner.activity.touch();
+            let _ = t.await;
         }
         for slot in [&self.inner.aux_task, &self.inner.sleep_task] {
             let t = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -2489,6 +2498,10 @@ async fn handle_command(inner: &Arc<Inner>, cmd: Command) {
         } => unit_ops::forget(inner, target, options, plan),
         Command::ShowOldRoot => old_root::show(inner),
         Command::DisposeOldRoot { missing_ok } => old_root::dispose(inner, missing_ok),
+        // 前景の実行は task で流す (命令の待ち行列を止めない。止める命令を受けるため)。
+        Command::Sleep => sleep::start_foreground(inner),
+        // 利用者の中止の操作 (04 §4 の「譲る」): 前景の実行の手順が、飛んでいる要求を止めて書き終えたものを残す。
+        Command::StopSleep => inner.activity.touch(),
         _ => {}
     }
 }

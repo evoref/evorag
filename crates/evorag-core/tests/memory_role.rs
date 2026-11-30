@@ -387,6 +387,37 @@ async fn without_llm_memory_a_chat_model_that_fails_the_probe_stops_segment_call
     core.shutdown().await;
 }
 
+/// 区切りの呼び出しを止めている (memory の点検に通らない) 根の前景の実行 (`evorag sleep`) は、呼ぶ区切りが
+/// 残っているかを判定できないので、片付け終えたとは言わずに `Failed` (終了コード 1) で終え、memory の状態を示す。
+///
+/// verifies: FR-319, 07 §5 (evorag sleep の終了コード)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_foreground_sleep_does_not_say_done_while_segment_calls_are_stopped() {
+    use evorag_types::api::SleepOutcome;
+    let dir = TempDir::new("memory-stop-sleep");
+    let broken_chat = chat_server(
+        r#"{"events": [{"reasoning": "考え中"}, {"done": {}}]},
+           {"events": [{"delta": "1 2 3"}, {"done": {"prompt_tokens": 300, "completion_tokens": 11}}]}"#,
+    );
+    let (core, mut rx, _) = start(dir.path(), 1, broken_chat, None, true).await;
+    assert!(matches!(core.memory_route(), MemoryRoute::Stopped));
+    core.command(Command::Sleep);
+    let summary = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Event::SleepFinished { summary } = rx.recv().await.expect("events") {
+                return summary;
+            }
+        }
+    })
+    .await
+    .expect("the foreground sleep ends");
+    assert_eq!(summary.outcome, SleepOutcome::Failed, "{summary:?}");
+    assert_eq!(summary.exit_code(), 1);
+    assert_eq!(summary.remaining_segments, None, "{summary:?}");
+    assert_eq!(summary.memory, MemoryState::Stopped, "{summary:?}");
+    core.shutdown().await;
+}
+
 /// 点検に通らなかった memory も、`llm.memory.request_extra` を直せば (model_key が同じでも) 点検し直し、通れば
 /// memory で呼ぶ (06 §3.3 の例外)。
 #[tokio::test(flavor = "multi_thread")]
