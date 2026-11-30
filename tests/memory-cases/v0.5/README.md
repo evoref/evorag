@@ -142,8 +142,8 @@ v0.5 の書き込みの経路 (区切り・台帳・関門・導出、04) と統
 | `doctor_absent` | `doctor` が報告してはならない項目の名前の並び (書いた項目が無いことを確かめる。組の写しで戻した欠けが、欠けた組に数えられないことなど) |
 | `needs_call` | 呼び直すかの判定 (`needs_call`) が真の区切りの名前の集合 (完全に比べる) |
 | `chunks` | `{ turn, rev }` の並び。そのターンのチャンクが、その改訂の番号で索引にあり、前の改訂の番号のものが今と前の世代のどの索引にも無い |
-| `scan` | `{ absent = [...], places = [...] }`。`absent` の文字列 (既定は事例の `markers`) が、`places` の置き場所のバイト列に無い。置き場所の名前は `turns`・`ledgers`・`units`・`seg_keys`・`unit_keys`・`embeddings`・`chunks`・`lex_index`・`vec_index`・`profile`・`prefetch`・`quarantine`・`journal`・`backups`・`export`・`b2_request` (これまでのすべての区切りの呼び出しの要求)・`chat_request`・`observations` (ターンの観測値 `obs`)・`db_file` (compact の後の `evorag.redb` のファイル)・`old_root`・`backup_dir` |
-| `old_root` | `{ intact, exists }`。`intact = true` は古い根のすべてのファイルの SHA-256 と更新時刻が取り込みの前と同じ |
+| `scan` | `{ absent = [...], places = [...] }`。`absent` の文字列 (既定は事例の `markers`) が、`places` の置き場所のバイト列に無い。置き場所の名前は `turns`・`ledgers`・`units`・`seg_keys`・`unit_keys`・`embeddings`・`chunks`・`lex_index`・`vec_index`・`profile`・`prefetch`・`quarantine`・`journal`・`backups`・`export`・`b2_request` (これまでのすべての区切りの呼び出しの要求)・`chat_request`・`observations` (ターンの観測値 `obs`)・`db_file` (compact の後の `evorag.redb` のファイル)・`old_root` (取り込みの後の古い根のフォルダと、その消しかけの `*.deleting-*`)・`backup_dir` (外の退避の置き場所 `storage.backup_dir` のうち、今の根のものでない退避。古い根の退避) |
+| `old_root` | `{ intact, exists }`。`intact = true` は古い根のすべてのファイルの SHA-256 と更新時刻が取り込みの前と同じ (ロックのファイルは除く。`dispose_old_root` の `changed = true` の後は、v0.4 で使った後と同じ) |
 | `new_root` | `import-v04` の新しい根の状態: `"swapped"` (入れ替わった)・`"swapped_or_absent"` (入れ替わったか、作りかけが消えているかのどちらか) |
 | `root` | `{ exists }`。今のデータ根のフォルダ (と `*.deleting-*`) があるか |
 | `others_intact` | true なら、ほかのデータ根・その退避・データ根のフォルダの外のファイルが変わらない |
