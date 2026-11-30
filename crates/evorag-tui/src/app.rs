@@ -2890,7 +2890,7 @@ mod tests {
     /// 今の値が消えた属性と指示だけが残る属性にも振り、印と理由を付ける。自由記述の属性は名前のまま、出来事は
     /// 見出しの下に日付を付けて並べる。前に見てから変わった行に印を付ける。
     ///
-    /// verifies: AC-FR-310-2
+    /// verifies: AC-FR-310-2, AC-FR-310-3 (`/memory` が単位の一覧と番号を示す)
     #[test]
     fn the_fact_list_opens_in_a_panel_with_numbers_and_marks() {
         let mut a = app();
@@ -3056,7 +3056,7 @@ mod tests {
     /// `/private F<n>` は確認の画面を出し、既定 (後継まで) のまま Enter で実行できる。↑↓ で「この値だけ」を選べる。
     /// 多値の属性では兄弟の値が対象にならないことを、`llm.allow_remote` の構成では外へ出うることを書く。
     ///
-    /// verifies: AC-FR-308-1
+    /// verifies: AC-FR-308-1, AC-FR-310-3 (番号で `/private`)
     #[test]
     fn private_asks_with_the_scope_and_sends_the_row_reference() {
         let mut a = app();
@@ -3262,6 +3262,8 @@ mod tests {
 
     /// accept は矛盾の行にだけ。history は辞書の属性の `world` の行 (値の無い行を含む) にだけ当てられ、自由記述の
     /// 属性と出来事には当てられない。revert は履歴の番号 (H) を取る。
+    ///
+    /// verifies: AC-FR-310-3 (番号で `/memory accept`・`history`・`revert`)
     #[test]
     fn accept_history_and_revert_use_their_own_numbers() {
         let mut a = app();
@@ -3333,7 +3335,7 @@ mod tests {
     /// 指した行が変わっていたときは「一覧が更新されました」と出し、新しい一覧を出して番号をそれに結び付ける
     /// (04 §7.1)。操作が済んだときも、新しい一覧を出す。
     ///
-    /// verifies: AC-FR-310-2
+    /// verifies: AC-FR-310-2, AC-FR-310-3 (一覧の後に対象が変わったら実行せずに知らせる)
     #[test]
     fn an_outdated_list_is_replaced_and_numbers_follow_the_new_one() {
         let mut a = app();
@@ -3530,7 +3532,7 @@ mod tests {
     /// 見本が古くなっていたら新しい見本に置き換え、もう一度 Enter を待つ。忘れた後は新しい一覧に番号を結び付け
     /// 直し、`broken/` にファイルがあれば消すかを尋ねる。
     ///
-    /// verifies: 04 §7.1 (確認の画面、見本と計画)、07 §3 (`/forget`)
+    /// verifies: AC-FR-310-3 (番号で `/forget`), 04 §7.1 (確認の画面、見本と計画)、07 §3 (`/forget`)
     #[test]
     fn forget_confirms_with_a_preview_and_sends_the_plan_hash() {
         let mut a = app();

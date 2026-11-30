@@ -390,6 +390,8 @@ mod tests {
     }
 
     /// 入力を変える成分のどれを変えても指紋が変わり、台帳の順は効かない (09 §3.5.1)。
+    ///
+    /// verifies: AC-FR-315-2 (台帳・指示・辞書の版のどれを変えても指紋が合わなくなる), 04 §5.3 (導出の指紋)
     #[test]
     fn every_component_changes_the_fingerprint() {
         let v = versions();

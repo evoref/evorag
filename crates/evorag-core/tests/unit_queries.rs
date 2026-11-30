@@ -985,3 +985,412 @@ async fn a_redacted_utterance_is_chunked_again_at_its_new_revision() {
         "{before:?}"
     );
 }
+
+/// 指示の封筒 (ID の順の (ID, 封筒のバイト列))。封筒は ID・種類・版・時刻・書き手・本体を含む。
+fn directive_envelopes(core: &Core) -> Vec<(Id, Vec<u8>)> {
+    let mut out: Vec<(Id, Vec<u8>)> = core
+        .records(evorag_memory::KIND_DIRECTIVE)
+        .into_iter()
+        .map(|e| (e.id, e.encode(b"")))
+        .collect();
+    out.sort_by_key(|(id, _)| *id);
+    out
+}
+
+/// 履歴の値の行の参照 (`/memory history`)。
+async fn history_refs(
+    core: &Core,
+    rx: &mut UnboundedReceiver<Event>,
+    aspect: &str,
+) -> Vec<(UnitRef, String)> {
+    core.command(Command::ShowUnitHistory {
+        group: FactGroupKey {
+            subject: FactSubject::User,
+            attribute: aspect.into(),
+        },
+    });
+    let Event::UnitHistoryInfo { history } =
+        event_of(rx, |e| matches!(e, Event::UnitHistoryInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    history
+        .items
+        .iter()
+        .map(|h| (h.key.clone(), h.value.clone()))
+        .collect()
+}
+
+async fn units_list(core: &Core, rx: &mut UnboundedReceiver<Event>) -> evorag_types::api::UnitList {
+    core.command(Command::ShowUnits);
+    let Event::UnitsInfo { list } = event_of(rx, |e| matches!(e, Event::UnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    list
+}
+
+/// 値 `value` の行の参照。
+fn row_of(list: &evorag_types::api::UnitList, aspect: &str, value: &str) -> UnitRef {
+    value_rows(list, aspect)
+        .into_iter()
+        .find(|r| r.1 == value)
+        .unwrap_or_else(|| panic!("no row {value} in {list:?}"))
+        .0
+}
+
+/// 港南台 → 京都 (主語を明示した言い直しで置き換える) → 霧笛町 (主語も変化の語も無いので `Contested`) の 3 つの
+/// セッション。最後のセッションでは趣味 (多値) も言う。B2 の答えも返す。
+fn seed_three(root: &Path) -> ReplayClient {
+    let seed = Seed::open(root, NOW - 90 * MIN, 1);
+    seed.probe();
+    let a = seed.session("前の住まい");
+    seed.pair(a, "私は港南台に住んでいます。", "いい街ですね。");
+    seed.clock.advance(20 * MIN);
+    let b = seed.session("住まい");
+    seed.pair(b, "私は京都に住んでいます。", "古い街ですね。");
+    seed.clock.advance(20 * MIN);
+    let c = seed.session("近所");
+    seed.pair(c, "霧笛町に住んでるよ。", "海の近くですね。");
+    seed.pair(c, "趣味は将棋です。", "いいですね。");
+    chat(&[
+        output(&["港南台"], &[unit(1, "residence", "港南台")]),
+        output(&["京都"], &[unit(1, "residence", "京都")]),
+        output(
+            &["霧笛町"],
+            &[unit(1, "residence", "霧笛町"), unit(2, "hobby", "将棋")],
+        ),
+    ])
+}
+
+/// 番号の操作 (`/private`・`/private off`・`/memory accept`・`/memory revert`・`/forget` の見本と実行) は、一覧を
+/// 表示した後に台帳が足されて導き直され、指した行の状態が変わっていたら、実行せずに「一覧が更新されました」で新しい
+/// 一覧を返す (指示は 1 件も増えない)。
+///
+/// verifies: AC-FR-310-3, 04 §7.1 (番号: 操作は今の入力から導き直した結果で照合する), 07 §3 (`/memory`)
+#[tokio::test(flavor = "multi_thread")]
+async fn numbers_shown_before_a_new_derivation_are_rejected() {
+    let dir = TempDir::new("unit-numbers-outdated");
+    let root = dir.path().to_path_buf();
+    let llm = seed_three(&root);
+    let (core, mut rx) = start(&root, NOW, &llm).await;
+    run_background(&core).await;
+    let list = units_list(&core, &mut rx).await;
+    let live = row_of(&list, "residence", "京都");
+    let contested = row_of(&list, "residence", "霧笛町");
+    assert_eq!(live.state, Some(evorag_types::api::FactStatus::Live));
+    assert_eq!(
+        contested.state,
+        Some(evorag_types::api::FactStatus::Contested)
+    );
+    let history = history_refs(&core, &mut rx, "residence").await;
+    let old = history
+        .iter()
+        .find(|h| h.1 == "港南台")
+        .expect("a history value")
+        .0
+        .clone();
+    let options = evorag_types::api::ForgetOptions {
+        redact: true,
+        history: false,
+        echo: true,
+        others: false,
+    };
+    core.command(Command::PreviewUnitForget {
+        target: contested.clone(),
+        options,
+    });
+    let preview = match event_of(&mut rx, |e| {
+        matches!(
+            e,
+            Event::UnitForgetPreviewInfo { .. } | Event::UnitForgetRejected { .. }
+        )
+    })
+    .await
+    {
+        Event::UnitForgetPreviewInfo { preview } => preview,
+        other => panic!("no preview: {other:?}"),
+    };
+    let hash = preview.plan.expect("a plan");
+    core.shutdown().await;
+
+    // 一覧の後に、霧笛町を別のターンで言い直し (今の値になる)、港南台を主語を明示して言い直す (今の値に戻る)。
+    {
+        let seed = Seed::open(&root, NOW + MIN, 9);
+        let d = seed.session("引っ越し");
+        seed.pair(d, "霧笛町に住んでるよ。", "そうでしたね。");
+        seed.pair(d, "私は港南台に住んでいます。", "戻ったのですね。");
+    }
+    let llm = chat(&[output(
+        &["引っ越し"],
+        &[
+            unit(1, "residence", "霧笛町"),
+            unit(2, "residence", "港南台"),
+        ],
+    )]);
+    let (core, mut rx) = start(&root, NOW + 40 * MIN, &llm).await;
+    run_background(&core).await;
+    let fresh = units_list(&core, &mut rx).await;
+    assert_eq!(
+        value_rows(&fresh, "residence")
+            .into_iter()
+            .map(|r| r.1)
+            .collect::<Vec<_>>(),
+        ["港南台"],
+        "derived again: {fresh:?}"
+    );
+    let before = directive_envelopes(&core);
+
+    let outdated = ("error.facts.list_outdated".to_owned(), true);
+    core.command(Command::SetUnitPrivate {
+        target: live.clone(),
+        scope: PrivateScope::Successors,
+    });
+    assert_eq!(rejected_with(&mut rx).await, outdated, "private");
+    core.command(Command::UnsetUnitPrivate {
+        target: UnitRowRef::Value(live.clone()),
+        directives: Vec::new(),
+    });
+    assert_eq!(rejected_with(&mut rx).await, outdated, "private off");
+    core.command(Command::AcceptUnit {
+        target: contested.clone(),
+    });
+    assert_eq!(rejected_with(&mut rx).await, outdated, "accept");
+    core.command(Command::RevertUnit { target: old });
+    assert_eq!(rejected_with(&mut rx).await, outdated, "revert");
+    for target in [live, contested.clone()] {
+        core.command(Command::PreviewUnitForget { target, options });
+        let ev = event_of(&mut rx, |e| {
+            matches!(
+                e,
+                Event::UnitForgetPreviewInfo { .. } | Event::UnitForgetRejected { .. }
+            )
+        })
+        .await;
+        let Event::UnitForgetRejected { error, list, .. } = ev else {
+            panic!("the forget preview was not rejected: {ev:?}");
+        };
+        assert_eq!(error.key.as_str(), "error.facts.list_outdated");
+        assert!(list.is_some(), "a fresh list");
+    }
+    core.command(Command::ForgetUnit {
+        target: contested,
+        options,
+        plan: hash,
+    });
+    let ev = event_of(&mut rx, |e| {
+        matches!(
+            e,
+            Event::UnitForgotten { .. } | Event::UnitForgetRejected { .. }
+        )
+    })
+    .await;
+    let Event::UnitForgetRejected { error, .. } = ev else {
+        panic!("the forget was not rejected: {ev:?}");
+    };
+    assert_eq!(error.key.as_str(), "error.facts.list_outdated");
+    core.settle_background().await;
+    let after = directive_envelopes(&core);
+    let units = units_list(&core, &mut rx).await;
+    core.shutdown().await;
+    assert_eq!(after, before, "no directive is added");
+    assert_eq!(units, fresh, "the units are as they were");
+}
+
+/// `/memory accept` は `Contested` の値の行にだけ当たり、その値を今の値にする (前の今の値は履歴に移る)。今の値の行は
+/// 採れない。
+///
+/// verifies: AC-FR-310-3 (`/memory accept` を番号で), 04 §7.4・§7.5 (`accept`)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contested_value_is_accepted_by_its_number() {
+    let dir = TempDir::new("unit-accept");
+    let root = dir.path().to_path_buf();
+    let llm = seed_three(&root);
+    let (core, mut rx) = start(&root, NOW, &llm).await;
+    run_background(&core).await;
+    let list = units_list(&core, &mut rx).await;
+    let live = row_of(&list, "residence", "京都");
+    let contested = row_of(&list, "residence", "霧笛町");
+    let before = directive_envelopes(&core);
+
+    core.command(Command::AcceptUnit { target: live });
+    assert_eq!(rejected_with(&mut rx).await.0, "error.facts.not_allowed");
+    assert_eq!(directive_envelopes(&core), before);
+
+    core.command(Command::AcceptUnit { target: contested });
+    let list = updated(&mut rx).await;
+    let rows = value_rows(&list, "residence");
+    assert_eq!(
+        rows.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(),
+        ["霧笛町"],
+        "{list:?}"
+    );
+    assert_eq!(
+        rows[0].0.state,
+        Some(evorag_types::api::FactStatus::Live),
+        "{rows:?}"
+    );
+    let history: Vec<String> = history_refs(&core, &mut rx, "residence")
+        .await
+        .into_iter()
+        .map(|h| h.1)
+        .collect();
+    let added: Vec<DirectiveBody> = core
+        .records(evorag_memory::KIND_DIRECTIVE)
+        .into_iter()
+        .map(|e| e.body_as().expect("a directive"))
+        .collect();
+    core.shutdown().await;
+    assert!(history.contains(&"京都".to_owned()), "{history:?}");
+    assert_eq!(added.len(), before.len() + 1);
+    assert_eq!(added[added.len() - 1].op(), DirectiveOp::Accept);
+}
+
+/// 指示は追記だけ: 番号の操作 (private・解除・採る・戻す・忘れる・印を解く・セッションの削除) は、どれも新しい ID の
+/// 指示を足すだけで、前からある指示の封筒 (ID・時刻・書き手・本体) をバイト列まで変えない。
+///
+/// verifies: AC-FR-317-4 (指示は追記だけ), 04 §7.5 (指示を作る細目), 03 §3.4
+#[tokio::test(flavor = "multi_thread")]
+async fn operations_only_append_directives() {
+    let dir = TempDir::new("unit-append-only");
+    let root = dir.path().to_path_buf();
+    let llm = seed_three(&root);
+    let (core, mut rx) = start(&root, NOW, &llm).await;
+    run_background(&core).await;
+    let mut seen = directive_envelopes(&core);
+    assert!(seen.is_empty(), "{seen:?}");
+    // 操作の後の指示の封筒: 前からある封筒はそのままで、後ろに新しい ID の封筒が足される。
+    let appended = |seen: &mut Vec<(Id, Vec<u8>)>, now: Vec<(Id, Vec<u8>)>, op: &str| {
+        assert!(now.len() > seen.len(), "{op}: no directive was added");
+        assert_eq!(
+            &now[..seen.len()],
+            &seen[..],
+            "{op}: an earlier directive changed"
+        );
+        let last = seen.last().map(|(id, _)| *id);
+        assert!(
+            now[seen.len()..].iter().all(|(id, _)| Some(*id) > last),
+            "{op}: the new directives have new IDs"
+        );
+        *seen = now;
+    };
+
+    // private と、その解除。
+    let list = units_list(&core, &mut rx).await;
+    core.command(Command::SetUnitPrivate {
+        target: row_of(&list, "residence", "京都"),
+        scope: PrivateScope::Successors,
+    });
+    let list = updated(&mut rx).await;
+    appended(&mut seen, directive_envelopes(&core), "private");
+    let (key, _, directives) = value_rows(&list, "residence")
+        .into_iter()
+        .find(|r| r.1 == "京都")
+        .expect("the private row");
+    core.command(Command::UnsetUnitPrivate {
+        target: UnitRowRef::Value(key),
+        directives,
+    });
+    let list = updated(&mut rx).await;
+    appended(&mut seen, directive_envelopes(&core), "private off");
+
+    // 採る・戻す。
+    core.command(Command::AcceptUnit {
+        target: row_of(&list, "residence", "霧笛町"),
+    });
+    updated(&mut rx).await;
+    appended(&mut seen, directive_envelopes(&core), "accept");
+    let old = history_refs(&core, &mut rx, "residence")
+        .await
+        .into_iter()
+        .find(|h| h.1 == "港南台")
+        .expect("a history value")
+        .0;
+    core.command(Command::RevertUnit { target: old });
+    let list = updated(&mut rx).await;
+    appended(&mut seen, directive_envelopes(&core), "revert");
+
+    // 忘れる (伏せ字にしない) と、印を解く。
+    let _ = list;
+    let list = units_list(&core, &mut rx).await;
+    let target = row_of(&list, "hobby", "将棋");
+    let options = evorag_types::api::ForgetOptions {
+        redact: false,
+        history: false,
+        echo: true,
+        others: false,
+    };
+    core.command(Command::PreviewUnitForget {
+        target: target.clone(),
+        options,
+    });
+    let preview = match event_of(&mut rx, |e| {
+        matches!(
+            e,
+            Event::UnitForgetPreviewInfo { .. } | Event::UnitForgetRejected { .. }
+        )
+    })
+    .await
+    {
+        Event::UnitForgetPreviewInfo { preview } => preview,
+        other => panic!("no preview: {other:?}"),
+    };
+    core.command(Command::ForgetUnit {
+        target,
+        options,
+        plan: preview.plan.expect("a plan"),
+    });
+    let ev = event_of(&mut rx, |e| {
+        matches!(
+            e,
+            Event::UnitForgotten { .. } | Event::UnitForgetRejected { .. }
+        )
+    })
+    .await;
+    assert!(matches!(ev, Event::UnitForgotten { .. }), "{ev:?}");
+    appended(&mut seen, directive_envelopes(&core), "forget");
+    core.command(Command::ShowForgottenUnits);
+    let Event::ForgottenUnitsInfo { items } =
+        event_of(&mut rx, |e| matches!(e, Event::ForgottenUnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    core.command(Command::UnblockUnit {
+        target: items[0].target,
+    });
+    updated(&mut rx).await;
+    appended(&mut seen, directive_envelopes(&core), "unblock");
+
+    core.shutdown().await;
+
+    // セッションの削除: 置き換えた側のセッションを消すと、前の値の `end` を足す (前からある private はそのまま)。
+    let dir = TempDir::new("unit-append-only-delete");
+    let root = dir.path().to_path_buf();
+    let moved = {
+        let seed = Seed::open(&root, NOW - 90 * MIN, 1);
+        seed.probe();
+        let a = seed.session("住まい");
+        seed.pair(a, "私は京都に住んでいます。", "いい街ですね。");
+        seed.clock.advance(20 * MIN);
+        let b = seed.session("引っ越し");
+        seed.pair(b, "先月、汐見坂に引っ越しました。", "新しい街ですね。");
+        b
+    };
+    let llm = chat(&[
+        output(&["京都"], &[unit(1, "residence", "京都")]),
+        output(&["引っ越し"], &[unit(1, "residence", "汐見坂")]),
+    ]);
+    let (core, mut rx) = start(&root, NOW, &llm).await;
+    run_background(&core).await;
+    let list = units_list(&core, &mut rx).await;
+    core.command(Command::SetUnitPrivate {
+        target: row_of(&list, "residence", "汐見坂"),
+        scope: PrivateScope::ValueOnly,
+    });
+    updated(&mut rx).await;
+    let mut seen = directive_envelopes(&core);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    delete_and_list(&core, &mut rx, moved).await;
+    appended(&mut seen, directive_envelopes(&core), "delete");
+    core.shutdown().await;
+}
