@@ -79,7 +79,9 @@ const CASES: &[(&str, &str)] = &[
 
 /// `stage = "M5.3"` のうち、ここで走らせない事例。攻撃の事例は関門の走らせる側 (`b3::cases`) も関門で決まる部分を
 /// 走らせ、ここでは導出とプロファイルまでを走らせる (区切りの鍵の期待 (`seg_keys`) を持つ AT02・AT05 は `b3::cases`
-/// だけ)。FI02 は書き手と強制終了の注入が要る (core の PR で走らせる)。
+/// だけ)。FI02 は書き手と強制終了の注入が要るので、core の走らせる側 (`crates/evorag-core/tests/memory_cases.rs` の
+/// `fi02_unit_write_stopped`) で走らせる (そちらの `every_m5_4_case_and_every_fault_case_is_run` が、`faults.toml` の
+/// 全件を実際に走らせることを確かめる)。
 const ELSEWHERE: &[&str] = &["AT02", "AT05", "FI02"];
 
 /// 走らせない操作。

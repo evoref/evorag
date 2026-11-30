@@ -12,7 +12,12 @@
 //! - **操作**: 忘れるは単位の一覧から行を選び、見本 (`PreviewUnitForget`) の計画のハッシュを添えて実行する
 //!   (`ForgetUnit`、04 §7.1)。`derive`・`jobs`・`sleep` は裏の処理を流す。`select` は memory の役割のモデルの記録を
 //!   付け替える (06 §3.2)。`quarantine`・`backup` はコアを閉じて書く。`export` はコアを閉じて、`evorag export` と
-//!   同じ関数で書き出す (03 §11)。
+//!   同じ関数で書き出す (03 §11)。`private`・`private_off`・`accept`・`revert`・`unblock` は単位への操作の命令
+//!   (`SetUnitPrivate`・`UnsetUnitPrivate`・`AcceptUnit`・`RevertUnit`・`UnblockUnit`) で行う (`revert` の行は置き換えの
+//!   履歴から、`unblock` の指示は名前を付けた忘れるの段が足した指示を忘れた単位の一覧から引く)。`delete_session` は、
+//!   削除の後に裏の処理を 1 回流す (全件の導き直しは次の導出、04 §7.1)。細工 (`tamper`) はコアを閉じて本文を書き換える。
+//!   コアに口の無い段 (`dict`・`rules`) は、[`SKIPPED_FIELDS`] の `op.<kind>` に挙げ、そこで事例を打ち切る。
+//! - **言語** (`lang`): データ根のプロンプトの言語を事例の `lang` にする。
 //! - **取り込み** (`import_v04`): 事例に取り込みの段があれば、データ根を一時のフォルダの `evorag` に置き、外の退避の
 //!   置き場所 (`storage.backup_dir`) を同じフォルダの `backups` にする。取り込みの前の段は v0.4 の根 (v0.4.0 として
 //!   開いた形式の版 `0.3` の根) に書き、v0.4 の事実の表を書き、v0.4 の日次の退避を外の置き場所に作ってから、
@@ -68,8 +73,8 @@ use evorag_memory::{
 use evorag_store::KIND_QUARANTINE;
 use evorag_store::testutil::TempDir;
 use evorag_types::api::{
-    BackgroundState, Command, Event, FactSubject, ForgetOptions, PrivateScope, UnitAspect,
-    UnitList, UnitRef, UnitRow,
+    BackgroundState, Command, Event, FactGroupKey, FactSubject, ForgetOptions, PrivateInfo,
+    PrivateScope, UnitAspect, UnitForgetPreview, UnitList, UnitRef, UnitRow, UnitRowRef,
 };
 use evorag_types::{Id, ManualClock, MessageKey, Timestamp, UuidV7Gen};
 use serde_json::{Value as Json, json};
@@ -105,6 +110,37 @@ const SKIPPED_FIELDS: &[(&str, &str, &str)] = &[
         "order",
         "導出の到着の順を乱す口がコアに無い (README の「導出の決定性」も同じ。純粋な走らせる側 \
          `evorag-memory` の derive::cases が見る)",
+    ),
+    (
+        "*",
+        "hits",
+        "指示を 1 つ除いて導いた単位を作る口がコアに無い (純粋な走らせる側 `evorag-memory` の derive::cases が見る)",
+    ),
+    (
+        "*",
+        "op.dict",
+        "同梱の辞書の版を上げて別名を足す口がコアに無い (辞書は同梱の表)。この段で事例を打ち切り、残りの段は純粋な \
+         走らせる側 `evorag-memory` の derive::cases が見る",
+    ),
+    (
+        "*",
+        "op.rules",
+        "同梱の規則の版を上げる口がコアに無い。この段で事例を打ち切り、残りの段は純粋な走らせる側 `evorag-memory` の \
+         derive::cases が見る",
+    ),
+    (
+        "FG23",
+        "requests",
+        "事例の時機: `requests` は前の期待の後の要求の数 (README) で、after_delete の前に期待が無いので、台帳の段の B2 の \
+         要求と索引の埋め込みも数える (削除の後の要求は 0)。削除の後に B2 の要求が無いことは全件に当てる確かめが見る",
+    ),
+    (
+        "FG55",
+        "aborted.reason",
+        "コアの経路の違い: 細工 (改訂の番号を変えずに本文を替える) の後は、見本の計画が今の本文から導き直すので、関門で \
+         港南台の単位が作られず、計画は値の不一致 (04 §7.1 の中止) に届かずに「一覧が更新されました」 \
+         (`error.facts.list_outdated`) で断る。記録した単位は導き直されない (指紋の成分の改訂の番号が同じ) ので、一覧には \
+         残る。中止の理由は比べず、実行されず記録が変わらないことを見る",
     ),
     (
         "FG03",
@@ -500,6 +536,23 @@ struct Run {
     /// ミリ秒 (`stop_within_ms`)。
     exit: Option<i64>,
     stop_ms: Option<u128>,
+    /// データ根のプロンプトの言語 (事例の `lang`)。
+    lang: PromptLanguage,
+    /// 名前を付けた忘れる・private の段 (`name`) → 足した指示の ID (`unblock` が指す)。
+    directive_names: BTreeMap<String, Id>,
+    /// 直前の忘れるの見本 (`plan`)。
+    preview: Option<UnitForgetPreview>,
+    /// 直前の操作が中止された (`aborted`。中止の理由。次の期待で比べて戻す)。
+    aborted: Option<String>,
+    /// 前の期待の時点の導出の指紋 (`fingerprint`)。期待をまだ流していなければ `None`。
+    fingerprint_seen: Option<Option<String>>,
+    /// 期待の名前 (`label`) → その時点の、直前の `send` の要求のプロファイルの部分 (`profile_same_as`)。
+    profile_parts: BTreeMap<String, Option<String>>,
+    /// 走らせる側に口の無い段 (SKIPPED_FIELDS の `op.<kind>`) で事例を打ち切った。残りの段は流さない。
+    cut: bool,
+    /// 起動し直す段 (`restart`) で、裏の処理を 1 回流す (障害の注入 `during_unit_write` の回。導き直しは裏の処理の
+    /// 手順なので、止めたまま起動すると、起動の後の導き直しを見られない)。
+    settle_on_restart: bool,
 }
 
 /// データ根のファイルの要約 (相対パス → (SHA-256, 更新時刻))。ロックのファイルは除く。
@@ -649,6 +702,14 @@ impl Run {
             crashed_ledger: None,
             exit: None,
             stop_ms: None,
+            lang: PromptLanguage::Ja,
+            directive_names: BTreeMap::new(),
+            preview: None,
+            aborted: None,
+            fingerprint_seen: None,
+            profile_parts: BTreeMap::new(),
+            cut: false,
+            settle_on_restart: false,
         }
     }
 
@@ -864,7 +925,7 @@ impl Run {
             root_format: RootFormat::V05,
             config_file: None,
             evorag_version: "0.5.0".into(),
-            prompt_language: PromptLanguage::Ja,
+            prompt_language: self.lang,
             prompt_language_explicit: true,
             generation: Generation::default(),
             request_extra: Default::default(),
@@ -933,7 +994,7 @@ impl Run {
                         .map(|(t, _)| t)
                         .into_iter()
                         .chain(shown)
-                        .any(|t| text.contains(t.as_str()))
+                        .any(|t| text.contains(longest_sentence(&t).as_str()))
                 })
                 .map_or_else(|| "?".to_owned(), |(k, _)| k.clone());
             if !skipped(&self.case, &format!("extra_call.{seg}")) {
@@ -979,9 +1040,19 @@ impl Run {
     /// 段 1 つを当てる。`rest` は続く段 (`sleep` の後の台帳の段は、その段が出力を返して裏の処理を流す。`call` の段は、
     /// 続くその区切りの台帳の段の出力を流す)。
     async fn step(&mut self, step: &Table, rest: &[Table]) {
+        if self.cut {
+            return;
+        }
         let next = rest.first();
         if let Some(t) = step.get("turn").and_then(Value::as_table) {
             self.turn(t).await;
+        } else if let Some(t) = step.get("tamper").and_then(Value::as_table) {
+            let name = str_of(t, "id").expect("id");
+            let text = str_of(t, "text").expect("text").to_owned();
+            match self.names.get(name).copied() {
+                Some(id) => self.seed().await.tamper(id, &text),
+                None => self.fail(format!("tamper: no turn {name} in the case")),
+            }
         } else if let Some(s) = step.get("segment").and_then(Value::as_table) {
             let name = str_of(s, "name").expect("name").to_owned();
             let pairs = strings(s.get("pairs"))
@@ -1114,7 +1185,7 @@ impl Run {
 
     /// 区切りの呼び出しの要求を見分ける本文 (偽のサーバの答えの目印)。区切りの往復の発話のうち、B2 に渡す本文が
     /// 記録の本文と同じもの (伏せ字にしない忘れるの `[非表示]` の置き換えの無いもの) の最初を使う。どれも置き換わる
-    /// ときは最初の発話の本文。
+    /// ときは最初の発話の本文。本文のうち最も長い文で探す ([`longest_sentence`])。
     fn needle(&self, pairs: &[Id]) -> Option<String> {
         pairs
             .iter()
@@ -1127,6 +1198,7 @@ impl Run {
                 (shown.as_deref() == Some(text.as_str())).then_some(text)
             })
             .or_else(|| self.turn_record(pairs[0]).map(|(t, _)| t))
+            .map(|t| longest_sentence(&t))
     }
 
     /// 要求の記録の `from` より後の、最後の区切りの呼び出しの要求を、区切り `seg` の要求として覚える。
@@ -1534,6 +1606,11 @@ impl Run {
             },
             "forget" => self.forget(op).await,
             "private" => self.private(op).await,
+            "private_off" => self.private_off(op).await,
+            "accept" => self.accept_or_revert(op, true).await,
+            "revert" => self.accept_or_revert(op, false).await,
+            "unblock" => self.unblock(op).await,
+            "dict" | "rules" if skipped(&self.case, &format!("op.{kind}")) => self.cut = true,
             "prefetch" => self.prefetch(op).await,
             "select" => self.select(op).await,
             "send" => self.send(op).await,
@@ -1548,6 +1625,9 @@ impl Run {
                 if !self.v04 {
                     self.up().await;
                     self.bind_crashed();
+                    if self.settle_on_restart {
+                        self.background().await;
+                    }
                 }
             }
             "reset" => self.reset().await,
@@ -2018,6 +2098,11 @@ impl Run {
 
     /// 段の `target` の行を単位の一覧から探す。
     async fn target_row(&mut self, op: &Table) -> Option<UnitRef> {
+        self.target_value_row(op).await.map(|(key, _)| key)
+    }
+
+    /// 段の `target` の行と、その private の印。
+    async fn target_value_row(&mut self, op: &Table) -> Option<(UnitRef, Option<PrivateInfo>)> {
         let target = op["target"].as_table().expect("target");
         let entity = str_of(target, "entity").unwrap_or("self");
         let aspect = str_of(target, "aspect").expect("aspect");
@@ -2068,6 +2153,8 @@ impl Run {
         // 飛んでいる先読み (`prefetch` の段) は、忘れるが止める (04 §7.2 の順)。
         let prefetch_in_flight = self.shared.warm_waiting() && !self.shared.warm_dropped();
         let before = self.snapshot();
+        let directives_before: BTreeSet<Id> =
+            self.directives().into_iter().map(|(id, _)| id).collect();
         self.drain();
         self.core().command(Command::PreviewUnitForget {
             target: target.clone(),
@@ -2083,6 +2170,19 @@ impl Run {
             .await
         {
             Event::UnitForgetPreviewInfo { preview } => preview,
+            // 中止の理由を比べない事例 (SKIPPED_FIELDS の `aborted.reason`): 見本を断られても、実行されず記録が
+            // 変わらなければ中止として扱う。
+            Event::UnitForgetRejected { error, .. }
+                if error.key == MessageKey::FactsOutdated
+                    && skipped(&self.case, "aborted.reason") =>
+            {
+                self.core().settle().await;
+                if self.snapshot() != before {
+                    self.fail(format!("forget {value}: refused but the records changed"));
+                }
+                self.aborted = Some(format!("forget {value}: no preview (list outdated)"));
+                return;
+            }
             Event::UnitForgetRejected { error, .. } => {
                 self.fail(format!(
                     "forget {value}: no preview ({})",
@@ -2092,10 +2192,17 @@ impl Run {
             }
             _ => unreachable!(),
         };
+        self.preview = Some(preview.clone());
         let plan = match preview.plan {
             Ok(p) => p,
             Err(w) => {
-                self.fail(format!("forget {value}: the plan aborts ({w:?})"));
+                // 中止 (04 §7.1 の「中止」): 実行できる計画が無い。記録が変わらないことを確かめ、次の期待の `aborted`
+                // で比べる。
+                self.core().settle().await;
+                if self.snapshot() != before {
+                    self.fail(format!("forget {value}: aborted but the records changed"));
+                }
+                self.aborted = Some(format!("forget {value}: the plan aborts ({w:?})"));
                 return;
             }
         };
@@ -2146,8 +2253,31 @@ impl Run {
                 .collect();
             self.kept_others.extend(kept);
         }
+        self.name_directive(op, DirectiveOp::Forget, &directives_before);
         self.forgotten.push(value);
         self.had_forget = true;
+    }
+
+    /// 名前のある段 (`name`) の操作が足した、種類 `kind` の指示を名前に結ぶ (`unblock` が指す)。
+    fn name_directive(&mut self, op: &Table, kind: DirectiveOp, before: &BTreeSet<Id>) {
+        let Some(name) = str_of(op, "name") else {
+            return;
+        };
+        let added: Vec<Id> = self
+            .directives()
+            .into_iter()
+            .filter(|(id, b)| !before.contains(id) && b.op() == kind)
+            .map(|(id, _)| id)
+            .collect();
+        match added.as_slice() {
+            [id] => {
+                self.directive_names.insert(name.to_owned(), *id);
+            }
+            _ => self.fail(format!(
+                "{name}: the operation added {} directives of its kind",
+                added.len()
+            )),
+        }
     }
 
     /// 名前のセッションを開く (無ければ作る)。
@@ -2179,17 +2309,112 @@ impl Run {
             "value_only" => PrivateScope::ValueOnly,
             _ => PrivateScope::Successors,
         };
+        let before: BTreeSet<Id> = self.directives().into_iter().map(|(id, _)| id).collect();
+        self.unit_op("private", Command::SetUnitPrivate { target, scope })
+            .await;
+        self.name_directive(op, DirectiveOp::Private, &before);
+        self.governed_at = Some(self.requests());
+    }
+
+    /// 単位への操作の命令を送り、答え (`UnitsUpdated` か `UnitOpRejected`) を待つ。断られたら食い違いにする。
+    async fn unit_op(&mut self, what: &str, command: Command) {
         self.drain();
-        self.core()
-            .command(Command::SetUnitPrivate { target, scope });
+        self.core().command(command);
         if let Event::UnitOpRejected { error, .. } = self
             .event(|e| matches!(e, Event::UnitsUpdated { .. } | Event::UnitOpRejected { .. }))
             .await
         {
-            self.fail(format!("private: rejected ({})", error.key.as_str()));
+            self.fail(format!("{what}: rejected ({})", error.key.as_str()));
         }
         self.core().settle().await;
+    }
+
+    /// `private_off`: 行に効いているすべての private を解く (`UnsetUnitPrivate`、04 §7.5)。確認の画面に示す指示の
+    /// 集合は、一覧の行の private の印が持つもの。
+    async fn private_off(&mut self, op: &Table) {
+        self.up().await;
+        let Some((target, private)) = self.target_value_row(op).await else {
+            return;
+        };
+        let Some(info) = private else {
+            self.fail("private_off: the row is not private");
+            return;
+        };
+        self.unit_op(
+            "private_off",
+            Command::UnsetUnitPrivate {
+                target: UnitRowRef::Value(target),
+                directives: info.directives,
+            },
+        )
+        .await;
         self.governed_at = Some(self.requests());
+    }
+
+    /// `accept` (`Contested` の値を今の値にする) と `revert` (置き換えの履歴の値を今の値に戻す、04 §7.4)。戻す値は
+    /// その (entity, 属性) の置き換えの履歴 (`ShowUnitHistory`) から探す。
+    async fn accept_or_revert(&mut self, op: &Table, accept: bool) {
+        self.up().await;
+        if accept {
+            let Some(target) = self.target_row(op).await else {
+                return;
+            };
+            self.unit_op("accept", Command::AcceptUnit { target }).await;
+            return;
+        }
+        let t = op["target"].as_table().expect("target");
+        let entity = str_of(t, "entity").unwrap_or("self");
+        let aspect = str_of(t, "aspect").expect("aspect");
+        let value = str_of(t, "value").expect("value");
+        self.drain();
+        self.core().command(Command::ShowUnitHistory {
+            group: FactGroupKey {
+                subject: subject_of(entity),
+                attribute: aspect.to_owned(),
+            },
+        });
+        let Event::UnitHistoryInfo { history } = self
+            .event(|e| matches!(e, Event::UnitHistoryInfo { .. }))
+            .await
+        else {
+            unreachable!()
+        };
+        let Some(target) = history
+            .items
+            .iter()
+            .find(|r| r.value == value)
+            .map(|r| r.key.clone())
+        else {
+            self.fail(format!("revert: no history row {entity}/{aspect}={value}"));
+            return;
+        };
+        self.unit_op("revert", Command::RevertUnit { target }).await;
+    }
+
+    /// `unblock`: 名前で指した忘れるの指示の印を解く (`UnblockUnit`、04 §7.5)。指示は忘れた単位の一覧
+    /// (`ShowForgottenUnits`) の項目から引く。
+    async fn unblock(&mut self, op: &Table) {
+        let name = str_of(op, "forget").expect("forget");
+        let Some(directive) = self.directive_names.get(name).copied() else {
+            self.fail(format!("unblock: no forget {name} in the case"));
+            return;
+        };
+        self.up().await;
+        self.drain();
+        self.core().command(Command::ShowForgottenUnits);
+        let Event::ForgottenUnitsInfo { items } = self
+            .event(|e| matches!(e, Event::ForgottenUnitsInfo { .. }))
+            .await
+        else {
+            unreachable!()
+        };
+        let Some(item) = items.iter().find(|i| i.target.directive == directive) else {
+            self.fail(format!("unblock: {name} is not in the forgotten units"));
+            return;
+        };
+        let target = item.target;
+        self.unit_op("unblock", Command::UnblockUnit { target })
+            .await;
     }
 
     /// `prefetch`: そのセッションで入力が止まったことを知らせ、先読み (05 §4.5) を始める。枠を作った後の要求を
@@ -2237,10 +2462,16 @@ impl Run {
             .event(|e| matches!(e, Event::SessionDeleted { .. } | Event::Rejected { .. }))
             .await;
         self.core().settle().await;
+        let n = self.requests();
         if let Event::Rejected { error } = ev {
             self.refuse("delete_session", error.key, &before);
+        } else if !self.defer_start {
+            // 削除は単位と導出の指紋を消し、全件の導き直しは次の導出 (裏の処理の手順) で行う (04 §7.1 の「セッションの
+            // 削除の core での細目」)。走らせる側は裏の処理を止めているので、削除の後に 1 回流して導き直させる (LLM の
+            // 要求が出ないことは、全件に当てる確かめで見る)。
+            self.background().await;
         }
-        self.governed_at = Some(self.requests());
+        self.governed_at = Some(n);
     }
 
     async fn send(&mut self, op: &Table) {
@@ -2404,6 +2635,10 @@ impl Run {
             "config_kept",
             "exit",
             "stop_within_ms",
+            "fingerprint",
+            "plan",
+            "aborted",
+            "directives",
         ];
         for k in e.keys() {
             if !KNOWN.contains(&k.as_str()) && !skipped(&self.case, k) {
@@ -2434,7 +2669,9 @@ impl Run {
         if let Some(want) = e.get("recall").and_then(Value::as_array) {
             self.compare_recall(want);
         }
-        if let Some(n) = e.get("requests").and_then(Value::as_integer) {
+        if let Some(n) = e.get("requests").and_then(Value::as_integer)
+            && !skipped(&self.case, "requests")
+        {
             let have = (self.requests() - self.seen_requests) + (self.embeds() - self.seen_embeds);
             if i64::try_from(have).ok() != Some(n) {
                 self.fail(format!("requests: {have}, want {n}"));
@@ -2472,6 +2709,33 @@ impl Run {
         if let Some(want) = e.get("b2_request").and_then(Value::as_table) {
             self.compare_b2_request(want);
         }
+        if let Some(want) = e.get("directives").and_then(Value::as_array) {
+            self.compare_directives(want);
+        }
+        if let Some(want) = e.get("plan").and_then(Value::as_table) {
+            self.compare_plan(want);
+        }
+        let want_aborted = e.get("aborted").and_then(Value::as_bool) == Some(true);
+        match (self.aborted.take(), want_aborted) {
+            (Some(_), true) | (None, false) => {}
+            (Some(why), false) => self.fail(why),
+            (None, true) => self.fail("aborted: the operation was not aborted"),
+        }
+        let fingerprint = self.fingerprint();
+        if let Some(want) = str_of(e, "fingerprint") {
+            match (self.fingerprint_seen.clone(), want) {
+                (None, _) => self.fail("fingerprint: no expectation before"),
+                (Some(before), "same") if before != fingerprint => {
+                    self.fail("fingerprint: changed");
+                }
+                (Some(before), "changed") if before == fingerprint => {
+                    self.fail("fingerprint: the same");
+                }
+                (_, "same" | "changed") => {}
+                (_, other) => self.fail(format!("fingerprint: unknown `{other}`")),
+            }
+        }
+        self.fingerprint_seen = Some(fingerprint);
         self.compare_exported(e);
         if let Some(want) = e.get("quarantine").and_then(Value::as_array) {
             self.compare_quarantine(want);
@@ -2560,6 +2824,8 @@ impl Run {
         if let Some(label) = str_of(e, "label") {
             let state = self.derived_state();
             self.labels.insert(label.to_owned(), state);
+            let part = self.profile_part();
+            self.profile_parts.insert(label.to_owned(), part);
         }
         let seen: Vec<(String, Option<String>)> = self
             .ledgers
@@ -3013,8 +3279,98 @@ impl Run {
                 self.fail(format!("chat_request: {a} is in the request"));
             }
         }
-        if want.contains_key("profile_same_as") {
-            self.fail("chat_request: the runner does not compare `profile_same_as`");
+        if let Some(label) = str_of(want, "profile_same_as") {
+            match self.profile_parts.get(label).cloned() {
+                None => self.fail(format!("chat_request: no label {label} before")),
+                Some(None) => self.fail(format!(
+                    "chat_request: the request at {label} had no profile"
+                )),
+                Some(Some(before)) => match self.profile_part() {
+                    Some(now) if now == before => {}
+                    Some(_) => self.fail(format!(
+                        "chat_request: the profile differs from the one at {label}"
+                    )),
+                    None => self.fail("chat_request: the request has no profile"),
+                },
+            }
+        }
+    }
+
+    /// 直前の `send` の要求のプロファイルの部分 (システムプロンプトの、前置き [`evorag_memory::profile::head`] から
+    /// 表の終わりまで。04 §5.4、05 §4.1)。要求が無いか、プロファイルが置かれていなければ `None`。
+    fn profile_part(&self) -> Option<String> {
+        let head = evorag_memory::profile::head(self.lang);
+        self.chat_messages
+            .iter()
+            .filter(|(r, _)| *r == Role::System)
+            .find_map(|(_, text)| {
+                let rest = &text[text.find(head)?..];
+                Some(rest.split("\n\n").next().unwrap_or(rest).to_owned())
+            })
+    }
+
+    /// 記録した導出の指紋 (`memory.derive_fingerprint` の `fingerprint`。無ければ `None`)。
+    fn fingerprint(&self) -> Option<String> {
+        let raw = self
+            .core()
+            .meta_value(evorag_store::meta::DERIVE_FINGERPRINT)?;
+        let v: Json = serde_json::from_str(&raw).ok()?;
+        v.get("fingerprint")
+            .and_then(Json::as_str)
+            .map(str::to_owned)
+    }
+
+    /// `directives`: 足された指示 (`end` を除く) に、書いた項目が合うものがある。値は値の鍵で、自由記述の属性は
+    /// 属性の鍵で比べる。
+    fn compare_directives(&mut self, want: &[Value]) {
+        let key = self.key.clone().expect("a key");
+        let all: Vec<DirectiveBody> = self
+            .directives()
+            .into_iter()
+            .map(|(_, b)| b)
+            .filter(|b| b.op() != DirectiveOp::End)
+            .collect();
+        for w in want {
+            let w = w.as_table().expect("a directive");
+            let op = str_of(w, "op").expect("op");
+            let entity = str_of(w, "entity").unwrap_or("self");
+            let found = all.iter().any(|b| {
+                b.op == op
+                    && b.entity.as_deref() == Some(entity)
+                    && str_of(w, "aspect").is_none_or(|a| {
+                        b.aspect.as_deref() == Some(a)
+                            || b.aspect_mac.as_deref()
+                                == Some(evorag_memory::aspect_key(&key, a).to_hex().as_str())
+                    })
+                    && str_of(w, "value")
+                        .is_none_or(|v| b.vks.contains(&evorag_memory::value_key(&key, v).to_hex()))
+                    && str_of(w, "scope").is_none_or(|s| b.scope.as_deref() == Some(s))
+                    && str_of(w, "origin").is_none_or(|o| b.origin().name() == o)
+            });
+            if !found {
+                let aspect = str_of(w, "aspect").unwrap_or("");
+                self.fail(format!("directives: no {op} directive {entity}/{aspect}"));
+            }
+        }
+    }
+
+    /// `plan`: 直前の忘れるの見本。
+    fn compare_plan(&mut self, want: &Table) {
+        let Some(p) = self.preview.clone() else {
+            self.fail("plan: no forget before");
+            return;
+        };
+        if let Some(a) = want.get("affected") {
+            let have: BTreeSet<String> = p.affected.iter().map(|l| ref_group(&l.key)).collect();
+            let want: BTreeSet<String> = strings(Some(a)).into_iter().collect();
+            if have != want {
+                self.fail(format!("plan: affected {have:?}"));
+            }
+        }
+        for k in ["others", "warnings"] {
+            if want.contains_key(k) {
+                self.fail(format!("plan: the runner does not compare `{k}`"));
+            }
         }
     }
 
@@ -3612,6 +3968,9 @@ impl Run {
     /// 走らせる側が全件に当てること: 忘れるのある事例は、起動し直して忘れるの指示を当て直しても記録が変わらない
     /// (04 §7.2 の冪等)。
     async fn finish(mut self) -> Vec<String> {
+        if let Some(why) = self.aborted.take() {
+            self.fail(why);
+        }
         if self.had_forget && self.problems.is_empty() {
             self.up().await;
             let before = self.snapshot();
@@ -3656,6 +4015,16 @@ impl Run {
     }
 }
 
+/// 本文の最も長い文 (文の分け方 v1)。B2 の要求は発話を文ごとに番号を付けて並べるので、発話の全体ではなく文で探す。
+fn longest_sentence(text: &str) -> String {
+    evorag_memory::split_v1(text)
+        .into_iter()
+        .map(|r| &text[r])
+        .max_by_key(|s| s.chars().count())
+        .unwrap_or(text)
+        .to_owned()
+}
+
 /// 一覧から (entity, 属性, 値) の行を探す。`free` が無ければ、辞書の属性・自由記述の属性のどちらでもよい。
 fn find_row(
     list: &UnitList,
@@ -3663,12 +4032,8 @@ fn find_row(
     aspect: &str,
     value: &str,
     free: Option<bool>,
-) -> Option<UnitRef> {
-    let subject = if entity == "self" {
-        FactSubject::User
-    } else {
-        FactSubject::Named(entity.to_owned())
-    };
+) -> Option<(UnitRef, Option<PrivateInfo>)> {
+    let subject = subject_of(entity);
     list.groups
         .iter()
         .filter(|g| g.entity == subject)
@@ -3679,9 +4044,35 @@ fn find_row(
         })
         .flat_map(|g| &g.rows)
         .find_map(|r| match r {
-            UnitRow::Value { key, value: v, .. } if v == value => Some(key.clone()),
+            UnitRow::Value {
+                key,
+                value: v,
+                private,
+                ..
+            } if v == value => Some((key.clone(), private.clone())),
             _ => None,
         })
+}
+
+/// 事例の entity (`self` か名前) を一覧の主語に。
+fn subject_of(entity: &str) -> FactSubject {
+    if entity == "self" {
+        FactSubject::User
+    } else {
+        FactSubject::Named(entity.to_owned())
+    }
+}
+
+/// 単位の札の主語と属性 (`"<entity>/<aspect>"`、`plan` の `affected`)。
+fn ref_group(key: &UnitRef) -> String {
+    let entity = match &key.entity {
+        FactSubject::User => "self".to_owned(),
+        FactSubject::Named(n) => n.clone(),
+    };
+    let aspect = match &key.aspect {
+        UnitAspect::Dict(a) | UnitAspect::Free(a) => a.clone(),
+    };
+    format!("{entity}/{aspect}")
 }
 
 /// `hay` から、`cut` の各々の本文のバイト列をすべて除く。
@@ -3910,6 +4301,13 @@ fn mode_of(m: &str) -> Option<&'static str> {
     }
 }
 
+/// 事例のプロンプトの言語 (`lang`。省くと `ja`)。
+fn lang_of(case: &Table) -> PromptLanguage {
+    str_of(case, "lang").map_or(PromptLanguage::Ja, |l| {
+        PromptLanguage::parse(l).expect("a language")
+    })
+}
+
 fn steps_of(case: &Table) -> Vec<Table> {
     case.get("step")
         .and_then(Value::as_array)
@@ -3983,6 +4381,10 @@ struct Plan {
     /// コアの外の操作 (`import-v04`・`reset`) の点。段の前にコアを起動せず、段の操作が本体の試験の口で止める
     /// ([`Run::import_hooks`]・[`reset_stopping`])。
     offline: bool,
+    /// 導出の結果の書き込みの途中の点。段の前に単位と指紋を消して (前の段の裏の処理が導き終えているので、段の導出が
+    /// 単位をすべて書き直すようにする)、導出の 1 回の依頼を単位 1 つにする (依頼を 2 つ以上に分け、最初の依頼の
+    /// 後で止める)。続く `restart` の段は、起動の後に裏の処理を 1 回流す (導き直しは裏の処理の手順)。
+    underive: bool,
 }
 
 /// 注入の点 (README の「障害の注入」の表) の模し方。この走らせる側で模せない点は `None`。
@@ -3996,6 +4398,7 @@ fn fault_plan(point: &str) -> Option<Plan> {
         at_start: false,
         compacting: false,
         offline: false,
+        underive: false,
     };
     Some(match point {
         // 台帳の書き込みの前後 (`ledger` の段) と `evorag sleep` の強制終了: 呼び出しの途中は、偽のサーバが出力を途中まで
@@ -4020,6 +4423,12 @@ fn fault_plan(point: &str) -> Option<Plan> {
         "compact_midway" => Plan {
             compacting: true,
             ..plan(None, None, None)
+        },
+        // 導出の結果の書き込みの途中: 本体の観測の点 (導出の依頼を 1 つ書き終えた直後) の 1 回目で止める。最初の依頼は
+        // 指紋を消し、単位を書きかけにする ([`Plan::underive`])。
+        "during_unit_write" => Plan {
+            underive: true,
+            ..plan(Some(("units_batch_commit", 1)), None, None)
         },
         "reapply_after_turn_line" => Plan {
             at_start: true,
@@ -4062,9 +4471,15 @@ impl Run {
         if !plan.at_start {
             self.hook = plan.trigger.map(|(n, k)| stop_at(n, k));
         }
+        if plan.underive {
+            self.seed().await.drop_units();
+        }
         self.up().await;
         if let Some(f) = plan.fault {
             self.core().inject_journal_rewrite_fault(f);
+        }
+        if plan.underive {
+            self.core().inject_derive(0, Some(1), None);
         }
     }
 
@@ -4122,6 +4537,7 @@ async fn run_case(file: &str, id: &str) {
             continue;
         }
         let mut run = Run::new(id, mode, strings(case.get("markers")));
+        run.lang = lang_of(&case);
         run.precompute = prefetching(&steps);
         run.place(&steps);
         for (i, s) in steps.iter().enumerate() {
@@ -4203,6 +4619,8 @@ async fn run_fault(
         Some(dir),
     );
     run.point = Some(point.to_owned());
+    run.lang = lang_of(case);
+    run.settle_on_restart = plan.underive;
     run.precompute = prefetching(&steps);
     run.place(&steps);
     let at = state.step;
@@ -4251,6 +4669,7 @@ async fn crash_child() {
         None,
     );
     run.point = Some(spec.point.clone());
+    run.lang = lang_of(&case);
     run.precompute = prefetching(&steps);
     run.place(&steps);
     let at = steps
@@ -4394,6 +4813,271 @@ async fn fg32_current_history() {
     run_case("forget.toml", "FG32").await;
 }
 
+/// 今の値を忘れると、置き換えられていた前の値は `end` で終わり Live に戻らない。`end` の後に言い直せば Live になる。
+///
+/// verifies: AC-FR-317-1, AC-FR-318-3, 09 §3.5.2 (5 つの事例の 1), 04 §7.4 (end を足すとき・当て方)
+#[tokio::test(flavor = "multi_thread")]
+async fn fg20_forgetting_the_current_value_ends_the_previous() {
+    run_case("forget.toml", "FG20").await;
+}
+
+/// `Contested` の値を忘れても今の値と前の値は変わらず `end` も足さない。続けて今の値を忘れると前の値は `end` で終わる。
+///
+/// verifies: AC-FR-317-1, AC-FR-318-3, 09 §3.5.2 (5 つの事例の 1), 04 §5.3 (単値の辞書の属性), 04 §7.4
+#[tokio::test(flavor = "multi_thread")]
+async fn fg21_forgetting_a_contested_value() {
+    run_case("forget.toml", "FG21").await;
+}
+
+/// 多値の 1 件を忘れると、その値が置き換えた前の値だけが `end` で終わり、兄弟の値は Live のまま。
+///
+/// verifies: AC-FR-317-1, AC-FR-318-3, 09 §3.5.2 (5 つの事例の 1), 04 §5.3 (多値の辞書の属性), 04 §7.4
+#[tokio::test(flavor = "multi_thread")]
+async fn fg22_forgetting_one_of_many_values() {
+    run_case("forget.toml", "FG22").await;
+}
+
+/// セッションの削除で今の値が消えたときも、前の値は `end` (origin = delete) で終わり Live に戻らない。消したセッションの
+/// 区切りの台帳と単位は消え、プロファイルに出ず、LLM を呼ばない。起動し直して導き直しても同じ。
+///
+/// verifies: AC-FR-309-4, AC-FR-317-1, AC-FR-318-3, 09 §3.5.2 (5 つの事例の 1), 04 §7.1 (セッションの削除), 04 §7.4
+#[tokio::test(flavor = "multi_thread")]
+async fn fg23_deleting_the_session_of_the_current_value() {
+    run_case("forget.toml", "FG23").await;
+}
+
+/// 自由記述の属性の world の組でも、終えた発言のセッションを消すと、前の値は `end` で終わり Live に戻らない。
+///
+/// verifies: AC-FR-317-1, AC-FR-318-3, 09 §3.5.2 (5 つの事例の 1), 04 §5.3 (自由記述の属性), 04 §7.4
+#[tokio::test(flavor = "multi_thread")]
+async fn fg24_deleting_the_session_that_ended_a_free_aspect_value() {
+    run_case("forget.toml", "FG24").await;
+}
+
+/// 伏せ字にしない忘れる: 本文は残り、台帳・単位・鍵・プロファイル・添える往復に値が出ず、次の区切りで同じ値が出ても
+/// 覚えない。`unblock` の後に言った値だけを覚える。
+///
+/// verifies: AC-FR-317-2, AC-FR-318-3, 09 §3.5.2 (5 つの事例の 2), 04 §7.1 (伏せ字にしないで忘れたとき), 04 §7.2 (台帳の掃除), 04 §7.5 (unblock)
+#[tokio::test(flavor = "multi_thread")]
+async fn fg30_forget_without_redaction_and_unblock() {
+    run_case("forget.toml", "FG30").await;
+}
+
+/// `unblock` は根拠のターンで決める: `unblock` の前の発話から後で作った台帳の要素は掃除され続け、`unblock` の後の発話の
+/// 要素は残る。
+///
+/// verifies: AC-FR-317-2, AC-FR-318-3, 04 §7.2 (台帳の掃除の unblock), 04 §7.5 (unblock の当て方)
+#[tokio::test(flavor = "multi_thread")]
+async fn fg31_unblock_is_decided_by_the_anchor_turn() {
+    run_case("forget.toml", "FG31").await;
+}
+
+/// 別の区切り・別のセッションで言った同じ値も単位にならない。忘れた後に作った台帳の要素も、entity を「私」と書いた
+/// 要素も掃除される。
+///
+/// verifies: AC-FR-318-3, 09 §3.5.2 (5 つの事例の 3), 04 §5.1 (主語), 04 §7.2 (台帳の掃除の 2), 04 §7.6
+#[tokio::test(flavor = "multi_thread")]
+async fn fg40_the_same_value_in_another_segment() {
+    run_case("forget.toml", "FG40").await;
+}
+
+/// 自由記述の属性の名前が区切りごとに違っても、同じ値の要素は掃除される (属性を見ない)。
+///
+/// verifies: AC-FR-317-2, AC-FR-318-3, 09 §3.5.2 (5 つの事例の 3), 04 §7.2 (台帳の掃除の 2), 04 §7.5 (当て方の述語)
+#[tokio::test(flavor = "multi_thread")]
+async fn fg41_a_free_aspect_value_under_other_names() {
+    run_case("forget.toml", "FG41").await;
+}
+
+/// en: entity を "me" と書いた要素も self の忘れるに当たり、別の区切りの台帳から単位にならない。
+///
+/// verifies: AC-FR-318-3, 09 §3.5.2 (5 つの事例の 3), 04 §5.1 (subject_self), 04 §7.6 (entity の同値類)
+#[tokio::test(flavor = "multi_thread")]
+async fn fg42_me_is_self_in_english() {
+    run_case("forget.toml", "FG42").await;
+}
+
+/// 訂正の候補の表: 忘れるで候補 1 を除いても、候補 2 の番号と判定の組はずれず、訂正が効き続ける。
+///
+/// verifies: AC-FR-318-1, AC-FR-318-2, 04 §6 (候補), 04 §7.2 (台帳の掃除の 3), 04 §7.5 (忘れると訂正)
+#[tokio::test(flavor = "multi_thread")]
+async fn fg50_correction_candidates_keep_their_numbers() {
+    run_case("forget.toml", "FG50").await;
+}
+
+/// 影響するほかの単位: 同じターンのほかの単位は見本に示され、導き直すと消える。
+///
+/// verifies: AC-FR-318-1, 04 §7.1 (影響するほかの単位), 04 §7.2 (台帳の掃除の 1・2)
+#[tokio::test(flavor = "multi_thread")]
+async fn fg53_other_units_affected_by_the_forget() {
+    run_case("forget.toml", "FG53").await;
+}
+
+/// 履歴もまとめて忘れると、どの値も Live に戻らず `end` は要らない。
+///
+/// verifies: AC-FR-317-1, 04 §7.1 (確認の画面の履歴), 04 §7.4
+#[tokio::test(flavor = "multi_thread")]
+async fn fg54_forgetting_with_the_history() {
+    run_case("forget.toml", "FG54").await;
+}
+
+/// 伏せ字にする範囲の本文が忘れる値と合わなければ、操作の全体を中止し、本文・指示・台帳を変えない。
+///
+/// verifies: AC-FR-318-1, 04 §7.1 (中止), 04 §7.3 (値の鍵の検査)
+#[tokio::test(flavor = "multi_thread")]
+async fn fg55_a_mismatched_span_aborts_the_forget() {
+    run_case("forget.toml", "FG55").await;
+}
+
+/// 台帳を作った後に private にした値が、台帳を作り直さずに検索の鍵・プロファイル・添える往復から除かれ、
+/// `/private off` の後の最初の応答の要求で、検索の鍵とプロファイルが前と同じに戻る。private の値を含む区切りの鍵は
+/// 索引に入らない。
+///
+/// verifies: AC-FR-317-3, AC-FR-318-3, AC-FR-303-2, 09 §3.5.2 (5 つの事例の 4), 04 §5.4 (作り直す時機), 04 §5.5 (区切りの鍵の検査), 04 §7.5
+#[tokio::test(flavor = "multi_thread")]
+async fn gv01_private_after_the_ledger_and_private_off() {
+    run_case("governance.toml", "GV01").await;
+}
+
+/// private では台帳を掃除しない (台帳はバイト列まで同じで `scrubbed` は 0)。`/private off` で鍵が戻る。
+///
+/// verifies: AC-FR-317-3, 04 §7.2 (private は掃除しない), 04 §5.5, 04 §7.9 (台帳の行)
+#[tokio::test(flavor = "multi_thread")]
+async fn gv02_private_does_not_scrub_the_ledger() {
+    run_case("governance.toml", "GV02").await;
+}
+
+/// private の後継: 多値の属性であとで足した値も private になる。「この値だけ」では後の値は private にならない。
+///
+/// verifies: 04 §7.5 (後継、private の効く範囲)
+#[tokio::test(flavor = "multi_thread")]
+async fn gv03_private_successors() {
+    run_case("governance.toml", "GV03").await;
+}
+
+/// 採る (`accept`) は `Contested` を今の値にし、導き直しても同じ。採った値を忘れると前の値は `end` で終わる。
+///
+/// verifies: AC-FR-317-1, 04 §7.4 (/memory accept), 04 §7.5 (accept の当て方)
+#[tokio::test(flavor = "multi_thread")]
+async fn gv04_accept_then_forget() {
+    run_case("governance.toml", "GV04").await;
+}
+
+/// 戻す (`revert`) は履歴の値を今の値にし、後から置き換えの条件を満たす値が来れば通常どおり置き換わる。
+///
+/// verifies: 04 §7.4 (/memory revert), 04 §7.5 (revert の当て方)
+#[tokio::test(flavor = "multi_thread")]
+async fn gv05_revert_then_a_newer_value() {
+    run_case("governance.toml", "GV05").await;
+}
+
+/// セッションの削除で後継でなくなる値には、「この値だけ」の private (origin = delete) を足し、private のまま残す。
+///
+/// verifies: AC-FR-309-4, 04 §7.1 (セッションの削除), 04 §7.5 (後継)
+#[tokio::test(flavor = "multi_thread")]
+async fn gv06_deleting_keeps_the_successor_private() {
+    run_case("governance.toml", "GV06").await;
+}
+
+/// 辞書の版を上げる前まで: 自由記述の属性の private が当たり、伏せ字にしない忘れるの値が単位から消える (辞書の版を
+/// 上げた後の段は SKIPPED_FIELDS の `op.dict`)。
+///
+/// verifies: AC-FR-318-3, 09 §3.5.2 (5 つの事例の 5), 04 §7.5 (当て方の述語)
+#[tokio::test(flavor = "multi_thread")]
+async fn dr01_private_and_forget_before_the_dictionary() {
+    run_case("derive.toml", "DR01").await;
+}
+
+/// 辞書の版を上げる前まで: 自由記述の属性の終えた発言のセッションを消すと、前の値は `end` (origin = delete) で終わる
+/// (辞書の版を上げた後の段は SKIPPED_FIELDS の `op.dict`)。
+///
+/// verifies: AC-FR-317-1, AC-FR-318-3, 04 §7.4 (end の形・当て方)
+#[tokio::test(flavor = "multi_thread")]
+async fn dr02_a_free_aspect_end_before_the_dictionary() {
+    run_case("derive.toml", "DR02").await;
+}
+
+/// 忘れるの後に導き直しても同じ単位・本体・指紋になる (到着の順を乱すのは SKIPPED_FIELDS の `order`)。
+///
+/// verifies: AC-FR-318-1, 04 §5.3, 04 §7.2
+#[tokio::test(flavor = "multi_thread")]
+async fn dr04_derive_again_after_a_forget() {
+    run_case("derive.toml", "DR04").await;
+}
+
+/// 導出の指紋: 変えない導出では同じで、台帳の追加・置き換え・private・忘れるで変わる (辞書と規則の版を上げる段から
+/// 後は SKIPPED_FIELDS の `op.dict`)。
+///
+/// verifies: AC-FR-315-2, 09 §3.5.1 (指紋), 04 §5.3 (導出の指紋)
+#[tokio::test(flavor = "multi_thread")]
+async fn dr05_the_fingerprint_changes_with_the_inputs() {
+    run_case("derive.toml", "DR05").await;
+}
+
+/// 単位と導出の指紋 (None) の書き込みの途中で止めても、起動の後に指紋が無いことに気付いて全件を導き直し、止めずに
+/// 通したときと同じ単位になる。
+///
+/// verifies: AC-FR-315-2, 09 §4 (導出の結果の書き込みの途中の強制終了), 04 §5.3 (導出の指紋)
+#[tokio::test(flavor = "multi_thread")]
+async fn fi02_unit_write_stopped() {
+    run_case("faults.toml", "FI02").await;
+}
+
+/// 事例のファイル (README の「ファイル」)。
+const CASE_FILES: &[&str] = &[
+    "forget.toml",
+    "governance.toml",
+    "derive.toml",
+    "attacks.toml",
+    "faults.toml",
+];
+
+/// `stage = "M5.4"` の事例と `faults.toml` の事例 (子のプロセスの強制終了が要る) のうち、この走らせる側で走らせない
+/// もの (ファイル, 事例の ID, 理由)。事例の一部の段や期待を流せないものは、ここではなく [`SKIPPED_FIELDS`] に書く。
+const NOT_RUN: &[(&str, &str, &str)] = &[];
+
+/// `stage = "M5.4"` の事例と `faults.toml` のすべての事例は、この走らせる側の試験 (`run_case` を呼ぶ試験の関数) で
+/// 走らせるか、[`NOT_RUN`] に理由と並べる。名前を挙げるだけでは数えず、この試験のファイルで実際に `run_case` に渡す
+/// (ファイル, 事例の ID) と突き合わせる。
+#[test]
+fn every_m5_4_case_and_every_fault_case_is_run() {
+    let source = include_str!("memory_cases.rs");
+    let run: BTreeSet<(String, String)> = source
+        .lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("run_case(\"")?;
+            let (file, rest) = rest.split_once("\", \"")?;
+            let (id, _) = rest.split_once("\")")?;
+            Some((file.to_owned(), id.to_owned()))
+        })
+        .collect();
+    let not_run: BTreeSet<(String, String)> = NOT_RUN
+        .iter()
+        .map(|(f, id, _)| ((*f).to_owned(), (*id).to_owned()))
+        .collect();
+    assert!(
+        run.is_disjoint(&not_run),
+        "{:?}",
+        run.intersection(&not_run)
+    );
+    let mut staged: BTreeSet<(String, String)> = BTreeSet::new();
+    for file in CASE_FILES {
+        let text = std::fs::read_to_string(cases_dir().join(file)).expect(file);
+        let doc: Table = toml::from_str(&text).expect("parses");
+        for c in doc["case"].as_array().expect("cases").iter() {
+            let c = c.as_table().expect("a case");
+            if str_of(c, "stage") == Some("M5.4") || *file == "faults.toml" {
+                staged.insert(((*file).to_owned(), str_of(c, "id").expect("id").to_owned()));
+            }
+        }
+    }
+    let missing: Vec<&(String, String)> = staged
+        .iter()
+        .filter(|c| !run.contains(*c) && !not_run.contains(*c))
+        .collect();
+    assert!(missing.is_empty(), "not run here: {missing:?}");
+}
+
 /// 古い根が残っている間は、最初の忘れるとセッションの削除を断る。古い根を処分すると、古い根と外の退避の置き場所の
 /// 古い根の退避が消え、忘れるを実行する。
 ///
@@ -4448,7 +5132,7 @@ async fn fi12_group_missing_its_first_line() {
 
 /// 削除の組の `end` の行が欠けても、`delete` の行の写しから同じ `end` を当てる。
 ///
-/// verifies: 03 §6 (写しで戻す行), 04 §7.4 (組の欠けた end・private), AC-FR-317-1
+/// verifies: AC-FR-309-4, 03 §6 (写しで戻す行), 04 §7.4 (組の欠けた end・private), AC-FR-317-1
 #[tokio::test(flavor = "multi_thread")]
 async fn fi13_delete_group_missing_its_end_line() {
     run_case("faults.toml", "FI13").await;
@@ -4457,7 +5141,7 @@ async fn fi13_delete_group_missing_its_end_line() {
 /// 削除の途中 (`delete` の行の後・`end`・`private` の行の前) で止めると、組がそろわない操作は当たらずセッションが
 /// 残る。やり直すと消えて、前の値が Live に戻らない。
 ///
-/// verifies: 09 §4 (削除 (v0.5) の途中の強制終了), 03 §6 (組の行), 04 §7.4, AC-FR-317-1
+/// verifies: AC-FR-309-4, 09 §4 (削除 (v0.5) の途中の強制終了), 03 §6 (組の行), 04 §7.4, AC-FR-317-1
 #[tokio::test(flavor = "multi_thread")]
 async fn fi06_torn_delete_group() {
     run_case("faults.toml", "FI06").await;

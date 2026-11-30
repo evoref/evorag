@@ -9,7 +9,7 @@ use evorag_memory::{
 };
 use evorag_store::testutil::TempDir;
 use evorag_store::{
-    Envelope, KIND_QUARANTINE, OpenOptions, Read, Store, WriteOp, WriteRequest, Writer,
+    BodyPatch, Envelope, KIND_QUARANTINE, OpenOptions, Read, Store, WriteOp, WriteRequest, Writer,
     WriterHandle,
 };
 use evorag_types::{Clock, Id, IdGen, ManualClock, Timestamp, UuidV7Gen};
@@ -231,6 +231,36 @@ impl Seed {
         env.set_body(body).expect("a body");
         self.write(vec![WriteOp::Put(env)]);
         id
+    }
+
+    /// ターンの本文を、規則を通さずに (改訂の番号を変えずに) 書き換える (README の `tamper`)。
+    pub fn tamper(&self, id: Id, text: &str) {
+        self.write(vec![WriteOp::Patch {
+            kind: KIND_TURN.into(),
+            id,
+            fields: BodyPatch::new().set("text", &text).expect("a patch"),
+            updated_at: None,
+        }]);
+    }
+
+    /// すべての単位と導出の指紋を消す (導き終える前の状態。障害の注入 `during_unit_write` の段の前に、続く導出が
+    /// 単位をすべて書き直すようにする)。導出の結果の書き込みと同じ依頼の種類で書く (ジャーナルに行を残さない)。
+    pub fn drop_units(&self) {
+        let mut ops = Vec::new();
+        self.store
+            .read()
+            .expect("read")
+            .for_each(evorag_memory::KIND_UNIT, |x| {
+                if let Read::Ok(e) = x {
+                    ops.extend(evorag_memory::unit_delete_ops(&e));
+                }
+                true
+            })
+            .expect("for each");
+        ops.push(WriteOp::SetDeriveFingerprint(None));
+        self.handle
+            .submit_wait(evorag_memory::units_request(ops))
+            .expect("write");
     }
 
     /// 操作の前の退避を作る (03 §7.1)。退避の場所。
