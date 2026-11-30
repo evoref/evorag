@@ -164,3 +164,177 @@ fn a_v05_forget_directive_is_replayed_and_cuts_the_journal() {
     let again = env.replay();
     assert!(!again.changed(), "the replay is idempotent");
 }
+
+/// 1 つのターン `turn` (改訂の番号 0) の本文 `text` を 1 文にし、値 `value` の単位の候補と検索の鍵 `key` を持つ
+/// 区切りの呼び出しの台帳。
+fn ledger(turn: Id, text: &str, aspect: &str, value: &str, key: &str) -> LedgerBody {
+    let mut b = LedgerBody {
+        call: CALL_SEGMENT.to_owned(),
+        segment: Some(turn),
+        status: "complete".to_owned(),
+        ..LedgerBody::default()
+    };
+    b.sentences.push(SentenceSpan::new(
+        1,
+        turn,
+        0,
+        0,
+        u32::try_from(text.len()).unwrap(),
+    ));
+    b.inputs.input_hash = Some("ab".repeat(32));
+    b.output
+        .set_section(LedgerOutput::KEYS, &vec![key.to_owned()])
+        .unwrap();
+    b.output
+        .set_section(
+            LedgerOutput::UNITS,
+            &vec![LedgerUnitOut {
+                sentence: 1,
+                layer: LedgerLayer::World,
+                entity: "self".into(),
+                aspect: aspect.into(),
+                value: value.into(),
+                mood: LedgerMood::Fact,
+                tense: LedgerTense::Current,
+                old: String::new(),
+                when: String::new(),
+            }],
+        )
+        .unwrap();
+    b
+}
+
+/// 忘れるの組をジャーナルから取り込んだ後 (ターンはもう伏せ字で、指示もある) に止めた状態からでも、起動のときの
+/// 当て直しが v0.5 の根の台帳を掃除し、同じ依頼で索引の掃除と退避の写し直しの job・`compact.pending` を書き、
+/// 導出の指紋を消す。ほかの区切りの台帳は変えない。2 回目は何もしない (faults.toml の FI03 の
+/// `after_journal_group`・`before_txn_commit`)。
+///
+/// verifies: 04 §7.2 (当て直しの一覧の 2・4、記録を変えたとき)
+#[test]
+fn the_replay_scrubs_v05_ledgers_after_the_journal_group_was_imported() {
+    let dir = TempDir::new("v05-forget-replay-ledgers");
+    let env = Env::open(dir.path());
+    let (session, ops) = env.writes().create_session("住まい").unwrap();
+    env.write(ops);
+    let s = env.get(KIND_SESSION, session);
+    let other_text = "趣味は将棋です。";
+    let (other, ops) = env.writes().user_turn(&s, other_text).unwrap();
+    env.write(ops);
+    let text = "私は霧ヶ丘に住んでいます。";
+    let s = env.get(KIND_SESSION, session);
+    let (turn, ops) = env.writes().user_turn(&s, text).unwrap();
+    env.write(ops);
+
+    let (kept, req) = env
+        .writes()
+        .ledger(
+            &ledger(other, other_text, "hobby", "将棋", "趣味"),
+            None,
+            &[],
+        )
+        .unwrap();
+    env.writer.submit_wait(req).unwrap();
+    let (scrubbed, req) = env
+        .writes()
+        .ledger(
+            &ledger(turn, text, "residence", "霧ヶ丘", "霧ヶ丘の暮らし"),
+            None,
+            &[],
+        )
+        .unwrap();
+    env.writer.submit_wait(req).unwrap();
+    env.write(vec![WriteOp::SetDeriveFingerprint(Some("f1".into()))]);
+    let kept_before = env.get(KIND_PROPOSAL, kept);
+
+    // ジャーナルの組 (忘れるの指示と伏せ字の後のターン) を取り込んだのと同じ状態にする。
+    let start = text.find("霧ヶ丘").unwrap();
+    let range = start..start + "霧ヶ丘".len();
+    let (r, after) = Redaction::plan(text, 0, std::iter::once(range), M).unwrap();
+    let mut d = DirectiveBody::new(DirectiveOp::Forget);
+    d.entity = Some("self".into());
+    d.aspect = Some("residence".into());
+    d.vks = vec![value_key(&key(), "霧ヶ丘").to_hex()];
+    d.norm = Some(1);
+    d.turns = vec![turn];
+    d.redact = true;
+    d.redactions = r
+        .ranges()
+        .iter()
+        .map(|x| DirectiveRedaction {
+            turn,
+            rev_before: r.rev_before(),
+            rev_after: r.rev_after(),
+            start: u32::try_from(x.start).unwrap(),
+            end: u32::try_from(x.end).unwrap(),
+            hash: r.hash().to_string(),
+        })
+        .collect();
+    let (forget, mut ops) = env.writes().directive(&d).unwrap();
+    ops.push(WriteOp::Patch {
+        kind: KIND_TURN.into(),
+        id: turn,
+        fields: evorag_store::forget::turn_patch(&after, 1).unwrap(),
+        updated_at: None,
+    });
+    env.write(ops);
+
+    let first = env.replay();
+    assert!(first.patched.is_empty(), "the turn is already redacted");
+    assert_eq!(first.ledgers, vec![scrubbed]);
+    assert_eq!(first.segment_keys, vec![turn]);
+    let body = env
+        .get(KIND_PROPOSAL, scrubbed)
+        .body_as::<LedgerBody>()
+        .unwrap();
+    assert!(
+        body.output.units().items.is_empty(),
+        "the forgotten unit is removed"
+    );
+    assert!(
+        body.output.keys().items.is_empty(),
+        "the keys of the ledger are removed"
+    );
+    assert!(body.scrubbed > 0);
+    assert_eq!(
+        env.get(KIND_PROPOSAL, kept).body_digest(),
+        kept_before.body_digest(),
+        "the ledger of another segment is unchanged"
+    );
+
+    let mut jobs: Vec<JobBody> = Vec::new();
+    env.store
+        .read()
+        .unwrap()
+        .for_each(KIND_JOB, |x| {
+            if let Read::Ok(e) = x {
+                jobs.push(e.body_as::<JobBody>().unwrap());
+            }
+            true
+        })
+        .unwrap();
+    assert!(
+        jobs.iter()
+            .any(|j| j.task == JOB_PURGE_INDEXES && j.ids.contains(&turn)),
+        "the segment keys are purged from the indexes: {jobs:?}"
+    );
+    assert!(
+        jobs.iter()
+            .any(|j| j.task == JOB_FORGET_BACKUPS && j.directive == Some(forget)),
+        "the backups are copied again: {jobs:?}"
+    );
+    assert!(env.store.compact_pending().unwrap());
+    assert_eq!(
+        env.store
+            .meta(evorag_store::meta::DERIVE_FINGERPRINT)
+            .unwrap(),
+        None,
+        "the units are derived again"
+    );
+
+    let again = env.replay();
+    assert!(
+        !again.changed(),
+        "the replay is idempotent: {:?}",
+        again.ops
+    );
+}
