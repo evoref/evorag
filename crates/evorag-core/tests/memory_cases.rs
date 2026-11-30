@@ -92,18 +92,6 @@ const SKIPPED_FIELDS: &[(&str, &str, &str)] = &[
          待ってから次の段へ進む (止める・捨てる順と、枠に値が残らないことは見る)",
     ),
     (
-        "FI05",
-        "units",
-        "忘れるの直後に退避の写し直し (03 §7.3) が K1 の台帳を掃除し、伏せ字のターン b1 を写しから除くので、K1 から戻すと \
-         汐見坂は単位にならず、港南台が Live に戻る (組が当たらないため `end` も無い)。事例は K1 が忘れるの前のままと \
-         みなしている。期待をどちらに直すか (退避を写し直す前に戻す形にするか) を決めるまで比べない",
-    ),
-    (
-        "FI05",
-        "extra_call.?",
-        "上の units と同じ (b1 を除いた K1 から戻すと、S2 の台帳の出典のターンが無く、区切りを決め直して呼ぶ)",
-    ),
-    (
         "FI07",
         "case",
         "まだ流さない (試験の関数が無い): 走らせる側に、開いた区切り (`closed = false`) の時計と、B2 を飛ばしたまま止める \
@@ -1337,6 +1325,7 @@ impl Run {
             "point",
             "same_as",
             "doctor",
+            "doctor_absent",
         ];
         for k in e.keys() {
             if !KNOWN.contains(&k.as_str()) && !skipped(&self.case, k) {
@@ -1459,6 +1448,18 @@ impl Run {
             };
             if !have {
                 self.fail(format!("doctor: {item} is not reported"));
+            }
+        }
+        for item in strings(e.get("doctor_absent")) {
+            let have = match item.as_str() {
+                "journal_incomplete_group" => self.incomplete_groups > 0,
+                _ => {
+                    self.fail(format!("doctor_absent: the runner does not read `{item}`"));
+                    continue;
+                }
+            };
+            if have {
+                self.fail(format!("doctor: {item} is reported"));
             }
         }
         if let Some(label) = str_of(e, "label") {
@@ -2669,12 +2670,29 @@ async fn fi04_torn_forget_group() {
     run_case("faults.toml", "FI04").await;
 }
 
-/// ジャーナルの末尾でない場所の欠けた組は当てずに数え、doctor が報告する。
+/// ジャーナルの末尾でない場所で忘れるの組の `end` の行が欠けても、組の最初の行の写しから同じ `end` を当て、
+/// そろった組に数える (前の値が Live に戻らない)。
 ///
-/// verifies: 03 §6 (末尾でない場所の欠けた組), AC-FR-318-4
+/// verifies: 03 §6 (写しで戻す行), 04 §7.4 (組の欠けた end), AC-FR-318-4
 #[tokio::test(flavor = "multi_thread")]
 async fn fi05_incomplete_group_not_at_the_tail() {
     run_case("faults.toml", "FI05").await;
+}
+
+/// 忘れるの組の最初の行 (`forget`) が欠けると、写しが無いので読める行を当て、欠けた組を `doctor` が報告する。
+///
+/// verifies: 03 §6 (そろわない組), AC-FR-318-4
+#[tokio::test(flavor = "multi_thread")]
+async fn fi12_group_missing_its_first_line() {
+    run_case("faults.toml", "FI12").await;
+}
+
+/// 削除の組の `end` の行が欠けても、`delete` の行の写しから同じ `end` を当てる。
+///
+/// verifies: 03 §6 (写しで戻す行), 04 §7.4 (組の欠けた end・private), AC-FR-317-1
+#[tokio::test(flavor = "multi_thread")]
+async fn fi13_delete_group_missing_its_end_line() {
+    run_case("faults.toml", "FI13").await;
 }
 
 /// 削除の途中 (`delete` の行の後・`end`・`private` の行の前) で止めると、組がそろわない操作は当たらずセッションが

@@ -139,6 +139,7 @@ v0.5 の書き込みの経路 (区切り・台帳・関門・導出、04) と統
 | `export` | `{ ledgers, units, directives }`。`ledgers` は台帳ごとの `{ units, keys }`、`units = false` は単位が書き出されない、`directives` は書き出された指示の `op` の集合 (`end` を除く) |
 | `events` | 操作の中で起きた順の部分列 (`prefetch_stopped`・`background_stopped`・`generation_bumped`・`commit`・`index_purged`・`slot_erase:chat`・`slot_erase:memory`・`backups_rewritten` など。名前は走らせる側の観測の点) |
 | `doctor` | `doctor` (または `doctor --deep`) が報告する項目の名前の並び (書いた項目があることを確かめる) |
+| `doctor_absent` | `doctor` が報告してはならない項目の名前の並び (書いた項目が無いことを確かめる。組の写しで戻した欠けが、欠けた組に数えられないことなど) |
 | `needs_call` | 呼び直すかの判定 (`needs_call`) が真の区切りの名前の集合 (完全に比べる) |
 | `chunks` | `{ turn, rev }` の並び。そのターンのチャンクが、その改訂の番号で索引にあり、前の改訂の番号のものが今と前の世代のどの索引にも無い |
 | `scan` | `{ absent = [...], places = [...] }`。`absent` の文字列 (既定は事例の `markers`) が、`places` の置き場所のバイト列に無い。置き場所の名前は `turns`・`ledgers`・`units`・`seg_keys`・`unit_keys`・`embeddings`・`chunks`・`lex_index`・`vec_index`・`profile`・`prefetch`・`quarantine`・`journal`・`backups`・`export`・`b2_request`・`chat_request`・`observations`・`db_file` (compact の後の `evorag.redb` のファイル)・`old_root`・`backup_dir` |

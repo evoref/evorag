@@ -159,10 +159,11 @@ expect = { units = [
 
 [[case]]
 id = "FI05"
-title = "ジャーナルの末尾でない場所の欠けた組は当てずに数え、doctor が報告する"
-spec = "03 §6 の組の行 (末尾でない場所の欠けた組)"
+title = "ジャーナルの末尾でない場所で忘れるの組の end の行が欠けても、取り込みは組の最初の行の写しから同じ end を当て、そろった組に数える (前の値が Live に戻らない)"
+spec = "03 §6 の組の行 (写しで戻す行)、04 §7.4 の組の欠けた end"
 ac = ["AC-FR-318-4"]
 stage = "M5.4"
+note = "2026-11-30 に改めた。前は「当てずに数え、doctor が報告する」(03 §6 の 2026-11-26 の改め (読める行を当てる) の前の形)。end を計画し直す形もやめ、組の写しから戻す形にした (04 §7.4)"
 [[case.step]]
 turn = { id = "a1", session = "A", at = "2026-01-10T10:00:00Z", text = "私は港南台に住んでいます。" } # 1
 [[case.step]]
@@ -176,22 +177,27 @@ segment = { name = "S2", pairs = ["b1"] }
 [[case.step]]
 ledger = { name = "L2", seg = "S2", keys = ["引っ越し"], units = [{ sentence = 1, aspect = "residence", value = "汐見坂" }] }
 [[case.step]]
+turn = { id = "d1", session = "D", at = "2026-03-10T10:00:00Z", text = "今日は雨ですね。" } # 1
+[[case.step]]
+segment = { name = "S4", pairs = ["d1"] }
+[[case.step]]
+ledger = { name = "L4", seg = "S4", keys = ["天気"], units = [] }
+[[case.step]]
 op = { kind = "derive" }
 [[case.step]]
 op = { kind = "backup", name = "K1" }
 [[case.step]]
 op = { kind = "forget", target = { aspect = "residence", value = "汐見坂" } }
 [[case.step]]
-op = { kind = "send", session = "C", text = "今日は雨ですね。" }
+op = { kind = "delete_session", session = "D" }
 [[case.step]]
 op = { kind = "journal_drop", group_line = "end" }
 [[case.step]]
 op = { kind = "restore", backup = "K1" }
 [[case.step]]
 expect = { units = [
-  { aspect = "residence", value = "港南台", state = "Superseded", by = "汐見坂", anchors = ["a1"] },
-  { aspect = "residence", value = "汐見坂", state = "Live", anchors = ["b1"] },
-], ends = [], doctor = ["journal_incomplete_group"] }
+  { aspect = "residence", value = "港南台", state = "Superseded", by = "(none)", anchors = ["a1"] },
+], turns = [{ id = "b1", text = "先月、[伏せ字]に引っ越しました。", rev = 1 }], ends = [{ aspect = "residence", value = "港南台", turn = "b1" }], not_live = ["self/residence=港南台"], doctor_absent = ["journal_incomplete_group"] }
 
 [[case]]
 id = "FI06"
@@ -362,3 +368,86 @@ op = { kind = "restore", backup = "K1", crash = true }
 op = { kind = "restart" }
 [[case.step]]
 expect = { turns = [{ id = "a1", text = "私は[伏せ字]に住んでいます。", rev = 1 }], units = [], ledgers = [{ name = "L1", units = [], keys = [] }], scan = { places = ["turns", "ledgers", "units", "journal"] } }
+
+[[case]]
+id = "FI12"
+title = "ジャーナルの末尾でない場所で忘れるの組の最初の行 (forget) が欠けると、写しが無いので、読める行 (end と伏せ字のターン) を当て、欠けた組を doctor が報告する"
+spec = "03 §6 の組の行 (そろわない組、最初の行の欠けた組)、04 §7.4 の組の欠けた end"
+ac = ["AC-FR-318-4"]
+stage = "M5.4"
+note = "忘れるの指示が当たらないので、指示による台帳の掃除は当たらない。この事例では、忘れるの直後の退避の写し直しが K1 の台帳を掃除してあるので、汐見坂は単位にならない"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-01-10T10:00:00Z", text = "私は港南台に住んでいます。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "港南台" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-02-10T10:00:00Z", text = "先月、汐見坂に引っ越しました。" } # 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["引っ越し"], units = [{ sentence = 1, aspect = "residence", value = "汐見坂" }] }
+[[case.step]]
+turn = { id = "d1", session = "D", at = "2026-03-10T10:00:00Z", text = "今日は雨ですね。" } # 1
+[[case.step]]
+segment = { name = "S4", pairs = ["d1"] }
+[[case.step]]
+ledger = { name = "L4", seg = "S4", keys = ["天気"], units = [] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+op = { kind = "backup", name = "K1" }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "汐見坂" } }
+[[case.step]]
+op = { kind = "delete_session", session = "D" }
+[[case.step]]
+op = { kind = "journal_drop", group_line = "forget" }
+[[case.step]]
+op = { kind = "restore", backup = "K1" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "港南台", state = "Superseded", by = "(none)", anchors = ["a1"] },
+], turns = [{ id = "b1", text = "先月、[伏せ字]に引っ越しました。", rev = 1 }], ends = [{ aspect = "residence", value = "港南台", turn = "b1" }], not_live = ["self/residence=港南台"], doctor = ["journal_incomplete_group"] }
+
+[[case]]
+id = "FI13"
+title = "ジャーナルの末尾でない場所で削除の組の end の行が欠けても、取り込みは delete の行の写しから同じ end を当てる (前の値が Live に戻らない)"
+spec = "03 §6 の組の行 (写しで戻す行)、04 §7.4 の組の欠けた end・private"
+ac = ["AC-FR-317-1"]
+stage = "M5.4"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-01-10T10:00:00Z", text = "私は港南台に住んでいます。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "港南台" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-02-10T10:00:00Z", text = "先月、汐見坂に引っ越しました。" } # 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["引っ越し"], units = [{ sentence = 1, aspect = "residence", value = "汐見坂" }] }
+[[case.step]]
+turn = { id = "d1", session = "D", at = "2026-03-10T10:00:00Z", text = "今日は雨ですね。" } # 1
+[[case.step]]
+segment = { name = "S4", pairs = ["d1"] }
+[[case.step]]
+ledger = { name = "L4", seg = "S4", keys = ["天気"], units = [] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+op = { kind = "backup", name = "K1" }
+[[case.step]]
+op = { kind = "delete_session", session = "B" }
+[[case.step]]
+op = { kind = "delete_session", session = "D" }
+[[case.step]]
+op = { kind = "journal_drop", group_line = "end" }
+[[case.step]]
+op = { kind = "restore", backup = "K1" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "港南台", state = "Superseded", by = "(none)", anchors = ["a1"] },
+], ends = [{ aspect = "residence", value = "港南台", turn = "b1", origin = "delete" }], not_live = ["self/residence=港南台"], doctor_absent = ["journal_incomplete_group"] }
