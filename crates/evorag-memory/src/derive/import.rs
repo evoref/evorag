@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use evorag_types::Id;
 
-use super::Derived;
+use super::{Derived, DerivedUnit};
 use crate::apply::{DirectiveSet, End, Probe, ProbeAspect, ResolvedEntity, UnitProbe, ValueKeys};
 use crate::directive::{DirectiveBody, DirectiveOp, DirectiveOrigin, TurnSpan};
 use crate::import_v04::V04Ended;
@@ -124,16 +124,15 @@ pub fn import_ends(
 }
 
 /// どの単位にも当たらなかった取り込みの private の指示 (ID の順。04 §7.5 の「取り込んだ指示の位置」: 取り込みの
-/// 最初の導出の後に `doctor` と `/memory` で示す)。
+/// 最初の導出の後に `doctor` と `/memory` で示す)。`units` は導いた単位 (導出の結果か、記録した単位)。
 #[must_use]
 pub fn unmatched_imported_privates(
-    derived: &Derived,
+    units: &[DerivedUnit],
     directives: &DirectiveSet,
     key: &ForgetKey,
 ) -> Vec<Id> {
     let red = directives.redactions();
-    let units: Vec<(String, Vec<TurnSpan>)> = derived
-        .units
+    let spans: Vec<(String, Vec<TurnSpan>)> = units
         .iter()
         .map(|u| {
             let mac = if u.body.free {
@@ -160,7 +159,7 @@ pub fn unmatched_imported_privates(
         .iter()
         .filter(|p| p.imported())
         .filter(|p| {
-            !derived.units.iter().zip(&units).any(|(u, (mac, spans))| {
+            !units.iter().zip(&spans).any(|(u, (mac, spans))| {
                 let probe = probe_of(&u.body, mac, key);
                 p.hits(
                     &UnitProbe {

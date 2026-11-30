@@ -858,3 +858,152 @@ async fn the_integrity_check_counts_planted_problems_without_writing() {
 fn seed_id(at: i64) -> Id {
     UuidV7Gen::with_seed(Arc::new(ManualClock::new(Timestamp::from_millis(at))), 77).next_id()
 }
+
+/// 読むだけで開いた根の報告 (ふつうの `doctor` と同じ求め方、03 §10)。
+fn plain_report(root: &Path, at: i64) -> evorag_core::root_report::RootReport {
+    evorag_store::inspect::with_read(root, |r| {
+        evorag_core::root_report::report(r, PromptLanguage::Ja, false, at)
+    })
+    .expect("not in use")
+    .expect("a database")
+}
+
+/// 区切りの呼び出しの台帳 (ID の順)。
+fn ledger_envelopes(root: &Path) -> Vec<Envelope> {
+    let seed = Seed::open(root, NOW + 10 * MIN, 21);
+    let mut found = Vec::new();
+    seed.store
+        .read()
+        .expect("read")
+        .for_each(evorag_memory::KIND_PROPOSAL, |x| {
+            if let Read::Ok(e) = x {
+                found.push(e);
+            }
+            true
+        })
+        .expect("ledgers");
+    found
+}
+
+/// ふつうの `doctor` の台帳と区切りの数と導出の指紋 (03 §10): 導き終えた根では、今の選択の台帳が区切りの数だけあり、
+/// 段はすべて「今」、残りの区切りは 0、指紋は合う。`rebuild --ledgers` の呼び直しの job を頼むと、残りはその区切りの
+/// 数になる (呼び直すかの判定には当たらない)。`partial` の写し・規則の版の違う写し・`failed` の写しを植えると、その数と
+/// 呼び直すかの判定に当たる区切りが増え、指紋は合わなくなる。データ根のファイルは変わらない。
+///
+/// verifies: 03 §10 (`evorag doctor` の v0.5 の項目: 台帳の数・段ごとの区切りの数・残っている区切りの数・導出の指紋)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_plain_doctor_counts_ledgers_stages_and_remaining_segments() {
+    use evorag_core::root_report::{SelectionCount, StageCounts};
+    let _serial = SERIAL.lock().await;
+    let dir = TempDir::new("doctor-plain");
+    let root = dir.path().to_path_buf();
+    {
+        let seed = Seed::open(&root, NOW - 90 * MIN, 1);
+        seed.probe();
+        let a = seed.session("住まい");
+        seed.pair(a, "私は京都に住んでいます。", "いい街ですね。");
+        seed.clock.advance(20 * MIN);
+        let b = seed.session("引っ越し");
+        seed.pair(b, "先月、汐見坂に引っ越しました。", "新しい街ですね。");
+    }
+    let llm = chat(&[
+        output(&["京都"], &[unit(1, "residence", "京都")]),
+        output(&["引っ越し"], &[unit(1, "residence", "汐見坂")]),
+    ]);
+    let (core, _rx, _) = Core::start(config(&root, NOW), Arc::new(llm))
+        .await
+        .expect("start");
+    core.hold(false);
+    core.settle().await;
+    core.settle_background().await;
+    core.shutdown().await;
+
+    // (a) 導き終えた根。
+    let before = files(&root);
+    let clean = plain_report(&root, NOW);
+    assert_same(&root, &before);
+    let d = clean.derive.expect("the derive record");
+    assert_eq!(d.fingerprint, FingerprintState::Matches);
+    assert_eq!(d.basis, SelectionBasis::Recorded);
+    assert!(!d.selection_changed);
+    let l = clean.ledgers.expect("the ledgers");
+    assert_eq!(
+        l.by_selection,
+        [SelectionCount {
+            variant: evorag_memory::b2::VARIANT.into(),
+            file_name: Some("chat.gguf".into()),
+            model_key: chat_key(),
+            fallback: false,
+            count: 2,
+        }]
+    );
+    assert_eq!((l.total, l.invalid, l.partial, l.failed), (2, 0, 0, 0));
+    assert_eq!(l.segments, 2);
+    assert_eq!(
+        l.stages,
+        StageCounts {
+            current: 2,
+            ..StageCounts::default()
+        }
+    );
+    assert_eq!(l.closed_without_ledger, 0);
+    assert_eq!((l.remaining, l.needs_call), (0, 0));
+    assert_eq!(
+        clean.imported_privates,
+        Some(evorag_core::root_report::ImportedPrivates::NotImported)
+    );
+
+    // (b) `evorag rebuild --ledgers` の呼び直しの job。
+    {
+        use evorag_core::rebuild::{LedgerRedo, LedgersOptions};
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(NOW + MIN)));
+        let redo = LedgerRedo::open(LedgersOptions {
+            data_root: root.clone(),
+            root_format: RootFormat::V05,
+            evorag_version: "0.5.0".into(),
+            config_file: None,
+            memory_configured: false,
+            ids: Arc::new(UuidV7Gen::with_seed(clock.clone(), 31)),
+            clock,
+        })
+        .expect("open for rebuild --ledgers");
+        assert_eq!(redo.write().expect("the redo job").segments, 2);
+    }
+    let l = plain_report(&root, NOW + MIN).ledgers.expect("the ledgers");
+    assert_eq!((l.remaining, l.needs_call), (2, 0));
+    assert_eq!(l.stages.current, 2);
+
+    // (c) 台帳の写しを植える: 1 つ目の区切りの `partial` (新しい ID)、2 つ目の区切りの規則の版の違うもの・`failed`。
+    let ledgers = ledger_envelopes(&root);
+    assert_eq!(ledgers.len(), 2);
+    let plant = |e: &Envelope, at: i64, patch: &dyn Fn(&mut evorag_memory::LedgerBody)| {
+        let mut body: evorag_memory::LedgerBody = e.body_as().expect("a ledger body");
+        patch(&mut body);
+        let mut copy = e.clone();
+        copy.id = seed_id(at);
+        copy.set_body(&body).expect("a body");
+        raw_put_envelope(&root, &copy);
+    };
+    plant(&ledgers[0], NOW + 2 * MIN, &|b| b.status = "partial".into());
+    plant(&ledgers[1], NOW + 3 * MIN, &|b| b.inputs.prefilter = 0);
+    plant(&ledgers[1], NOW + 4 * MIN, &|b| b.status = "failed".into());
+    let before = files(&root);
+    let planted = plain_report(&root, NOW + 5 * MIN);
+    assert_same(&root, &before);
+    let l = planted.ledgers.clone().expect("the ledgers");
+    assert_eq!(
+        (l.total, l.invalid, l.partial, l.failed),
+        (5, 1, 1, 1),
+        "{l:?}"
+    );
+    assert_eq!(l.by_selection.len(), 1, "{l:?}");
+    assert_eq!(l.stages.current, 2, "{l:?}");
+    // `partial` の区切りは呼び直すかの判定に当たり、呼び直しの job の区切りと重ねて数えない。
+    assert_eq!((l.remaining, l.needs_call), (2, 1), "{l:?}");
+    assert_eq!(
+        planted.derive.expect("the derive record").fingerprint,
+        FingerprintState::Differs
+    );
+    // 2 回目も同じ。
+    assert_eq!(plain_report(&root, NOW + 5 * MIN), planted);
+}

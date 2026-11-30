@@ -318,6 +318,9 @@ pub enum StoreError {
     /// 新しい形・壊れた記録は、上書きしない (先に quarantine で扱う)。
     #[error("record {kind}/{id} cannot be read and is not overwritten")]
     Unreadable { kind: String, id: Id },
+    /// 読むだけで開いた読み取り ([`ReadTxn::detached`]) には種類の定めが無い (記録の整合を数えられない)。
+    #[error("this read-only view has no kind definitions")]
+    NoKinds,
     /// 書き込みの権利はもう渡っている (書き手は 1 つ、02 §5)。
     #[error("the write token has already been taken")]
     TokenTaken,
@@ -1621,7 +1624,7 @@ impl Store {
     /// 読み取りのトランザクション (一貫した写し)。
     pub fn read(&self) -> Result<ReadTxn<'_>, StoreError> {
         Ok(ReadTxn {
-            store: self,
+            store: Some(self),
             tx: self.db.begin_read().map_err(db)?,
         })
     }
@@ -1714,7 +1717,7 @@ macro_rules! record_reads {
                 return Ok(None);
             };
             let r = classify(kind, id, &k, v.value());
-            self.store.note_read(&r);
+            self.note_read(&r);
             Ok(Some(r))
         }
 
@@ -1780,7 +1783,7 @@ macro_rules! record_reads {
                     continue;
                 };
                 let r = classify(kind, id, k.value(), v.value());
-                self.store.note_read(&r);
+                self.note_read(&r);
                 if !f(r) {
                     break;
                 }
@@ -1797,12 +1800,31 @@ pub struct WriteToken {
 }
 
 pub struct ReadTxn<'s> {
-    pub(crate) store: &'s Store,
+    /// 開いたストア。`None` はストアとして開かずに読むだけで開いた DB の読み取り ([`ReadTxn::detached`])。
+    pub(crate) store: Option<&'s Store>,
     pub(crate) tx: redb::ReadTransaction,
 }
 
 impl ReadTxn<'_> {
     record_reads!();
+
+    /// ストアとして開かずに、読むだけで開いた DB の読み取り (`doctor` が何も書かずに読むため、
+    /// [`crate::inspect::with_read`])。種類の定めを持たないので、記録の整合 ([`ReadTxn::integrity`] など) は数えない。
+    pub(crate) fn detached(tx: redb::ReadTransaction) -> ReadTxn<'static> {
+        ReadTxn { store: None, tx }
+    }
+
+    /// 壊れた記録と新しい版の記録を覚える (ストアの読み取りのときだけ。読むだけで開いたときは覚えない)。
+    fn note_read(&self, r: &Read) {
+        if let Some(s) = self.store {
+            s.note_read(r);
+        }
+    }
+
+    /// 種類の定め (読むだけで開いた読み取りには無い)。
+    pub(crate) fn kinds(&self) -> Result<&BTreeMap<&'static str, KindSpec>, StoreError> {
+        self.store.map(|s| &s.kinds).ok_or(StoreError::NoKinds)
+    }
 
     /// 同じ読み取りの写しの、`meta` の 1 つの値。
     pub fn meta(&self, key: &str) -> Result<Option<String>, StoreError> {
@@ -1819,7 +1841,16 @@ impl ReadTxn<'_> {
 
     /// v0.5 の新しいデータ根として開いているか ([`Store::is_v05_root`])。
     pub fn is_v05_root(&self) -> bool {
-        self.store.is_v05_root()
+        match self.store {
+            Some(s) => s.is_v05_root(),
+            // 読むだけで開いたときは、記録した形式の版で見分ける。
+            None => self
+                .meta(meta::FORMAT_VERSION)
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse::<Version>().ok())
+                .is_some_and(|v| v >= v05()),
+        }
     }
 }
 
@@ -1830,6 +1861,10 @@ pub struct WriteTxn<'s> {
 
 impl WriteTxn<'_> {
     record_reads!();
+
+    fn note_read(&self, r: &Read) {
+        self.store.note_read(r);
+    }
 
     /// 記録を書く (作る・置き換える)。`writer` はこの版にする。
     pub fn put(&mut self, env: &mut Envelope) -> Result<(), StoreError> {

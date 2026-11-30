@@ -750,6 +750,10 @@ pub struct UnitList {
     /// まだ台帳の無い区切りの数 (裏の処理で単位が増えうる)。
     pub pending_segments: usize,
     pub old_root: OldRootState,
+    /// どの単位にも当たらなかった取り込みの private の指示の数 (04 §7.5 の「取り込んだ指示の位置」。`import-v04` で
+    /// 作った根で、取り込みの後の導出を済ませたときだけ数える。ほかは 0)。利用者が `/private` で private にし直す
+    /// ための知らせ。
+    pub unmatched_imported_privates: usize,
 }
 
 /// 置き換えの履歴の 1 件 (`/memory history`)。

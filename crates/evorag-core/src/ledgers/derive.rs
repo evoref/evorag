@@ -350,16 +350,15 @@ fn imported_at(r: &ReadTxn<'_>) -> Option<Id> {
     Some(Id::from_bytes(b))
 }
 
-/// 台帳の成分と指示の成分から今の入力の指紋を求め、記録した指紋 (あれば) と同じかを返す関数。
-type SameFingerprint<'a> = dyn Fn(&[LedgerDigest], DirectiveStamp, Option<&Recorded>) -> bool + 'a;
+/// 区切りの呼び出しの台帳 (区切りの ID ごと)。
+type SegmentLedgers = HashMap<Id, Vec<(Id, LedgerBody)>>;
 
-/// 記録を読む。`same` が真なら `Ok(None)` (単位とターンは読まない)。
-fn read_snapshot(store: &Store, same: &SameFingerprint<'_>) -> Result<Option<Snapshot>, Unready> {
-    let r = store.read().map_err(|_| Unready::Failed)?;
-    let directives = load_directives(&r)?;
-    let directive_stamp = directive_stamp(&r).ok_or(Unready::Failed)?;
+/// すべての台帳の指紋の成分と、区切りの呼び出しの台帳 (区切りの ID ごと) を読む。
+fn read_ledgers(
+    r: &ReadTxn<'_>,
+) -> Result<(Vec<LedgerDigest>, SegmentLedgers), evorag_store::StoreError> {
     let mut digests = Vec::new();
-    let mut ledgers: HashMap<Id, Vec<(Id, LedgerBody)>> = HashMap::new();
+    let mut ledgers: SegmentLedgers = HashMap::new();
     r.for_each(KIND_PROPOSAL, |x| {
         match x {
             Read::Ok(e) => {
@@ -380,8 +379,157 @@ fn read_snapshot(store: &Store, same: &SameFingerprint<'_>) -> Result<Option<Sna
             }),
         }
         true
+    })?;
+    Ok((digests, ledgers))
+}
+
+/// 今の入力 (選択 `choice`・指示の成分・台帳の成分) の導出の指紋 (16 進)。
+fn fingerprint_hex(
+    choice: &Choice,
+    directives: DirectiveStamp,
+    digests: &[LedgerDigest],
+) -> String {
+    let rules = Rules::bundled();
+    let versions = versions(&rules);
+    derive::fingerprint(&components(choice, &versions, directives, digests)).to_hex()
+}
+
+/// 記録した指紋と今の入力の指紋 `now` の比べ (03 §10.1)。
+fn fingerprint_state(rec: Option<&Recorded>, now: &str) -> crate::deep::FingerprintState {
+    use crate::deep::FingerprintState;
+    match rec {
+        None => FingerprintState::Missing,
+        Some(x) if x.fingerprint == now => FingerprintState::Matches,
+        Some(_) => FingerprintState::Differs,
+    }
+}
+
+/// llama-server に繋がずに比べるときの選択 (03 §10.1 の細目): 記録した選択 (`selection`) を使い、記録に無ければ
+/// 呼ぶ先が決まっていないときの選択 ([`Choice::fallback`]) を使う。記録 (読めれば) も返す。
+fn offline_choice(
+    r: &ReadTxn<'_>,
+    memory_configured: bool,
+) -> (Choice, crate::deep::SelectionBasis, Option<Recorded>) {
+    use crate::deep::SelectionBasis;
+    let rec = recorded(r);
+    let (choice, basis) = match rec.as_ref().map(|x| x.selection.as_ref()) {
+        Some(Some(sel)) => (Choice::from_recorded(sel), SelectionBasis::Recorded),
+        Some(None) => (
+            Choice::fallback(r, memory_configured),
+            SelectionBasis::NoSelection,
+        ),
+        None => (
+            Choice::fallback(r, memory_configured),
+            SelectionBasis::NoRecord,
+        ),
+    };
+    (choice, basis, rec)
+}
+
+/// `doctor` (読むだけの点検、03 §10) の導出の記録の照合: 導き直さずに、今の台帳と指示の成分から指紋を求めて記録と
+/// 比べる (`doctor --deep` と同じ選択と比べ方)。比べた選択も持つ (台帳の段と残りの区切りを数えるため)。
+pub(super) struct OfflineCheck {
+    pub(super) choice: Choice,
+    pub(super) basis: crate::deep::SelectionBasis,
+    pub(super) fingerprint: crate::deep::FingerprintState,
+    pub(super) selection_changed: bool,
+}
+
+/// [`OfflineCheck`] を求める。何も書かない。台帳か指示の件数を読めなければ `None`。
+pub(super) fn offline_check(r: &ReadTxn<'_>, memory_configured: bool) -> Option<OfflineCheck> {
+    use crate::deep::SelectionBasis;
+    let (choice, basis, rec) = offline_choice(r, memory_configured);
+    let (digests, _) = read_ledgers(r).ok()?;
+    let directives = directive_stamp(r)?;
+    let now = fingerprint_hex(&choice, directives, &digests);
+    let role_model = super::save::role_model_of(r, memory_configured);
+    Some(OfflineCheck {
+        fingerprint: fingerprint_state(rec.as_ref(), &now),
+        selection_changed: basis == SelectionBasis::Recorded
+            && choice.intended_model() != role_model,
+        choice,
+        basis,
     })
-    .map_err(|_| Unready::Failed)?;
+}
+
+/// どの単位にも当たらなかった取り込みの private の数 (04 §7.5 の「取り込んだ指示の位置」)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportedPrivates {
+    /// `import-v04` で作った根ではない。
+    NotImported,
+    /// `memory.forget_key` が無い・形が正しくない (値の鍵で当てられないので数えない、03 §3.1.1)。
+    KeyUnavailable,
+    /// 導出の記録が無い (取り込みの最初の導出の前か、導き直しの途中。数えない)。
+    NotDerived,
+    /// 読めない指示がある (当たりを確かめられない)。
+    DirectivesUnreadable,
+    /// 数えた。
+    Unmatched(usize),
+}
+
+/// 記録した単位 (導出の結果) と指示から、どの単位にも当たらなかった取り込みの private を数える (導出と同じ指示の
+/// 集合の作り方と当て方、[`evorag_memory::derive::unmatched_imported_privates`])。`doctor` と `/memory` が使う。
+/// 何も書かない。
+///
+/// # Errors
+/// 記録を読めないとき。
+pub(crate) fn imported_privates(
+    r: &ReadTxn<'_>,
+    lang: PromptLanguage,
+    key: Option<&ForgetKey>,
+) -> Result<ImportedPrivates, evorag_store::StoreError> {
+    if r.meta(meta::IMPORT_SOURCE)?.is_none() {
+        return Ok(ImportedPrivates::NotImported);
+    }
+    let Some(key) = key else {
+        return Ok(ImportedPrivates::KeyUnavailable);
+    };
+    if recorded(r).is_none() {
+        return Ok(ImportedPrivates::NotDerived);
+    }
+    let directives = match load_directives(r) {
+        Ok(d) => d,
+        Err(Unready::Closed) => return Ok(ImportedPrivates::DirectivesUnreadable),
+        Err(_) => {
+            return Err(evorag_store::StoreError::Io(
+                "the directives could not be read".into(),
+            ));
+        }
+    };
+    let rules = Rules::bundled();
+    let set = DirectiveSet::new(
+        directives,
+        evorag_memory::redaction_marker(lang.as_str()),
+        |s| rules.resolve_entity(s),
+    );
+    let mut units: Vec<DerivedUnit> = Vec::new();
+    r.for_each(KIND_UNIT, |x| {
+        if let Read::Ok(e) = x
+            && e.v == UNIT_V
+            && let Ok(body) = e.body_as::<UnitBody>()
+        {
+            units.push(DerivedUnit {
+                id: e.id,
+                body,
+                private_by: None,
+            });
+        }
+        true
+    })?;
+    Ok(ImportedPrivates::Unmatched(
+        derive::unmatched_imported_privates(&units, &set, key).len(),
+    ))
+}
+
+/// 台帳の成分と指示の成分から今の入力の指紋を求め、記録した指紋 (あれば) と同じかを返す関数。
+type SameFingerprint<'a> = dyn Fn(&[LedgerDigest], DirectiveStamp, Option<&Recorded>) -> bool + 'a;
+
+/// 記録を読む。`same` が真なら `Ok(None)` (単位とターンは読まない)。
+fn read_snapshot(store: &Store, same: &SameFingerprint<'_>) -> Result<Option<Snapshot>, Unready> {
+    let r = store.read().map_err(|_| Unready::Failed)?;
+    let directives = load_directives(&r)?;
+    let directive_stamp = directive_stamp(&r).ok_or(Unready::Failed)?;
+    let (digests, ledgers) = read_ledgers(&r).map_err(|_| Unready::Failed)?;
     let import = r
         .meta(meta::IMPORT_V04_ENDED)
         .ok()
@@ -1139,7 +1287,7 @@ pub(crate) fn deep_check(
     lang: PromptLanguage,
     memory_configured: bool,
 ) -> Result<crate::deep::DeriveCheck, crate::deep::DeriveCheckError> {
-    use crate::deep::{DeriveCheck, DeriveCheckError, FingerprintState, LayerDiff, SelectionBasis};
+    use crate::deep::{DeriveCheck, DeriveCheckError, LayerDiff, SelectionBasis};
     let read_error = |e: evorag_store::StoreError| DeriveCheckError::Read(e.to_string());
     let r = store.read().map_err(read_error)?;
     let key = r
@@ -1147,19 +1295,8 @@ pub(crate) fn deep_check(
         .map_err(read_error)?
         .and_then(|h| ForgetKey::from_hex(&h))
         .ok_or(DeriveCheckError::KeyUnavailable)?;
-    let rec = recorded(&r);
     let role_model = super::save::role_model_of(&r, memory_configured);
-    let (choice, selection) = match rec.as_ref().map(|x| x.selection.as_ref()) {
-        Some(Some(sel)) => (Choice::from_recorded(sel), SelectionBasis::Recorded),
-        Some(None) => (
-            Choice::fallback(&r, memory_configured),
-            SelectionBasis::NoSelection,
-        ),
-        None => (
-            Choice::fallback(&r, memory_configured),
-            SelectionBasis::NoRecord,
-        ),
-    };
+    let (choice, selection, rec) = offline_choice(&r, memory_configured);
     drop(r);
     let snap = match read_snapshot(store, &|_, _, _| false) {
         Ok(Some(s)) => s,
@@ -1199,19 +1336,8 @@ pub(crate) fn deep_check(
         })
         .len()
     });
-    let versions = versions(&rules);
-    let now = derive::fingerprint(&components(
-        &choice,
-        &versions,
-        snap.directive_stamp,
-        &snap.digests,
-    ))
-    .to_hex();
-    let fingerprint = match &rec {
-        None => FingerprintState::Missing,
-        Some(x) if x.fingerprint == now => FingerprintState::Matches,
-        Some(_) => FingerprintState::Differs,
-    };
+    let now = fingerprint_hex(&choice, snap.directive_stamp, &snap.digests);
+    let fingerprint = fingerprint_state(rec.as_ref(), &now);
     // 層ごとの食い違い (0 が world、1 が episode)。
     let mut layers = [LayerDiff::default(), LayerDiff::default()];
     let slot = |l: evorag_memory::UnitLayer| match l {

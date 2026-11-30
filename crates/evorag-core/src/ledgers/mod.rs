@@ -29,6 +29,7 @@ pub(crate) mod derive;
 mod flow;
 pub(crate) mod forget;
 pub(crate) mod keys;
+pub(crate) mod report;
 mod save;
 mod snapshot;
 pub(crate) mod unit_keys;
@@ -160,19 +161,21 @@ pub(crate) fn segments_to_call(inner: &Inner) -> Vec<Id> {
         .read()
         .ok()
         .and_then(|r| save::previous_key(&r, inner));
-    let judge = snapshot::Judge {
-        target: &target,
-        previous,
-        unsent: &unsent,
-    };
-    snapshot::read(
-        &inner.store,
-        inner.language,
-        inner.clock.now().as_millis(),
-        Some(&judge),
-    )
-    .map(|s| s.work.iter().map(|w| w.id).collect())
-    .unwrap_or_default()
+    let judge = snapshot::Judge::of(&target, previous, &unsent);
+    inner
+        .store
+        .read()
+        .ok()
+        .and_then(|r| {
+            snapshot::read(
+                &r,
+                inner.language,
+                inner.clock.now().as_millis(),
+                Some(&judge),
+            )
+        })
+        .map(|s| s.work.iter().map(|w| w.id).collect())
+        .unwrap_or_default()
 }
 
 /// `evorag rebuild --ledgers` のため: 今ある区切りの ID (閉じていない末尾と、まだ書いていない区切りを含む。最初の往復の
@@ -342,12 +345,14 @@ pub(crate) async fn run(inner: &Arc<Inner>, generation: u64) -> Option<bool> {
     // 手放している)。
     let lock = inner.facts_lock.clone().lock_owned().await;
     let (lock, snap) = tokio::task::spawn_blocking(move || {
-        let judge = target_for_read.as_ref().map(|t| snapshot::Judge {
-            target: t,
-            previous,
-            unsent: &unsent,
-        });
-        (lock, snapshot::read(&store, lang, now, judge.as_ref()))
+        let judge = target_for_read
+            .as_ref()
+            .map(|t| snapshot::Judge::of(t, previous, &unsent));
+        let snap = store
+            .read()
+            .ok()
+            .and_then(|r| snapshot::read(&r, lang, now, judge.as_ref()));
+        (lock, snap)
     })
     .await
     .ok()?;

@@ -89,6 +89,32 @@ pub fn with_view<T>(
     Ok(Some(f(&crate::export::ExportView::new(&rtx))))
 }
 
+/// [`with_view`] と同じく、データ根 `root` のロックを何も書かずに取り、DB を読むだけで開いて、読み取り
+/// ([`crate::ReadTxn`]) を `f` に渡す (`doctor` が、コアやメモリの層の読む関数を、ストアとして開かずに使うため。
+/// 03 §10)。種類の定めを持たないので、記録の整合は数えない ([`crate::ReadTxn::integrity`] は
+/// [`crate::StoreError::NoKinds`])。壊れた記録を覚えない (書かないので quarantine で扱わない)。DB が無い・読むだけ
+/// では開けない (修復が要る) ときは `Ok(None)`。
+///
+/// # Errors
+/// ロックを取れないとき (使っているプロセスがある)。
+pub fn with_read<T>(
+    root: &Path,
+    f: impl FnOnce(&crate::ReadTxn<'_>) -> T,
+) -> Result<Option<T>, OpenError> {
+    let _lock = DataRootLock::acquire_quiet(root)?;
+    let file = root.join(DB_FILE);
+    if !file.is_file() {
+        return Ok(None);
+    }
+    let Ok(db) = ReadOnlyDatabase::open(&file) else {
+        return Ok(None);
+    };
+    let Ok(rtx) = redb::ReadableDatabase::begin_read(&db) else {
+        return Ok(None);
+    };
+    Ok(Some(f(&crate::ReadTxn::detached(rtx))))
+}
+
 /// DB のファイル `db_file` を、読むだけで開き、読み取りのトランザクションを `f` に渡す (`doctor --deep` が、データ根の
 /// 外へ写した退避の DB の忘れた値の残りを調べるため、03 §10.1 の (7))。ロックは取らない (呼び手が、写しの元のデータ根
 /// のロックを持つこと)。ファイルが無い・読むだけでは開けない (修復が要る・ほかのプロセスが開いている) ときは `None`。

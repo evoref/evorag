@@ -6,10 +6,11 @@ use std::ops::Range;
 use evorag_memory::b2::{self, Text};
 use evorag_memory::corrections::{CORRECTION_V1, find_holes};
 use evorag_memory::{
-    CallDecision, DirectiveBody, DirectiveSet, KIND_DIRECTIVE, KIND_PROPOSAL, KIND_SEGMENT,
-    LedgerBody, LedgerRead, MODE_CHAT, RedoJob, RedoSegment, RuleVersions, SegmentBody,
-    SegmentChange, SelectEnv, Selection, StoredLedger, Through, Turn, TurnRole, needs_call,
-    plan_calls, plan_segments, read_ledger, restore_segment, turn_rev_checked,
+    CallDecision, Current, DirectiveBody, DirectiveSet, KIND_DIRECTIVE, KIND_PROPOSAL,
+    KIND_SEGMENT, LedgerBody, LedgerRead, LedgerStatus, MODE_CHAT, RedoJob, RedoSegment,
+    RuleVersions, SegmentBody, SegmentChange, SelectEnv, Selection, Stage, StoredLedger, Through,
+    Turn, TurnRole, ledger_valid, needs_call, plan_calls, plan_segments, read_ledger,
+    restore_segment, select_ledger, turn_rev_checked,
 };
 use evorag_store::{Envelope, Read, ReadTxn, Store};
 use evorag_types::{Id, PromptLanguage, Timestamp};
@@ -193,9 +194,29 @@ pub(super) fn owned_text(directives: &DirectiveSet, t: &Turn) -> Option<OwnedTex
 
 /// 呼ぶかの判定に要る値 (呼ぶ先が決まっているときだけ)。
 pub(super) struct Judge<'a> {
-    pub(super) target: &'a Target,
+    /// 今の選択 (縮退の間は縮退の選択)。
+    pub(super) current: Current<'a>,
+    /// 今呼ぶ先の llama-server の `build_info`。
+    pub(super) build_info: &'a str,
+    /// 直前の選択の model_key。
     pub(super) previous: Option<String>,
     pub(super) unsent: &'a HashMap<Id, usize>,
+}
+
+impl<'a> Judge<'a> {
+    /// 呼ぶ先 `target` で判定する。
+    pub(super) fn of(
+        target: &'a Target,
+        previous: Option<String>,
+        unsent: &'a HashMap<Id, usize>,
+    ) -> Self {
+        Self {
+            current: target.current(),
+            build_info: &target.build_info,
+            previous,
+            unsent,
+        }
+    }
 }
 
 /// 記録を読んで区切りを決める (手順 2。指示を読まない)。読めなければ `None`。
@@ -288,27 +309,20 @@ pub(crate) fn segment_ids(store: &Store, now_ms: i64) -> Option<Vec<Id>> {
 
 /// 記録を読んで、区切りを決め (手順 2)、呼ぶ区切りの入力を作る (手順 3 の前半)。
 pub(super) fn read(
-    store: &Store,
+    r: &ReadTxn<'_>,
     lang: PromptLanguage,
     now_ms: i64,
     judge: Option<&Judge<'_>>,
 ) -> Option<Snapshot> {
-    let r = store.read().ok()?;
-    let directives = load_directives(&r, lang)?;
+    let directives = load_directives(r, lang)?;
     let forgets_seen = directives.forgets().iter().map(|f| f.id()).max();
     let forgotten: BTreeSet<Id> = directives
         .forgets()
         .iter()
         .flat_map(|f| f.targets().iter().copied())
         .collect();
-    let mut planned = plan(&r, now_ms)?;
-    let redo = match evorag_memory::redo_jobs(&r) {
-        Ok(j) => j,
-        Err(e) => {
-            tracing::warn!(error = %e, "the ledger redo job could not be read");
-            return None;
-        }
-    };
+    let mut planned = plan(r, now_ms)?;
+    let redo = read_redo(r)?;
     let redo_ids = evorag_memory::redo_ids(&redo);
     let present: BTreeSet<Id> = planned.ids().into_iter().collect();
     let mut snap = Snapshot {
@@ -323,61 +337,18 @@ pub(super) fn read(
         return Some(snap);
     };
 
-    // 呼ぶかの判定 (04 §5.2.1 の `needs_call`)。ターンの今の改訂の番号は、読んだすべてのセッションのターンから。
-    let mut revs: HashMap<Id, u32> = HashMap::new();
-    for turns in &planned.session_turns {
-        for t in turns {
-            if let Some(rev) = turn_rev_checked(&t.envelope) {
-                revs.insert(t.envelope.id, rev);
-            }
-        }
-    }
-    let env = SelectEnv {
-        current: judge.target.current(),
-        build_info: &judge.target.build_info,
-        previous: judge.previous.as_deref().map(|model_key| Selection {
-            variant: b2::VARIANT,
-            model_key,
-        }),
-        versions: RuleVersions::current(CORRECTION_V1),
-        turn_rev: |id: Id| revs.get(&id).copied(),
-    };
-    let mut judged: Vec<RedoSegment> = Vec::new();
-    let mut by_id: HashMap<Id, (&SegmentBody, usize)> = HashMap::new();
-    for (body, at) in &planned.segments {
-        let Some(id) = body.id() else { continue };
-        by_id.insert(id, (body, *at));
-        // 全部を送れなかった区切りは、往復が変わるまで (このプロセスの間) 呼ばずに置く。
-        let held = judge.unsent.get(&id) == Some(&body.pairs.len());
-        let needs = !held && {
-            let stored: Vec<StoredLedger<'_>> = planned
-                .ledgers
-                .get(&id)
-                .map(|v| {
-                    v.iter()
-                        .map(|(lid, b)| StoredLedger { id: *lid, body: b })
-                        .collect()
-                })
-                .unwrap_or_default();
-            match needs_call(body, &stored, &env) {
-                CallDecision::Call(reason) => {
-                    tracing::debug!(?reason, pairs = body.pairs.len(), "a segment is called");
-                    true
-                }
-                _ => false,
-            }
-        };
-        judged.push(RedoSegment {
-            id,
-            needs_call: needs,
-            held,
-        });
-    }
-    judged.extend(planned.unplanned.iter().map(|id| RedoSegment {
-        id: *id,
-        needs_call: false,
-        held: true,
-    }));
+    // 呼ぶかの判定 (04 §5.2.1 の `needs_call`)。
+    let revs = revs_of(&planned);
+    let env = select_env(judge, &revs);
+    let judged: Vec<RedoSegment> = judge_all(&planned, judge, &env)
+        .into_iter()
+        .map(|j| j.redo)
+        .collect();
+    let by_id: HashMap<Id, (&SegmentBody, usize)> = planned
+        .segments
+        .iter()
+        .filter_map(|(body, at)| Some((body.id()?, (body, *at))))
+        .collect();
     // `needs_call` の区切りの後に、呼び直しの job の区切りを古い順に (04 §5.2.1 の「呼び直しの job」)。
     for id in plan_calls(&judged, &redo_ids).call {
         let Some((body, at)) = by_id.get(&id) else {
@@ -388,6 +359,195 @@ pub(super) fn read(
             .push(work_of(id, body, turns, &directives, &forgotten));
     }
     Some(snap)
+}
+
+/// 呼び直しの job を読む (読めなければ `None`)。
+fn read_redo(r: &ReadTxn<'_>) -> Option<Vec<RedoJob>> {
+    match evorag_memory::redo_jobs(r) {
+        Ok(j) => Some(j),
+        Err(e) => {
+            tracing::warn!(error = %e, "the ledger redo job could not be read");
+            None
+        }
+    }
+}
+
+/// ターンの今の改訂の番号 (読んだすべてのセッションのターンから)。
+fn revs_of(planned: &Planned) -> HashMap<Id, u32> {
+    let mut revs: HashMap<Id, u32> = HashMap::new();
+    for turns in &planned.session_turns {
+        for t in turns {
+            if let Some(rev) = turn_rev_checked(&t.envelope) {
+                revs.insert(t.envelope.id, rev);
+            }
+        }
+    }
+    revs
+}
+
+/// 選び方と判定の入力 (04 §5.2.1)。
+fn select_env<'a>(
+    judge: &'a Judge<'_>,
+    revs: &'a HashMap<Id, u32>,
+) -> SelectEnv<'a, impl Fn(Id) -> Option<u32> + 'a> {
+    SelectEnv {
+        current: judge.current,
+        build_info: judge.build_info,
+        previous: judge.previous.as_deref().map(|model_key| Selection {
+            variant: b2::VARIANT,
+            model_key,
+        }),
+        versions: RuleVersions::current(CORRECTION_V1),
+        turn_rev: |id: Id| revs.get(&id).copied(),
+    }
+}
+
+/// 区切り 1 つの判定。
+struct Judged {
+    /// 呼び直しの job との組み合わせに渡す判定。
+    redo: RedoSegment,
+    /// 使う台帳の段 (使える台帳が無ければ `None`。区切りを決められなかったセッションの区切りも `None`)。
+    stage: Option<Stage>,
+}
+
+/// 区切りごとに、使う台帳の段と、呼ぶか (04 §5.2.1 の `needs_call`) を決める (最初の往復の順)。区切りを決められ
+/// なかったセッションの区切りは、呼ばずに置く (後ろに足す)。
+fn judge_all<F: Fn(Id) -> Option<u32>>(
+    planned: &Planned,
+    judge: &Judge<'_>,
+    env: &SelectEnv<'_, F>,
+) -> Vec<Judged> {
+    let mut out: Vec<Judged> = Vec::new();
+    for (body, _) in &planned.segments {
+        let Some(id) = body.id() else { continue };
+        let stored: Vec<StoredLedger<'_>> = planned
+            .ledgers
+            .get(&id)
+            .map(|v| {
+                v.iter()
+                    .map(|(lid, b)| StoredLedger { id: *lid, body: b })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let stage = select_ledger(id, &stored, env).map(|s| s.stage);
+        // 全部を送れなかった区切りは、往復が変わるまで (このプロセスの間) 呼ばずに置く。
+        let held = judge.unsent.get(&id) == Some(&body.pairs.len());
+        let needs = !held && {
+            match needs_call(body, &stored, env) {
+                CallDecision::Call(reason) => {
+                    tracing::debug!(?reason, pairs = body.pairs.len(), "a segment is called");
+                    true
+                }
+                CallDecision::Keep(_) => false,
+            }
+        };
+        out.push(Judged {
+            redo: RedoSegment {
+                id,
+                needs_call: needs,
+                held,
+            },
+            stage,
+        });
+    }
+    out.extend(planned.unplanned.iter().map(|id| Judged {
+        redo: RedoSegment {
+            id: *id,
+            needs_call: false,
+            held: true,
+        },
+        stage: None,
+    }));
+    out
+}
+
+/// 台帳と区切りの数 (`doctor` が示す、03 §10・04 §5.2.1)。値と本文を持たない。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Census {
+    /// 区切りの呼び出しの台帳の、選択 (変種・呼んだ model_key・縮退で作ったか) ごとの数 (本体を型として読めない
+    /// 台帳は、頭の変種と model_key で、縮退でないものとして数える)。
+    pub(crate) by_selection: BTreeMap<(String, String, bool), usize>,
+    /// 有効でない台帳 (出典の `{turn, rev}` か規則の版が今と合わない・本体を型として読めない) の数。
+    pub(crate) invalid: usize,
+    pub(crate) partial: usize,
+    pub(crate) failed: usize,
+    /// 今ある区切りの数 (区切りを決められなかったセッションの記録した区切りを含む)。
+    pub(crate) segments: usize,
+    /// 使う台帳の段ごとの区切りの数。
+    pub(crate) stages: BTreeMap<Stage, usize>,
+    /// 使える台帳 (どの段でも) の無い区切りの数。
+    pub(crate) no_ledger: usize,
+    /// 台帳の 1 つも無い閉じた区切りの数 (まだ呼んでいない区切りと、1 文も送れなかった区切りを含む、04 §5.2.1 の
+    /// 「全部を送れなかった区切り」)。
+    pub(crate) closed_without_ledger: usize,
+    /// 呼ぶ区切りの数 ([`read`] の `work` と同じ数え方: `needs_call` が真の区切りと、呼び直しの job の区切り)。
+    pub(crate) to_call: usize,
+    /// そのうち `needs_call` が真の区切りの数。
+    pub(crate) needs_call: usize,
+}
+
+/// 台帳と区切りを数える (`doctor`、何も書かない)。区切りの決め方と判定は [`read`] と同じ。読めなければ `None`。
+pub(super) fn census(r: &ReadTxn<'_>, now_ms: i64, judge: &Judge<'_>) -> Option<Census> {
+    let planned = plan(r, now_ms)?;
+    let redo_ids = evorag_memory::redo_ids(&read_redo(r)?);
+    let revs = revs_of(&planned);
+    let env = select_env(judge, &revs);
+    let mut out = Census::default();
+    // 区切りの呼び出しの台帳。型として読めない台帳は、有効でない台帳として数える (04 §5.2.1 の「台帳の読み方」)。
+    r.for_each(KIND_PROPOSAL, |x| {
+        let Read::Ok(e) = x else { return true };
+        let (variant, model_key, fallback, status, valid) = match read_ledger(&e) {
+            Some(LedgerRead::Segment(l)) => {
+                let valid = ledger_valid(&l, &env.turn_rev, env.versions).is_valid();
+                (
+                    l.variant.clone(),
+                    l.model_key.clone(),
+                    l.inputs.role_fallback,
+                    l.status(),
+                    valid,
+                )
+            }
+            Some(LedgerRead::Unreadable(h)) => {
+                let status = h.status();
+                (h.variant, h.model_key, false, status, false)
+            }
+            Some(LedgerRead::OtherCall(_)) | None => return true,
+        };
+        *out.by_selection
+            .entry((variant, model_key, fallback))
+            .or_default() += 1;
+        if !valid {
+            out.invalid += 1;
+        }
+        match status {
+            LedgerStatus::Partial => out.partial += 1,
+            LedgerStatus::Failed => out.failed += 1,
+            _ => {}
+        }
+        true
+    })
+    .ok()?;
+    let judged = judge_all(&planned, judge, &env);
+    out.segments = judged.len();
+    for j in &judged {
+        match j.stage {
+            Some(stage) => *out.stages.entry(stage).or_default() += 1,
+            None => out.no_ledger += 1,
+        }
+        if j.redo.needs_call {
+            out.needs_call += 1;
+        }
+    }
+    out.closed_without_ledger = planned
+        .segments
+        .iter()
+        .filter(|(b, _)| b.closed)
+        .filter_map(|(b, _)| b.id())
+        .filter(|id| planned.ledgers.get(id).is_none_or(Vec::is_empty))
+        .count();
+    let redo: Vec<RedoSegment> = judged.into_iter().map(|j| j.redo).collect();
+    out.to_call = plan_calls(&redo, &redo_ids).call.len();
+    Some(out)
 }
 
 /// 記録を失った区切りを、その区切りの台帳から戻す (04 §2 の「台帳から戻す細目」)。戻した区切りは閉じた区切りと

@@ -49,6 +49,7 @@ mod recall;
 pub mod repair;
 mod roles;
 mod root_format;
+pub mod root_report;
 pub use root_format::RootFormat;
 mod views;
 

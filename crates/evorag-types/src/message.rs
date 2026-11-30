@@ -272,6 +272,8 @@ message_keys! {
     UiUnitsNotePending => "ui.units.note_pending",
     /// 取り込んだ古い根が残っている。引数: `path`。
     UiUnitsNoteOldRoot => "ui.units.note_old_root",
+    /// どの単位にも当たらなかった取り込みの private がある (04 §7.5)。引数: `n`。
+    UiUnitsNoteUnmatchedPrivates => "ui.units.note_unmatched_privates",
     /// 忘れた単位の一覧で、自由記述の属性 (名前を示さない、04 §7.5)。
     UiUnitsFreeAspect => "ui.units.free_aspect",
     /// 忘れた単位の一覧の行。引数: `n`・`label`・`at`・`how`・`sessions`。
@@ -1340,6 +1342,67 @@ message_keys! {
     DoctorDeepForgetNextRestart => "doctor.deep_forget_next_restart",
     DoctorDeepForgetNextBackups => "doctor.deep_forget_next_backups",
     DoctorDeepForgetNextOldRoot => "doctor.deep_forget_next_old_root",
+    // `evorag doctor` の v0.5 の根の項目 (03 §10)。
+    /// 取り込みの記録 (`import.report`、03 §3.1.1)。引数: `copied`・`directives`・`without_at`・`excluded`・`v04_ended`。
+    DoctorImportReport => "doctor.import_report",
+    /// 写した種類ごとの数。引数: `kind`・`count`。
+    DoctorImportReportKind => "doctor.import_report_kind",
+    /// 除いた理由ごとの数。引数: `reason` (理由の文言か名前)・`count`。
+    DoctorImportReportExcluded => "doctor.import_report_excluded",
+    /// 除いた理由 `turn_without_session`。
+    DoctorImportExcludedTurnWithoutSession => "doctor.import_excluded_turn_without_session",
+    /// 除いた理由 `redaction_mismatch`。
+    DoctorImportExcludedRedactionMismatch => "doctor.import_excluded_redaction_mismatch",
+    /// 除いた理由 `target_not_copied`。
+    DoctorImportExcludedTargetNotCopied => "doctor.import_excluded_target_not_copied",
+    /// 除いた理由 `deleted`。
+    DoctorImportExcludedDeleted => "doctor.import_excluded_deleted",
+    /// `import.report` が読めない (知らない版・壊れた値)。
+    DoctorImportReportUnreadable => "doctor.import_report_unreadable",
+    /// 古い根が残っている (`import.old_root` が `kept`)。引数: `path`。
+    DoctorImportOldRootKept => "doctor.import_old_root_kept",
+    /// 古い根を消した。引数: `at` (UTC の時刻)。
+    DoctorImportOldRootDisposed => "doctor.import_old_root_disposed",
+    /// 古い根の処分の状態が分からない。
+    DoctorImportOldRootUnknown => "doctor.import_old_root_unknown",
+    /// 台帳の数 (04 §5.2.1)。引数: `total`・`invalid`・`partial`・`failed`。
+    DoctorLedgers => "doctor.ledgers",
+    /// 選択ごとの台帳の数。引数: `variant`・`model`・`count`。
+    DoctorLedgersSelection => "doctor.ledgers_selection",
+    /// 縮退で作った台帳の数。引数: `variant`・`model`・`count`。
+    DoctorLedgersSelectionFallback => "doctor.ledgers_selection_fallback",
+    /// 使う台帳の選び方の段ごとの区切りの数。引数: `segments`・`current`・`previous`・`latest`・`mismatch`・`none`・`unledgered`。
+    DoctorLedgersStages => "doctor.ledgers_stages",
+    /// 残っている区切りの数。引数: `count`・`needs`・`redo`。
+    DoctorLedgersRemaining => "doctor.ledgers_remaining",
+    /// 段と残りを、導出の記録の選択で数えた。
+    DoctorLedgersBasisRecorded => "doctor.ledgers_basis_recorded",
+    /// 段と残りを、役割の記録のモデルで数えた (導出の記録に選択が無い)。
+    DoctorLedgersBasisRole => "doctor.ledgers_basis_role",
+    /// 台帳と区切りを読めない。
+    DoctorLedgersUnreadable => "doctor.ledgers_unreadable",
+    /// どの単位にも当たらなかった取り込みの private (04 §7.5)。引数: `count`。
+    DoctorImportedPrivates => "doctor.imported_privates",
+    /// どの単位にも当たらなかった取り込みの private が無い。
+    DoctorImportedPrivatesNone => "doctor.imported_privates_none",
+    /// 導出の記録が無いので数えない。
+    DoctorImportedPrivatesNotDerived => "doctor.imported_privates_not_derived",
+    /// 忘れるの鍵が使えないので数えない。
+    DoctorImportedPrivatesKeyUnavailable => "doctor.imported_privates_key_unavailable",
+    /// 読めない指示があるので数えない。
+    DoctorImportedPrivatesUnreadable => "doctor.imported_privates_unreadable",
+    /// 欠けた組のジャーナルの行 (`journal.partial_groups`、03 §6)。引数: `count`。
+    DoctorPartialGroups => "doctor.partial_groups",
+    /// 導出の指紋が今の入力と合う (03 §3.1.1)。
+    DoctorDeriveFingerprintOk => "doctor.derive_fingerprint_ok",
+    /// 導出の指紋が今の入力と合わない。
+    DoctorDeriveFingerprintDiffers => "doctor.derive_fingerprint_differs",
+    /// 導出の指紋の記録が無い。
+    DoctorDeriveFingerprintMissing => "doctor.derive_fingerprint_missing",
+    /// 役割の記録のモデルが、導出に使ったモデルと違う。
+    DoctorDeriveSelectionChanged => "doctor.derive_selection_changed",
+    /// 台帳か指示を読めないので、指紋を確かめられない。
+    DoctorDeriveUnreadable => "doctor.derive_unreadable",
     CliHelpDoctorDeep => "cli.help.doctor_deep",
     /// `evorag setup` の memory の役割 (06 §3.2)。
     CliSetupMemoryDefault => "cli.setup.memory_default",

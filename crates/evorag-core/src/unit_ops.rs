@@ -145,7 +145,17 @@ pub(crate) fn current_list(inner: &Inner, r: &ReadTxn<'_>) -> Option<UnitList> {
         notes,
         pending_segments: pending_segments(r),
         old_root: old_root(r),
+        unmatched_imported_privates: unmatched_imported_privates(inner, r),
     })
+}
+
+/// どの単位にも当たらなかった取り込みの private の数 (04 §7.5 の「取り込んだ指示の位置」。`doctor` と同じ数え方)。
+/// 取り込んだ根でない・導出の前・鍵が使えない・指示を読めないときは 0 (鍵と導き直しの途中は、一覧の頭の注記が示す)。
+fn unmatched_imported_privates(inner: &Inner, r: &ReadTxn<'_>) -> usize {
+    match crate::ledgers::derive::imported_privates(r, inner.language, inner.facts_key.key()) {
+        Ok(crate::ledgers::derive::ImportedPrivates::Unmatched(n)) => n,
+        _ => 0,
+    }
 }
 
 /// 台帳を持たない区切りの数 (裏の処理で単位が増えうる)。

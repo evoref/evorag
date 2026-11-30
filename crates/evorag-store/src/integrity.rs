@@ -139,7 +139,7 @@ impl ReadTxn<'_> {
     /// # Errors
     /// DB を読めないとき。
     pub fn integrity(&self) -> Result<Integrity, StoreError> {
-        let kinds = &self.store.kinds;
+        let kinds = self.kinds()?;
         let mut out = Integrity::default();
         // ID ごとの扱いと、ある記録の (種類, ID)。
         let mut owners: HashMap<Id, Owner> = HashMap::new();
@@ -236,7 +236,7 @@ impl ReadTxn<'_> {
         owners: &HashMap<Id, Owner>,
         want: &HashMap<Vec<u8>, Id>,
     ) -> Result<LinkFaults, StoreError> {
-        let kinds = &self.store.kinds;
+        let kinds = self.kinds()?;
         let known: BTreeSet<&str> = kinds
             .values()
             .flat_map(|s| s.derived_rels.iter().copied())
@@ -304,7 +304,7 @@ impl ReadTxn<'_> {
         present: &HashSet<(String, Id)>,
         want: &HashSet<Vec<u8>>,
     ) -> Result<LookupFaults, StoreError> {
-        let kinds = &self.store.kinds;
+        let kinds = self.kinds()?;
         let t = self.tx.open_table(LOOKUP).map_err(db)?;
         let mut out = LookupFaults::default();
         let mut rows: HashSet<Vec<u8>> = HashSet::new();
@@ -348,7 +348,7 @@ impl ReadTxn<'_> {
         journal_root: &Path,
         last_seq: u64,
     ) -> Result<JournalDiff, StoreError> {
-        let kinds = &self.store.kinds;
+        let kinds = self.kinds()?;
         let read = crate::journal::read_all(journal_root)
             .map_err(|e| StoreError::Io(format!("journal: {e}")))?;
         let mut out = JournalDiff {
