@@ -90,12 +90,6 @@ const SKIPPED_FIELDS: &[(&str, &str, &str)] = &[
          --ledgers`) がコアに無い。L1・L2 は、コアが書いた S1 の台帳を型にして走らせる側が書く",
     ),
     (
-        "FG08",
-        "prefetch.in_flight",
-        "偽の llama-server に、先読みの要求を飛ばしたまま止める口が無い。`prefetch` の段は先読みが枠を作り終えるまで \
-         待ってから次の段へ進む (止める・捨てる順と、枠に値が残らないことは見る)",
-    ),
-    (
         "FI11",
         "reach.reapply_after_turn_line",
         "K1 から戻した後の起動では、ジャーナルの取り込みが忘れるの組 (伏せ字の後のターンの行を含む) を当てるので、当て直しは \
@@ -612,8 +606,9 @@ impl Run {
     // ---- コアと種の切り替え ----
 
     async fn close(&mut self) {
-        // 止められなかった `call` の答えの関数が持つコアの複製を手放す。
+        // 止められなかった `call` の答えの関数が持つコアの複製を手放し、飛んだままの先読みを放す。
         self.shared.clear_on_stop();
+        self.shared.release_warm();
         match std::mem::replace(&mut self.phase, Phase::Closed) {
             Phase::Up(l) => {
                 self.points.extend(l.core.take_points());
@@ -1294,6 +1289,8 @@ impl Run {
                 Some((b.turn, e.id, b.src_rev.unwrap_or(0)))
             })
             .collect();
+        // 飛んでいる先読み (`prefetch` の段) は、忘れるが止める (04 §7.2 の順)。
+        let prefetch_in_flight = self.shared.warm_waiting() && !self.shared.warm_dropped();
         self.drain();
         self.core().command(Command::PreviewUnitForget {
             target: target.clone(),
@@ -1353,6 +1350,11 @@ impl Run {
             _ => unreachable!(),
         }
         self.core().settle().await;
+        if prefetch_in_flight && !self.shared.warm_dropped() {
+            self.fail(format!(
+                "forget {value}: the prefetch in flight was not stopped"
+            ));
+        }
         self.governed_at = Some(self.requests());
         self.forgotten.push(value);
         self.had_forget = true;
@@ -1400,8 +1402,8 @@ impl Run {
         self.governed_at = Some(self.requests());
     }
 
-    /// `prefetch`: そのセッションで入力が止まったことを知らせ、先読み (05 §4.5) を始める。先読みが枠を作り終える
-    /// まで待つ (偽のサーバには、要求を飛ばしたまま止める口が無い。SKIPPED_FIELDS の `prefetch.in_flight`)。
+    /// `prefetch`: そのセッションで入力が止まったことを知らせ、先読み (05 §4.5) を始める。枠を作った後の要求を
+    /// 飛ばしたまま、次の段へ進む (飛んでいる先読み)。
     async fn prefetch(&mut self, op: &Table) {
         let session = str_of(op, "session").expect("session").to_owned();
         let text = str_of(op, "text").expect("text").to_owned();
@@ -1411,8 +1413,23 @@ impl Run {
         }
         self.open_session(&session).await;
         self.core().settle_precompute().await;
+        // 枠を作った後の、次のターンを先に処理させる要求 (05 §4.5) を飛ばしたまま止め、先読みの終わりを待たずに次の
+        // 段へ進む (飛んでいる先読み)。止める操作 (忘れる) は task を取り消し、世代を上げるだけの操作 (private) の後は
+        // 次の `send` の前に放す。添えるものが無く枠を作らないときは、要求を出さずに先読みが終わるので、待たせ方を
+        // 取り消す。
+        self.shared.hang_next_warm();
         self.core().command(Command::InputIdle { text });
-        self.core().settle_precompute().await;
+        let core = self.core().clone();
+        let shared = self.shared.clone();
+        let in_flight = async move {
+            while !shared.warm_waiting() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            () = in_flight => {}
+            () = core.settle_precompute() => self.shared.release_warm(),
+        }
     }
 
     /// `delete_session`: そのセッションを開いて消す (`DeleteSession`、04 §7.1)。
@@ -1437,6 +1454,8 @@ impl Run {
     async fn send(&mut self, op: &Table) {
         let session = str_of(op, "session").expect("session").to_owned();
         let text = str_of(op, "text").expect("text").to_owned();
+        // 飛んだままの先読みを放す (世代を上げるだけの操作の後も、送る前の待ち合わせが終わるように)。
+        self.shared.release_warm();
         self.open_session(&session).await;
         self.shared.push(Answer::Reply, None, finished(REPLY));
         self.core().command(Command::Send { text: text.clone() });
