@@ -60,6 +60,12 @@ impl App {
                 &[("path", &n.path), ("lines", &changed.to_string())],
             ),
         });
+        // 読めない退避は、処分しても消えない (03 §10.2)。
+        if let Some(line) = self
+            .unreadable_backups_line(MessageKey::ResetAskUnreadableBackups, &n.unreadable_backups)
+        {
+            lines.push(line);
+        }
         if ask.disposing {
             lines.push(c.key(MessageKey::UiOldRootDisposing));
         } else if matches!(n.status, OldRootStatus::Changed { .. }) {
@@ -74,6 +80,19 @@ impl App {
             lines.push(format!("  {}", c.key(MessageKey::UiOldRootChoiceCancel)));
         }
         lines
+    }
+
+    /// 読めない退避のパスと件数の行 (無ければ `None`)。
+    fn unreadable_backups_line(&self, key: MessageKey, paths: &[String]) -> Option<String> {
+        (!paths.is_empty()).then(|| {
+            self.catalog.with(
+                key,
+                &[
+                    ("count", &paths.len().to_string()),
+                    ("paths", &paths.join("; ")),
+                ],
+            )
+        })
     }
 
     /// 削除の前の画面の本文。
@@ -176,12 +195,20 @@ impl App {
                 self.notice(m);
                 self.old_root_state(state);
             }
-            Event::OldRootDisposed { backups } => {
+            Event::OldRootDisposed {
+                backups,
+                unreadable,
+            } => {
                 let m = self.catalog.with(
                     MessageKey::UiOldRootDisposed,
                     &[("n", &backups.to_string())],
                 );
                 self.notice(m);
+                if let Some(m) =
+                    self.unreadable_backups_line(MessageKey::ResetUnreadableBackups, unreadable)
+                {
+                    self.notice(m);
+                }
                 // 処分を待っていた画面なら、元の操作を続ける。
                 match &mut self.mode {
                     Mode::ConfirmForget(f) if f.old_root.is_some() => {

@@ -1044,6 +1044,11 @@ message_keys! {
     ResetAskLeftover => "reset.ask_leftover",
     /// `reset` の確認: `storage.backup_dir` の中の、対象の根の退避も消す。引数: `dir`・`count`。
     ResetAskBackups => "reset.ask_backups",
+    /// `reset` の確認: `storage.backup_dir` の中に、写しを修復しても読めない退避がある (どの根のものか分からないので
+    /// 消さない、03 §10.2)。引数: `count`・`paths`。
+    ResetAskUnreadableBackups => "reset.ask_unreadable_backups",
+    /// `reset` の結果: 読めない退避を消さずに残した。引数: `count`・`paths`。
+    ResetUnreadableBackups => "reset.unreadable_backups",
     /// `reset --old` の確認: 取り込みの後に忘れた値が古い根に残っていること。引数: `forgets`・`excluded`。
     ResetAskOldForgets => "reset.ask_old_forgets",
     /// `reset` の確認: 取り込みの前の古い根が残っている (一緒に消すことを勧める)。引数: `path`。

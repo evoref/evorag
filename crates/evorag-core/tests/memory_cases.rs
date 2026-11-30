@@ -3673,26 +3673,25 @@ fn stop_between(_: &Path, _: &Path) {
 
 /// 子のプロセス: `reset` を、注入の点 `point` で止めて流す (`RunHooks`、03 §10.2 の手順の (1)〜(3))。
 ///
-/// - `reset_after_rename`: (1) の改名の後、(2) の外の退避の 1 つ目を消す前。
-/// - `reset_during_backup_delete`: (2) で外の退避の 1 つ目を消した後、2 つ目の前 (この根の退避は日次と週次の 2 つ)。
+/// - `reset_after_rename`: (1) の改名の後、(2) の外の退避の 1 つ目に触れる前。
+/// - `reset_during_backup_delete`: (2) で外の退避の 1 つ目の中の、DB の写しのほかを消した後・DB の写しを消す前
+///   (本体は DB の写しを最後に消す。03 §10.2 の「(2) の消す順と見分け」)。
 /// - `reset_during_content_delete`: (3) で、改名したフォルダの DB を消した後 (本体は DB を最初に消す)、残りの前。
 fn reset_stopping(
     prepared: evorag_store::reset::Prepared,
     point: &str,
     mark: &mut evorag_store::reset::MarkFn<'_>,
 ) -> Result<evorag_store::reset::Done, evorag_store::reset::ResetError> {
-    let removed = std::cell::Cell::new(0usize);
-    let stop_before = match point {
-        "reset_after_rename" => Some(0),
-        "reset_during_backup_delete" => Some(1),
-        _ => None,
-    };
-    let remove = |b: &Path| -> std::io::Result<()> {
-        if stop_before == Some(removed.get()) {
+    let mut before_backup = |_: &Path| -> std::io::Result<()> {
+        if point == "reset_after_rename" {
             crash::reached();
         }
-        std::fs::remove_dir_all(b)?;
-        removed.set(removed.get() + 1);
+        Ok(())
+    };
+    let mut before_backup_db = |_: &Path| -> std::io::Result<()> {
+        if point == "reset_during_backup_delete" {
+            crash::reached();
+        }
         Ok(())
     };
     let mut midway = |dir: &Path| {
@@ -3704,8 +3703,10 @@ fn reset_stopping(
     prepared.run_with(
         mark,
         evorag_store::reset::RunHooks {
-            remove_backup: Some(&remove),
+            before_backup: Some(&mut before_backup),
+            before_backup_db: Some(&mut before_backup_db),
             before_remove: Some(&mut midway),
+            ..evorag_store::reset::RunHooks::default()
         },
     )
 }

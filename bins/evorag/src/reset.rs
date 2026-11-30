@@ -306,7 +306,33 @@ fn plan_lines(catalog: &Catalog, p: &Prepared, old: bool) -> Vec<String> {
             ],
         ));
     }
+    // 読めない退避は、どの根のものか分からないので消さない (03 §10.2 の「(2) の消す順と見分け」)。
+    if let Some(line) = unreadable_line(
+        catalog,
+        MessageKey::ResetAskUnreadableBackups,
+        p.unreadable_backups(),
+    ) {
+        lines.push(line);
+    }
     lines
+}
+
+/// 読めない退避のパスと件数の行 (無ければ `None`)。
+fn unreadable_line(
+    catalog: &Catalog,
+    key: MessageKey,
+    backups: &[std::path::PathBuf],
+) -> Option<String> {
+    (!backups.is_empty()).then(|| {
+        let paths: Vec<String> = backups.iter().map(|b| path(b)).collect();
+        catalog.with(
+            key,
+            &[
+                ("count", &backups.len().to_string()),
+                ("paths", &paths.join("; ")),
+            ],
+        )
+    })
 }
 
 /// 消す範囲と、元に戻せないことを示して確かめる (`yes` なら尋ねずに示すだけ、03 §10.2 の細目)。
@@ -335,6 +361,14 @@ fn finished(
     command: &str,
     message: impl FnOnce() -> String,
 ) -> ExitCode {
+    // 読めない退避は消し残しに数えない (終了コードを変えない) が、パスと件数を示す。
+    if let Some(line) = unreadable_line(
+        catalog,
+        MessageKey::ResetUnreadableBackups,
+        &done.unreadable,
+    ) {
+        eprintln!("{line}");
+    }
     if done.left.is_empty() {
         eprintln!("{}", message());
         return ExitCode::SUCCESS;

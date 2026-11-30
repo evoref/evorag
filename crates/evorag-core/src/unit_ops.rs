@@ -196,6 +196,8 @@ pub(crate) fn old_root(r: &ReadTxn<'_>) -> OldRootState {
         path: source.path.display().to_string(),
         excluded_turns,
         status: OldRootStatus::Disposable,
+        // 退避の置き場所は、処分の前の確かめ (`old_root.rs`) が見る。
+        unreadable_backups: Vec::new(),
     })
 }
 

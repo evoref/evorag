@@ -20,6 +20,10 @@ fn path(p: &Path) -> String {
     p.display().to_string()
 }
 
+fn paths(ps: &[std::path::PathBuf]) -> Vec<String> {
+    ps.iter().map(|p| path(p)).collect()
+}
+
 /// 断りの理由の文言 (`evorag reset --old` と同じ文言と引数、03 §10.2)。
 fn reset_error(e: &ResetError) -> Message {
     let m = |key: MessageKey| Message::new(key);
@@ -112,7 +116,12 @@ fn state(inner: &Inner) -> Result<OldRootState, Message> {
     let OldRootState::Kept(mut notice) = base else {
         return Ok(base);
     };
-    notice.status = match prepared(inner) {
+    let p = prepared(inner);
+    if let Ok(Some((p, _))) = &p {
+        // 処分しても消さない、読めない退避 (03 §10.2)。
+        notice.unreadable_backups = paths(p.unreadable_backups());
+    }
+    notice.status = match p {
         Ok(Some((p, _))) if p.leftovers().next().is_some() => OldRootStatus::Resume,
         Ok(Some((p, _))) if !p.target_exists() => OldRootStatus::Missing,
         Ok(_) => OldRootStatus::Disposable,
@@ -193,6 +202,7 @@ fn run(inner: &Inner, missing_ok: bool) -> Event {
     match p.run(&mut mark) {
         Ok(done) if done.left.is_empty() => Event::OldRootDisposed {
             backups: done.backups_removed,
+            unreadable: paths(&done.unreadable),
         },
         Ok(done) => rejected(
             Message::new(MessageKey::ResetLeft)

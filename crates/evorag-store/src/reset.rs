@@ -9,7 +9,9 @@
 //!    ロックが取れる。`--old` では、取り込んだときから古い根が変わっていない (手順の (0))。前の `reset` が
 //!    止まって残した `<名前>.deleting-<日時>` のフォルダも見つけ、続きとして消すものに入れる。
 //! 2. [`Prepared::run`]: (1) 対象を `<名前>.deleting-<日時>` に改名する (改名の隙の規則、
-//!    [`crate::root_rename::rename_locked_root`])。(2) `storage.backup_dir` の中の、対象の根の退避を消す。
+//!    [`crate::root_rename::rename_locked_root`])。(2) `storage.backup_dir` の中の、対象の根の退避を消す
+//!    (1 つの退避の中は、DB の写しのほかを先に、DB の写しを最後に消す。退避の ID は書かずに読み、置き場所や退避を
+//!    調べられないときは (3) に進まない。03 §10.2 の「(2) の消す順と見分け」)。
 //!    (3) 改名したフォルダの中身を消し (DB を最初に)、フォルダを消す。(4) `--old` では、呼び手の関数で今の根の
 //!    `import.old_root` を `disposed:<時刻>` にする (呼び手が DB とジャーナルに書く)。
 //!
@@ -29,6 +31,8 @@ use crate::import_v04::{FileSnapshot, is_os_file};
 use crate::journal::JOURNAL_DIR;
 use crate::lock::{DataRootLock, LOCK_FILE, LockError, PID_FILE};
 use crate::meta;
+use crate::restore::is_leftover;
+use crate::root_probe::{MetaRead, Repair, read_meta_probed};
 use crate::root_rename::{RenameRootError, read_meta, rename_locked_root};
 use crate::store::{DB_FILE, RECORDS, RESERVE_FILE, split_record_key};
 
@@ -261,16 +265,22 @@ pub enum LeftoverOf {
     Old,
 }
 
-/// 試験だけ: (2) で外の退避を消す代わりの関数 ([`RunHooks::remove_backup`])。
+/// 試験だけ: (2) で外の退避を 1 つ消す途中に、その退避のフォルダを渡して呼ぶ関数 ([`RunHooks`])。誤りを返すと、
+/// その退避を消せなかったとする。
 #[doc(hidden)]
-pub type RemoveFn<'a> = dyn Fn(&Path) -> io::Result<()> + 'a;
+pub type BackupHook<'a> = dyn FnMut(&Path) -> io::Result<()> + 'a;
 
 /// 試験だけ: [`Prepared::run_with`] の途中の動きを作る関数。
 #[doc(hidden)]
 #[derive(Default)]
 pub struct RunHooks<'a> {
-    /// (2) で外の退避を消す代わりに呼ぶ。
-    pub remove_backup: Option<&'a RemoveFn<'a>>,
+    /// (2) で、外の退避の 1 つに触れる前に呼ぶ。
+    pub before_backup: Option<&'a mut BackupHook<'a>>,
+    /// (2) で、退避のフォルダの DB の写しのほか (作りかけのファイルと OS の作るファイル) を消した後・DB の写しを
+    /// 消す前に呼ぶ。
+    pub before_backup_db: Option<&'a mut BackupHook<'a>>,
+    /// (2) で、退避の DB の写しを消した後・フォルダを消す前に呼ぶ。
+    pub after_backup_db: Option<&'a mut dyn FnMut(&Path)>,
     /// (3) でフォルダを確かめ直す直前に、そのフォルダを渡して呼ぶ。
     pub before_remove: Option<&'a mut dyn FnMut(&Path)>,
 }
@@ -284,10 +294,14 @@ pub struct Prepared {
     found: Option<Found>,
     leftovers: Vec<Leftover>,
     backup_dir: Option<PathBuf>,
+    /// `storage.backup_dir` が対象の中にある (その退避は (3) で対象と一緒に消えるので、(2) では見ない)。
+    backup_dir_inside: bool,
     /// 外の退避を消さない場所 (今の根・設定・状態のフォルダ)。
     protect: Vec<PathBuf>,
     outside: usize,
     inside: usize,
+    /// 確かめたときの、写しを修復しても読めない外の退避。
+    unreadable: Vec<PathBuf>,
     now_ms: i64,
 }
 
@@ -327,13 +341,22 @@ impl Prepared {
         self.backup_dir.as_deref()
     }
 
+    /// `storage.backup_dir` の中の、写しを修復しても読めない (壊れた) 退避。どの根の退避か分からないので消さない
+    /// (確認に、パスと件数を示す。03 §10.2 の「(2) の消す順と見分け」)。
+    #[must_use]
+    pub fn unreadable_backups(&self) -> &[PathBuf] {
+        &self.unreadable
+    }
+
     /// 消す (03 §10.2 の手順の (1)〜(4))。`--old` では、消し残しが無いときだけ、最後に `mark` に
     /// `disposed:<時刻>` を渡して呼ぶ (呼び手が今の根の `import.old_root` に、DB とジャーナルの両方で書く)。
     ///
     /// # Errors
     /// (1) の改名ができない ([`ResetError::Rename`]。ロックの理由なら終了コード 2)、`mark` が失敗した
     /// ([`ResetError::Mark`])。消せないファイルが残ったときは失敗にせず、[`Done::left`] に示す。(2) で外の退避が
-    /// 残ったときは (3) を行わず、改名したフォルダを DB ごと残す (次の `reset` が根の ID を読んで続ける)。
+    /// 残ったとき・置き場所や退避の ID を調べられないときは (3) を行わず、改名したフォルダを DB ごと残す (次の
+    /// `reset` が根の ID を読んで続ける)。写しを修復しても読めない退避は、消さずに [`Done::unreadable`] に示し、
+    /// (3) は止めない。
     pub fn run(self, mark: &mut MarkFn<'_>) -> Result<Done, ResetError> {
         self.run_with(mark, RunHooks::default())
     }
@@ -351,6 +374,7 @@ impl Prepared {
             found,
             leftovers,
             backup_dir,
+            backup_dir_inside,
             protect,
             now_ms,
             ..
@@ -378,20 +402,24 @@ impl Prepared {
             folders.push((l.path, l.lock, l.ident));
         }
         let mut out = Done::default();
-        if let Some(dir) = &backup_dir {
-            for b in own_backups(dir, &ids, &protect) {
-                let removed = match hooks.remove_backup {
-                    Some(f) => f(&b),
-                    None => remove_dir_retry(&b),
-                };
-                match removed {
+        if let Some(dir) = backup_dir.as_deref().filter(|_| !backup_dir_inside) {
+            let scan = scan_backups(dir, &ids, &protect);
+            out.left.extend(scan.blocked);
+            out.unreadable = scan.unreadable;
+            for b in scan.own {
+                match remove_backup(&b, &mut hooks) {
                     Ok(()) => out.backups_removed += 1,
                     Err(e) => out.left.push(format!("{}: {e}", b.display())),
                 }
             }
+            for d in scan.empty {
+                // 中身のあるフォルダは消えない (`remove_dir`)。消せなくても失うものは無い。
+                let _ = std::fs::remove_dir(&d);
+            }
         }
         if !out.left.is_empty() {
-            // 外の退避が残った: フォルダを DB ごと残す (次の `reset` が根の ID を読んで、(2) からやり直す)。
+            // 外の退避が残った・調べられない: フォルダを DB ごと残す (次の `reset` が根の ID を読んで、(2) から
+            // やり直す)。
             return Ok(out);
         }
         for (dir, lock, ident) in folders {
@@ -422,6 +450,9 @@ pub struct Done {
     pub backups_removed: usize,
     /// 消せなかったもの (パスと理由)。空でなければ、次の `reset` が続きを消す (終了コード 1)。
     pub left: Vec<String>,
+    /// `storage.backup_dir` の中の、写しを修復しても読めない (壊れた) 退避。どの根の退避か分からないので消して
+    /// いない (消し残しには数えない)。
+    pub unreadable: Vec<PathBuf>,
     /// `--old` で、今の根の `import.old_root` に書いた値 (`disposed:<時刻>`)。
     pub disposed: Option<String>,
 }
@@ -491,12 +522,19 @@ pub fn prepare(opts: &ResetOptions<'_>) -> Result<Prepared, ResetError> {
     ids.extend(found.as_ref().map(|f| f.id.clone()));
     ids.extend(old.clone());
     let real_target = real(&target);
-    let outside = opts.backup_dir.map_or(0, |dir| {
-        own_backups(dir, &ids, &protect)
-            .iter()
-            .filter(|b| !real(b).starts_with(&real_target))
-            .count()
-    });
+    // 対象の中の置き場所の退避は、(3) で対象と一緒に消える (対象を改名した後は、元の名前の下に無い)。
+    let backup_dir_inside = opts
+        .backup_dir
+        .is_some_and(|d| real(d).starts_with(&real_target));
+    let scan = match opts.backup_dir {
+        Some(dir) if !backup_dir_inside => scan_backups(dir, &ids, &protect),
+        _ => BackupScan::default(),
+    };
+    let outside = scan
+        .own
+        .iter()
+        .filter(|b| !real(b).starts_with(&real_target))
+        .count();
     let inside = if found.is_some() {
         count_backups_in(&target.join(BACKUPS_DIR))
     } else {
@@ -508,9 +546,11 @@ pub fn prepare(opts: &ResetOptions<'_>) -> Result<Prepared, ResetError> {
         found,
         leftovers,
         backup_dir: opts.backup_dir.map(Path::to_path_buf),
+        backup_dir_inside,
         protect,
         outside,
         inside,
+        unreadable: scan.unreadable,
         now_ms: opts.now_ms,
     })
 }
@@ -720,7 +760,7 @@ fn refuse_foreign_backups_inside(target: &Path, dir: &Path, id: &str) -> Result<
         for e in rd.filter_map(Result::ok) {
             let path = e.path();
             if std::fs::symlink_metadata(path.join(DB_FILE)).is_ok_and(|m| m.is_file())
-                && backup::backup_root_id(&path).as_deref() != Some(id)
+                && backup_id(&path).as_deref() != Some(id)
             {
                 return Err(ResetError::BackupDirInside {
                     path: target.to_path_buf(),
@@ -869,44 +909,186 @@ fn deleting_path(target: &Path, now_ms: i64) -> io::Result<PathBuf> {
     Ok(to)
 }
 
-/// 退避の置き場所 `dir` の中の、根 `ids` のどれかの退避 (日次・週次・移行と作り直しの前)。リンクはたどらず、
-/// データ根に見えるフォルダ (ジャーナルのフォルダかロックのファイルを持つ) と、`protect` そのものかその祖先の
-/// フォルダは入れない。ID の分からない退避も入れない (03 §7.1 の「退避と根の ID」。ほかの根の退避と利用者の置いたものに
-/// 触れないため)。
-fn own_backups(dir: &Path, ids: &BTreeSet<String>, protect: &[PathBuf]) -> Vec<PathBuf> {
-    if ids.is_empty() {
-        return Vec::new();
+/// 退避 `dir` の `meta` の `data_root.id` (03 §8 の見分け方の (1)・(2) で、退避に書かずに読む)。読めない・ID が
+/// 無ければ `None`。
+fn backup_id(dir: &Path) -> Option<String> {
+    match read_meta_probed(dir, Repair::Copy) {
+        MetaRead::Readable { meta: m, .. } => m.get(meta::DATA_ROOT_ID).cloned(),
+        _ => None,
     }
-    let mut out = Vec::new();
-    for base in [DAILY_DIR, WEEKLY_DIR, PRE_OP_DIR] {
-        let Ok(rd) = std::fs::read_dir(dir.join(base)) else {
-            continue;
+}
+
+/// 外の退避の置き場所を調べた結果 ([`scan_backups`]、03 §10.2 の「(2) の消す順と見分け」)。
+#[derive(Debug, Default)]
+struct BackupScan {
+    /// 対象の根 (`ids` のどれか) の退避。
+    own: Vec<PathBuf>,
+    /// DB の写しの無い空のフォルダ (前の `reset` が DB の写しを消した後に止まった残りなど)。
+    empty: Vec<PathBuf>,
+    /// 写しを修復しても読めない (壊れた) 退避。ID が分からないので消さない。(3) は止めない。
+    unreadable: Vec<PathBuf>,
+    /// 調べられなかったもの (パスと理由)。あれば (3) を行わない (根の ID を失わないため)。
+    blocked: Vec<String>,
+}
+
+impl BackupScan {
+    /// 置き場所の `daily/`・`weekly/`・`pre-op/` の中の項目 `path` を見分ける。リンクはたどらず、データ根に見える
+    /// フォルダ (ジャーナルのフォルダかロックのファイルを持つ) と、`protect` そのものかその祖先のフォルダは入れない。
+    /// ID の分からない退避も消すものに入れない (03 §7.1 の「退避と根の ID」。ほかの根の退避と利用者の置いたものに
+    /// 触れないため)。
+    fn classify(&mut self, path: PathBuf, ids: &BTreeSet<String>, protect: &[PathBuf]) {
+        let m = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(e) => return self.blocked.push(format!("{}: {e}", path.display())),
         };
-        for e in rd.filter_map(Result::ok) {
-            let path = e.path();
-            let Ok(m) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if fsutil::is_link_or_reparse_point(&m)
-                || !m.is_dir()
-                || !std::fs::symlink_metadata(path.join(DB_FILE)).is_ok_and(|d| d.is_file())
-                || exists(&path.join(JOURNAL_DIR))
-                || exists(&path.join(LOCK_FILE))
-            {
+        if fsutil::is_link_or_reparse_point(&m)
+            || !m.is_dir()
+            || exists(&path.join(JOURNAL_DIR))
+            || exists(&path.join(LOCK_FILE))
+        {
+            return;
+        }
+        // 今の根・設定・状態のフォルダそのものか、その祖先は消さない (中にある退避は消してよい)。
+        let real_path = real(&path);
+        if protect.iter().any(|p| p.starts_with(&real_path)) {
+            return;
+        }
+        match std::fs::symlink_metadata(path.join(DB_FILE)) {
+            Ok(d) if d.is_file() => {}
+            Ok(_) => return,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if std::fs::read_dir(&path).is_ok_and(|mut rd| rd.next().is_none()) {
+                    self.empty.push(path);
+                }
+                return;
+            }
+            Err(e) => return self.blocked.push(format!("{}: {e}", path.display())),
+        }
+        match read_meta_probed(&path, Repair::Copy) {
+            MetaRead::Readable { meta: m, .. } => {
+                if m.get(meta::DATA_ROOT_ID).is_some_and(|id| ids.contains(id)) {
+                    self.own.push(path);
+                }
+            }
+            MetaRead::NoDatabase | MetaRead::Unreadable => self.unreadable.push(path),
+            MetaRead::InUse | MetaRead::NeedsRepair => self.blocked.push(format!(
+                "{}: another program has the backup open, so the data root it belongs to could not be read",
+                path.display()
+            )),
+        }
+    }
+}
+
+/// 退避の置き場所 `dir` の中を、根 `ids` のどれかの退避 (日次・週次・移行と作り直しの前) と、空のフォルダと、
+/// 読めない退避と、調べられないものに分ける ([`BackupScan`])。置き場所が無いとみなすのは、調べて「無い」(NotFound)
+/// と分かり、その親のフォルダがあるときだけ (親も無い・調べられないときは、ドライブが外れているなどとして調べ
+/// られないものにする)。`ids` が空なら何も見ない (見分ける根が無い)。
+fn scan_backups(dir: &Path, ids: &BTreeSet<String>, protect: &[PathBuf]) -> BackupScan {
+    let mut out = BackupScan::default();
+    if ids.is_empty() {
+        return out;
+    }
+    let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    match presence(&dir) {
+        Ok(true) => {}
+        Ok(false) => {
+            match dir.parent().map(presence) {
+                Some(Ok(true)) => {}
+                Some(Ok(false)) | None => out.blocked.push(format!(
+                    "{}: neither the backup folder nor its parent folder is there (is the drive unplugged?)",
+                    dir.display()
+                )),
+                Some(Err(e)) => out.blocked.push(format!("{}: {e}", dir.display())),
+            }
+            return out;
+        }
+        Err(e) => {
+            out.blocked.push(format!("{}: {e}", dir.display()));
+            return out;
+        }
+    }
+    for base in [DAILY_DIR, WEEKLY_DIR, PRE_OP_DIR] {
+        let base = dir.join(base);
+        let rd = match std::fs::read_dir(&base) {
+            Ok(rd) => rd,
+            // 無い (NotFound) と分かったときだけ飛ばす (フォルダでない名前があるなら調べられない)。
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !presence(&base).unwrap_or(true) => {
                 continue;
             }
-            // 今の根・設定・状態のフォルダそのものか、その祖先は消さない (中にある退避は消してよい)。
-            let real_path = real(&path);
-            if protect.iter().any(|p| p.starts_with(&real_path)) {
+            Err(e) => {
+                out.blocked.push(format!("{}: {e}", base.display()));
                 continue;
             }
-            if backup::backup_root_id(&path).is_some_and(|id| ids.contains(&id)) {
-                out.push(path);
+        };
+        for e in rd {
+            match e {
+                Ok(e) => out.classify(e.path(), ids, protect),
+                Err(e) => out.blocked.push(format!("{}: {e}", base.display())),
             }
         }
     }
-    out.sort();
+    out.own.sort();
+    out.empty.sort();
+    out.unreadable.sort();
     out
+}
+
+/// ファイル `path` を消す (無ければ何もしない)。一時の掴みの間は短く試し直す。
+fn remove_file_retry(path: &Path) -> io::Result<()> {
+    fsutil::retry_transient(|| match std::fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    })
+}
+
+/// 対象の根の退避のフォルダ `dir` を消す (手順の (2)、03 §10.2 の「(2) の消す順と見分け」)。DB の写しのほか
+/// (作りかけのファイルと OS の作るファイル) を先に消し、DB の写しを最後に消してから、フォルダを消す (途中で止まって
+/// も、DB の写しが残る間は、次の `reset` が根の ID で見分けて続きを消せる)。evorag と OS の作るもののほかがあれば、
+/// DB の写しを消さずに誤りを返す (消し残し)。DB の写しを消した後にフォルダを消せなくても、消し残しにはしない (空の
+/// フォルダは次の `reset` が消す)。
+fn remove_backup(dir: &Path, hooks: &mut RunHooks<'_>) -> io::Result<()> {
+    if let Some(f) = hooks.before_backup.as_mut() {
+        f(dir)?;
+    }
+    let mut foreign = None;
+    let mut removed = false;
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let name = e.file_name();
+        if name == DB_FILE {
+            continue;
+        }
+        let text = name.to_string_lossy();
+        if e.file_type()?.is_file() && (is_leftover(&text) || is_os_file(&text)) {
+            remove_file_retry(&e.path())?;
+            removed = true;
+        } else if foreign.is_none() {
+            foreign = Some(text.into_owned());
+        }
+    }
+    if let Some(name) = foreign {
+        return Err(io::Error::other(format!(
+            "it holds {name}, which evorag did not make, so the backup was not deleted"
+        )));
+    }
+    if removed {
+        // 作りかけのファイルを消したことを、DB の写しを消す前に書き切る。
+        let _ = fsutil::sync_dir(dir);
+    }
+    if let Some(f) = hooks.before_backup_db.as_mut() {
+        f(dir)?;
+    }
+    remove_file_retry(&dir.join(DB_FILE))?;
+    if let Some(f) = hooks.after_backup_db.as_mut() {
+        f(dir);
+    }
+    let _ = fsutil::retry_transient(|| std::fs::remove_dir(dir));
+    if let Some(parent) = dir.parent() {
+        // 書き切れなくても、消したことは変わらない (次の `reset` が見分ける)。
+        let _ = fsutil::sync_dir(parent);
+    }
+    Ok(())
 }
 
 /// データ根の中の退避の数 (`backups/` の下の、DB の写しを持つフォルダ)。

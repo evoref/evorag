@@ -2802,6 +2802,7 @@ mod tests {
             path: OLD_ROOT.into(),
             excluded_turns: 2,
             status,
+            unreadable_backups: Vec::new(),
         }
     }
 
@@ -3766,7 +3767,10 @@ mod tests {
 
         // 処分が済んだ: 見本を求め直し、古い根の問いを外す。次の Enter で忘れる。
         assert_eq!(
-            a.on_event(Event::OldRootDisposed { backups: 1 }),
+            a.on_event(Event::OldRootDisposed {
+                backups: 1,
+                unreadable: Vec::new()
+            }),
             vec![Action::Command(Command::PreviewUnitForget {
                 target: target.clone(),
                 options: defaults,
@@ -3858,7 +3862,13 @@ mod tests {
                 missing_ok: false
             })]
         );
-        assert!(a.on_event(Event::OldRootDisposed { backups: 0 }).is_empty());
+        assert!(
+            a.on_event(Event::OldRootDisposed {
+                backups: 0,
+                unreadable: Vec::new()
+            })
+            .is_empty()
+        );
         assert_eq!(a.mode, Mode::ConfirmDelete);
         assert_eq!(
             a.on_key(Key::Char('y')),
@@ -4198,6 +4208,7 @@ mod tests {
             path: "D:/data-v0.4-20261101".into(),
             excluded_turns: 2,
             status,
+            unreadable_backups: vec!["E:/backups/daily/20261101".into()],
         };
         for (status, disposing) in [
             (OldRootStatus::Disposable, false),
@@ -4216,7 +4227,10 @@ mod tests {
         a.on_event(Event::Rejected {
             error: Message::new(MessageKey::DeleteOldRootKept),
         });
-        a.on_event(Event::OldRootDisposed { backups: 1 });
+        a.on_event(Event::OldRootDisposed {
+            backups: 1,
+            unreadable: vec!["E:/backups/daily/20261101".into()],
+        });
         assert_english(&a, "old root notices");
         a.delete_check = false;
 
@@ -4330,6 +4344,7 @@ mod tests {
             path: "D:/data-v0.4-20261101".into(),
             excluded_turns: 2,
             status: OldRootStatus::Disposable,
+            unreadable_backups: Vec::new(),
         };
         list.pending_segments = 2;
         list.old_root = OldRootState::Kept(en_root.clone());
@@ -4487,7 +4502,10 @@ mod tests {
             assert_english(&a, &format!("forget (old root {status:?})"));
         }
         a.on_key(Key::Enter { newline: false });
-        a.on_event(Event::OldRootDisposed { backups: 1 });
+        a.on_event(Event::OldRootDisposed {
+            backups: 1,
+            unreadable: Vec::new(),
+        });
         assert_english(&a, "forget (old root disposed)");
 
         a.mode = Mode::ConfirmBroken { n: 2 };

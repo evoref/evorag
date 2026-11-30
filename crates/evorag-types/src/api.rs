@@ -642,6 +642,8 @@ pub struct OldRootNotice {
     /// 取り込みで除いたターンの数 (`import.report`)。
     pub excluded_turns: usize,
     pub status: OldRootStatus,
+    /// 退避の置き場所の、写しを修復しても読めない退避のパス (処分しても消さない。03 §10.2)。
+    pub unreadable_backups: Vec<String>,
 }
 
 /// 古い根を処分できるか。
@@ -1215,8 +1217,12 @@ pub enum Event {
     },
     /// 取り込んだ古い根の状態 (`ShowOldRoot` の答え)。
     OldRootInfo { state: OldRootState },
-    /// 古い根を処分した (`DisposeOldRoot` の答え)。`backups` は一緒に消した古い根の退避の数。
-    OldRootDisposed { backups: usize },
+    /// 古い根を処分した (`DisposeOldRoot` の答え)。`backups` は一緒に消した古い根の退避の数。`unreadable` は、
+    /// 退避の置き場所の、写しを修復しても読めない (どの根のものか分からないので消さなかった) 退避のパス (03 §10.2)。
+    OldRootDisposed {
+        backups: usize,
+        unreadable: Vec<String>,
+    },
     /// 古い根を処分しなかった (変わっていた・見つからない・消せない)。理由の文は件数や場所を引数に持つ。
     OldRootRejected { error: Message, state: OldRootState },
 }

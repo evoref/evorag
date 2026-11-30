@@ -316,8 +316,9 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
 ///
 /// 名前は、退避を作る処理が使う一時の名前と同じにする: 写しの一時名 (`evorag.partial`、
 /// `backup::logical_copy_excluding` と週次の写し) と、整理の一時名 (`evorag.redb.purging` と、その写しの一時名
-/// `evorag.redb.partial`)。ほかの名前には触れない。
-fn is_leftover(name: &str) -> bool {
+/// `evorag.redb.partial`)。ほかの名前には触れない。`reset` の (2) も、退避のフォルダの中で DB の写しより先に
+/// 消すものの見分けに使う (03 §10.2)。
+pub(crate) fn is_leftover(name: &str) -> bool {
     let purging = format!("{DB_FILE}.purging");
     [
         Path::new(DB_FILE).with_extension("partial"),
