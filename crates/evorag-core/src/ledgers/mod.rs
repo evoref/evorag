@@ -64,6 +64,19 @@ pub(crate) struct State {
     halted: Option<(HaltKey, HaltReason)>,
     /// このプロセスの間の数 (前景の実行のまとめ、07 §5)。
     counters: Counters,
+    /// 手順 ([`run`]) を始めた回数と終えた回数の和 (状態の行に出す数の覚えを、手順が台帳を書いたら捨てるため)。
+    runs: u64,
+    /// 状態の行に出すために最後に数えた、残りの区切りの数 ([`pending_segments`])。
+    counted: Option<Counted>,
+}
+
+/// 状態の行に出すために数えた、残りの区切りの数と、数えた時の版・手順の回数・時刻 (07 §2.1)。
+#[derive(Debug, Clone, Copy)]
+struct Counted {
+    version: u64,
+    runs: u64,
+    at_ms: i64,
+    count: u32,
 }
 
 /// 区切りの呼び出しの数 (このプロセスの間。前景の実行は、始めた時との差をまとめに出す、07 §5)。
@@ -154,14 +167,57 @@ pub(crate) fn segments_to_call(inner: &Inner) -> Vec<Id> {
     let MemoryRoute::Call(c) = crate::memory_role::resolve(inner).1 else {
         return Vec::new();
     };
+    segments_for(inner, &Target::of(&c))
+}
+
+/// 状態の行に添える残りの区切りの数 (07 §2.1、v0.5)。数え方は [`segments_to_call`] と同じ (`evorag sleep` の残りの
+/// 区切りの数)。区切りの呼び出しを出さない (呼ぶ先が無い・`memory.forget_key` が使えない・続けての失敗で止めた) ときと、
+/// 呼ぶ区切りが無いときは `None`。
+///
+/// 全区切りを読むので、呼び出し側 ([`crate::sleep::show_pending`]) は区切りの呼び出しの手順が残っているときだけ呼ぶ。
+/// さらに、前に数えた後に会話・指示・呼ぶ先が変わらず ([`touch`] の版が同じ)、手順 ([`run`]) も動かず、末尾の区切りが
+/// 閉じる時刻もまたいでいなければ、前に数えた数を使う (ほかの手順を 1 つ終えるたびに読み直さない)。
+pub(crate) fn pending_segments(inner: &Inner) -> Option<u32> {
+    let MemoryRoute::Call(c) = crate::memory_role::resolve(inner).1 else {
+        return None;
+    };
+    inner.facts_key.key()?;
     let target = Target::of(&c);
+    let now = inner.clock.now().as_millis();
+    let (version, runs) = {
+        let st = state(inner);
+        if halted_for(st.halted.as_ref(), &target.halt_key()) {
+            return None;
+        }
+        let fresh = |m: &Counted| {
+            m.version == st.version
+                && m.runs == st.runs
+                && st.due_at.is_none_or(|t| t <= m.at_ms || now < t)
+        };
+        if let Some(m) = st.counted.filter(fresh) {
+            return (m.count > 0).then_some(m.count);
+        }
+        (st.version, st.runs)
+    };
+    let count = u32::try_from(segments_for(inner, &target).len()).unwrap_or(u32::MAX);
+    state(inner).counted = Some(Counted {
+        version,
+        runs,
+        at_ms: now,
+        count,
+    });
+    (count > 0).then_some(count)
+}
+
+/// 呼ぶ先 `target` で呼ぶ区切りの ID ([`segments_to_call`] の本体)。
+fn segments_for(inner: &Inner, target: &Target) -> Vec<Id> {
     let unsent = state(inner).unsent.clone();
     let previous = inner
         .store
         .read()
         .ok()
         .and_then(|r| save::previous_key(&r, inner));
-    let judge = snapshot::Judge::of(&target, previous, &unsent);
+    let judge = snapshot::Judge::of(target, previous, &unsent);
     inner
         .store
         .read()
@@ -308,6 +364,14 @@ fn target_lost(inner: &Arc<Inner>, call: &MemoryCall) -> Option<bool> {
 /// 手順を動かす。利用者が操作したら、流れている要求を止め、止めたところまでを書いて `None` を返す。終えたら、
 /// 進んだか (区切りか台帳を 1 つでも書いたか。すぐに続けるときも真)。
 pub(crate) async fn run(inner: &Arc<Inner>, generation: u64) -> Option<bool> {
+    // 始めた時と終えた時に数える (状態の行に出す残りの区切りの数を、手順が書いた後に数え直させる)。
+    state(inner).runs += 1;
+    let result = run_inner(inner, generation).await;
+    state(inner).runs += 1;
+    result
+}
+
+async fn run_inner(inner: &Arc<Inner>, generation: u64) -> Option<bool> {
     let mut stop = Yield::new(inner);
     if inner.activity.generation() != generation {
         return None;

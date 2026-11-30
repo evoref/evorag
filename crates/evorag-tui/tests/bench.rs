@@ -34,6 +34,7 @@ fn app() -> App {
             recall: None,
             background: None,
             background_pending: 0,
+            background_segments: None,
             remote_llm: false,
             forget: None,
             memory: None,

@@ -301,8 +301,8 @@ struct Inner {
     pending_at_start: Mutex<Option<Vec<String>>>,
     /// セッションごとに置いている事実の表 (05 §4.1 の「事実の表の差し替え」)。
     placed: Mutex<std::collections::HashMap<Id, Placed>>,
-    /// 状態の行に知らせた、残っている裏の処理の手順の数 (07 §2.1)。
-    pending_shown: std::sync::atomic::AtomicU32,
+    /// 状態の行に知らせた、残っている裏の処理の手順の数と残りの区切りの数 (07 §2.1)。
+    pending_shown: Mutex<(u32, Option<u32>)>,
     /// 今の埋め込みのモデルのベクトルの索引 (05 §2.2)。
     vectors: Mutex<Option<embedding::Vectors>>,
     /// ベクトルの索引を DB と突き合わせ終えた埋め込みのモデル (それまでは埋め込みの手順を動かさない)。
@@ -783,7 +783,7 @@ impl Core {
             startup_done: std::sync::atomic::AtomicBool::new(false),
             pending_at_start: Mutex::new(None),
             placed: Mutex::new(std::collections::HashMap::new()),
-            pending_shown: std::sync::atomic::AtomicU32::new(0),
+            pending_shown: Mutex::new((0, None)),
             aux_request_extra: cfg.aux_request_extra,
             background_checks: cfg.probe_models,
             threshold: Mutex::new(None),
@@ -1228,6 +1228,24 @@ impl Core {
     #[doc(hidden)]
     pub fn segments_to_call(&self) -> Vec<Id> {
         ledgers::segments_to_call(&self.inner)
+    }
+
+    /// 終了の通知のため (07 §2.1、v0.5): 残りの区切りの数 (`evorag sleep` の残りの区切りの数と同じ数え方)。区切りの
+    /// 呼び出しを出さない (v0.5 の根でない・起動時の突き合わせの前・呼ぶ先が無い・`memory.forget_key` が使えない・
+    /// 続けての失敗で止めた) とき、呼ぶ区切りが無いときは `None`。状態の行に出した後に会話・指示・呼ぶ先が変わって
+    /// いなければ、その数を使い (読み直さない)、変わっていれば全区切りを読んで数え直す (話し終えてすぐ閉じたときに、
+    /// 裏の処理がまだ数えていない区切りを落とさないため)。`memory.sleep_time` は見ない (裏の処理を切っていても、
+    /// 区切りは `evorag sleep` で済ませられるため)。
+    pub fn pending_segments(&self) -> Option<u32> {
+        if old_engine(&self.inner)
+            || !self
+                .inner
+                .startup_done
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return None;
+        }
+        ledgers::pending_segments(&self.inner)
     }
 
     /// 試験のため: 語彙の索引に入っている文書の ID (チャンク・鍵の項目)。
