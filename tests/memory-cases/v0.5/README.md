@@ -84,17 +84,17 @@ v0.5 の書き込みの経路 (区切り・台帳・関門・導出、04) と統
 | `send` | `session`、`text` | その時点で chat に発話を送り、応答の要求 (文脈の全体) を偽の llama-server で記録する。発話のターンも作る (ID は `turn` の段で前もって決めない。期待では `chat_request` で見る) |
 | `sleep` | `interrupt` | 短い待機の手順 (04 §4) を最後まで流す (`evorag sleep` と同じ段取り)。区切りの呼び出しが要るときは、続く `ledger` の段の出力を返す。`interrupt = "ctrl_c"` は最初の区切りの呼び出しの途中で Ctrl+C を送り、`"kill"` は強制終了する |
 | `rules` | `name` | 同梱の規則の 1 つ (`prefilter`・`split`・`gates`・`reading`・`correction`・`dates`・`sensitive`・`derive`・`profile`) の版を上げる (04 §5.3 の指紋の成分) |
-| `reset` | なし | `evorag reset --yes` (03 §10.2) |
+| `reset` | なし | `evorag reset --yes` (03 §10.2)。走らせる側は、データ根を一時のフォルダの下に置き、外の退避の置き場所 (`storage.backup_dir`) を隣に置く。最初の `reset` の段の前に、根の外の物を置く: この根の日次の退避 (外の置き場所に)、ほかのデータ根とその退避 (同じ置き場所に)、利用者のファイル (データ根の親のフォルダと、退避の置き場所の中)、設定のファイルと状態のフォルダ (`reset` が消さずに残すものとして渡す)。`reset` の後は、期待の段でコアを起動しない (起動すると根を新しく作る) |
 | `journal_drop` | `group_line` | 直前の忘れる・削除の組の行のうち、名前の行 (`forget`・`end`・`turn`・`delete`・`private`) をジャーナルのファイルから除く (末尾でない場所の欠けた組を作る試験の細工) |
 | `prefetch` | `session`、`text` | 先読み (05 §4.5) を始め、終わらせないまま次の段へ進む (飛んでいる先読み) |
 | `backup` | `name` | 退避を作る (03 §7.1) |
 | `restore` | `backup` | 名前で指した退避から戻し、ジャーナルを当て直す (03 §10) |
 | `export` | なし | 書き出す (03 §11)。断られたら `expect` の `refused` で見る |
-| `restart` | なし | 閉じて開き直す (起動の順、04 §7.2: 取り込み → 開くときの削除 → compact → 書き手 → 忘れるの当て直し) |
+| `restart` | なし | 閉じて開き直す (起動の順、04 §7.2: 取り込み → 開くときの削除 → compact → 書き手 → 忘れるの当て直し)。`import_v04` の段のある事例では、通常の起動と同じく、ストアを開く前に止まった `import-v04` を扱う (03 §12.4 の「止まった後の扱い」: 照合を終えた入れ替えを続け、作りかけを消す)。データ根が v0.4 の根のままなら (作りかけを消した)、起動は取り込むかを尋ねるので、コアを起動しない (取り込みは続く `import_v04` の段) |
 | `jobs` | なし | 残っている job (`purge_indexes`・`forget_backups` など) を最後まで流す |
 | `quarantine` | `turn` か `ledger`、`copy` | 記録を隔離する (03 §8。読めない記録を模す)。`copy = true` は、記録を DB に残したまま、同じ ID の本体の写しを隔離に置く (前に壊れた版が隔離され、ジャーナルから戻った状態を模す) |
 | `forget_key` | `available` | `memory.forget_key` が使える・使えないにする (03 §3.1.1 のフェイルクローズを模す) |
-| `import_v04` | `v04`、`old_root` | v0.4 のデータ根から取り込む (03 §12.4)。前の段の `turn` は v0.4 の根の会話 (伏せ字は済んだ本文で書く)。`v04` は v0.4 の根の事実と指示の表 (下の「v0.4 の根」)。`old_root` は `kept` (既定) |
+| `import_v04` | `v04`、`old_root` | v0.4 のデータ根から取り込む (03 §12.4)。前の段の `turn` は v0.4 の根の会話 (伏せ字は済んだ本文で書く)。`v04` は v0.4 の根の事実と指示の表 (下の「v0.4 の根」)。`old_root` は `kept` (既定)。2 つ目の `import_v04` の段 (前の取り込みを止めた後の「次の `import-v04`」) は、v0.4 の根に事実の表と退避を書き直さず、同じ根を取り込み直す。前の段の起動が入れ替えを終えていれば、`evorag import-v04` と同じく、もう取り込んだ根として断られ (形式の版が新しい)、何も変えない |
 | `dispose_old_root` | `changed` | 古い根を処分する (03 §10.2)。`changed = true` は、取り込みの後に v0.4 で古い根を使った (要約が変わった) 状態にする |
 
 `target` は `{ entity, aspect, value, free }` (`entity` を省くと `self`)。v0.4 の `s`・`a`・`v` の代わりに長い名前で書く。
@@ -143,13 +143,15 @@ v0.5 の書き込みの経路 (区切り・台帳・関門・導出、04) と統
 | `needs_call` | 呼び直すかの判定 (`needs_call`) が真の区切りの名前の集合 (完全に比べる) |
 | `chunks` | `{ turn, rev }` の並び。そのターンのチャンクが、その改訂の番号で索引にあり、前の改訂の番号のものが今と前の世代のどの索引にも無い |
 | `scan` | `{ absent = [...], places = [...] }`。`absent` の文字列 (既定は事例の `markers`) が、`places` の置き場所のバイト列に無い。置き場所の名前は `turns`・`ledgers`・`units`・`seg_keys`・`unit_keys`・`embeddings`・`chunks`・`lex_index`・`vec_index`・`profile`・`prefetch`・`quarantine`・`journal`・`backups`・`export`・`b2_request` (これまでのすべての区切りの呼び出しの要求)・`chat_request`・`observations` (ターンの観測値 `obs`)・`db_file` (compact の後の `evorag.redb` のファイル)・`old_root` (取り込みの後の古い根のフォルダと、その消しかけの `*.deleting-*`)・`backup_dir` (外の退避の置き場所 `storage.backup_dir` のうち、今の根のものでない退避。古い根の退避) |
-| `old_root` | `{ intact, exists }`。`intact = true` は古い根のすべてのファイルの SHA-256 と更新時刻が取り込みの前と同じ (ロックのファイルは除く。`dispose_old_root` の `changed = true` の後は、v0.4 で使った後と同じ) |
-| `new_root` | `import-v04` の新しい根の状態: `"swapped"` (入れ替わった)・`"swapped_or_absent"` (入れ替わったか、作りかけが消えているかのどちらか) |
-| `root` | `{ exists }`。今のデータ根のフォルダ (と `*.deleting-*`) があるか |
-| `others_intact` | true なら、ほかのデータ根・その退避・データ根のフォルダの外のファイルが変わらない |
-| `config_kept` | true なら、設定 (`config.toml`) と状態のフォルダが残る |
+| `old_root` | `{ intact, exists }`。`intact = true` は古い根のすべてのファイルの SHA-256 と更新時刻が取り込みの前と同じ (ロックのファイルは除く。`dispose_old_root` の `changed = true` の後は、v0.4 で使った後と同じ)。取り込みを止めた事例では、最初の取り込みの前と比べ、古い根の今の場所 (元の名前か、改名の後の名前) で見る |
+| `new_root` | `import-v04` の新しい根の状態: `"swapped"` (入れ替わった: `<名前>.v05-import` が無く、元の名前の根が形式の版 `0.5` で照合の結果 `import.report` を持つ)・`"swapped_or_absent"` (入れ替わったか、作りかけが消えているかのどちらか。消えている: `<名前>.v05-import` が無く、元の名前の根が v0.4 の根のまま) |
+| `root` | `{ exists }`。今のデータ根のフォルダ (と `*.deleting-*`) があるか。`exists = false` は、外の退避の置き場所に、その根の退避も残っていないこと (03 §10.2 の手順 (2) を終えた) を含む |
+| `others_intact` | true なら、ほかのデータ根・その退避・データ根のフォルダの外のファイルが変わらない (`reset` の段の前に置いた物の SHA-256 と更新時刻が同じで、増えた物も無い)。消す根の退避 (外の置き場所の、その根の ID の退避) は除く (`reset` が消すもの) |
+| `config_kept` | true なら、設定 (`config.toml`) と状態のフォルダが残る (中のファイルの SHA-256 と更新時刻が、置いたときと同じ) |
 | `exit` | 直前の `sleep` などのコマンドの終了コード (07 §5) |
 | `stop_within_ms` | 停止の操作から、裏の要求が止まるまでの時間の上限 (ミリ秒) |
+
+`reset` の後と、取り込みの前 (データ根が v0.4 の根) の期待は、コアを起動しないので、`old_root`・`new_root`・`root`・`others_intact`・`config_kept` だけを書ける。
 
 ## 障害の注入 (`faults.toml`)
 
@@ -174,12 +176,12 @@ v0.5 の書き込みの経路 (区切り・台帳・関門・導出、04) と統
 | `compact_midway` | compact の途中 (`compact.pending` が残る) |
 | `reapply_after_turn_line` | 当て直しがターンの伏せ字の行をジャーナルに書いた後・そのコミットの前 |
 | `after_delete_line` | 削除の 1 回の追記で、`delete` の行の後・`end`・`private` の行の前 |
-| `import_during_write` | `import-v04` の新しい根の書き込みの途中 |
-| `import_after_verify` | `import-v04` の照合の後・改名の前 |
-| `import_after_first_rename` | `import-v04` の 1 つ目の改名の後 |
-| `reset_after_rename` | `reset` の改名の後 |
-| `reset_during_backup_delete` | `reset` の外の退避の置き場所の削除の途中 |
-| `reset_during_content_delete` | `reset` の中身の削除の途中 |
+| `import_during_write` | `import-v04` の新しい根の書き込みの途中 (走らせる側は、最初の `meta` の行 (`import.source` を含む) をコミットした後・記録を写す前、新しい根の DB を開いたまま止める) |
+| `import_after_verify` | `import-v04` の照合の後・改名の前 (1 つ目の改名の直前。改名の前の比べの後) |
+| `import_after_first_rename` | `import-v04` の 1 つ目の改名 (古い根 → `<名前>-v0.4-<日時>`) の後・2 つ目の改名の前 |
+| `reset_after_rename` | `reset` の改名 (今の根 → `<名前>.deleting-<日時>`) の後・外の退避を消す前 |
+| `reset_during_backup_delete` | `reset` の外の退避の置き場所の削除の途中 (走らせる側は、この根の退避 (日次と週次) の 1 つ目を消した後・2 つ目の前で止める) |
+| `reset_during_content_delete` | `reset` の中身の削除の途中 (走らせる側は、改名したフォルダの DB を消した後 (本体は DB を最初に消す)・残りの前で止める) |
 
 ## 走らせる側が全件に当てること
 
