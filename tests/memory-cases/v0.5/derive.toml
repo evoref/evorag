@@ -28,7 +28,7 @@ op = { kind = "derive" }
 [[case.step]]
 expect = { units = [
   { aspect = "住まい", free = true, value = "港町", state = "Live", anchors = ["a1"] },
-  { aspect = "前の住まい", free = true, value = "霧ヶ丘", state = "Superseded", by = "(none)", anchors = ["b1"] },
+  { aspect = "前の住まい", free = true, value = "霧ヶ丘", state = "Superseded", by = "(none)", tense = "past", anchors = ["b1"] },
 ], profile = [] }
 [[case.step]]
 op = { kind = "private", name = "P1", target = { aspect = "住まい", free = true, value = "港町" }, scope = "value_only" }
