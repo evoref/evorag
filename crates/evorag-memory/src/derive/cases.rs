@@ -6,7 +6,14 @@
 //! `forget_key` の段の鍵の状態で `profile::decide` が置かないと決めること)。区切りの発話に前のふるいと文の分け方 v1 を当てて台帳の `sentences` と訂正の
 //! 候補の表 (`corr`) を作り、区切りごとに `select_ledger` で使う台帳を選んでから導く。取り込んだ根では、導くたびに
 //! `import.v04_ended` の表で `end` を足して導き直す (返るものが無くなるまで)。`order = "shuffle"` の導出は、台帳を
-//! 読む順 (区切りの到着の順・同じ区切りの複数の選択の台帳の順) と、台帳の中の候補の順を乱す。
+//! 読む順 (区切りの到着の順・同じ区切りの複数の選択の台帳の順)・台帳の中の候補の順・指示を読む順を乱す。2 つ以上
+//! あれば、元の順と必ず違う順にする。
+//!
+//! `dict` の段は、今の辞書の版を上げて別名を足した辞書 ([`Dictionary::with_aliases`]) を以後の導出とプロファイルに
+//! 渡し、全件を導き直す。`rules` の段は、同梱の規則を変えずに、指紋の成分 (04 §5.3) のその規則の版だけを上げて
+//! 導き直す。期待の `fingerprint` は、その時点の入力の成分から作った導出の指紋を、前の期待の時点のものと比べる。
+//! `hits` は、その private の指示を除いて導いた単位のうち、ほかの private を除いてその指示だけで導くと、その指示の
+//! 印が付くもの。
 //!
 //! 走らせない段 (再起動) は [`IGNORED_OPS`]、比べない期待 (台帳の掃除の期待は書き込みの経路の PR) は
 //! [`IGNORED_EXPECT`] に挙げる。
@@ -81,6 +88,8 @@ const IGNORED_OPS: &[&str] = &["restart", "jobs"];
 
 /// 比べない期待の項目。
 const IGNORED_EXPECT: &[&str] = &[
+    // 台帳の掃除と置き換え (DR01 の L3・DR05 の L2 など) は、台帳を書く経路の期待 (事例の時機: 書き込みの経路の PR
+    // と core の走らせる側で比べる)。
     "ledgers",
     // 以下は core の経路 (索引・想起・要求・記録のバイト列) でしか比べられない期待 (core の走らせる側で比べる)。
     "scan",
@@ -88,7 +97,19 @@ const IGNORED_EXPECT: &[&str] = &[
     "unit_keys",
     "recall",
     "chat_request",
-    "fingerprint",
+];
+
+/// `rules` の段で版を上げられる同梱の規則 (README の `rules`)。
+const RULE_NAMES: &[&str] = &[
+    "prefilter",
+    "split",
+    "gates",
+    "reading",
+    "correction",
+    "dates",
+    "sensitive",
+    "derive",
+    "profile",
 ];
 
 /// `counts` で比べる訂正の理由 (04 §6 の括弧の中の名前と効き方)。
@@ -209,6 +230,52 @@ struct Run {
     aborted: bool,
     /// 名前を付けた忘れるの指示 (`unblock` が名前で指す)。
     forgets: BTreeMap<String, Id>,
+    /// 名前を付けた private の指示 (期待の `hits` が名前で指す)。
+    privates: BTreeMap<String, Id>,
+    /// `dict` の段で版を上げた辞書 (無ければ同梱の辞書)。
+    dictionary: Option<Dictionary>,
+    /// `rules` の段で版を上げた規則の名前と、上げた回数。
+    bumped: BTreeMap<String, u32>,
+    /// 前の期待の段のときの導出の指紋 (期待の `fingerprint` が比べる)。
+    seen_fingerprint: Option<Fingerprint>,
+}
+
+/// 種から決まる乱数 (xorshift)。
+struct Shuffler(u64);
+
+impl Shuffler {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        let r = &mut self.0;
+        *r ^= *r >> 12;
+        *r ^= *r << 25;
+        *r ^= *r >> 27;
+        usize::try_from(r.wrapping_mul(0x2545_F491_4F6C_DD1D) % n as u64).expect("fits")
+    }
+
+    /// `n` 個の並べ替え。2 個以上なら元の順と必ず違う (乱れなければ 1 つずらす)。
+    fn permutation(&mut self, n: usize) -> Vec<usize> {
+        let mut p: Vec<usize> = (0..n).collect();
+        for i in (1..n).rev() {
+            let j = self.below(i + 1);
+            p.swap(i, j);
+        }
+        if p.iter().enumerate().all(|(i, x)| i == *x) {
+            p.rotate_left(1.min(n));
+        }
+        p
+    }
+}
+
+/// `v` を並べ替え `p` の順にする。
+fn permute<T>(v: Vec<T>, p: &[usize]) -> Vec<T> {
+    let mut slots: Vec<Option<T>> = v.into_iter().map(Some).collect();
+    p.iter()
+        .map(|&i| slots[i].take().expect("a permutation"))
+        .collect()
 }
 
 /// 台帳の候補の要素を wire の形に (長い名前 → `s`・`l`・`e`・`a`・`v`・`m`・`tn`)。
@@ -472,6 +539,9 @@ impl Run {
         };
         let id = self.next_id();
         self.directives.push((id, private_body(&KEY, &u, scope)));
+        if let Some(name) = str_of(op, "name") {
+            self.privates.insert(name.to_owned(), id);
+        }
         // 統治の操作は、すぐ導き直す (04 §7.2)。
         self.derive(None);
     }
@@ -678,6 +748,39 @@ impl Run {
         self.fail("the forget ends do not settle".to_owned());
     }
 
+    /// `dict` の段 (04 §5.1): 今の辞書の版を `version` に上げ、別名を足して、全件を導き直す。
+    fn bump_dictionary(&mut self, op: &Table) {
+        let version = u32::try_from(op["version"].as_integer().expect("version")).expect("fits");
+        let aliases: BTreeMap<String, Vec<String>> = op
+            .get("aliases")
+            .and_then(Value::as_table)
+            .map(|t| {
+                t.iter()
+                    .map(|(name, words)| {
+                        let words = words
+                            .as_array()
+                            .expect("aliases")
+                            .iter()
+                            .map(|w| w.as_str().expect("an alias").to_owned())
+                            .collect();
+                        (name.clone(), words)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if version <= self.dictionary().version() {
+            self.fail(format!("the dictionary version {version} is not newer"));
+            return;
+        }
+        match self.dictionary().with_aliases(version, &aliases) {
+            Ok(d) => {
+                self.dictionary = Some(d);
+                self.derive(None);
+            }
+            Err(e) => self.fail(format!("the dictionary: {e}")),
+        }
+    }
+
     /// 足された指示 (README の `directives`。前の期待の段の後に足されたもの、`end` を除く) を比べる。
     fn compare_directives(&mut self, want: &[Value]) {
         let added: Vec<DirectiveBody> = self.directives[self.directives_seen..]
@@ -758,26 +861,81 @@ impl Run {
         self.fail("the import ends do not settle".to_owned());
     }
 
+    /// 今の辞書 (`dict` の段で版を上げたもの、無ければ同梱の辞書)。
+    fn dictionary(&self) -> &Dictionary {
+        self.dictionary
+            .as_ref()
+            .unwrap_or_else(|| Dictionary::bundled())
+    }
+
+    /// 指紋に入る版。`rules` の段で上げた規則の版を足す (同梱の規則そのものは変えない)。
+    fn versions(&self, rules: &Rules<'_>) -> Versions {
+        let mut v = Versions::new(
+            self.dictionary(),
+            rules,
+            dates::date_rules(),
+            profile::PROFILE_VERSION,
+        );
+        for (name, n) in &self.bumped {
+            let r = &mut v.rules;
+            match name.as_str() {
+                "prefilter" => r.prefilter += n,
+                "split" => r.splitter += n,
+                "gates" => r.gates += n,
+                // 読み取りの規則の版は `rules/<言語>.toml` の版 (fingerprint.rs の `Versions`)。
+                "reading" => r.languages.iter_mut().for_each(|(_, x)| *x += n),
+                "correction" => v.correction += n,
+                "dates" => v.dates += n,
+                // 機微の規則の版は `rules/b3.toml` の版。
+                "sensitive" => r.b3 += n,
+                "derive" => v.derive += n,
+                "profile" => v.profile += n,
+                k => unreachable!("`rules` checks the name `{k}`"),
+            }
+        }
+        v
+    }
+
+    /// 今の入力 (記録した台帳の本体・指示・版・選択) の導出の指紋 (04 §5.3)。
+    fn fingerprint_now(&self) -> Fingerprint {
+        let rules = Rules::bundled();
+        let digests: Vec<LedgerDigest> = self
+            .ledgers
+            .iter()
+            .map(|(id, body, _)| LedgerDigest {
+                id: *id,
+                sha256: Sha256::digest(serde_json::to_vec(body).expect("serializes")).into(),
+            })
+            .collect();
+        let versions = self.versions(&rules);
+        fingerprint(&Components {
+            ledgers: &digests,
+            directives: DirectiveStamp {
+                count: u64::try_from(self.directives.len()).expect("fits"),
+                max: self.directives.iter().map(|(id, _)| *id).max(),
+            },
+            versions: &versions,
+            current: Current::Ready(Selection {
+                variant: VARIANT,
+                model_key: &self.current,
+            }),
+            previous: self.previous.as_deref().map(|m| Selection {
+                variant: VARIANT,
+                model_key: m,
+            }),
+        })
+    }
+
     fn derive_once(&mut self, shuffle: Option<u64>) -> Derived {
         let mut cache = std::mem::take(&mut self.cache);
         let mut ledgers = self.ledgers.clone();
-        if let Some(seed) = shuffle {
-            let mut r = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-            let mut next = |n: usize| {
-                r ^= r >> 12;
-                r ^= r << 25;
-                r ^= r >> 27;
-                usize::try_from(r.wrapping_mul(0x2545_F491_4F6C_DD1D) % n as u64).expect("fits")
-            };
-            for i in (1..ledgers.len()).rev() {
-                let j = next(i + 1);
-                ledgers.swap(i, j);
-            }
+        let mut shuffler = shuffle.map(Shuffler::new);
+        if let Some(s) = &mut shuffler {
+            let p = s.permutation(ledgers.len());
+            ledgers = permute(ledgers, &p);
             for (_, body, items) in &mut ledgers {
-                for i in (1..items.len()).rev() {
-                    let j = next(i + 1);
-                    items.swap(i, j);
-                }
+                let p = s.permutation(items.len());
+                *items = permute(std::mem::take(items), &p);
                 body.output
                     .set_section(LedgerOutput::UNITS, &*items)
                     .expect("units");
@@ -804,20 +962,29 @@ impl Run {
             .map(|(id, body, _)| StoredLedger { id: *id, body })
             .collect();
         let segments: BTreeSet<Id> = self.segments.values().map(|p| p[0]).collect();
-        let selected: Vec<Selected<'_>> = segments
+        let mut selected: Vec<Selected<'_>> = segments
             .iter()
             .filter_map(|s| select_ledger(*s, &stored, &env))
             .collect();
+        // 区切りの到着の順 (導出に渡す台帳の順) を乱す。
+        if let Some(s) = &mut shuffler {
+            let p = s.permutation(selected.len());
+            selected = permute(selected, &p);
+        }
+        // 指示を読む順も乱す。
+        let mut listed = self.directives.clone();
+        if let Some(s) = &mut shuffler {
+            let p = s.permutation(listed.len());
+            listed = permute(listed, &p);
+        }
         let rules = Rules::bundled();
-        let directives = DirectiveSet::new(self.directives.iter().cloned(), "[伏せ字]", |s| {
-            rules.resolve_entity(s)
-        });
+        let directives = DirectiveSet::new(listed, "[伏せ字]", |s| rules.resolve_entity(s));
         let inputs = Inputs {
             ledgers: &selected,
             turns: &turns,
             directives: &directives,
             env: Env {
-                dictionary: Dictionary::bundled(),
+                dictionary: self.dictionary(),
                 rules: &rules,
                 key: &KEY,
             },
@@ -825,25 +992,7 @@ impl Run {
         };
         let d = super::derive(&inputs, &mut cache);
         // 指紋は記録した台帳の本体から作る (乱すのは読む順と、覚えと畳みに渡す候補の順だけ)。
-        let digests: Vec<LedgerDigest> = self
-            .ledgers
-            .iter()
-            .map(|(id, body, _)| LedgerDigest {
-                id: *id,
-                sha256: Sha256::digest(serde_json::to_vec(body).expect("serializes")).into(),
-            })
-            .collect();
-        let versions = Versions::new(Dictionary::bundled(), &rules, dates::date_rules(), 1);
-        let f = fingerprint(&Components {
-            ledgers: &digests,
-            directives: DirectiveStamp {
-                count: u64::try_from(self.directives.len()).expect("fits"),
-                max: self.directives.iter().map(|(id, _)| *id).max(),
-            },
-            versions: &versions,
-            current: Current::Ready(current),
-            previous,
-        });
+        let f = self.fingerprint_now();
         self.cache = cache;
         self.derived = Some((d.units.clone(), f));
         d
@@ -871,6 +1020,24 @@ impl Run {
         }
         if let Some(label) = str_of(e, "label") {
             self.labels.insert(label.to_owned(), (units.clone(), f));
+        }
+        let now = self.fingerprint_now();
+        if let Some(want) = str_of(e, "fingerprint") {
+            match (want, self.seen_fingerprint) {
+                ("same", Some(f0)) if f0 != now => {
+                    self.fail("the fingerprint changed".to_owned());
+                }
+                ("changed", Some(f0)) if f0 == now => {
+                    self.fail("the fingerprint did not change".to_owned());
+                }
+                ("same" | "changed", Some(_)) => {}
+                (_, None) => self.fail("no earlier fingerprint to compare".to_owned()),
+                (w, _) => self.fail(format!("unknown fingerprint expectation `{w}`")),
+            }
+        }
+        self.seen_fingerprint = Some(now);
+        if let Some(want) = e.get("hits").and_then(Value::as_array) {
+            self.compare_hits(want);
         }
         if let Some(want) = e.get("ends").and_then(Value::as_array) {
             self.compare_ends(want);
@@ -991,6 +1158,8 @@ impl Run {
                 "plan",
                 "aborted",
                 "mode",
+                "fingerprint",
+                "hits",
             ];
             if !known.contains(&k.as_str()) && !IGNORED_EXPECT.contains(&k.as_str()) {
                 self.fail(format!("the runner does not compare `{k}`"));
@@ -999,13 +1168,58 @@ impl Run {
         self.directives_seen = self.directives.len();
     }
 
+    /// 指示ごとの当たる単位の集合を比べる (README の `hits`)。その private の指示を除いて導いた単位のうち、ほかの
+    /// private を除いてその指示だけで導くと、その指示の印 (`private_by`) が付くもの。
+    fn compare_hits(&mut self, want: &[Value]) {
+        let saved = (self.directives.clone(), self.derived.clone());
+        for w in want {
+            let w = w.as_table().expect("a hit");
+            let name = str_of(w, "directive").expect("directive");
+            let Some(id) = self.privates.get(name).copied() else {
+                self.fail(format!(
+                    "the runner compares hits of named privates, not `{name}`"
+                ));
+                continue;
+            };
+            let all = saved.0.clone();
+            self.directives = all.iter().filter(|(i, _)| *i != id).cloned().collect();
+            let without = self.derive_once(None);
+            self.directives = all
+                .iter()
+                .filter(|(i, b)| *i == id || b.op() != DirectiveOp::Private)
+                .cloned()
+                .collect();
+            let only = self.derive_once(None);
+            let have: BTreeSet<String> = without
+                .units
+                .iter()
+                .filter(|u| {
+                    only.get(u.id)
+                        .is_some_and(|x| x.private_by.is_some_and(|(by, _)| by == id))
+                })
+                .map(|u| format!("{}/{}={}", u.body.entity, u.body.aspect, u.body.value))
+                .collect();
+            let want: BTreeSet<String> = w["units"]
+                .as_array()
+                .expect("units")
+                .iter()
+                .map(|v| v.as_str().expect("a unit").to_owned())
+                .collect();
+            if have != want {
+                self.fail(format!("hits of {name}: {have:?}"));
+            }
+        }
+        (self.directives, self.derived) = saved;
+    }
+
     /// プロファイルの行を比べる (README の `profile`): 属性と entity の組の並びは順で、同じ組の中は集合で比べる。
     fn compare_profile(&mut self, last: &Derived, want: &Value) {
         let language = self.language.unwrap_or(PromptLanguage::Ja);
         let rules = Rules::bundled();
+        let dictionary = self.dictionary().clone();
         let rows = profile::rows(
             last.units.iter().map(|u| (u.id, &u.body)),
-            Dictionary::bundled(),
+            &dictionary,
             &rules,
             language,
         );
@@ -1237,6 +1451,17 @@ impl Run {
                     let old = std::mem::replace(&mut self.current, model);
                     self.previous = Some(old);
                 }
+                "dict" => self.bump_dictionary(op),
+                "rules" => {
+                    let name = str_of(op, "name").expect("name");
+                    if RULE_NAMES.contains(&name) {
+                        *self.bumped.entry(name.to_owned()).or_default() += 1;
+                        // 版が変われば全件を導き直す (04 §5.3)。
+                        self.derive(None);
+                    } else {
+                        self.fail(format!("no bundled rules `{name}`"));
+                    }
+                }
                 "import_v04" => self.import(op),
                 "delete_session" => self.delete_session(op),
                 "forget" => self.forget(op),
@@ -1330,13 +1555,19 @@ const CASES_M5_4: &[(&str, &str)] = &[
     ("governance.toml", "GV04"),
     ("governance.toml", "GV05"),
     ("governance.toml", "GV06"),
+    ("derive.toml", "DR01"),
+    ("derive.toml", "DR02"),
+    ("derive.toml", "DR04"),
+    ("derive.toml", "DR05"),
 ];
 
 /// セッションの削除で今の値が消えても前の値は `end` (origin = delete) で終わり、後継でなくなった値には「この値だけ」の
-/// private が足される。
+/// private が足される。辞書の版を上げて自由記述の属性が辞書の属性に写っても、private と `end` は当たり続ける
+/// (DR01・DR02)。忘れるの後の導出は読む順に依らず (DR04)、導出の指紋は入力を変える操作でだけ変わる (DR05)。
 ///
-/// verifies: AC-FR-317-1, AC-FR-318-3 (FG23・FG24: 削除で前の値が Live に戻らない), 04 §7.1 (GV06: 削除で後継で
-/// なくなる値の private)
+/// verifies: AC-FR-317-1, AC-FR-318-3 (FG23・FG24: 削除で前の値が Live に戻らない。DR01・DR02: 辞書の採用の前後で
+/// 当たる単位の集合が縮まない), 04 §7.1 (GV06: 削除で後継でなくなる値の private), AC-FR-315-1 (DR04: 忘れるの後の
+/// 導出の決定性), AC-FR-315-2 (DR05: 導出の指紋)
 #[test]
 fn derive_cases_of_m5_4_run() {
     let mut problems = Vec::new();
