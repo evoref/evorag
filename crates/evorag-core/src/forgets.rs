@@ -305,8 +305,10 @@ async fn recheck_locked(inner: &Arc<Inner>) -> Outcome {
                 // 先に済ませる処理を、書く前に止める (04 §7.2 の「捨てるキャッシュ」)。
                 drop(inner.pre.stop());
                 // 伏せ字にするターンの `Patch` は、書き手が伏せ字の後の `put` の行を先にジャーナルに書く。
+                inner.points.mark("reapply_before_write");
                 match crate::write(inner, replay.ops).await {
                     Ok(()) => {
+                        inner.points.mark("reapply_commit");
                         out.changed = true;
                         tracing::info!(
                             patched = replay.patched.len(),
@@ -396,6 +398,7 @@ pub(crate) fn emit_state(inner: &Inner) {
 async fn after_change(inner: &Arc<Inner>, gone: HashSet<Id>) {
     let worker = inner.clone();
     let _ = tokio::task::spawn_blocking(move || crate::remove_from_indexes(&worker, &gone)).await;
+    inner.points.mark("index_purged");
     crate::flag_cleanup(inner);
     inner.query_cache.clear();
     inner.rerank_cache.clear();
@@ -743,8 +746,13 @@ fn recopy_backups(inner: &Inner) -> Result<Recopied, String> {
     let marker = redaction_marker(inner.language.as_str());
     let drop = |e: &Envelope, v: &RecopyView<'_>| rules.drops(e, v);
     // v0.5 の根: 写しの台帳を、生きている DB のすべての忘れるの指示で掃除する (03 §7.3)。
-    let rewrite =
-        |e: &Envelope, _: &RecopyView<'_>| rules.ledger_scrub.as_ref().and_then(|s| s.rewrite(e));
+    let rewrite = |e: &Envelope, _: &RecopyView<'_>| {
+        if e.kind == evorag_memory::KIND_PROPOSAL {
+            // 試験の観測の点: 写しの中の台帳を掃除している途中。
+            inner.points.mark("backup_rewrite_scrub");
+        }
+        rules.ledger_scrub.as_ref().and_then(|s| s.rewrite(e))
+    };
     let plan = ForgetRecopy {
         remove: rules.remove.clone(),
         turns: rules.turns.clone(),
@@ -760,7 +768,9 @@ fn recopy_backups(inner: &Inner) -> Result<Recopied, String> {
             BTreeSet::new()
         },
     };
+    // 試験の観測の点: 退避を 1 つ写すたびの前 (2 回目は 1 つ目を写した後)。
     let stop = || {
+        inner.points.mark("backup_rewrite_next");
         inner
             .shutting_down
             .load(std::sync::atomic::Ordering::SeqCst)

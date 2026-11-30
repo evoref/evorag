@@ -515,7 +515,8 @@ fn error_kind(e: &LlmError) -> String {
 /// 長さを限る。
 pub(crate) async fn erase_slots(inner: &Inner) {
     let (client, server, _) = inner.conn();
-    let mut targets: Vec<(Arc<dyn LlmClient>, u32)> = vec![(client, server.total_slots)];
+    let mut targets: Vec<(Arc<dyn LlmClient>, u32, &'static str)> =
+        vec![(client, server.total_slots, "slot_erase:chat")];
     targets.extend(
         inner
             .aux
@@ -523,11 +524,12 @@ pub(crate) async fn erase_slots(inner: &Inner) {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|a| a.role == evorag_memory::ROLE_MEMORY)
-            .filter_map(|a| Some((a.client.clone()?, a.slots))),
+            .filter_map(|a| Some((a.client.clone()?, a.slots, "slot_erase:memory"))),
     );
     let all = async {
         let (mut total, mut erased) = (0usize, 0usize);
-        for (client, total_slots) in &targets {
+        for (client, total_slots, point) in &targets {
+            inner.points.mark(point);
             let ids: Vec<u32> = match tokio::time::timeout(ERASE_WAIT, client.slots()).await {
                 Ok(Ok(slots)) if !slots.is_empty() => slots.iter().map(|s| s.id).collect(),
                 _ => (0..(*total_slots).clamp(1, ERASE_MAX_SLOTS)).collect(),

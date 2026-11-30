@@ -884,6 +884,10 @@ enum Forgot {
     Failed(String),
 }
 
+/// 忘れるの前に、飛んでいる裏の LLM の要求が止まるのを待つ上限 (04 §7.2 の順。要求は接続を閉じて止めるので、
+/// ふつうはすぐ。09 §4 の停止の 1 秒に余裕を足す)。
+const REQUESTS_STOP: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// 書く依頼の操作・索引から除く ID・伏せたターン。
 type Writing = (Vec<WriteOp>, Vec<Id>, Vec<Id>);
 
@@ -916,8 +920,22 @@ async fn execute_forget(
             list: None,
         };
     }
-    // 先に済ませる処理を、ロックを取った直後に止める (書いた後に捨てるキャッシュに、書く前の結果を足させない)。
-    drop(inner.pre.stop());
+    // 飛んでいる先読みと裏の LLM の要求を止め、止まったことを確かめてから、先読みの世代の番号を上げる (04 §7.2 の順。
+    // 書いた後に捨てるキャッシュに、書く前の結果を足させず、書いた後に古い世代の枠を使わせない)。裏の要求は、上で
+    // 世代を進めたことで止めさせてある。
+    for t in inner.pre.stop() {
+        let _ = t.await;
+    }
+    inner.points.mark("prefetch_stopped");
+    // ロックを待つ間に始まった裏の手順も止めさせる。
+    inner.activity.touch();
+    if !inner.activity.requests_stopped(REQUESTS_STOP).await {
+        tracing::warn!("background requests did not stop in time before a forget");
+    }
+    inner.points.mark("background_stopped");
+    if let Some(h) = inner.pre.bump() {
+        let _ = h.await;
+    }
     let worker = inner.clone();
     let t = target.clone();
     let expect = expect.to_owned();
@@ -976,10 +994,12 @@ async fn execute_forget(
         Ok(Err(rejected)) => return rejected,
         Err(detail) => return Forgot::Failed(detail),
     };
+    inner.points.mark("forget_before_write");
     let outcome = match crate::write_outcome(inner, WriteRequest::conversation(ops)).await {
         Ok(o) => o,
         Err(e) => return Forgot::Failed(e),
     };
+    inner.points.mark("commit");
     let journal_pending =
         crate::forgets::after_unit_forget(inner, &outcome, gone.into_iter().collect()).await;
     drop((facts, index));

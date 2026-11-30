@@ -36,6 +36,9 @@ mod memory_role;
 pub use memory_role::{MemoryCall, MemoryConfig, MemoryRoute, VerifyError};
 mod notes;
 mod orphans;
+mod points;
+#[doc(hidden)]
+pub use points::PointHook;
 mod precompute;
 pub mod probe;
 mod profile;
@@ -379,6 +382,8 @@ struct Inner {
     shutting_down: std::sync::atomic::AtomicBool,
     /// 試験のための注入: 索引から除くのを、この回数だけ失敗させる。
     fail_index_removal: std::sync::atomic::AtomicUsize,
+    /// 試験のための観測の点 (既定では切ってある、`points.rs`)。先に済ませる処理の task と共有する。
+    points: Arc<points::Points>,
     /// 命令の待ち行列を回す task と、その止め方。
     command_loop: Mutex<Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
     /// 忘れるの状態 (合わないターン、ジャーナルの書き直しの残り、04 §7.2)。
@@ -402,6 +407,26 @@ pub(crate) struct Activity {
     generation: std::sync::atomic::AtomicU64,
     /// 画面の外で入力している (外部のエディタ)。
     pub(crate) held: std::sync::atomic::AtomicBool,
+    /// 飛んでいる裏の LLM の要求 (B2・埋め込み・リランク・点検) の数と、0 になった知らせ (忘れるが、止まったことを
+    /// 確かめる、04 §7.2 の順)。
+    requests: std::sync::atomic::AtomicUsize,
+    requests_idle: tokio::sync::Notify,
+}
+
+/// 裏の LLM の要求が飛んでいる間持つ印 ([`Activity::request`])。落としたら数から除く。
+pub(crate) struct InFlight<'a>(&'a Activity);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if self
+            .0
+            .requests
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1
+        {
+            self.0.requests_idle.notify_waiters();
+        }
+    }
 }
 
 impl Activity {
@@ -412,7 +437,33 @@ impl Activity {
             kick: tokio::sync::Notify::new(),
             generation: std::sync::atomic::AtomicU64::new(0),
             held: std::sync::atomic::AtomicBool::new(false),
+            requests: std::sync::atomic::AtomicUsize::new(0),
+            requests_idle: tokio::sync::Notify::new(),
         }
+    }
+
+    /// 裏の LLM の要求を出す間、持つ印を返す。
+    pub(crate) fn request(&self) -> InFlight<'_> {
+        self.requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        InFlight(self)
+    }
+
+    /// 飛んでいる裏の LLM の要求が無くなるまで、`limit` まで待つ (呼ぶ前に [`Self::touch`] で止めさせておく)。
+    /// 無くなったら `true`。
+    pub(crate) async fn requests_stopped(&self, limit: std::time::Duration) -> bool {
+        let wait = async {
+            loop {
+                let idle = self.requests_idle.notified();
+                tokio::pin!(idle);
+                idle.as_mut().enable();
+                if self.requests.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    return;
+                }
+                idle.await;
+            }
+        };
+        tokio::time::timeout(limit, wait).await.is_ok()
     }
 
     fn touch(&self) {
@@ -684,6 +735,7 @@ impl Core {
 
         let (events, rx) = mpsc::unbounded_channel();
         let (commands, mut cmd_rx) = mpsc::unbounded_channel();
+        let points = Arc::new(points::Points::default());
         let inner = Arc::new(Inner {
             store,
             writer: handle,
@@ -707,7 +759,7 @@ impl Core {
             embed_skip: Mutex::new(std::collections::HashSet::new()),
             query_cache: Arc::new(recall::QueryCache::default()),
             rerank_cache: Arc::new(recall::RerankCache::default()),
-            pre: precompute::Tasks::default(),
+            pre: precompute::Tasks::with_points(points.clone()),
             notes: Mutex::new(notes::State::default()),
             ledgers: Mutex::new(ledgers::State::default()),
             segment_keys: Mutex::new(ledgers::keys::State::default()),
@@ -749,11 +801,16 @@ impl Core {
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             cleanup_lock: Arc::new(tokio::sync::Mutex::new(())),
             fail_index_removal: std::sync::atomic::AtomicUsize::new(0),
+            points,
             command_loop: Mutex::new(None),
             forget: Mutex::new(forgets::State::default()),
             forget_batch: Mutex::new(forgets::Batch::default()),
             forget_preview_seq: std::sync::atomic::AtomicU64::new(0),
         });
+        // 試験のため: 起動の途中 (忘れるの当て直し) から観測の点を記録する (既定では無い)。
+        if let Some(hook) = points::take_at_start(inner.store.data_root()) {
+            inner.points.start(Some(hook));
+        }
         // 忘れるの当て直し (04 §7.2 の「起動の順」): 書き手を作った後、照会と命令を受け付ける前。`Core` を返す
         // のはこの後なので、照会と命令は当て直しを終えてから届く。
         forgets::startup(&inner).await;
@@ -979,6 +1036,38 @@ impl Core {
     #[doc(hidden)]
     pub async fn hold_index_lock(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.inner.index_lock.clone().lock_owned().await
+    }
+
+    /// 試験のため: 観測の点 (`prefetch_stopped`・`commit`・`slot_erase:chat` など、`points.rs`) の記録を始める。
+    /// `hook` があれば、点を通るたびにその場で呼ぶ (強制終了の注入では、止まって戻らなくてよい)。
+    #[doc(hidden)]
+    pub fn record_points(&self, hook: Option<PointHook>) {
+        self.inner.points.start(hook);
+    }
+
+    /// 試験のため: 次にデータ根 `root` を開く起動で、起動の途中 (忘れるの当て直し) から観測の点を記録させる
+    /// ([`Self::record_points`] と同じ。起動の後に `record_points` を呼べば、関数を差し替える)。
+    #[doc(hidden)]
+    pub fn record_points_at_start(root: &std::path::Path, hook: PointHook) {
+        points::at_start(root, hook);
+    }
+
+    /// 試験のため: これまでに通った観測の点 (起きた順) を取り出して、記録を空にする。
+    #[doc(hidden)]
+    pub fn take_points(&self) -> Vec<&'static str> {
+        self.inner.points.take()
+    }
+
+    /// 試験のため: `meta` の値 (導出の指紋など)。無い・読めなければ `None`。
+    #[doc(hidden)]
+    pub fn meta_value(&self, key: &str) -> Option<String> {
+        self.inner.store.meta(key).ok().flatten()
+    }
+
+    /// 試験のため: 先読みした枠 (05 §4.5) の本文 (下書きと引用の枠。無ければ空)。
+    #[doc(hidden)]
+    pub fn prefetched_texts(&self) -> Vec<String> {
+        self.inner.pre.texts()
     }
 
     /// 試験のための注入: 次のジャーナルの書き直しを、決まった点で失敗させる (09 §3.5)。
@@ -2533,10 +2622,12 @@ async fn delete(inner: &Arc<Inner>) {
         }
     };
     ops.push(put);
+    inner.points.mark("delete_before_write");
     if let Err(e) = write(inner, ops).await {
         failed(e);
         return;
     }
+    inner.points.mark("commit");
     drop(facts_guard);
     // 以後の想起に出ないよう、知らせる前に、今と前の世代のすべての索引から除く (AC-FR-309-1、04 §7.7 の 2)。
     // 消した事実の検索の鍵もここで除く (04 §5.5)。除けなかった分は job に残る (読み出しでも DB で確かめて除く)。
@@ -4204,6 +4295,9 @@ async fn generate(
     } else {
         (None, evorag_memory::PREFETCH_NONE)
     };
+    if matches!(prefetch_kind, "a" | "b") {
+        inner.points.mark("prefetch_used");
+    }
     let quote = memory.as_ref().and_then(|m| m.quote.clone());
     let current = stamped(inner.language, at, &text);
     let assemble = async |frame: Option<&str>| {

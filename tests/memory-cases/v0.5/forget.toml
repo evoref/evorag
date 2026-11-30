@@ -54,7 +54,7 @@ ac = ["AC-FR-318-1", "AC-FR-318-2"]
 stage = "M5.4"
 modes = ["redact", "keep"]
 markers = ["霧ヶ丘"]
-note = "scrubbed は output の要素 (keys・units・corrections) の除いた数として数え、inputs の corr の要素は数えない (README の解釈)。M5.2 では、台帳の掃除の純粋な関数に同じ台帳と指示を渡して ledgers の期待だけを確かめてよい"
+note = "scrubbed は output の要素 (keys・units・corrections) の除いた数として数え、inputs の corr の要素は数えない (README の解釈)。残った区切りの鍵は、次の鍵の同期の手順で索引に入れ直す (04 §7.2 の「core での実行」の「索引から除く ID」) ので、seg_keys は jobs の段の後に見る。M5.2 では、台帳の掃除の純粋な関数に同じ台帳と指示を渡して ledgers の期待だけを確かめてよい"
 [[case.step]]
 turn = { id = "a1", session = "A", at = "2026-03-02T10:00:00Z", text = "霧ヶ丘に住んでいて、柴犬を飼っています。" } # 1
 [[case.step]]
@@ -109,7 +109,11 @@ expect = { units = [
   { name = "L1", units = ["pet=柴犬"], keys = [], scrubbed = 6, input_hash = "null" },
   { name = "L2", units = [], keys = [], corrections = [], corr = [], scrubbed = 3, input_hash = "null" },
   { name = "L3", units = [], keys = ["週末の過ごし方"], scrubbed = 1, input_hash = "null" },
-], seg_keys = { S1 = [], S2 = [], S3 = ["週末の過ごし方"] }, ends = [], requests = 0, scan = { places = ["ledgers", "units", "seg_keys", "unit_keys", "profile"] } }
+], ends = [], requests = 0, scan = { places = ["ledgers", "units", "seg_keys", "unit_keys", "profile"] } }
+[[case.step]]
+op = { kind = "jobs" }
+[[case.step]]
+expect = { seg_keys = { S1 = [], S2 = [], S3 = ["週末の過ごし方"] }, scan = { places = ["seg_keys", "unit_keys"] } }
 [[case.step]]
 expect = { mode = "redact", turns = [
   { id = "a1", text = "[伏せ字]に住んでいて、柴犬を飼っています。", rev = 1 },
@@ -130,6 +134,7 @@ ac = ["AC-FR-318-1", "AC-FR-318-2"]
 stage = "M5.4"
 modes = ["redact", "keep"]
 markers = ["鳴瀬台"]
+note = "partial の台帳は次の機会に毎回呼び直す (04 §5.2.1 の needs_call の 2) ので、L2 (今の選択 m2 の partial) は最後に書き、その後は裏の処理を流さずに忘れる (呼び直しの出力に頼らない)。選択は m0 → m1 → 縮退 (m1 のまま) → 縮退から出て m2 の順で、L2 が今・L1 が直前・L0 がほかの選択・L3 が縮退の台帳"
 [[case.step]]
 turn = { id = "a1", session = "A", at = "2026-04-01T10:00:00Z", text = "私は鳴瀬台に住んでいます。" } # 1
 [[case.step]]
@@ -143,10 +148,6 @@ op = { kind = "select", model = "m1" }
 [[case.step]]
 ledger = { name = "L1", seg = "S1", keys = ["鳴瀬台の住まい"], units = [{ sentence = 1, aspect = "residence", value = "鳴瀬台" }] }
 [[case.step]]
-op = { kind = "select", model = "m2" }
-[[case.step]]
-ledger = { name = "L2", seg = "S1", status = "partial", keys = ["住む町"], units = [{ sentence = 1, aspect = "residence", value = "鳴瀬台" }] }
-[[case.step]]
 turn = { id = "b1", session = "B", at = "2026-04-02T10:00:00Z", text = "鳴瀬台の家は駅から近いです。" } # 1
 [[case.step]]
 segment = { name = "S2", pairs = ["b1"] }
@@ -158,6 +159,10 @@ ledger = { name = "L3", seg = "S2", fallback = true, keys = ["鳴瀬台の家", 
 ] }
 [[case.step]]
 op = { kind = "derive" }
+[[case.step]]
+op = { kind = "select", model = "m2", fallback = false }
+[[case.step]]
+ledger = { name = "L2", seg = "S1", status = "partial", keys = ["住む町"], units = [{ sentence = 1, aspect = "residence", value = "鳴瀬台" }] }
 [[case.step]]
 expect = { units = [
   { aspect = "residence", value = "鳴瀬台", state = "Live", anchors = ["a1"] },
@@ -257,6 +262,9 @@ spec = "09 §3.5.2 (先読みの結果・スロットのキャッシュ)、04 §
 ac = ["AC-FR-418-2"]
 stage = "M5.4"
 markers = ["灯台坂"]
+note = "スロットの消去は応答 (chat) と memory の役割のモデルごとに求める (04 §7.2 の表の llama-server の行) ので、memory の役割を選んでおく"
+[[case.step]]
+op = { kind = "select", model = "m0" }
 [[case.step]]
 turn = { id = "a1", session = "A", at = "2026-05-12T09:00:00Z", text = "私は灯台坂に住んでいます。" } # 1
 [[case.step]]

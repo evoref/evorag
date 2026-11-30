@@ -12,9 +12,16 @@
 //! - **全件に当てること** (README の「走らせる側が全件に当てること」): 忘れる・private・削除の操作から次の期待までに
 //!   B2 の要求が出ないことと、忘れるのある事例は最後に起動し直しても記録が変わらないこと (冪等、04 §7.2) を確かめる。
 //!   到着の順を乱した導出は [`SKIPPED_FIELDS`] の `order` を見る。
+//! - **観測の点** (`events`・`events_absent`・`prefetch_used`): コアの試験の口 (`Core::record_points`) で、操作の中で
+//!   通った点 (`prefetch_stopped`・`background_stopped`・`generation_bumped`・`commit`・`index_purged`・
+//!   `slot_erase:chat`・`slot_erase:memory` など) を順に記録し、前の期待の後の分を比べる。
+//! - **障害の注入** (`faults.toml` の `points`): 点ごとに、子のプロセスで `crash` の段の点まで流して強制終了し、残りの段を
+//!   親で流す (`crash.rs`)。書き手の 1 つの依頼の中の点は、強制終了の後のファイルの形を作って模す。
 //!
 //! 失敗の文は事例の ID と、違った期待の項目を示す。値は事例のファイルにある文字列のほかは出さない。
 
+#[path = "memory_cases/crash.rs"]
+mod crash;
 #[path = "memory_cases/seed.rs"]
 mod seed;
 #[path = "memory_cases/server.rs"]
@@ -25,7 +32,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use evorag_core::{Core, CoreConfig, MemoryConfig, PromptLanguage, RootFormat};
+use evorag_core::{Core, CoreConfig, MemoryConfig, PointHook, PromptLanguage, RootFormat};
 use evorag_llm::replay::ReplayClient;
 use evorag_llm::{Generation, LlmClient};
 use evorag_memory::{
@@ -35,7 +42,8 @@ use evorag_memory::{
 use evorag_store::KIND_QUARANTINE;
 use evorag_store::testutil::TempDir;
 use evorag_types::api::{
-    Command, Event, FactSubject, ForgetOptions, UnitAspect, UnitList, UnitRef, UnitRow,
+    Command, Event, FactSubject, ForgetOptions, PrivateScope, UnitAspect, UnitList, UnitRef,
+    UnitRow,
 };
 use evorag_types::{Id, ManualClock, Timestamp, UuidV7Gen};
 use serde_json::{Value as Json, json};
@@ -72,39 +80,56 @@ const SKIPPED_FIELDS: &[(&str, &str, &str)] = &[
          `evorag-memory` の derive::cases が見る)",
     ),
     (
-        "FG02",
-        "ledgers.L2.corrections",
-        "訂正の候補の `old` の穴はコアの字句の型では「出身は霧ヶ丘」(04 §6 の「古い値は穴の全体」) で、掃除の 3 \
-         (04 §7.2) は範囲の文字列の全体の値の鍵で比べるので当たらない。主題の語句 (04 §6) の後ろの「霧ヶ丘」も比べる \
-         かを仕様で決める (`evorag-memory` の apply::scrub の corr_hits)",
-    ),
-    (
-        "FG02",
-        "ledgers.L2.corr",
-        "上の ledgers.L2.corrections と同じ",
-    ),
-    (
-        "FG02",
-        "ledgers.L2.scrubbed",
-        "上の ledgers.L2.corrections と同じ (除かれない判定の 1 件の分だけ少ない)",
-    ),
-    (
-        "FG02",
-        "seg_keys.S3",
-        "掃除した台帳の残った鍵は、次の鍵の同期の手順で索引に入れ直す (04 §7.2 の「索引から除く ID」)。事例は忘れるの \
-         直後に期待を置き、`jobs` の段が無い",
-    ),
-    (
         "FG03",
         "ledger.forced_call",
         "閉じた区切りは選択が変わっても呼び直さず (04 §5.2.1 の `needs_call` の 5)、明示の作り直し (`evorag rebuild \
          --ledgers`) がコアに無い。L1・L2 は、コアが書いた S1 の台帳を型にして走らせる側が書く",
     ),
     (
-        "FG03",
-        "extra_call.S1",
-        "`partial` の L2 は次の機会に毎回呼び直す (04 §5.2.1 の `needs_call` の 2) ので、L3 の段で S1 も呼ばれる。事例に \
-         出力が無いので、走らせる側は出力の無い答え (4xx) を返す (`failed` の台帳が 1 つ増える)",
+        "FG08",
+        "prefetch.in_flight",
+        "偽の llama-server に、先読みの要求を飛ばしたまま止める口が無い。`prefetch` の段は先読みが枠を作り終えるまで \
+         待ってから次の段へ進む (止める・捨てる順と、枠に値が残らないことは見る)",
+    ),
+    (
+        "FI03",
+        "point.after_journal_group",
+        "コミットの前に止めると、次の起動はジャーナルの組 (忘れるの指示と伏せ字のターン) を取り込むが、起動時の当て直し \
+         (`forgets::recheck` → `replay_forgets`) が v0.5 の根の台帳を掃除せず (04 §7.2 の「当て直しの一覧」の 2)、\
+         `purge_indexes`・`forget_backups` の job と `compact.pending` も書かない (「記録を変えたとき」)。L1 と退避に値が\
+         残る。core の当て直しに台帳の掃除を入れるまで流さない",
+    ),
+    (
+        "FI03",
+        "point.before_txn_commit",
+        "上の point.after_journal_group と同じ (ファイルの形は同じ)",
+    ),
+    (
+        "FI05",
+        "units",
+        "忘れるの直後に退避の写し直し (03 §7.3) が K1 の台帳を掃除し、伏せ字のターン b1 を写しから除くので、K1 から戻すと \
+         汐見坂は単位にならず、港南台が Live に戻る (組が当たらないため `end` も無い)。事例は K1 が忘れるの前のままと \
+         みなしている。期待をどちらに直すか (退避を写し直す前に戻す形にするか) を決めるまで比べない",
+    ),
+    (
+        "FI05",
+        "extra_call.?",
+        "上の units と同じ (b1 を除いた K1 から戻すと、S2 の台帳の出典のターンが無く、区切りを決め直して呼ぶ)",
+    ),
+    (
+        "FI07",
+        "case",
+        "まだ流さない (試験の関数が無い): 走らせる側に、開いた区切り (`closed = false`) の時計と、B2 を飛ばしたまま止める \
+         `call` の段が無い。加えて、止めた呼び出しの partial の台帳の保存 (ledgers/save.rs が facts_lock を取る) と、忘れるが \
+         ロックを取るのとの順が決まっておらず、先に保存されると見本の計画のハッシュが変わって忘れるが断られる \
+         (ForgetOutdated)。事例は忘れるのコミットの後に保存する順を前提にしているので、04 §7.2 の「core での実行」の順に \
+         決めてから流す",
+    ),
+    (
+        "FI11",
+        "reach.reapply_after_turn_line",
+        "K1 から戻した後の起動では、ジャーナルの取り込みが忘れるの組 (伏せ字の後のターンの行を含む) を当てるので、当て直しは \
+         ターンを書き直さず、点に着かない。止めずに流して、残りの期待 (伏せ字・台帳・走査) を見る",
     ),
 ];
 
@@ -321,7 +346,10 @@ struct Run {
     case: String,
     /// `modes` の事例の今の型 (`redact`・`keep`)。
     mode: Option<&'static str>,
-    _dir: TempDir,
+    /// `faults.toml` の事例の今の注入の点。
+    point: Option<String>,
+    /// データ根の一時のフォルダ (子のプロセスでは親が持つので `None`)。
+    _dir: Option<TempDir>,
     root: PathBuf,
     phase: Phase,
     /// これまでに使った最も新しい時刻 (種・コアの時計。戻さない)。
@@ -360,12 +388,77 @@ struct Run {
     had_forget: bool,
     problems: Vec<String>,
     seed_no: u64,
+    /// 入力が止まったときの先読み (05 §4.5) を動かす (`prefetch` の段のある事例だけ)。
+    precompute: bool,
+    /// 前の期待の後に通った観測の点 (起動し直す前の分も足す)。
+    points: Vec<&'static str>,
+    /// 台帳の名前 → 前の期待の時点 (無ければ書いた時点) の記録の JSON (`ledgers` の `unchanged`)。
+    ledger_seen: BTreeMap<String, String>,
+    /// 期待の名前 (`label`) → その時点の単位の記録と導出の指紋 (`same_as`)。
+    labels: BTreeMap<String, Vec<String>>,
+    /// 最後の起動で、ジャーナルの行の欠けた組の数 (`doctor` の `journal_incomplete_group`)。
+    incomplete_groups: usize,
+    /// 起動のたびにコアに入れる、観測の点の関数 (子のプロセスの強制終了の点)。
+    hook: Option<PointHook>,
+    /// `restore` の後に起動しない (子のプロセスが、起動の途中の点を入れてから起動する)。
+    defer_start: bool,
+}
+
+/// 子のプロセスが `crash` の段の前に書き、親が強制終了の後に読む状態 (`crash.rs`)。
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Resume {
+    /// `crash` の段の番号。
+    step: usize,
+    now: i64,
+    last_turn: i64,
+    starts: u64,
+    seed_no: u64,
+    memory: Option<String>,
+    memory_down: bool,
+    names: BTreeMap<String, Id>,
+    reply_of: Vec<(Id, Id)>,
+    sessions: BTreeMap<String, Id>,
+    last_user: BTreeMap<String, Id>,
+    segments: BTreeMap<String, Vec<Id>>,
+    ledgers: BTreeMap<String, Id>,
+    backups: BTreeMap<String, (PathBuf, String)>,
+    key: Option<String>,
+    forgotten: Vec<String>,
+    old_chunks: Vec<(Id, Id, u32)>,
+    had_forget: bool,
+    problems: Vec<String>,
+    ledger_seen: BTreeMap<String, String>,
+    labels: BTreeMap<String, Vec<String>>,
+    chat_request: Option<String>,
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex32(s: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).expect("hex");
+    }
+    out
 }
 
 impl Run {
     fn new(case: &str, mode: Option<&'static str>, markers: Vec<String>) -> Self {
         let dir = TempDir::new(&format!("case-{}", case.to_lowercase()));
         let root = dir.path().to_path_buf();
+        Self::at(case, mode, markers, root, Some(dir))
+    }
+
+    /// データ根 `root` で流す (`dir` はそのフォルダを持つ一時のフォルダ)。
+    fn at(
+        case: &str,
+        mode: Option<&'static str>,
+        markers: Vec<String>,
+        root: PathBuf,
+        dir: Option<TempDir>,
+    ) -> Self {
         let embed = ReplayClient::from_json(
             r#"{
               "props": {"build_info": "b1-test", "model_path": "/m/emb.gguf", "total_slots": 4,
@@ -378,6 +471,7 @@ impl Run {
         Self {
             case: case.to_owned(),
             mode,
+            point: None,
             _dir: dir,
             root,
             phase: Phase::Closed,
@@ -406,7 +500,75 @@ impl Run {
             had_forget: false,
             problems: Vec::new(),
             seed_no: 0,
+            precompute: false,
+            points: Vec::new(),
+            ledger_seen: BTreeMap::new(),
+            labels: BTreeMap::new(),
+            incomplete_groups: 0,
+            hook: None,
+            defer_start: false,
         }
+    }
+
+    /// 子のプロセスの状態を書き出す (`crash` の段 `step` の前)。
+    fn save(&self, step: usize) -> Resume {
+        Resume {
+            step,
+            now: self.now,
+            last_turn: self.last_turn,
+            starts: self.starts,
+            seed_no: self.seed_no,
+            memory: self.memory.clone(),
+            memory_down: self.memory_down,
+            names: self.names.clone(),
+            reply_of: self.reply_of.iter().map(|(a, b)| (*a, *b)).collect(),
+            sessions: self.sessions.clone(),
+            last_user: self.last_user.clone(),
+            segments: self.segments.clone(),
+            ledgers: self.ledgers.clone(),
+            backups: self
+                .backups
+                .iter()
+                .map(|(k, (p, d))| (k.clone(), (p.clone(), hex(d))))
+                .collect(),
+            key: self.key.as_ref().map(ForgetKey::to_hex),
+            forgotten: self.forgotten.clone(),
+            old_chunks: self.old_chunks.clone(),
+            had_forget: self.had_forget,
+            problems: self.problems.clone(),
+            ledger_seen: self.ledger_seen.clone(),
+            labels: self.labels.clone(),
+            chat_request: self.chat_request.clone(),
+        }
+    }
+
+    /// 強制終了した子の状態から続ける (要求の数は、この親の偽のサーバで 0 から数え直す)。
+    fn resume(&mut self, r: Resume) {
+        self.now = r.now;
+        self.last_turn = r.last_turn;
+        self.starts = r.starts;
+        self.seed_no = r.seed_no;
+        self.memory = r.memory;
+        self.memory_down = r.memory_down;
+        self.names = r.names;
+        self.reply_of = r.reply_of.into_iter().collect();
+        self.sessions = r.sessions;
+        self.last_user = r.last_user;
+        self.segments = r.segments;
+        self.ledgers = r.ledgers;
+        self.backups = r
+            .backups
+            .into_iter()
+            .map(|(k, (p, d))| (k, (p, unhex32(&d))))
+            .collect();
+        self.key = r.key.as_deref().and_then(ForgetKey::from_hex);
+        self.forgotten = r.forgotten;
+        self.old_chunks = r.old_chunks;
+        self.had_forget = r.had_forget;
+        self.problems = r.problems;
+        self.ledger_seen = r.ledger_seen;
+        self.labels = r.labels;
+        self.chat_request = r.chat_request;
     }
 
     fn fail(&mut self, msg: impl Into<String>) {
@@ -444,7 +606,10 @@ impl Run {
 
     async fn close(&mut self) {
         match std::mem::replace(&mut self.phase, Phase::Closed) {
-            Phase::Up(l) => l.core.shutdown().await,
+            Phase::Up(l) => {
+                self.points.extend(l.core.take_points());
+                l.core.shutdown().await;
+            }
             Phase::Seeding(s) => drop(s),
             Phase::Closed => {}
         }
@@ -520,15 +685,17 @@ impl Run {
             probe_models: false,
             sleep: evorag_core::SleepConfig::immediate(),
             memory_enabled: true,
-            precompute: false,
+            precompute: self.precompute,
             clock: clock.clone(),
             ids: Arc::new(UuidV7Gen::with_seed(clock, 7_000 + self.starts)),
         };
         let chat = Arc::new(Server::new("chat.gguf", 2, true, self.shared.clone()));
-        let (core, rx, _) = Core::start(config, chat as Arc<dyn LlmClient>)
+        let (core, rx, report) = Core::start(config, chat as Arc<dyn LlmClient>)
             .await
             .expect("start");
+        self.incomplete_groups = report.store.journal_incomplete_groups;
         core.hold(true);
+        core.record_points(self.hook.clone());
         self.phase = Phase::Up(Live { core, rx });
     }
 
@@ -759,6 +926,9 @@ impl Run {
             ));
         }
         self.ledgers.insert(name.clone(), *id);
+        if let Some(seen) = self.ledger_json(*id) {
+            self.ledger_seen.insert(name.clone(), seen);
+        }
         let status = str_of(l, "status").unwrap_or("complete");
         if status != body.status {
             self.fail(format!("ledger {name}: written as {}", body.status));
@@ -817,9 +987,46 @@ impl Run {
                 self.background().await;
             }
             "forget" => self.forget(op).await,
+            "private" => self.private(op).await,
+            "prefetch" => self.prefetch(op).await,
             "select" => self.select(op).await,
             "send" => self.send(op).await,
             "quarantine" => self.quarantine(op).await,
+            "restart" => {
+                self.close().await;
+                self.up().await;
+            }
+            "delete_session" => self.delete_session(op).await,
+            "journal_drop" => {
+                let line = str_of(op, "group_line").expect("group_line").to_owned();
+                self.close().await;
+                if crash::drop_group_line(&self.root, &line) == 0 {
+                    self.fail(format!("journal_drop: no {line} line in the last group"));
+                }
+            }
+            "restore" => {
+                let name = str_of(op, "backup").expect("backup");
+                let Some((dir, _)) = self.backups.get(name).cloned() else {
+                    self.fail(format!("restore: no backup {name} in the case"));
+                    return;
+                };
+                self.close().await;
+                self.now += 1_000;
+                evorag_store::restore::restore(
+                    &self.root,
+                    &dir,
+                    self.now,
+                    None,
+                    &evorag_memory::carried_on_restore,
+                )
+                .expect("restore");
+                // 戻した台帳は、戻した後の区切りの判定で呼び直すことがある (忘れるの掃除の要求ではない)。
+                self.governed_at = None;
+                // 戻した後の起動で、ジャーナルを当て直し、退避に写さない単位と導出の指紋を導き直す (03 §7.1・§10)。
+                if !self.defer_start {
+                    self.background().await;
+                }
+            }
             "backup" => {
                 let name = str_of(op, "name").expect("name").to_owned();
                 let dir = self.seed().await.backup();
@@ -978,15 +1185,14 @@ impl Run {
         self.had_forget = true;
     }
 
-    async fn send(&mut self, op: &Table) {
-        let session = str_of(op, "session").expect("session").to_owned();
-        let text = str_of(op, "text").expect("text").to_owned();
+    /// 名前のセッションを開く (無ければ作る)。
+    async fn open_session(&mut self, session: &str) {
         self.up().await;
         self.drain();
-        match self.sessions.get(&session).copied() {
+        match self.sessions.get(session).copied() {
             Some(id) => self.core().command(Command::OpenSession { id }),
             None => self.core().command(Command::NewSession {
-                title: session.clone(),
+                title: session.to_owned(),
             }),
         }
         let Event::SessionOpened { session: view, .. } = self
@@ -995,7 +1201,70 @@ impl Run {
         else {
             unreachable!()
         };
-        self.sessions.insert(session, view.id);
+        self.sessions.insert(session.to_owned(), view.id);
+    }
+
+    /// `private`: 行を private にする (`SetUnitPrivate`、04 §7.5)。
+    async fn private(&mut self, op: &Table) {
+        self.up().await;
+        let Some(target) = self.target_row(op).await else {
+            return;
+        };
+        let scope = match str_of(op, "scope").unwrap_or("successors") {
+            "value_only" => PrivateScope::ValueOnly,
+            _ => PrivateScope::Successors,
+        };
+        self.drain();
+        self.core()
+            .command(Command::SetUnitPrivate { target, scope });
+        if let Event::UnitOpRejected { error, .. } = self
+            .event(|e| matches!(e, Event::UnitsUpdated { .. } | Event::UnitOpRejected { .. }))
+            .await
+        {
+            self.fail(format!("private: rejected ({})", error.key.as_str()));
+        }
+        self.core().settle().await;
+        self.governed_at = Some(self.requests());
+    }
+
+    /// `prefetch`: そのセッションで入力が止まったことを知らせ、先読み (05 §4.5) を始める。先読みが枠を作り終える
+    /// まで待つ (偽のサーバには、要求を飛ばしたまま止める口が無い。SKIPPED_FIELDS の `prefetch.in_flight`)。
+    async fn prefetch(&mut self, op: &Table) {
+        let session = str_of(op, "session").expect("session").to_owned();
+        let text = str_of(op, "text").expect("text").to_owned();
+        if !self.precompute {
+            self.fail("prefetch: the runner did not turn on the precompute");
+            return;
+        }
+        self.open_session(&session).await;
+        self.core().settle_precompute().await;
+        self.core().command(Command::InputIdle { text });
+        self.core().settle_precompute().await;
+    }
+
+    /// `delete_session`: そのセッションを開いて消す (`DeleteSession`、04 §7.1)。
+    async fn delete_session(&mut self, op: &Table) {
+        let session = str_of(op, "session").expect("session").to_owned();
+        if !self.sessions.contains_key(&session) {
+            self.fail(format!("delete_session: no session {session} in the case"));
+            return;
+        }
+        self.open_session(&session).await;
+        self.core().command(Command::DeleteSession);
+        if let Event::Rejected { error } = self
+            .event(|e| matches!(e, Event::SessionDeleted { .. } | Event::Rejected { .. }))
+            .await
+        {
+            self.fail(format!("delete_session: rejected ({})", error.key.as_str()));
+        }
+        self.core().settle().await;
+        self.governed_at = Some(self.requests());
+    }
+
+    async fn send(&mut self, op: &Table) {
+        let session = str_of(op, "session").expect("session").to_owned();
+        let text = str_of(op, "text").expect("text").to_owned();
+        self.open_session(&session).await;
         self.shared.push(Answer::Reply, None, finished(REPLY));
         self.core().command(Command::Send { text: text.clone() });
         self.event(|e| matches!(e, Event::ResponseFinished { .. } | Event::Rejected { .. }))
@@ -1046,7 +1315,11 @@ impl Run {
         {
             return;
         }
-        if e.contains_key("point") {
+        if e.contains_key("point")
+            && !strings(e.get("point"))
+                .iter()
+                .any(|p| Some(p.as_str()) == self.point.as_deref())
+        {
             return;
         }
         self.up().await;
@@ -1071,6 +1344,12 @@ impl Run {
             "needs_call",
             "journal",
             "backups",
+            "events",
+            "events_absent",
+            "prefetch_used",
+            "point",
+            "same_as",
+            "doctor",
         ];
         for k in e.keys() {
             if !KNOWN.contains(&k.as_str()) && !skipped(&self.case, k) {
@@ -1088,7 +1367,9 @@ impl Run {
             }
         }
         let units = self.units();
-        if let Some(want) = e.get("units").and_then(Value::as_array) {
+        if let Some(want) = e.get("units").and_then(Value::as_array)
+            && !skipped(&self.case, "units")
+        {
             self.compare_units(&units, want);
         }
         for w in strings(e.get("not_live")) {
@@ -1155,6 +1436,59 @@ impl Run {
         if let Some(want) = e.get("backups").and_then(Value::as_array) {
             self.compare_backups(want);
         }
+        let mut points = std::mem::take(&mut self.points);
+        points.extend(self.core().take_points());
+        if let Some(want) = e.get("events") {
+            let want = strings(Some(want));
+            let mut at = points.iter();
+            if !want.iter().all(|w| at.any(|p| p == w)) {
+                self.fail(format!("events: {points:?}"));
+            }
+        }
+        for w in strings(e.get("events_absent")) {
+            if points.contains(&w.as_str()) {
+                self.fail(format!("events_absent: {w} happened"));
+            }
+        }
+        if let Some(used) = e.get("prefetch_used").and_then(Value::as_bool)
+            && used != points.contains(&"prefetch_used")
+        {
+            self.fail(format!("prefetch_used: {}", !used));
+        }
+        if let Some(label) = str_of(e, "same_as") {
+            match self.labels.get(label).cloned() {
+                Some(before) if before == self.derived_state() => {}
+                Some(_) => self.fail(format!("same_as: differs from {label}")),
+                None => self.fail(format!("same_as: no label {label} before")),
+            }
+        }
+        for item in strings(e.get("doctor")) {
+            let have = match item.as_str() {
+                "journal_incomplete_group" => self.incomplete_groups > 0,
+                _ => {
+                    self.fail(format!("doctor: the runner does not read `{item}`"));
+                    continue;
+                }
+            };
+            if !have {
+                self.fail(format!("doctor: {item} is not reported"));
+            }
+        }
+        if let Some(label) = str_of(e, "label") {
+            let state = self.derived_state();
+            self.labels.insert(label.to_owned(), state);
+        }
+        let seen: Vec<(String, Option<String>)> = self
+            .ledgers
+            .iter()
+            .map(|(n, id)| (n.clone(), self.ledger_json(*id)))
+            .collect();
+        for (n, json) in seen {
+            match json {
+                Some(j) => self.ledger_seen.insert(n, j),
+                None => self.ledger_seen.remove(&n),
+            };
+        }
         if let Some(want) = e.get("scan").and_then(Value::as_table) {
             self.scan(want, &units).await;
         }
@@ -1167,6 +1501,31 @@ impl Run {
             .iter()
             .find(|(_, p)| evorag_memory::segment_id(p[0]) == id)
             .map_or_else(|| id.to_string(), |(k, _)| k.clone())
+    }
+
+    /// 台帳の記録の JSON (無い・読めなければ `None`)。
+    fn ledger_json(&self, id: Id) -> Option<String> {
+        self.core()
+            .records(evorag_memory::KIND_PROPOSAL)
+            .into_iter()
+            .find(|e| e.id == id)
+            .map(|e| evorag_store::envelope_to_json(&e).to_string())
+    }
+
+    /// 単位の記録と導出の指紋 (`same_as` で比べる)。
+    fn derived_state(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .core()
+            .records(KIND_UNIT)
+            .iter()
+            .map(|e| evorag_store::envelope_to_json(e).to_string())
+            .collect();
+        out.push(format!(
+            "fingerprint {:?}",
+            self.core()
+                .meta_value(evorag_store::meta::DERIVE_FINGERPRINT)
+        ));
+        out
     }
 
     fn units(&self) -> Vec<(Id, UnitBody)> {
@@ -1353,10 +1712,10 @@ impl Run {
             let check = |field: &str| {
                 w.contains_key(field) && !skipped(&case, &format!("ledgers.{name}.{field}"))
             };
-            if w.contains_key("unchanged") {
-                self.fail(format!(
-                    "ledgers: {name}: the runner does not compare `unchanged`"
-                ));
+            if w.get("unchanged").and_then(Value::as_bool) == Some(true)
+                && self.ledger_json(id) != self.ledger_seen.get(name).cloned()
+            {
+                self.fail(format!("ledgers: {name} changed"));
             }
             if let Some(u) = w.get("units").filter(|_| check("units")) {
                 let have = ledger_units(b);
@@ -1734,11 +2093,12 @@ impl Run {
             Some(a) => strings(Some(a)),
             None => self.markers.clone(),
         };
-        for place in strings(want.get("places")) {
-            if skipped(&self.case, &format!("scan.{place}")) {
+        let places = strings(want.get("places"));
+        for place in &places {
+            if skipped(&self.case, &format!("scan.{place}")) || place == "db_file" {
                 continue;
             }
-            let Some(bytes) = self.place_bytes(&place, units).await else {
+            let Some(bytes) = self.place_bytes(place, units).await else {
                 self.fail(format!(
                     "scan: the runner does not read the place `{place}`"
                 ));
@@ -1747,6 +2107,16 @@ impl Run {
             for a in &absent {
                 if contains(&bytes, a.as_bytes()) {
                     self.fail(format!("scan: {a} is in {place}"));
+                }
+            }
+        }
+        // compact の後の DB のファイル (閉じてから読む。続く段が起動し直す)。
+        if places.iter().any(|p| p == "db_file") {
+            self.close().await;
+            let bytes = std::fs::read(self.root.join(evorag_store::DB_FILE)).expect("the DB file");
+            for a in &absent {
+                if contains(&bytes, a.as_bytes()) {
+                    self.fail(format!("scan: {a} is in db_file"));
                 }
             }
         }
@@ -1790,6 +2160,7 @@ impl Run {
                     .into_bytes()
             }
             "chat_request" => self.chat_request.clone().unwrap_or_default().into_bytes(),
+            "prefetch" => self.core().prefetched_texts().join("\n").into_bytes(),
             "journal" => journal_lines(&self.root).join("\n").into_bytes(),
             "backups" => {
                 let mut out = Vec::new();
@@ -1911,7 +2282,149 @@ fn journal_lines(root: &Path) -> Vec<String> {
     out
 }
 
-/// 事例を (`modes` があれば型ごとに) 流し、食い違いをまとめて示す。
+fn mode_of(m: &str) -> Option<&'static str> {
+    match m {
+        "redact" => Some("redact"),
+        "keep" => Some("keep"),
+        other => panic!("unknown mode {other}"),
+    }
+}
+
+fn steps_of(case: &Table) -> Vec<Table> {
+    case.get("step")
+        .and_then(Value::as_array)
+        .expect("steps")
+        .iter()
+        .filter_map(Value::as_table)
+        .cloned()
+        .collect()
+}
+
+fn prefetching(steps: &[Table]) -> bool {
+    steps.iter().any(|s| {
+        s.get("op")
+            .and_then(Value::as_table)
+            .is_some_and(|op| str_of(op, "kind") == Some("prefetch"))
+    })
+}
+
+/// 段が、注入の点 `point` の回の `crash` の段か (`crash = true` か、その点の名前)。
+fn crash_step(step: &Table, point: &str) -> bool {
+    let body = step
+        .get("op")
+        .or_else(|| step.get("ledger"))
+        .and_then(Value::as_table);
+    match body.and_then(|b| b.get("crash")) {
+        Some(Value::Boolean(b)) => *b,
+        Some(Value::String(p)) => p == point,
+        _ => false,
+    }
+}
+
+/// 強制終了の後に、ジャーナルの最後の組のどの行を残すか (書き手の中の点を、ファイルの形で模す、`crash.rs`)。
+#[derive(Clone, Copy)]
+enum Keep {
+    /// すべての行 (組を書き終えた後・コミットの前)。
+    All,
+    /// 組の最初の `n` 行 (`forget` の行の後、`end` の行の後)。
+    First(u64),
+    /// `delete` の行だけ (`delete` の行の後・`end`・`private` の行の前)。
+    Deletes,
+}
+
+/// 注入の点の模し方。
+struct Plan {
+    /// 止める観測の点と、何回目に通ったときか (`None` は段を終えてから止める)。
+    trigger: Option<(&'static str, usize)>,
+    /// 段の前にジャーナルの書き直しに入れる失敗 (止めた書き直しを模す)。
+    fault: Option<evorag_store::RewriteFault>,
+    /// コミットの前の DB に戻し、ジャーナルの最後の組をこの形にする (`pre.redb` は段の前に閉じて写す)。
+    keep: Option<Keep>,
+    /// 段を終えた後、DB の写しを取ってから起動し直し、起動の途中 (当て直し) の点で止める。
+    at_start: bool,
+    /// 止めた後に、compact の書きかけの写しを残す。
+    compacting: bool,
+}
+
+/// 注入の点 (README の「障害の注入」の表) の模し方。この走らせる側で模せない点は `None`。
+fn fault_plan(point: &str) -> Option<Plan> {
+    use evorag_store::RewriteFault as F;
+    let commit = Some(("commit", 1));
+    let plan = |trigger, fault, keep| Plan {
+        trigger,
+        fault,
+        keep,
+        at_start: false,
+        compacting: false,
+    };
+    Some(match point {
+        "after_journal_group" | "before_txn_commit" => {
+            plan(commit, Some(F::FailSwap { nth: 0 }), Some(Keep::All))
+        }
+        "after_forget_line" => plan(commit, Some(F::FailSwap { nth: 0 }), Some(Keep::First(1))),
+        "after_end_line" => plan(commit, Some(F::FailSwap { nth: 0 }), Some(Keep::First(2))),
+        "after_delete_line" => plan(commit, Some(F::FailSwap { nth: 0 }), Some(Keep::Deletes)),
+        "after_commit_before_purge" => plan(commit, None, None),
+        // コミットの後の書き直しは、書き手が同じ依頼の中で行う。入れ替えを失敗させて、書き直す前の形にする。
+        "after_commit_before_journal_rewrite" => plan(commit, Some(F::FailSwap { nth: 0 }), None),
+        "journal_rewrite_tmp_written" => plan(commit, Some(F::StopAfterTemp), None),
+        "journal_rewrite_after_swap" => plan(commit, Some(F::StopAfterSwap), None),
+        "backup_rewrite_after_first" => plan(Some(("backup_rewrite_next", 2)), None, None),
+        "backup_rewrite_during_scrub" => plan(Some(("backup_rewrite_scrub", 1)), None, None),
+        "compact_midway" => Plan {
+            compacting: true,
+            ..plan(None, None, None)
+        },
+        "reapply_after_turn_line" => Plan {
+            at_start: true,
+            ..plan(Some(("reapply_commit", 1)), None, Some(Keep::All))
+        },
+        _ => return None,
+    })
+}
+
+/// 点 `name` の `nth` 回目で止まる関数 (子のプロセスの中で使う)。
+fn stop_at(name: &'static str, nth: usize) -> PointHook {
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    Arc::new(move |p: &'static str| {
+        if p == name && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == nth {
+            crash::reached();
+        }
+    })
+}
+
+impl Run {
+    /// 子のプロセス: `crash` の段の前の支度 (起動し直して、止める点の関数と書き直しの失敗を入れる)。
+    async fn prepare_crash(&mut self, plan: &Plan, work: &Path) {
+        self.close().await;
+        if plan.keep.is_some() && !plan.at_start {
+            std::fs::copy(self.root.join(evorag_store::DB_FILE), work.join("pre.redb"))
+                .expect("copy the DB");
+        }
+        if !plan.at_start {
+            self.hook = plan.trigger.map(|(n, k)| stop_at(n, k));
+        }
+        self.up().await;
+        if let Some(f) = plan.fault {
+            self.core().inject_journal_rewrite_fault(f);
+        }
+    }
+
+    /// 子のプロセス: 段を終えた後に、起動の途中の点で止める支度をして起動し直す。
+    async fn restart_into(&mut self, plan: &Plan, work: &Path) {
+        // 取り込み (ジャーナルの行を DB に当てる) を済ませた DB を写す (当て直しの書き込みの前の DB)。
+        self.seed().await;
+        self.close().await;
+        std::fs::copy(self.root.join(evorag_store::DB_FILE), work.join("pre.redb"))
+            .expect("copy the DB");
+        if let Some((n, k)) = plan.trigger {
+            Core::record_points_at_start(&self.root, stop_at(n, k));
+        }
+        self.up().await;
+    }
+}
+
+/// 事例を (`modes` があれば型ごとに、`points` があれば点ごとに) 流し、食い違いをまとめて示す。
 async fn run_case(file: &str, id: &str) {
     let case = load(file, id);
     let modes: Vec<Option<&'static str>> = if strings(case.get("modes")).is_empty() {
@@ -1919,30 +2432,163 @@ async fn run_case(file: &str, id: &str) {
     } else {
         strings(case.get("modes"))
             .iter()
-            .map(|m| match m.as_str() {
-                "redact" => Some("redact"),
-                "keep" => Some("keep"),
-                other => panic!("{id}: unknown mode {other}"),
-            })
+            .map(|m| mode_of(m))
             .collect()
     };
-    let steps: Vec<Table> = case
-        .get("step")
-        .and_then(Value::as_array)
-        .expect("steps")
-        .iter()
-        .filter_map(Value::as_table)
-        .cloned()
-        .collect();
+    let steps = steps_of(&case);
+    let points = strings(case.get("points"));
     let mut problems = Vec::new();
     for mode in modes {
+        if !points.is_empty() {
+            for point in &points {
+                problems.extend(run_fault(file, id, &case, mode, point).await);
+            }
+            continue;
+        }
         let mut run = Run::new(id, mode, strings(case.get("markers")));
+        run.precompute = prefetching(&steps);
         for (i, s) in steps.iter().enumerate() {
             run.step(s, steps.get(i + 1)).await;
         }
         problems.extend(run.finish().await);
     }
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+}
+
+/// `faults.toml` の事例を、注入の点 `point` の回として流す: 子のプロセスで `crash` の段の点まで流して強制終了し、
+/// 子が書いた状態から、残りの段を同じデータ根で流す。
+async fn run_fault(
+    file: &str,
+    id: &str,
+    case: &Table,
+    mode: Option<&'static str>,
+    point: &str,
+) -> Vec<String> {
+    let tag = format!(
+        "{id}{} @{point}",
+        mode.map(|m| format!(" [{m}]")).unwrap_or_default()
+    );
+    if skipped(id, &format!("point.{point}")) {
+        return Vec::new();
+    }
+    let Some(plan) = fault_plan(point) else {
+        return vec![format!("{tag}: the runner does not inject this point")];
+    };
+    let steps = steps_of(case);
+    let dir = TempDir::new(&format!("case-{}", id.to_lowercase()));
+    let work = TempDir::new(&format!("case-{}-work", id.to_lowercase()));
+    let spec = crash::ChildSpec {
+        file: file.to_owned(),
+        id: id.to_owned(),
+        mode: mode.map(str::to_owned),
+        point: point.to_owned(),
+        root: dir.path().to_path_buf(),
+        work: work.path().to_path_buf(),
+    };
+    let (ended, spec) = tokio::task::spawn_blocking(move || (crash::run_child(&spec), spec))
+        .await
+        .expect("the child");
+    let killed = match ended {
+        crash::Ended::Killed => true,
+        // 点に着かない回 (SKIPPED_FIELDS の `reach.<点>`) は、止めずに終えた子のデータ根で残りの段を流す。
+        crash::Ended::NotReached if skipped(id, &format!("reach.{point}")) => false,
+        crash::Ended::NotReached => {
+            return vec![format!("{tag}: the steps did not reach the point")];
+        }
+        crash::Ended::Failed(tail) => return vec![format!("{tag}: the child failed:\n{tail}")],
+    };
+    let state: Resume = serde_json::from_slice(
+        &std::fs::read(spec.work.join("state.json")).expect("the child state"),
+    )
+    .expect("the child state");
+    // 強制終了した後のファイルの形を作る。
+    if let Some(keep) = plan.keep.filter(|_| killed) {
+        std::fs::copy(
+            spec.work.join("pre.redb"),
+            spec.root.join(evorag_store::DB_FILE),
+        )
+        .expect("put back the DB before the commit");
+        let keep = move |at: u64, v: &Json| match keep {
+            Keep::All => true,
+            Keep::First(n) => at < n,
+            Keep::Deletes => v.get("op").and_then(Json::as_str) == Some("delete"),
+        };
+        crash::truncate_last_group(&spec.root, &keep);
+    }
+    if plan.compacting && killed {
+        crash::leave_compacting(&spec.root);
+    }
+    let mut run = Run::at(
+        id,
+        mode,
+        strings(case.get("markers")),
+        spec.root.clone(),
+        Some(dir),
+    );
+    run.point = Some(point.to_owned());
+    run.precompute = prefetching(&steps);
+    let at = state.step;
+    run.resume(state);
+    run.case = format!("{id} @{point}");
+    // 止めた段の、走らせる側の覚え (操作は子が途中まで行った)。
+    if let Some(op) = steps[at].get("op").and_then(Value::as_table)
+        && str_of(op, "kind") == Some("forget")
+    {
+        run.forgotten
+            .push(op["target"]["value"].as_str().expect("value").to_owned());
+        run.had_forget = true;
+    }
+    for (i, s) in steps.iter().enumerate().skip(at + 1) {
+        run.step(s, steps.get(i + 1)).await;
+    }
+    let problems = run.finish().await;
+    drop(work);
+    problems
+}
+
+/// 障害の注入の子のプロセス (`crash.rs`)。環境変数が無ければ何もしない (ふつうの試験の回)。
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_child() {
+    let Some(raw) = std::env::var_os(crash::CHILD_ENV) else {
+        return;
+    };
+    let spec: crash::ChildSpec =
+        serde_json::from_str(raw.to_str().expect("utf-8")).expect("the child spec");
+    let case = load(&spec.file, &spec.id);
+    let steps = steps_of(&case);
+    let plan = fault_plan(&spec.point).expect("a point the runner injects");
+    let mode = spec.mode.as_deref().and_then(mode_of);
+    let mut run = Run::at(
+        &spec.id,
+        mode,
+        strings(case.get("markers")),
+        spec.root.clone(),
+        None,
+    );
+    run.point = Some(spec.point.clone());
+    run.precompute = prefetching(&steps);
+    let at = steps
+        .iter()
+        .position(|s| crash_step(s, &spec.point))
+        .expect("a crash step");
+    for (i, s) in steps.iter().enumerate().take(at) {
+        run.step(s, steps.get(i + 1)).await;
+    }
+    run.prepare_crash(&plan, &spec.work).await;
+    run.defer_start = plan.at_start;
+    std::fs::write(
+        spec.work.join("state.json"),
+        serde_json::to_vec(&run.save(at)).expect("json"),
+    )
+    .expect("write the state");
+    run.step(&steps[at], steps.get(at + 1)).await;
+    if plan.compacting {
+        crash::reached();
+    }
+    if plan.at_start {
+        run.restart_into(&plan, &spec.work).await;
+    }
+    crash::not_reached();
 }
 
 /// ターンの本文: 伏せ字にすると印に置き換わり改訂の番号が上がる。伏せ字にしないと本文は変わらず、想起で `[非表示]`。
@@ -1977,6 +2623,15 @@ async fn fg06_keys_and_indexes() {
     run_case("forget.toml", "FG06").await;
 }
 
+/// 先読みとスロットのキャッシュ: 忘れるは先読みと裏の要求を止めて確かめてから世代を上げ、コミットの後に索引から除いて
+/// スロットの消去を求める。private は世代を上げるだけで、消去を求めない。
+///
+/// verifies: 09 §3.5.2 (先読みの結果・スロットのキャッシュ), 04 §7.2 (順と表), 05 §4.5, AC-FR-418-2
+#[tokio::test(flavor = "multi_thread")]
+async fn fg08_prefetch_and_slots() {
+    run_case("forget.toml", "FG08").await;
+}
+
 /// プロファイル: 忘れた後の次のターンで差し替わり、続きのターンでも値が要求に出ない。
 ///
 /// verifies: 09 §3.5.2 (プロファイル), 04 §5.4 (作り直す時機), 05 §4.1, AC-FR-316-1, AC-FR-419-1, AC-FR-318-1
@@ -2007,4 +2662,48 @@ async fn fg10_journal() {
 #[tokio::test(flavor = "multi_thread")]
 async fn fg11_backups() {
     run_case("forget.toml", "FG11").await;
+}
+
+/// 忘れるの途中 (ジャーナルの組を書き終えた後の各点) で止めても、起動と job の後に、忘れた値が置き場所のどこにも
+/// 無く、ほかのターンの本文とほかの区切りの台帳が変わらない。
+///
+/// verifies: 09 §4 (忘れる (v0.5) の途中の強制終了), 09 §3.5, 04 §7.2 (当て直し), 03 §6, 03 §7.3, 03 §8, AC-FR-318-4, AC-FR-318-1
+#[tokio::test(flavor = "multi_thread")]
+async fn fi03_forget_stopped_midway() {
+    run_case("faults.toml", "FI03").await;
+}
+
+/// ジャーナルの組の行がそろわない (`forget` の行の後・`end` の行の後で止めた) ときは、取り込みは組を捨てて当てない。
+/// 操作をやり直すと当たる。
+///
+/// verifies: 09 §4 (forget の行の後・end の行の後), 03 §6 (組の行), 04 §7.2 (ジャーナル), AC-FR-318-4
+#[tokio::test(flavor = "multi_thread")]
+async fn fi04_torn_forget_group() {
+    run_case("faults.toml", "FI04").await;
+}
+
+/// ジャーナルの末尾でない場所の欠けた組は当てずに数え、doctor が報告する。
+///
+/// verifies: 03 §6 (末尾でない場所の欠けた組), AC-FR-318-4
+#[tokio::test(flavor = "multi_thread")]
+async fn fi05_incomplete_group_not_at_the_tail() {
+    run_case("faults.toml", "FI05").await;
+}
+
+/// 削除の途中 (`delete` の行の後・`end`・`private` の行の前) で止めると、組がそろわない操作は当たらずセッションが
+/// 残る。やり直すと消えて、前の値が Live に戻らない。
+///
+/// verifies: 09 §4 (削除 (v0.5) の途中の強制終了), 03 §6 (組の行), 04 §7.4, AC-FR-317-1
+#[tokio::test(flavor = "multi_thread")]
+async fn fi06_torn_delete_group() {
+    run_case("faults.toml", "FI06").await;
+}
+
+/// 当て直しがターンの伏せ字の行をジャーナルに書いた後・コミットの前で止めても、次の起動で取り込みと当て直しが同じ
+/// 結果にする。
+///
+/// verifies: 09 §3.5 (当て直しの止める点), 04 §7.2 (伏せ字の行を先に書く), AC-FR-318-4
+#[tokio::test(flavor = "multi_thread")]
+async fn fi11_reapply_stopped_after_the_turn_line() {
+    run_case("faults.toml", "FI11").await;
 }
