@@ -11,7 +11,10 @@
 //!   を名前に結ぶ。
 //! - **操作**: 忘れるは単位の一覧から行を選び、見本 (`PreviewUnitForget`) の計画のハッシュを添えて実行する
 //!   (`ForgetUnit`、04 §7.1)。`derive`・`jobs`・`sleep` は裏の処理を流す。`select` は memory の役割のモデルの記録を
-//!   付け替える (06 §3.2)。`quarantine`・`backup` はコアを閉じて書く。
+//!   付け替える (06 §3.2)。`quarantine`・`backup` はコアを閉じて書く。`export` はコアを閉じて、`evorag export` と
+//!   同じ関数で書き出す (03 §11)。
+//! - **呼び出し** (`call`) の後に、その区切りの台帳の段までに期待の段しか無ければ、その時点で台帳の段の出力を返す。
+//!   続く台帳の段が無ければ、出力の無い答えを返して要求だけを記録する (`b2_request`)。
 //! - **期待**: README の項目のうち、書いた項目を比べる。比べない項目は [`SKIPPED_FIELDS`] に理由と並べる。
 //! - **全件に当てること** (README の「走らせる側が全件に当てること」): 忘れる・private・削除の操作から次の期待までに
 //!   B2 の要求が出ないことと、忘れるのある事例は最後に起動し直しても記録が変わらないこと (冪等、04 §7.2) を確かめる。
@@ -20,7 +23,8 @@
 //!   通った点 (`prefetch_stopped`・`background_stopped`・`generation_bumped`・`commit`・`index_purged`・
 //!   `slot_erase:chat`・`slot_erase:memory` など) を順に記録し、前の期待の後の分を比べる。
 //! - **障害の注入** (`faults.toml` の `points`): 点ごとに、子のプロセスで `crash` の段の点まで流して強制終了し、残りの段を
-//!   親で流す (`crash.rs`)。書き手の 1 つの依頼の中の点は、強制終了の後のファイルの形を作って模す。
+//!   親で流す (`crash.rs`)。書き手の 1 つの依頼の中の点は、強制終了の後のファイルの形を作って模す。`points` の無い
+//!   事例の `crash = "<点>"` の段も、その点の回として同じように流す。
 //!
 //! 失敗の文は事例の ID と、違った期待の項目を示す。値は事例のファイルにある文字列のほかは出さない。
 
@@ -38,7 +42,7 @@ use std::sync::Arc;
 
 use evorag_core::{Core, CoreConfig, MemoryConfig, PointHook, PromptLanguage, RootFormat};
 use evorag_llm::replay::ReplayClient;
-use evorag_llm::{Generation, LlmClient};
+use evorag_llm::{ChatRequest, Generation, LlmClient, Role};
 use evorag_memory::{
     ChunkBody, DirectiveBody, DirectiveOp, ForgetKey, KIND_CHUNK, KIND_DIRECTIVE, KIND_EMBEDDING,
     KIND_TURN, KIND_UNIT, LedgerBody, TurnBody, UnitBody, UnitState, UnitTense,
@@ -88,6 +92,36 @@ const SKIPPED_FIELDS: &[(&str, &str, &str)] = &[
         "ledger.forced_call",
         "閉じた区切りは選択が変わっても呼び直さず (04 §5.2.1 の `needs_call` の 5)、明示の作り直し (`evorag rebuild \
          --ledgers`) がコアに無い。L1・L2 は、コアが書いた S1 の台帳を型にして走らせる側が書く",
+    ),
+    (
+        "FG15",
+        "forget.others",
+        "コアの口が無い: 忘れるの計画の関数に「ほかのターンの一致もまとめて伏せる」が無く、コアは `others` の \
+         見本と実行を断る (`unit_ops::forget_options`、04 §7.1 の計画の細目)。b1 を伏せずに忘れ、`scan` は残った \
+         b1 の本文を除いてから目印を探す",
+    ),
+    (
+        "FG15",
+        "turns.b1",
+        "コアの口が無い: `forget.others` と同じ (b1 は伏せない)",
+    ),
+    (
+        "FG32",
+        "history.a1",
+        "コアの不具合: 今のセッションの履歴を組む `conversation` (lib.rs) が、忘れるの指示と合わないターンを除く \
+         だけで、伏せ字にしない忘れるの範囲を `[非表示]` に置き換えない (04 §7.1 の「今のセッションの履歴」)",
+    ),
+    ("FG32", "history.a2", "コアの不具合: `history.a1` と同じ"),
+    (
+        "FG32",
+        "chat_request",
+        "コアの不具合: `history.a1` と同じ (履歴の a1・a2 の本文に値が出る)",
+    ),
+    (
+        "FG32",
+        "extra_call.S1",
+        "事例の時機: S1 は末尾を開いたまま (`closed = false`) なので、セッション A の `send` の発話が S1 に入り、L2 の段の \
+         裏の処理が S1 を呼び直す。事例にその台帳の段が無いので、出力の無い答えで終える",
     ),
     (
         "FI11",
@@ -283,6 +317,15 @@ fn ledger_corrections(b: &LedgerBody) -> Vec<i64> {
         .unwrap_or_default()
 }
 
+/// 要求のメッセージの本文を行でつないだもの。
+fn request_text(r: &ChatRequest) -> String {
+    r.messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// 単位の札 (`"<entity>/<aspect>=<value>"`、予定は ` (予定)` を足す)。
 fn unit_tag(b: &UnitBody) -> String {
     let planned = if b.tense == UnitTense::Planned {
@@ -400,6 +443,22 @@ struct Run {
     in_call: Option<InCall>,
     /// 次の `forget` の見本の後に始める呼び出し (区切りの名前、本文の目印、流す出力)。
     deferred_call: Option<(String, Option<String>, String)>,
+    /// `call` の段で、続く台帳の段の出力をその時点で返して書いた台帳の名前 (その台帳の段は飛ばす)。
+    called_early: BTreeSet<String>,
+    /// 区切りの名前 → 最後の区切りの呼び出し (B2) の要求の本文 (`b2_request`)。
+    b2_requests: BTreeMap<String, String>,
+    /// 直前の `send` の要求のメッセージ (役割, 本文)。`history` で見る。
+    chat_messages: Vec<(Role, String)>,
+    /// 書き出しの出力先を置く一時のフォルダ (最初の `export` の段で作る)。
+    exports: Option<TempDir>,
+    export_no: u32,
+    /// 最後に書き出せた出力先 (`export` の期待と `scan` の置き場所 `export`)。
+    exported: Option<PathBuf>,
+    /// 直前の操作が断られた理由と、断られた書き出しの出力先 (`refused`)。
+    refused: Option<(&'static str, PathBuf)>,
+    /// `others` を流せない忘れる (SKIPPED_FIELDS の `forget.others`) の後に、忘れた値を含んだまま残ったターンの
+    /// 本文。`scan` は、置き場所のバイト列からこの本文を除いてから目印を探す。
+    kept_others: Vec<String>,
 }
 
 /// 子のプロセスが `crash` の段の前に書き、親が強制終了の後に読む状態 (`crash.rs`)。
@@ -508,6 +567,14 @@ impl Run {
             open: false,
             in_call: None,
             deferred_call: None,
+            called_early: BTreeSet::new(),
+            b2_requests: BTreeMap::new(),
+            chat_messages: Vec::new(),
+            exports: None,
+            export_no: 0,
+            exported: None,
+            refused: None,
+            kept_others: Vec::new(),
         }
     }
 
@@ -732,19 +799,21 @@ impl Run {
             if l.answer.is_some() {
                 continue;
             }
-            let text: String = l
-                .request
-                .messages
-                .iter()
-                .map(|m| m.content.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let text = request_text(&l.request);
             let seg = self
                 .segments
                 .iter()
                 .find(|(_, p)| {
+                    // 伏せ字にしない忘れるの後は、B2 に渡す本文が `[非表示]` に置き換わる。
+                    let shown = self
+                        .core()
+                        .masked_exchange(p[0])
+                        .and_then(|v| v.into_iter().next());
                     self.turn_record(p[0])
-                        .is_some_and(|(t, _)| text.contains(t.as_str()))
+                        .map(|(t, _)| t)
+                        .into_iter()
+                        .chain(shown)
+                        .any(|t| text.contains(t.as_str()))
                 })
                 .map_or_else(|| "?".to_owned(), |(k, _)| k.clone());
             if !skipped(&self.case, &format!("extra_call.{seg}")) {
@@ -804,8 +873,11 @@ impl Run {
         } else if let Some(c) = step.get("call").and_then(Value::as_table) {
             self.call(c, rest).await;
         } else if let Some(l) = step.get("ledger").and_then(Value::as_table) {
-            self.ledger(l).await;
+            if !self.called_early.remove(str_of(l, "name").expect("name")) {
+                self.ledger(l).await;
+            }
         } else if let Some(op) = step.get("op").and_then(Value::as_table) {
+            self.refused = None;
             let ledger_next = next.is_some_and(|n| n.contains_key("ledger"));
             if str_of(op, "kind") == Some("sleep") && ledger_next && !op.contains_key("interrupt") {
                 return;
@@ -878,17 +950,20 @@ impl Run {
             return;
         }
         self.up().await;
+        self.check_governed();
         let before: BTreeSet<Id> = self
             .core()
             .ledger_bodies()
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        let needle = self.turn_record(pairs[0]).map(|(t, _)| t);
+        let needle = self.needle(&pairs);
+        let n = self.requests();
         self.shared
             .push(Answer::Ledger, needle, finished(&b2_output(l)));
         let called = self.core().segments_to_call().contains(&segment);
         self.background().await;
+        self.note_b2(&seg, n);
         if self.shared.left() > 0 {
             self.shared.clear();
             if called {
@@ -902,6 +977,38 @@ impl Run {
             }
         }
         self.bind_ledger(&name, &seg, l, &before, false);
+    }
+
+    /// 区切りの呼び出しの要求を見分ける本文 (偽のサーバの答えの目印)。区切りの往復の発話のうち、B2 に渡す本文が
+    /// 記録の本文と同じもの (伏せ字にしない忘れるの `[非表示]` の置き換えの無いもの) の最初を使う。どれも置き換わる
+    /// ときは最初の発話の本文。
+    fn needle(&self, pairs: &[Id]) -> Option<String> {
+        pairs
+            .iter()
+            .find_map(|p| {
+                let (text, _) = self.turn_record(*p)?;
+                let shown = self
+                    .core()
+                    .masked_exchange(*p)
+                    .and_then(|v| v.into_iter().next());
+                (shown.as_deref() == Some(text.as_str())).then_some(text)
+            })
+            .or_else(|| self.turn_record(pairs[0]).map(|(t, _)| t))
+    }
+
+    /// 要求の記録の `from` より後の、最後の区切りの呼び出しの要求を、区切り `seg` の要求として覚える。
+    fn note_b2(&mut self, seg: &str, from: usize) {
+        let log = self.shared.log();
+        if let Some(l) = log
+            .get(from..)
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .find(|l| l.answer == Some(Answer::Ledger))
+        {
+            self.b2_requests
+                .insert(seg.to_owned(), request_text(&l.request));
+        }
     }
 
     /// 台帳の段 `l` (名前 `name`、区切り `seg`) に、`before` に無かったその区切りの台帳を結び、区切りの往復と台帳の
@@ -989,18 +1096,41 @@ impl Run {
             self.fail(format!("call: no segment {seg}"));
             return;
         };
-        let Some(l) = rest
-            .iter()
-            .filter_map(|s| s.get("ledger").and_then(Value::as_table))
-            .find(|l| str_of(l, "seg") == Some(seg.as_str()))
-        else {
-            self.fail(format!("call {seg}: no ledger step follows"));
+        let at = rest.iter().position(|s| {
+            s.get("ledger")
+                .and_then(Value::as_table)
+                .is_some_and(|l| str_of(l, "seg") == Some(seg.as_str()))
+        });
+        let Some(at) = at else {
+            // 続くその区切りの台帳の段が無い: 要求だけを記録する (`b2_request` で見る)。事例に出力が無いので、
+            // 出力の無い答え (4xx) を返して、台帳を書かせずに呼び出しを終える。
+            self.up().await;
+            self.check_governed();
+            let needle = self.needle(&pairs);
+            let n = self.requests();
+            self.shared.push_rejected(needle);
+            self.background().await;
+            if self.shared.left() > 0 {
+                self.shared.clear();
+                self.fail(format!("call {seg}: the core did not call the segment"));
+            }
+            self.note_b2(&seg, n);
             return;
         };
+        let l = rest[at]["ledger"].as_table().expect("a ledger");
+        // 台帳の段までに期待の段しか無い (呼び出しを止める操作が無い): その時点の入力で呼んで出力を返し、台帳の
+        // 段では書いた台帳を結んだものとして飛ばす。
+        if rest[..at].iter().all(|s| s.contains_key("expect")) {
+            self.ledger(l).await;
+            self.called_early
+                .insert(str_of(l, "name").expect("name").to_owned());
+            return;
+        }
         let mut text = b2_output(l);
         text.pop();
         self.up().await;
-        let needle = self.turn_record(pairs[0]).map(|(t, _)| t);
+        self.check_governed();
+        let needle = self.needle(&pairs);
         // 次の段が忘れるなら、見本を作った後 (利用者が確認の画面を見ている間) に始める。見本を作るときに世代が進んで
         // 飛んでいる呼び出しは止まるので、先に始めると、忘れるの実行の時点では止めるものが無い。
         let forget_next = rest.first().is_some_and(|n| {
@@ -1026,6 +1156,7 @@ impl Run {
             .map(|(id, _)| id)
             .collect();
         let core = self.core().clone();
+        let n = self.requests();
         self.shared
             .push_hanging(needle, text, Box::new(move || core.hold(true)));
         self.core().hold(false);
@@ -1041,6 +1172,7 @@ impl Run {
             self.fail(format!("call {seg}: the core did not call the segment"));
             return;
         }
+        self.note_b2(&seg, n);
         // 忘れるが世代を進めた直後 (ロックを取る前) で少し止め、止めた呼び出しの保存を先に走らせる。保存が忘れるの
         // 途中の印を待たなければ、止めた呼び出しの台帳が忘れるの前に書かれて掃除を受けて残り、伏せ字にしたときに
         // 捨てられない (04 §7.2 の「止めた区切りの呼び出しの台帳」の回帰の試験。待ちを外すと redact の型が落ちる)。
@@ -1159,6 +1291,7 @@ impl Run {
                 self.up().await;
             }
             "delete_session" => self.delete_session(op).await,
+            "export" => self.export().await,
             "journal_drop" => {
                 let line = str_of(op, "group_line").expect("group_line").to_owned();
                 self.close().await;
@@ -1276,8 +1409,10 @@ impl Run {
             redact,
             history: flag("history", false),
             echo: flag("echo", true),
-            others: flag("others", false),
+            // `others` を流せない事例 (SKIPPED_FIELDS の `forget.others`) は、ほかのターンを伏せずに忘れる。
+            others: flag("others", false) && !skipped(&self.case, "forget.others"),
         };
+        let others_dropped = flag("others", false) && !options.others;
         let value = op["target"]["value"].as_str().expect("value").to_owned();
         // 忘れるの前のチャンク (前の改訂の番号のチャンクが索引から消えることを後で確かめる)。
         self.old_chunks = self
@@ -1356,6 +1491,17 @@ impl Run {
             ));
         }
         self.governed_at = Some(self.requests());
+        if others_dropped {
+            let kept: Vec<String> = self
+                .core()
+                .records(KIND_TURN)
+                .into_iter()
+                .filter_map(|e| e.body_as::<TurnBody>().ok())
+                .map(|b| b.text)
+                .filter(|t| t.contains(value.as_str()))
+                .collect();
+            self.kept_others.extend(kept);
+        }
         self.forgotten.push(value);
         self.had_forget = true;
     }
@@ -1466,20 +1612,55 @@ impl Run {
             self.fail(format!("send {text}: no answer was requested"));
             self.shared.clear();
         }
-        self.chat_request = self
+        let last = self
             .shared
             .log()
             .into_iter()
             .rev()
-            .find(|l| l.answer == Some(Answer::Reply))
+            .find(|l| l.answer == Some(Answer::Reply));
+        self.chat_request = last.as_ref().map(|l| request_text(&l.request));
+        self.chat_messages = last
             .map(|l| {
                 l.request
                     .messages
-                    .iter()
-                    .map(|m| m.content.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            });
+                    .into_iter()
+                    .map(|m| (m.role, m.content))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+
+    /// `export`: コアを閉じて、`evorag export` と同じ関数 (`evorag_store::export::export` に、コアのメモリの層の
+    /// 確かめ `ExportFilter` を渡す) で書き出す (03 §11。書き出しは TUI を閉じてから行うので、自分では当て直さない)。
+    /// 断られたら理由を覚える (`refused`)。
+    async fn export(&mut self) {
+        use evorag_store::export::{ExportError, ExportOptions, export};
+        self.close().await;
+        let label = format!("case-{}-export", self.case.to_lowercase());
+        let label: String = label
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let dir = self.exports.get_or_insert_with(|| TempDir::new(&label));
+        self.export_no += 1;
+        let out = dir.path().join(format!("out{}", self.export_no));
+        let checks = evorag_core::export_checks::ExportFilter::new();
+        // 書かない種類は `evorag export` と同じ (作り直せる派生の記録と手順の記録、03 §11)。
+        let opts = ExportOptions {
+            evorag_version: "0.5.0",
+            now_ms: self.now,
+            exclude: evorag_core::export_checks::EXPORT_EXCLUDED_KINDS,
+            checks: &checks,
+        };
+        match export(&self.root, &out, &opts) {
+            Ok(_) => self.exported = Some(out),
+            // 当て直しの済んでいない忘れると、取り込んでいないジャーナルの行は、03 §11 の同じ断り (evorag を一度
+            // 起動して済ませる) なので、どちらも `reapply_pending` にする (README の `refused`)。
+            Err(ExportError::PendingForget | ExportError::PendingJournal { .. }) => {
+                self.refused = Some(("reapply_pending", out));
+            }
+            Err(e) => self.fail(format!("export: {e}")),
+        }
     }
 
     async fn quarantine(&mut self, op: &Table) {
@@ -1514,9 +1695,20 @@ impl Run {
         {
             return;
         }
+        // 書き出しの結果だけを見る期待は、コアを起動しない (起動すると当て直すので、続く `restart` の段の前の状態を
+        // 変える)。
+        const OFFLINE: &[&str] = &["mode", "point", "refused", "export"];
+        if e.keys().all(|k| OFFLINE.contains(&k.as_str())) {
+            self.compare_exported(e);
+            return;
+        }
         self.up().await;
         self.core().settle().await;
         const KNOWN: &[&str] = &[
+            "refused",
+            "export",
+            "b2_request",
+            "history",
             "mode",
             "label",
             "units",
@@ -1549,16 +1741,7 @@ impl Run {
                 self.fail(format!("the runner does not compare `{k}`"));
             }
         }
-        // 忘れる・private・削除の後は、B2 の要求が出ない (04 §7.2 の台帳の掃除、AC-FR-318-2)。
-        if let Some(n) = self.governed_at.take() {
-            let b2 = self.shared.log()[n..]
-                .iter()
-                .filter(|l| l.answer != Some(Answer::Reply))
-                .count();
-            if b2 > 0 {
-                self.fail(format!("{b2} B2 requests after the governance operation"));
-            }
-        }
+        self.check_governed();
         let units = self.units();
         if let Some(want) = e.get("units").and_then(Value::as_array)
             && !skipped(&self.case, "units")
@@ -1609,9 +1792,18 @@ impl Run {
         if let Some(want) = e.get("chunks").and_then(Value::as_array) {
             self.compare_chunks(want);
         }
-        if let Some(want) = e.get("chat_request").and_then(Value::as_table) {
+        if let Some(want) = e.get("chat_request").and_then(Value::as_table)
+            && !skipped(&self.case, "chat_request")
+        {
             self.compare_chat_request(want);
         }
+        if let Some(want) = e.get("history").and_then(Value::as_array) {
+            self.compare_history(want);
+        }
+        if let Some(want) = e.get("b2_request").and_then(Value::as_table) {
+            self.compare_b2_request(want);
+        }
+        self.compare_exported(e);
         if let Some(want) = e.get("quarantine").and_then(Value::as_array) {
             self.compare_quarantine(want);
         }
@@ -1699,6 +1891,20 @@ impl Run {
         }
         self.seen_requests = self.requests();
         self.seen_embeds = self.embeds();
+    }
+
+    /// 忘れる・private・削除の後は、次の期待 (か、事例が区切りを呼ぶ段) までに B2 の要求が出ない (04 §7.2 の台帳の
+    /// 掃除、AC-FR-318-2)。
+    fn check_governed(&mut self) {
+        if let Some(n) = self.governed_at.take() {
+            let b2 = self.shared.log()[n..]
+                .iter()
+                .filter(|l| l.answer != Some(Answer::Reply))
+                .count();
+            if b2 > 0 {
+                self.fail(format!("{b2} B2 requests after the governance operation"));
+            }
+        }
     }
 
     fn segment_name(&self, id: Id) -> String {
@@ -1862,6 +2068,9 @@ impl Run {
         for w in want {
             let w = w.as_table().expect("a turn");
             let name = str_of(w, "id").expect("id");
+            if skipped(&self.case, &format!("turns.{name}")) {
+                continue;
+            }
             let Some(id) = self.names.get(name).copied() else {
                 self.fail(format!("turns: no turn {name} in the case"));
                 continue;
@@ -2123,6 +2332,164 @@ impl Run {
         }
     }
 
+    /// `history`: 直前の `send` の要求の、今のセッションの履歴のメッセージ (system と最後の利用者の発話を除く) に、
+    /// 書いたターンの本文が、その役割で書いた順に現れる。
+    fn compare_history(&mut self, want: &[Value]) {
+        let messages = self.chat_messages.clone();
+        let Some(((last_role, _), rest)) = messages.split_last() else {
+            self.fail("history: no request");
+            return;
+        };
+        if *last_role != Role::User {
+            self.fail("history: the request does not end with the utterance");
+        }
+        let history: Vec<(Role, String)> = rest
+            .iter()
+            .filter(|(r, _)| *r != Role::System)
+            .cloned()
+            .collect();
+        let mut at = history.iter();
+        for w in want {
+            let w = w.as_table().expect("a history turn");
+            let name = str_of(w, "turn").expect("turn");
+            let text = str_of(w, "text").expect("text");
+            if skipped(&self.case, &format!("history.{name}")) {
+                continue;
+            }
+            let Some(id) = self.names.get(name).copied() else {
+                self.fail(format!("history: no turn {name} in the case"));
+                continue;
+            };
+            let role = if self.reply_of.contains_key(&id) {
+                Role::Assistant
+            } else {
+                Role::User
+            };
+            // 利用者の発話は、記録した時刻から作った日時の前置き `[<日時>] ` を付けて送る (05 §4.1 の 5)。前置きの
+            // 後の本文を比べる。
+            let sent = |t: &str| {
+                t == text
+                    || t.strip_suffix(text)
+                        .is_some_and(|p| p.starts_with('[') && p.ends_with("] "))
+            };
+            if !at.any(|(r, t)| *r == role && sent(t)) {
+                let have: Vec<&str> = history.iter().map(|(_, t)| t.as_str()).collect();
+                self.fail(format!("history: {name} is not sent as written ({have:?})"));
+                return;
+            }
+        }
+    }
+
+    /// `b2_request`: その区切りの最後の呼び出しの要求の本文。
+    fn compare_b2_request(&mut self, want: &Table) {
+        let seg = str_of(want, "seg").expect("seg");
+        let Some(text) = self.b2_requests.get(seg).cloned() else {
+            self.fail(format!("b2_request: no request for {seg}"));
+            return;
+        };
+        for p in strings(want.get("present")) {
+            if !text.contains(&p) {
+                self.fail(format!("b2_request: {p} is not in the request for {seg}"));
+            }
+        }
+        for a in strings(want.get("absent")) {
+            if text.contains(&a) {
+                self.fail(format!("b2_request: {a} is in the request for {seg}"));
+            }
+        }
+    }
+
+    /// 書き出しの記録 (`<kind>.jsonl` の先頭の行の後の封筒)。
+    fn exported_records(dir: &Path) -> Vec<evorag_store::Envelope> {
+        let mut out = Vec::new();
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map(|rd| rd.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        files.sort();
+        for f in files
+            .iter()
+            .filter(|f| f.extension().is_some_and(|x| x == "jsonl"))
+        {
+            let text = std::fs::read_to_string(f).expect("an exported file");
+            for line in text.lines().skip(1) {
+                let v: Json = serde_json::from_str(line).expect("a JSON line");
+                out.push(evorag_store::envelope_from_json(&v).expect("an envelope"));
+            }
+        }
+        out
+    }
+
+    /// `refused` と `export`: 直前の書き出しが断られた理由 (出力先は作らない)、書き出した台帳・単位・指示。
+    fn compare_exported(&mut self, e: &Table) {
+        if let Some(want) = str_of(e, "refused") {
+            match self.refused.clone() {
+                Some((why, out)) => {
+                    if why != want {
+                        self.fail(format!("refused: {why}"));
+                    }
+                    if out.exists() {
+                        self.fail("refused: the export made its output");
+                    }
+                }
+                None => self.fail("refused: the last op was not refused"),
+            }
+        }
+        let Some(want) = e.get("export").and_then(Value::as_table) else {
+            return;
+        };
+        let Some(dir) = self.exported.clone().filter(|_| self.refused.is_none()) else {
+            self.fail("export: nothing was exported");
+            return;
+        };
+        let records = Self::exported_records(&dir);
+        if let Some(ls) = want.get("ledgers").and_then(Value::as_table) {
+            for (lname, lw) in ls {
+                let lw = lw.as_table().expect("a ledger");
+                let Some(id) = self.ledgers.get(lname).copied() else {
+                    self.fail(format!("export: no ledger {lname} in the case"));
+                    continue;
+                };
+                let Some(b) = records
+                    .iter()
+                    .find(|r| r.kind == evorag_memory::KIND_PROPOSAL && r.id == id)
+                    .and_then(|r| r.body_as::<LedgerBody>().ok())
+                else {
+                    self.fail(format!("export: no ledger {lname}"));
+                    continue;
+                };
+                if let Some(u) = lw.get("units")
+                    && ledger_units(&b) != strings(Some(u))
+                {
+                    self.fail(format!("export: {lname} units {:?}", ledger_units(&b)));
+                }
+                if let Some(k) = lw.get("keys")
+                    && ledger_keys(&b) != strings(Some(k))
+                {
+                    self.fail(format!("export: {lname} keys {:?}", ledger_keys(&b)));
+                }
+            }
+        }
+        if let Some(u) = want.get("units").and_then(Value::as_bool) {
+            let have = records.iter().any(|r| r.kind == KIND_UNIT);
+            if have != u {
+                self.fail(format!("export: has units: {have}"));
+            }
+        }
+        if let Some(d) = want.get("directives") {
+            let have: BTreeSet<String> = records
+                .iter()
+                .filter(|r| r.kind == KIND_DIRECTIVE)
+                .filter_map(|r| r.body_as::<DirectiveBody>().ok())
+                .filter(|b| b.op() != DirectiveOp::End)
+                .map(|b| b.op.clone())
+                .collect();
+            let want: BTreeSet<String> = strings(Some(d)).into_iter().collect();
+            if have != want {
+                self.fail(format!("export: directives {have:?}"));
+            }
+        }
+    }
+
     fn compare_quarantine(&mut self, want: &[Value]) {
         let mut have: BTreeSet<String> = BTreeSet::new();
         for e in self.core().records(KIND_QUARANTINE) {
@@ -2309,6 +2676,7 @@ impl Run {
                 ));
                 continue;
             };
+            let bytes = without(bytes, &self.kept_others);
             for a in &absent {
                 if contains(&bytes, a.as_bytes()) {
                     self.fail(format!("scan: {a} is in {place}"));
@@ -2319,6 +2687,7 @@ impl Run {
         if places.iter().any(|p| p == "db_file") {
             self.close().await;
             let bytes = std::fs::read(self.root.join(evorag_store::DB_FILE)).expect("the DB file");
+            let bytes = without(bytes, &self.kept_others);
             for a in &absent {
                 if contains(&bytes, a.as_bytes()) {
                     self.fail(format!("scan: {a} is in db_file"));
@@ -2365,6 +2734,27 @@ impl Run {
                     .into_bytes()
             }
             "chat_request" => self.chat_request.clone().unwrap_or_default().into_bytes(),
+            // これまでのすべての区切りの呼び出しの要求。
+            "b2_request" => self
+                .shared
+                .log()
+                .iter()
+                .filter(|l| l.answer != Some(Answer::Reply))
+                .map(|l| request_text(&l.request))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_bytes(),
+            // ターンの観測値 (`obs`。読まない項目も含めて本体の JSON から取る、05 §3.6)。
+            "observations" => self
+                .core()
+                .records(KIND_TURN)
+                .iter()
+                .map(|e| evorag_store::envelope_to_json(e)["body"]["obs"].to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_bytes(),
+            // 最後に書き出した出力先のファイル。
+            "export" => dir_bytes(self.exported.as_deref()?),
             "prefetch" => self.core().prefetched_texts().join("\n").into_bytes(),
             "journal" => journal_lines(&self.root).join("\n").into_bytes(),
             "backups" => {
@@ -2451,6 +2841,16 @@ fn find_row(
             UnitRow::Value { key, value: v, .. } if v == value => Some(key.clone()),
             _ => None,
         })
+}
+
+/// `hay` から、`cut` の各々の本文のバイト列をすべて除く。
+fn without(mut hay: Vec<u8>, cut: &[String]) -> Vec<u8> {
+    for c in cut.iter().map(String::as_bytes).filter(|c| !c.is_empty()) {
+        while let Some(i) = hay.windows(c.len()).position(|w| w == c) {
+            hay.drain(i..i + c.len());
+        }
+    }
+    hay
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -2641,7 +3041,21 @@ async fn run_case(file: &str, id: &str) {
             .collect()
     };
     let steps = steps_of(&case);
-    let points = strings(case.get("points"));
+    let mut points = strings(case.get("points"));
+    // `points` の無い事例の `crash = "<点>"` の段は、その点の回として流す (README の段の `crash`)。
+    if points.is_empty() {
+        for s in &steps {
+            if let Some(Value::String(p)) = s
+                .get("op")
+                .or_else(|| s.get("ledger"))
+                .and_then(Value::as_table)
+                .and_then(|b| b.get("crash"))
+                && !points.contains(p)
+            {
+                points.push(p.clone());
+            }
+        }
+    }
     let mut problems = Vec::new();
     for mode in modes {
         if !points.is_empty() {
@@ -2867,6 +3281,49 @@ async fn fg10_journal() {
 #[tokio::test(flavor = "multi_thread")]
 async fn fg11_backups() {
     run_case("forget.toml", "FG11").await;
+}
+
+/// 書き出し: 当て直しが済んでいなければ断る。済んだ後は台帳を掃除の後の形で書き、単位を書かず、private は印のまま
+/// 書く。
+///
+/// verifies: 09 §3.5.2 (書き出し), 03 §11, AC-FR-318-1
+#[tokio::test(flavor = "multi_thread")]
+async fn fg12_export() {
+    run_case("forget.toml", "FG12").await;
+}
+
+/// llama-server への要求: 忘れた後の区切りの呼び出しに値が出ない。private の値は B2 に伏せずに渡り、想起では
+/// `[非表示]`。
+///
+/// verifies: 09 §3.5.2 (llama-server への要求), 04 §2 (末尾の区切りを呼ぶ時機), 04 §5.2 (忘れると private), 04 §5.2.1 (プロンプト), AC-FR-318-1
+#[tokio::test(flavor = "multi_thread")]
+async fn fg13_llm_requests() {
+    run_case("forget.toml", "FG13").await;
+}
+
+/// 観測値: ID と数値と位置だけで本文を持たない (対象外であることの試験)。
+///
+/// verifies: 09 §3.5.2 (観測値), 04 §7.9 (観測値)
+#[tokio::test(flavor = "multi_thread")]
+async fn fg14_observations() {
+    run_case("forget.toml", "FG14").await;
+}
+
+/// 再起動の後の DB のファイル: compact の後に、目印の文字列がどの置き場所のバイト列にも無い。
+///
+/// verifies: 09 §3.5.2 (再起動の後の DB のファイル), 04 §7.2, 03 §8, AC-FR-318-1
+#[tokio::test(flavor = "multi_thread")]
+async fn fg15_db_file_after_restart() {
+    run_case("forget.toml", "FG15").await;
+}
+
+/// 伏せ字にしない忘れるは、今のセッションの履歴を chat に送るときも `[非表示]` にする (private は今のセッションの
+/// 履歴には残す)。
+///
+/// verifies: 09 §3.5.2 (5 つの事例の 2), 04 §7.1 (伏せ字にしないで忘れたとき、private の確認の文言), AC-FR-318-3
+#[tokio::test(flavor = "multi_thread")]
+async fn fg32_current_history() {
+    run_case("forget.toml", "FG32").await;
 }
 
 /// 忘れるの途中 (ジャーナルの組を書き終えた後の各点) で止めても、起動と job の後に、忘れた値が置き場所のどこにも

@@ -44,7 +44,7 @@ v0.5 の書き込みの経路 (区切り・台帳・関門・導出、04) と統
 |---|---|---|
 | ターン | `turn = { id, session, at, role, text, reply_to, tz, long_input }` | ターンを作る。`role` は `user` か `assistant` (省くと `user`)。`reply_to` は応答だけで、省くと同じセッションの直前の利用者の発話。`at` は時刻で、ID の順と同じ順にする。`tz` を `"none"` にすると UTC からのずれを記録しない (v0.4 より前の発話、04 §5.1 の `no_offset`)。`long_input = true` は、本文の全体が端末の 1 回の読み取りで届いた長い一度の入力 (暫定 400 文字を超える) として観測値に範囲を残す (04 §5.2 の前のふるい) |
 | 区切り | `segment = { name, pairs, closed }` | 区切り (04 §2) の期待。`pairs` は往復の利用者の発話のターンの ID の並びで、区切りの決め方がちょうどこの往復の並びの区切りを作ることを確かめる (名前は事例の中だけのもの。区切りの ID は 04 §2 の決め方で決まる)。`closed` は省くと true (走らせる側は、閉じる時刻まで時計を進めてから区切りを決める) |
-| 呼び出しの開始 | `call = { seg }` | その区切りの B2 の呼び出しを始める (入力を読み、要求を偽の llama-server に送り、記録する)。次にその区切りの `ledger` の段が来たときに、この時点で読んだ入力 (`sentences` の改訂の番号・`forgets_seen`・`corr`) で台帳を書く。呼び出しの途中の忘れるを作るために使う |
+| 呼び出しの開始 | `call = { seg }` | その区切りの B2 の呼び出しを始める (入力を読み、要求を偽の llama-server に送り、記録する)。次にその区切りの `ledger` の段が来たときに、この時点で読んだ入力 (`sentences` の改訂の番号・`forgets_seen`・`corr`) で台帳を書く。呼び出しの途中の忘れるを作るために使う。その `ledger` の段までに `expect` の段しか無ければ (止める操作が無いので)、この時点でその段の出力を返して台帳を書く。続くその区切りの `ledger` の段が無ければ、要求を記録するだけで台帳を書かない (出力の無い答えを返す) |
 | 台帳 | `ledger = { name, seg, model, variant, fallback, status, rules, keys, units, corrections }` | B2 の出力。その区切りの呼び出しを (前に `call` が無ければこの時点で) 行い、この出力を返して、台帳を書く経路 (書く前の確かめと掃除、04 §4・§7.5) で書く。`name` は事例の中の台帳の名前 |
 | 操作 | `op = { kind, ... }` | 下の表 |
 | 期待 | `expect = { ... }` | その時点の状態 (下の表) |
@@ -117,7 +117,7 @@ v0.5 の書き込みの経路 (区切り・台帳・関門・導出、04) と統
 | `ledgers` | 台帳の部分の期待の並び。各々 `{ name, present, unchanged, units, keys, corrections, corr, scrubbed, input_hash, status, rev }`。`units` は残った候補の `"<aspect>=<value>"` (主語が `self` でなければ `"<entity>/<aspect>=<value>"`)、`keys` は残った鍵、`corrections` と `corr` は残った判定と候補の表の `id`、`scrubbed` は掃除で除いた要素の数の累計、`input_hash` は `"null"` か `"set"`、`rev` は `sentences` の改訂の番号の組 `{ <turn> = <rev> }`、`unchanged = true` は前の期待の時点からバイト列まで同じ、`present = false` は台帳が無い |
 | `turns` | ターンの本文 `{ id, text, rev }` (`rev` は改訂の番号。書いたときだけ比べる) |
 | `recall` | 想起で添えるときの往復の本文 `{ turn, text }` |
-| `history` | 今のセッションの履歴を chat に送るときの本文 `{ turn, text }` |
+| `history` | 今のセッションの履歴を chat に送るときの本文 `{ turn, text }`。書いた順に、そのターンの役割の発言として現れる。利用者の発話の前に付ける日時 (05 §4.1 の 5) は除いて比べる |
 | `chat_request` | 直前の `send` の要求の本文 `{ present = [...], absent = [...], profile_same_as }`。`profile_same_as` は、前の `expect` の名前 (`label`) を指し、その時点の要求とプロファイルの部分がバイト列まで同じ |
 | `b2_request` | 直前の区切りの呼び出しの要求の本文 `{ seg, present = [...], absent = [...] }` |
 | `requests` | 前の期待の後に出た LLM の要求の数 (B2・chat・埋め込みを合わせる。埋め込みを分けるときは `embed_requests`) |
@@ -132,7 +132,7 @@ v0.5 の書き込みの経路 (区切り・台帳・関門・導出、04) と統
 | `label` | この期待の名前 (`same_as`・`profile_same_as` から指す) |
 | `plan` | 直前の忘れるの見本 `{ affected = ["<entity>/<aspect>"…], others = <数>, warnings = [...] }` |
 | `aborted` | true なら、直前の操作が中止され、状態が操作の前と変わらない |
-| `refused` | 直前の操作が断られた理由 (`old_root_kept`・`reapply_pending`・`old_root_changed` など)。状態は変わらない |
+| `refused` | 直前の操作が断られた理由 (`old_root_kept`・`reapply_pending`・`old_root_changed` など)。状態は変わらない。書き出しの `reapply_pending` は、当て直しの済んでいない忘れると、取り込んでいないジャーナルの行の両方 (03 §11 の同じ断り。evorag を一度起動して済ませる) |
 | `quarantine` | 残っている隔離の記録 (`{ turn }` か `{ ledger }`) の並び (完全に比べる) |
 | `journal` | `{ turn_puts = [{ id, revs }], no_value_in_directives }`。`revs` はジャーナルに残る、そのターンの `put` の行の改訂の番号の集合。`no_value_in_directives = true` は、`directive` の行に値の文字列が無い |
 | `backups` | 退避ごとの期待 `{ name, rewritten, ledgers, units, fingerprint, turns }`。`rewritten` は写し直されたか (false は飛ばされた)、`units`・`fingerprint` は写しに単位・指紋があるか |
@@ -142,7 +142,7 @@ v0.5 の書き込みの経路 (区切り・台帳・関門・導出、04) と統
 | `doctor_absent` | `doctor` が報告してはならない項目の名前の並び (書いた項目が無いことを確かめる。組の写しで戻した欠けが、欠けた組に数えられないことなど) |
 | `needs_call` | 呼び直すかの判定 (`needs_call`) が真の区切りの名前の集合 (完全に比べる) |
 | `chunks` | `{ turn, rev }` の並び。そのターンのチャンクが、その改訂の番号で索引にあり、前の改訂の番号のものが今と前の世代のどの索引にも無い |
-| `scan` | `{ absent = [...], places = [...] }`。`absent` の文字列 (既定は事例の `markers`) が、`places` の置き場所のバイト列に無い。置き場所の名前は `turns`・`ledgers`・`units`・`seg_keys`・`unit_keys`・`embeddings`・`chunks`・`lex_index`・`vec_index`・`profile`・`prefetch`・`quarantine`・`journal`・`backups`・`export`・`b2_request`・`chat_request`・`observations`・`db_file` (compact の後の `evorag.redb` のファイル)・`old_root`・`backup_dir` |
+| `scan` | `{ absent = [...], places = [...] }`。`absent` の文字列 (既定は事例の `markers`) が、`places` の置き場所のバイト列に無い。置き場所の名前は `turns`・`ledgers`・`units`・`seg_keys`・`unit_keys`・`embeddings`・`chunks`・`lex_index`・`vec_index`・`profile`・`prefetch`・`quarantine`・`journal`・`backups`・`export`・`b2_request` (これまでのすべての区切りの呼び出しの要求)・`chat_request`・`observations` (ターンの観測値 `obs`)・`db_file` (compact の後の `evorag.redb` のファイル)・`old_root`・`backup_dir` |
 | `old_root` | `{ intact, exists }`。`intact = true` は古い根のすべてのファイルの SHA-256 と更新時刻が取り込みの前と同じ |
 | `new_root` | `import-v04` の新しい根の状態: `"swapped"` (入れ替わった)・`"swapped_or_absent"` (入れ替わったか、作りかけが消えているかのどちらか) |
 | `root` | `{ exists }`。今のデータ根のフォルダ (と `*.deleting-*`) があるか |

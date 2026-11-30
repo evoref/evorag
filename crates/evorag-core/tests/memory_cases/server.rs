@@ -31,6 +31,8 @@ enum Script {
     Replay(String),
     /// 本文 (の途中まで) を 1 つの断片で流し、止められるまで待つ答え。
     Hang(String),
+    /// 出力の無い答え (4xx、04 §5.2.1 の「失敗の扱い」)。台帳を書かせずに要求だけを記録する。
+    Reject,
 }
 
 /// 止められるまで待つ答えの様子。
@@ -84,6 +86,14 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back((Answer::Ledger, needle, Script::Hang(text)));
+    }
+
+    /// 区切りの呼び出しに、出力の無い答え (4xx) を積む (続く台帳の段の無い `call` の段。要求だけを記録する)。
+    pub fn push_rejected(&self, needle: Option<String>) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((Answer::Ledger, needle, Script::Reject));
     }
 
     fn hang(&self) -> MutexGuard<'_, Hang> {
@@ -258,6 +268,12 @@ impl LlmClient for Server {
                     }) as Box<dyn ChatStream>);
                 }
                 Some((_, _, Script::Replay(s))) => Some(s),
+                Some((_, _, Script::Reject)) => {
+                    return Err(LlmError::Http {
+                        status: 400,
+                        body: "the case writes no ledger for this call".into(),
+                    });
+                }
                 None => None,
             };
             let Some(script) = script else {
