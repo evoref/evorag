@@ -216,7 +216,11 @@ impl LlmClient for Server {
     }
 
     fn count_tokens<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<usize, LlmError>> {
-        self.replay.count_tokens(text)
+        // ASCII の文字は 4 文字で 1 トークン、ほかは 1 文字で 1 トークンに数える (記録の再生の既定の数え方は 1 文字で
+        // 1 トークンで、`lang = "en"` の事例では B2 の英語のプロンプトだけで要求の予算を超え、区切りを呼ばない)。
+        let ascii = text.chars().filter(char::is_ascii).count();
+        let n = text.chars().count() - ascii + ascii.div_ceil(4);
+        Box::pin(async move { Ok(n) })
     }
 
     fn chat(&self, req: ChatRequest) -> BoxFuture<'_, Result<Box<dyn ChatStream>, LlmError>> {

@@ -1215,6 +1215,9 @@ pub(crate) async fn run(inner: &Arc<Inner>, generation: u64) -> Option<bool> {
             // 待たせずに読み直して導き直す (書けた分だけ、次の回の差分は小さくなる)。
             return Some(i > 0 || state(inner).version != version);
         }
+        // 試験のための観測の点: 依頼を 1 つ書き終えた (2 つ以上に分けたときは、最後の依頼の前は指紋が無く単位が
+        // 書きかけ。09 §4 の「導出の結果の書き込みの途中の強制終了」の止める点)。
+        inner.points.mark("units_batch_commit");
     }
     drop(lock);
     let c = changes(&outcome.old, &outcome.units);

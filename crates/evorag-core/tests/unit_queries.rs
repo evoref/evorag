@@ -794,9 +794,10 @@ async fn deleting_a_session_ends_the_previous_value() {
     core.shutdown().await;
 }
 
-/// 削除で後継でなくなった private の値には、その値だけの private が残る。
+/// 削除で後継でなくなった private の値には、その値だけの private が残る。その private は削除と同じ依頼で足す
+/// (ジャーナルの同じ組に入る)。
 ///
-/// verifies: 04 §7.5 (後継: セッションの削除で後継でなくなる値)
+/// verifies: AC-FR-309-4, 04 §7.5 (後継: セッションの削除で後継でなくなる値), 04 §7.1 (セッションの削除)
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_the_restating_session_keeps_the_successor_private() {
     use evorag_types::api::PrivateCause;
@@ -862,6 +863,49 @@ async fn deleting_the_restating_session_keeps_the_successor_private() {
     core.shutdown().await;
     let after = private_of(&list).expect("the value stays private after the delete");
     assert_eq!(after.causes, [PrivateCause::KeptAfterDelete], "{after:?}");
+    // 「この値だけ」の private は削除と同じ依頼で足す: セッションの削除の行と、その private の行が、ジャーナルの同じ
+    // 組に入る (03 §6 の組の行)。
+    let lines: Vec<serde_json::Value> = {
+        let mut files: Vec<std::path::PathBuf> =
+            std::fs::read_dir(root.join(evorag_store::JOURNAL_DIR))
+                .expect("the journal")
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+                .collect();
+        files.sort();
+        files
+            .iter()
+            .flat_map(|f| {
+                std::fs::read_to_string(f)
+                    .expect("a journal file")
+                    .lines()
+                    .filter_map(|l| serde_json::from_str(l).ok())
+                    .collect::<Vec<serde_json::Value>>()
+            })
+            .collect()
+    };
+    let groups = |pred: &dyn Fn(&serde_json::Value) -> bool| -> Vec<u64> {
+        lines
+            .iter()
+            .filter(|v| pred(v))
+            .map(|v| v["grp"]["id"].as_u64().expect("a line of a group"))
+            .collect()
+    };
+    let deleted = again.to_string();
+    let delete_groups = groups(&|v| {
+        v["op"] == "delete"
+            && v["env"]["kind"] == KIND_SESSION
+            && v["env"]["id"] == deleted.as_str()
+    });
+    let private_groups = groups(&|v| {
+        v["op"] == "put"
+            && v["env"]["kind"] == evorag_memory::KIND_DIRECTIVE
+            && v["env"]["body"]["op"] == "private"
+            && v["env"]["body"]["origin"] == "delete"
+    });
+    assert_eq!(delete_groups.len(), 1, "{delete_groups:?}");
+    assert_eq!(private_groups, delete_groups, "{private_groups:?}");
 }
 
 /// 言い直しのセッションの台帳の答え。

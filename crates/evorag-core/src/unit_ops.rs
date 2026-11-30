@@ -451,6 +451,13 @@ async fn execute(inner: &Arc<Inner>, req: OpRequest) {
     crate::ledgers::unit_keys::touch(inner);
     // 指示を足したらすぐ導き直す (04 §7.5 の「指示を作る細目」)。
     catch_up(inner).await;
+    if slow_next_turn {
+        // 検索の鍵 (区切りの鍵と単位の鍵) も、導き直した単位の private の印で、操作の中でふるい直す (04 §7.1 の表の
+        // 「プロファイルと検索の鍵から外し」、§7.5。`/private off` の後の次のターンで戻す、AC-FR-317-3)。裏の処理の
+        // 手順を待つと、その前に送るターンの検索が、private にした値の鍵に当たる。
+        crate::ledgers::keys::sync(inner).await;
+        crate::ledgers::unit_keys::sync(inner).await;
+    }
     let list = inner
         .store
         .read()
