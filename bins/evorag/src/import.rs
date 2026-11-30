@@ -415,6 +415,9 @@ fn describe(catalog: &Catalog, root: &Path, e: &ImportError) -> Vec<String> {
         ImportError::DamagedLeftover(p) => {
             one(MessageKey::ImportV04DamagedLeftover, &[("path", &path(p))])
         }
+        ImportError::LeftoverInUse(p) => {
+            one(MessageKey::ImportV04LeftoverInUse, &[("path", &path(p))])
+        }
         ImportError::NewRootUsed { new_root } => one(
             MessageKey::ImportV04NewRootUsed,
             &[("new", &path(new_root))],

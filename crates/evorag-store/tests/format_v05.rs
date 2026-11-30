@@ -1329,3 +1329,54 @@ fn import_meta_keys_are_journaled_and_replayed_latest_first() {
     );
     assert_eq!(meta_of(&store, meta::IMPORT_REPORT), None);
 }
+
+/// `import-v04` の新しい根は、`import.source` を `format.version`・`data_root.id` と同じ最初のコミットに書く (DB を
+/// 作ってから `import.source` を書くまでの間に止まった根を、取り込みで作ったのでない `0.5` の根と見分けるため)。
+/// ジャーナルには書かない (呼ぶ側が `meta` の行の順に書く)。DB が既にある根には書かずに断る。
+///
+/// verifies: 03 §12.4 (書き方: `import.source` は最初のコミットに入れる)
+#[test]
+fn the_import_source_is_in_the_first_commit_of_a_new_import_root() {
+    let dir = TempDir::new("v05-import-first-commit");
+    let root = dir.path().join("root.v05-import");
+    std::fs::create_dir_all(&root).unwrap();
+    let lock = evorag_store::lock::DataRootLock::acquire(&root).unwrap();
+    let (store, report) = Store::create_for_import(
+        options(&root, vec![SAMPLE], 5),
+        FormatPlan::v05(),
+        lock,
+        "{\"v\":1}",
+    )
+    .unwrap();
+    assert!(report.created);
+    let lock = store.into_lock();
+    let m = evorag_store::root_rename::read_meta(&root).unwrap();
+    assert_eq!(
+        m.get(meta::FORMAT_VERSION).map(String::as_str),
+        Some(FORMAT_V05)
+    );
+    assert!(m.contains_key(meta::DATA_ROOT_ID));
+    assert_eq!(
+        m.get(meta::IMPORT_SOURCE).map(String::as_str),
+        Some("{\"v\":1}")
+    );
+    // ジャーナルには、根の印のほかの行を書いていない。
+    assert!(journal_lines(&root).is_empty());
+
+    // DB が既にある根には書かない。
+    let refused = Store::create_for_import(
+        options(&root, vec![SAMPLE], 5),
+        FormatPlan::v05(),
+        lock,
+        "{\"v\":2}",
+    );
+    assert!(
+        matches!(refused, Err(OpenError::BadMeta(_))),
+        "{:?}",
+        refused.err()
+    );
+    assert_eq!(
+        evorag_store::root_rename::read_meta(&root).unwrap()[meta::IMPORT_SOURCE],
+        "{\"v\":1}"
+    );
+}

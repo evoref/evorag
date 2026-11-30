@@ -674,12 +674,12 @@ impl Store {
         plan: FormatPlan,
         lock: DataRootLock,
     ) -> Result<(Self, OpenReport), OpenError> {
-        Self::open_inner(opts, plan, Some(lock), Unfinished::Refuse)
+        Self::open_inner(opts, plan, Some(lock), Unfinished::Refuse, None)
     }
 
     /// 書く形式と移行を指定して開く (移行の試験のため)。
     pub fn open_with(opts: OpenOptions, plan: FormatPlan) -> Result<(Self, OpenReport), OpenError> {
-        Self::open_inner(opts, plan, None, Unfinished::Refuse)
+        Self::open_inner(opts, plan, None, Unfinished::Refuse, None)
     }
 
     /// `import-v04` 自身が、作っている新しい根を開く入口 (03 §12.4 の「書き方」・「照合」)。呼ぶ側が取ったロック
@@ -693,7 +693,30 @@ impl Store {
         plan: FormatPlan,
         lock: DataRootLock,
     ) -> Result<(Self, OpenReport), OpenError> {
-        Self::open_inner(opts, plan, Some(lock), Unfinished::Allow)
+        Self::open_inner(opts, plan, Some(lock), Unfinished::Allow, None)
+    }
+
+    /// `import-v04` 自身が、新しい根を作る入口 (03 §12.4 の「書き方」)。[`Store::open_for_import`] と同じく開き、DB を
+    /// 作る最初のコミット (`format.version`・`data_root.id` を書くもの) に、`import.source` の値 `import_source` も
+    /// 入れる (DB を作ってから `import.source` を書くまでの間に止まった根を、取り込みで作ったのでない `0.5` の根と
+    /// 見分けられるように)。ジャーナルの `import.source` の行は、呼ぶ側が `meta` の行の順に書く (同じ値の
+    /// `set_meta_once` は DB を変えない)。DB が既にあれば、何も書かずに断る ([`OpenError::BadMeta`])。
+    ///
+    /// # Panics
+    /// [`Store::open_locked`] と同じ (`lock` が `opts.data_root` のロックでないとき、debug のビルド)。
+    pub fn create_for_import(
+        opts: OpenOptions,
+        plan: FormatPlan,
+        lock: DataRootLock,
+        import_source: &str,
+    ) -> Result<(Self, OpenReport), OpenError> {
+        Self::open_inner(
+            opts,
+            plan,
+            Some(lock),
+            Unfinished::Allow,
+            Some(import_source),
+        )
     }
 
     /// 閉じて (DB を閉じてから)、データ根のロックを返す (`import-v04` が、新しい根のロックを開き直しの間も持ち
@@ -710,6 +733,7 @@ impl Store {
         plan: FormatPlan,
         held: Option<DataRootLock>,
         unfinished: Unfinished,
+        import_source: Option<&str>,
     ) -> Result<(Self, OpenReport), OpenError> {
         // 入れ替えの 2 つの改名の間で止まった根 (元の名前のフォルダが無く `.v05-import` がある) は、どの入口も
         // 作らない (03 §12.4 の「止まった後の扱い」)。
@@ -798,6 +822,11 @@ impl Store {
         if unfinished == Unfinished::Refuse && existing.as_ref().is_some_and(is_unfinished_import) {
             return Err(OpenError::UnfinishedImport);
         }
+        if import_source.is_some() && existing.is_some() {
+            return Err(OpenError::BadMeta(
+                "the new import data root already has a database".into(),
+            ));
+        }
         if let Some(m) = &existing {
             let format = meta_version(m, meta::FORMAT_VERSION)?;
             let min_read = meta_version(m, meta::FORMAT_MIN_READ)?;
@@ -858,7 +887,7 @@ impl Store {
 
         let Some(existing) = existing else {
             store
-                .init()
+                .init(import_source)
                 .map_err(|e| OpenError::Unreadable(e.to_string()))?;
             report.created = true;
             store.open_journal(&mut report)?;
@@ -1502,8 +1531,9 @@ impl Store {
         read_meta_db(&self.db)
     }
 
-    /// 新しい DB に表と `meta` を作る (03 §3.1.1)。
-    fn init(&self) -> Result<(), StoreError> {
+    /// 新しい DB に表と `meta` を作る (03 §3.1.1)。`import_source` があれば、同じコミットに `import.source` も書く
+    /// (`import-v04` の新しい根、03 §12.4 の「書き方」)。
+    fn init(&self, import_source: Option<&str>) -> Result<(), StoreError> {
         let mut tx = self.db.begin_write().map_err(db)?;
         tx.set_durability(redb::Durability::Immediate).map_err(db)?;
         for t in TABLES {
@@ -1530,6 +1560,10 @@ impl Store {
             ];
             for (k, v) in entries {
                 m.insert(k.as_bytes(), v.as_bytes()).map_err(db)?;
+            }
+            if let Some(source) = import_source {
+                m.insert(meta::IMPORT_SOURCE.as_bytes(), source.as_bytes())
+                    .map_err(db)?;
             }
         }
         tx.commit().map_err(db)?;

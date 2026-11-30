@@ -129,10 +129,15 @@ pub enum ImportError {
     /// 元の名前の根 `root` の `meta` を読めず、取り込み元かを確かめられない (終了コード 1)。
     #[error("{} cannot be read", root.display())]
     OriginalUnreadable { root: PathBuf },
-    /// `.v05-import` の `new_root` の DB があるのに読めない・照合の結果があるのにジャーナルが無い (触れずに止める。
-    /// 終了コード 1)。
+    /// `.v05-import` の `new_root` の DB を、外の写しを修復しても読めない・照合の結果があるのにジャーナルが無い
+    /// (触れずに止める。終了コード 1)。
     #[error("{} is damaged", .0.display())]
     DamagedLeftover(PathBuf),
+    /// `.v05-import` の `new_root` の DB を、ほかが開いている (redb の `DatabaseAlreadyOpen`・Windows の共有の違反・
+    /// 権限の拒否。短く試し直した後)。壊れたとせずに、触れずに止める (03 §12.4 の「止まった後の扱い」の (c)。
+    /// 終了コード 2)。
+    #[error("the database of {} is in use by another process", .0.display())]
+    LeftoverInUse(PathBuf),
     /// 照合の後に新しい根 `new_root` に書き込みがあった (ジャーナルの連番が照合の時点より進んだ) のに、古い根も
     /// 変わっている。どちらも消さずに止める (終了コード 1)。
     #[error("{} was written after the import, and the old data root changed too", new_root.display())]
@@ -184,7 +189,10 @@ impl ImportError {
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::Locked(_) | Self::UnsafeLocation(_) | Self::OriginalMissing { .. } => 2,
+            Self::Locked(_)
+            | Self::UnsafeLocation(_)
+            | Self::OriginalMissing { .. }
+            | Self::LeftoverInUse(_) => 2,
             Self::Open(OpenError::DatabaseInUse) => 2,
             Self::Rename(e) if e.is_lock() => 2,
             Self::NotRemoved { cause, .. } => cause.exit_code(),
@@ -383,6 +391,7 @@ fn run_inner(
         return Err(ImportError::Leftover(new_root));
     }
     let source = Source::read(&old)?;
+    let import_source = import_source(&old, opts, &renamed, started);
     let plan = Plan::Import {
         old_root: &old_path,
         root: &old_path,
@@ -397,9 +406,9 @@ fn run_inner(
         swap::remove_locked(lock, &new_root)?;
     }
 
-    let mut created = NewRoot::create(&new_root, opts)?;
+    let mut created = NewRoot::create(&new_root, opts, &import_source)?;
     let outcome = (|| -> Result<ImportReport, ImportError> {
-        let copied = created.copy(&old, &source, opts, &renamed, started)?;
+        let copied = created.copy(&old, &source, opts, &import_source)?;
         created.close_writer()?;
         if let Some(hook) = opts.before_verify {
             hook(&old_path, &new_root);
@@ -505,9 +514,10 @@ struct NewRoot {
 }
 
 impl NewRoot {
-    /// 新しい根を作り (形式の版 `0.5`、権限は 03 §2.1)、ロックを取って開き、書き手を動かす。ロックが取れなければ、
-    /// ほかが使っているフォルダなので消さない。
-    fn create(root: &Path, opts: &ImportOptions) -> Result<Self, ImportError> {
+    /// 新しい根を作り (形式の版 `0.5`、権限は 03 §2.1)、ロックを取って開き、書き手を動かす。DB を作る最初のコミットに
+    /// `import.source` (`import_source`) を入れる (03 §12.4 の「書き方」)。ロックが取れなければ、ほかが使っている
+    /// フォルダなので消さない。
+    fn create(root: &Path, opts: &ImportOptions, import_source: &str) -> Result<Self, ImportError> {
         // 再帰せずに新しく作る (確認の問いの間にほかが作ったフォルダを、気付かずに使わないため)。
         if let Err(e) = fsutil::create_private_dir_new(root) {
             return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -532,16 +542,21 @@ impl NewRoot {
             }
         };
         let (_, plan) = evorag_memory::v05_root();
-        let started = Store::open_for_import(v05_options(root, opts, opts.ids.clone()), plan, lock)
-            .map_err(ImportError::from)
-            .and_then(|(store, _)| {
-                let store = Arc::new(store);
-                let (writer, handle) = Writer::new(store.clone())?;
-                let thread = std::thread::Builder::new()
-                    .name("evorag-import-writer".into())
-                    .spawn(move || writer.run())?;
-                Ok((store, handle, thread))
-            });
+        let started = Store::create_for_import(
+            v05_options(root, opts, opts.ids.clone()),
+            plan,
+            lock,
+            import_source,
+        )
+        .map_err(ImportError::from)
+        .and_then(|(store, _)| {
+            let store = Arc::new(store);
+            let (writer, handle) = Writer::new(store.clone())?;
+            let thread = std::thread::Builder::new()
+                .name("evorag-import-writer".into())
+                .spawn(move || writer.run())?;
+            Ok((store, handle, thread))
+        });
         match started {
             Ok((store, handle, thread)) => {
                 out.store = Some(store);
@@ -626,8 +641,7 @@ impl NewRoot {
         old: &OldRoot,
         src: &Source,
         opts: &ImportOptions,
-        renamed: &Path,
-        started: i64,
+        import_source: &str,
     ) -> Result<Copied, ImportError> {
         let ended = v04_ended(
             &src.facts,
@@ -636,7 +650,7 @@ impl NewRoot {
                 .and_then(ForgetKey::from_hex)
                 .as_ref(),
         );
-        self.submit(meta_ops(old, src, opts, renamed, started, &ended)?)?;
+        self.submit(meta_ops(src, import_source, &ended)?)?;
         if let Some(f) = opts.swap_hooks.during_write {
             f(&self.root);
         }
@@ -770,16 +784,9 @@ struct CopyState {
     max_id: Option<Id>,
 }
 
-/// 最初に書く `meta` の行: 鍵は、DB とジャーナルの両方に、ほかの記録より先に書く (03 §3.1.1)。
-fn meta_ops(
-    old: &OldRoot,
-    src: &Source,
-    opts: &ImportOptions,
-    renamed: &Path,
-    started: i64,
-    ended: &evorag_memory::V04Ended,
-) -> Result<Vec<WriteOp>, ImportError> {
-    let source = serde_json::json!({
+/// `import.source` の値 (03 §3.1.1)。`renamed` は改名の後の古い根、`started` は取り込みを始めた時刻。
+fn import_source(old: &OldRoot, opts: &ImportOptions, renamed: &Path, started: i64) -> String {
+    serde_json::json!({
         "v": SOURCE_V,
         "data_root_id": old.meta(meta::DATA_ROOT_ID),
         "path": renamed.to_string_lossy(),
@@ -788,7 +795,18 @@ fn meta_ops(
         "journal_last_seq": old.journal_last_seq(),
         "files": old.files_before().len(),
         "files_sha256": old.files_before().digest(),
-    });
+    })
+    .to_string()
+}
+
+/// 最初に書く `meta` の行: 鍵は、DB とジャーナルの両方に、ほかの記録より先に書く (03 §3.1.1)。`import.source` は、
+/// DB には新しい根を作る最初のコミットで書いてある ([`Store::create_for_import`]) ので、同じ値で書いてジャーナルの
+/// 行だけを足す (ジャーナルの行の順を保つ、03 §12.4 の「書き方」)。
+fn meta_ops(
+    src: &Source,
+    import_source: &str,
+    ended: &evorag_memory::V04Ended,
+) -> Result<Vec<WriteOp>, ImportError> {
     let once = |key: &str, value: String| WriteOp::SetMetaOnce {
         key: key.into(),
         value,
@@ -800,7 +818,7 @@ fn meta_ops(
     if let Some(k) = &src.forget_key {
         ops.push(once(meta::FORGET_KEY, k.clone()));
     }
-    ops.push(once(meta::IMPORT_SOURCE, source.to_string()));
+    ops.push(once(meta::IMPORT_SOURCE, import_source.to_owned()));
     ops.push(WriteOp::SetMetaLatest {
         key: meta::IMPORT_OLD_ROOT.into(),
         value: meta::IMPORT_OLD_ROOT_KEPT.into(),

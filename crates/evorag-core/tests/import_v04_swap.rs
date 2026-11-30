@@ -19,7 +19,10 @@ use evorag_store::import_v04::{Refusal, import_dir};
 use evorag_store::inspect::inspect_collect;
 use evorag_store::location::Verdict;
 use evorag_store::lock::DataRootLock;
-use evorag_store::testutil::{TempDir, raw_remove_meta, raw_set_meta};
+use evorag_store::root_probe::{MetaRead, Repair, read_meta_probed};
+use evorag_store::testutil::{
+    TempDir, raw_create_empty_db, raw_hold_db, raw_remove_meta, raw_set_meta,
+};
 use evorag_store::{DB_FILE, meta};
 use evorag_types::{ManualClock, Timestamp, UuidV7Gen};
 
@@ -72,15 +75,24 @@ fn options(root: &Path) -> ImportOptions {
 
 /// データ根のファイルの (大きさ・更新時刻・中身)。ロックのファイルは除く (03 §12.4 の「読み方」)。
 fn files(root: &Path) -> BTreeMap<String, (u64, std::time::SystemTime, Vec<u8>)> {
+    files_except(root, &[])
+}
+
+/// [`files`] の、`skip` に挙げた相対パスのファイルも除くもの。
+fn files_except(
+    root: &Path,
+    skip: &[&str],
+) -> BTreeMap<String, (u64, std::time::SystemTime, Vec<u8>)> {
     fn walk(
         base: &Path,
         dir: &Path,
+        skip: &[&str],
         out: &mut BTreeMap<String, (u64, std::time::SystemTime, Vec<u8>)>,
     ) {
         for e in std::fs::read_dir(dir).expect("read a directory") {
             let path = e.expect("an entry").path();
             if path.is_dir() {
-                walk(base, &path, out);
+                walk(base, &path, skip, out);
                 continue;
             }
             let rel = path
@@ -88,7 +100,9 @@ fn files(root: &Path) -> BTreeMap<String, (u64, std::time::SystemTime, Vec<u8>)>
                 .expect("under the base")
                 .to_string_lossy()
                 .replace('\\', "/");
-            if ["lock", "lock.pid", "lock.pid.tmp"].contains(&rel.as_str()) {
+            if ["lock", "lock.pid", "lock.pid.tmp"].contains(&rel.as_str())
+                || skip.contains(&rel.as_str())
+            {
                 continue;
             }
             let m = std::fs::metadata(&path).expect("metadata");
@@ -103,7 +117,7 @@ fn files(root: &Path) -> BTreeMap<String, (u64, std::time::SystemTime, Vec<u8>)>
         }
     }
     let mut out = BTreeMap::new();
-    walk(root, root, &mut out);
+    walk(root, root, skip, &mut out);
     out
 }
 
@@ -750,4 +764,324 @@ fn a_linked_old_root_is_refused() {
         "{err}"
     );
     assert!(!old.join("lock").exists());
+}
+
+/// redb の修復が要る印を付ける (ファイルの頭の god byte、redb 4 の header.rs)。
+fn needs_repair(root: &Path) {
+    let p = root.join(DB_FILE);
+    let mut b = std::fs::read(&p).expect("read");
+    b[9] |= 2;
+    std::fs::write(&p, b).expect("write");
+}
+
+/// 新しい根の書き込みの途中 (DB を書き手が開いたまま) に強制終了した状態を作る: 照合の前の作りかけ (`import.report`
+/// が無い) で、DB に修復の要る印がある。古い根は取り込みの前のまま (改名しない)。書き手が開いている DB は、Windows
+/// では読めない (redb のロックの範囲が中身に掛かる) ので、その時点の写しは取らずに、終えた根から作る (実際に子の
+/// プロセスを止める回は、網羅の事例 FI08 の `import_during_write`)。
+fn stop_while_writing(old: &Path) -> PathBuf {
+    let new = import_dir(old).expect("named");
+    stop_after_verification(old);
+    raw_remove_meta(&new, meta::IMPORT_REPORT);
+    needs_repair(&new);
+    new
+}
+
+/// 書き込みの途中で止まった (DB を書き手が開いたまま強制終了した) `.v05-import` は、DB が修復の要る状態でも、外の
+/// 写しを修復して読み、作りかけとして消す (03 §12.4 の (d))。次の起動は消すだけ、次の `import-v04` は消してから
+/// やり直す。古い根のバイト列と更新時刻は変わらない。2 回当てても同じ所に落ち着く。
+///
+/// verifies: AC-FR-219-3
+#[test]
+fn a_new_root_stopped_while_writing_is_removed_and_the_import_is_redone() {
+    for by_import in [false, true] {
+        let (_tmp, old) = copied_fixture("swap-midway");
+        let before = files(&old);
+        let new = stop_while_writing(&old);
+        assert_eq!(
+            read_meta_probed(&new, Repair::No),
+            MetaRead::NeedsRepair,
+            "the database of the new root needs repair"
+        );
+        assert_eq!(files(&old), before);
+        if by_import {
+            let mut asked = Vec::new();
+            let done = import_and_swap(&options_at(&old, NOW + 1_000), &mut yes(&mut asked))
+                .unwrap_or_else(|e| panic!("redo the import: {e}"));
+            assert_eq!(asked, vec!["import redo=true"]);
+            assert!(done.redone);
+            let renamed = done.renamed_old_root.clone();
+            drop(done);
+            assert_swapped(&old, &renamed, &before);
+            // もう一度当てても、入れ替えた後の根のまま。
+            assert!(matches!(resume_on_startup(&old), Ok(Resumed::Nothing)));
+            assert_swapped(&old, &renamed, &before);
+        } else {
+            for round in 0..2 {
+                let r = resume_on_startup(&old).unwrap_or_else(|e| panic!("clean up: {e}"));
+                if round == 0 {
+                    assert!(matches!(r, Resumed::RemovedUnfinished), "{r:?}");
+                } else {
+                    assert!(matches!(r, Resumed::Nothing), "{r:?}");
+                }
+                assert!(!new.exists());
+                assert_eq!(files(&old), before, "the old root is untouched");
+            }
+        }
+    }
+}
+
+/// DB を作ったが表が無い・空の `.v05-import` (DB を作った後・最初のコミットの前に止まった) は、作りかけとして消す。
+/// 修復の要る印が付いていても同じ (03 §12.4 の (d))。
+///
+/// verifies: AC-FR-219-3
+#[test]
+fn a_new_root_with_an_empty_database_is_removed() {
+    type Make = fn(&Path);
+    let makes: [(&str, Make); 3] = [
+        ("empty file", |new| {
+            std::fs::write(new.join(DB_FILE), b"").expect("an empty file");
+        }),
+        ("no tables", |new| raw_create_empty_db(new)),
+        ("no tables, needs repair", |new| {
+            raw_create_empty_db(new);
+            needs_repair(new);
+        }),
+    ];
+    for (label, make) in makes {
+        let (_tmp, old) = copied_fixture("swap-empty-db");
+        let before = files(&old);
+        let new = import_dir(&old).expect("named");
+        std::fs::create_dir(&new).expect("the new root");
+        make(&new);
+        for round in 0..2 {
+            let r = resume_on_startup(&old).unwrap_or_else(|e| panic!("{label}: {e}"));
+            if round == 0 {
+                assert!(matches!(r, Resumed::RemovedUnfinished), "{label}: {r:?}");
+            } else {
+                assert!(matches!(r, Resumed::Nothing), "{label}: {r:?}");
+            }
+            assert!(!new.exists(), "{label}");
+            assert_eq!(files(&old), before, "{label}: the old root is untouched");
+        }
+
+        std::fs::create_dir(&new).expect("the new root");
+        make(&new);
+        let mut asked = Vec::new();
+        let done = import_and_swap(&options_at(&old, NOW + 1_000), &mut yes(&mut asked))
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(asked, vec!["import redo=true"], "{label}");
+        let renamed = done.renamed_old_root.clone();
+        drop(done);
+        assert_swapped(&old, &renamed, &before);
+    }
+}
+
+/// 新しい根のジャーナルのファイル (最後のもの)。
+fn journal_file(root: &Path) -> PathBuf {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(root.join("journal"))
+        .expect("the journal")
+        .map(|e| e.expect("an entry").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .collect();
+    files.sort();
+    files.pop().expect("a journal file")
+}
+
+/// 照合を終えた新しい根に、照合の後の行をジャーナルにだけ書く (DB のコミットの前に止まった、03 §6 の「順序」):
+/// 通常の書き込みの入口で 1 行を書いてから、DB の `journal.last_seq` を照合の時点に戻す。
+fn write_journal_only(new: &Path) {
+    let verified: u64 = meta_of(new)[meta::JOURNAL_LAST_SEQ]
+        .parse()
+        .expect("a number");
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(NOW)));
+    let lock = DataRootLock::acquire(new).expect("the new root lock");
+    let (_, plan) = evorag_memory::v05_root();
+    let (store, _) = evorag_store::Store::open_for_import(
+        evorag_store::OpenOptions {
+            data_root: new.to_path_buf(),
+            evorag_version: "0.5.0".into(),
+            kinds: kinds_v05(),
+            clock: clock.clone(),
+            ids: Arc::new(UuidV7Gen::new(clock)),
+            config_file: None,
+        },
+        plan,
+        lock,
+    )
+    .expect("open the new root");
+    let store = Arc::new(store);
+    let (writer, handle) = evorag_store::Writer::new(store.clone()).expect("a writer");
+    let t = std::thread::spawn(move || writer.run());
+    handle
+        .submit_wait(evorag_store::WriteRequest::conversation(vec![
+            evorag_store::WriteOp::SetMetaLatest {
+                key: meta::IMPORT_OLD_ROOT.into(),
+                value: meta::IMPORT_OLD_ROOT_KEPT.into(),
+            },
+        ]))
+        .expect("write a line");
+    handle.shutdown();
+    t.join().expect("the writer");
+    drop(store);
+    raw_set_meta(new, meta::JOURNAL_LAST_SEQ, &verified.to_string());
+}
+
+/// 照合を終えた新しい根のジャーナルに、照合の後の行がある (DB にはまだ無い)・読めない末尾の行がある・書き直しの
+/// 一時のファイルが残るときは、古い根が変わっていても新しい根を消さず、両方を残して止める (03 §12.4 の (e)・(f))。
+/// 2 回当てても同じ所に落ち着く。
+///
+/// verifies: AC-FR-219-3
+#[test]
+fn a_new_root_written_only_to_its_journal_after_verification_is_never_removed() {
+    type Make = fn(&Path);
+    let makes: [(&str, Make); 3] = [
+        ("a line only in the journal", write_journal_only),
+        ("a torn last line", |new| {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(journal_file(new))
+                .expect("open the journal");
+            f.write_all(b"{\"op\":\"meta\",\"seq\":")
+                .expect("a torn line");
+        }),
+        ("a rewrite left over", |new| {
+            let tmp = journal_file(new).with_extension("jsonl.tmp");
+            std::fs::write(tmp, b"").expect("a rewrite temp file");
+        }),
+    ];
+    for (label, make) in makes {
+        for between in [false, true] {
+            let (_tmp, old) = copied_fixture("swap-journal-only");
+            let new = import_dir(&old).expect("named");
+            let renamed = stop_after_verification(&old);
+            let at = if between {
+                std::fs::rename(&old, &renamed).expect("the first rename");
+                renamed.clone()
+            } else {
+                old.clone()
+            };
+            let f = at.join("index/memory/chunk-lex/CURRENT");
+            let mut bytes = std::fs::read(&f).expect("read");
+            bytes.push(b'\n');
+            std::fs::write(&f, bytes).expect("v0.4 wrote to the old root");
+            make(&new);
+            let left = (files(&at), files(&new));
+            for _ in 0..2 {
+                for err in [
+                    resume_on_startup(&old).expect_err("used"),
+                    import_and_swap(&options(&old), &mut |_: &Plan<'_>| true).expect_err("used"),
+                ] {
+                    assert!(
+                        matches!(err, ImportError::NewRootUsed { .. }),
+                        "{label} (between {between}): {err}"
+                    );
+                    assert_eq!(err.exit_code(), 1);
+                }
+                assert_eq!(
+                    (files(&at), files(&new)),
+                    left,
+                    "{label} (between {between}): both roots are kept"
+                );
+            }
+        }
+    }
+}
+
+/// `.v05-import` の DB をほかが開いているときは、壊れたとせずに触れずに止める (2。03 §12.4 の (c))。閉じた後は、
+/// 作りかけとして片付く。
+///
+/// verifies: AC-FR-219-3
+#[test]
+fn a_new_root_whose_database_is_open_elsewhere_is_left_alone_with_exit_code_2() {
+    let (_tmp, old) = copied_fixture("swap-db-open");
+    let before = files(&old);
+    let new = import_dir(&old).expect("named");
+    stop_after_verification(&old);
+    raw_remove_meta(&new, meta::IMPORT_REPORT);
+    // 開いている DB のファイルは (Windows では) 読めないので、DB のほかを比べる。
+    let others_of = |new: &Path| files_except(new, &[DB_FILE]);
+    let left = others_of(&new);
+    let held = raw_hold_db(&new);
+    let db_len = std::fs::metadata(new.join(DB_FILE)).expect("the db").len();
+    for _ in 0..2 {
+        for err in [
+            resume_on_startup(&old).expect_err("in use"),
+            import_and_swap(&options(&old), &mut |_: &Plan<'_>| true).expect_err("in use"),
+        ] {
+            assert!(matches!(err, ImportError::LeftoverInUse(_)), "{err}");
+            assert_eq!(err.exit_code(), 2);
+        }
+        assert!(new.join(DB_FILE).is_file());
+        assert_eq!(
+            std::fs::metadata(new.join(DB_FILE)).expect("the db").len(),
+            db_len
+        );
+        assert_eq!(others_of(&new), left, "the new root is untouched");
+        assert_eq!(files(&old), before);
+    }
+    drop(held);
+    assert!(matches!(
+        resume_on_startup(&old).expect("clean up"),
+        Resumed::RemovedUnfinished
+    ));
+    assert!(!new.exists());
+    assert_eq!(files(&old), before);
+}
+
+/// 外の写しを修復しても読めない (壊れた) DB の `.v05-import` は、元の名前の根があっても触れずに止める (1)。2 回
+/// 当てても同じ所に落ち着く。
+///
+/// verifies: AC-FR-219-3
+#[test]
+fn a_new_root_whose_database_cannot_be_repaired_is_left_alone() {
+    let (_tmp, old) = copied_fixture("swap-db-broken");
+    let before = files(&old);
+    let new = import_dir(&old).expect("named");
+    stop_after_verification(&old);
+    std::fs::write(new.join(DB_FILE), b"not a database").expect("break the database");
+    let left = files(&new);
+    for _ in 0..2 {
+        for err in [
+            resume_on_startup(&old).expect_err("damaged"),
+            import_and_swap(&options(&old), &mut |_: &Plan<'_>| true).expect_err("damaged"),
+        ] {
+            assert!(matches!(err, ImportError::DamagedLeftover(_)), "{err}");
+            assert_eq!(err.exit_code(), 1);
+        }
+        assert_eq!(files(&new), left, "the new root is untouched");
+        assert_eq!(files(&old), before);
+    }
+}
+
+/// `import.source` を DB の最初のコミットに入れても (03 §12.4 の「書き方」、DB の側は evorag-store の
+/// `format_v05` の試験が見る)、ジャーナルの行の順は `format.version` の印 → `import.source` を含む `meta` の行 →
+/// 記録の行のまま。修復の要る作りかけの DB も、外の写しから `import.source` を読める。
+#[test]
+fn the_journal_keeps_the_meta_lines_first() {
+    let (_tmp, old) = copied_fixture("swap-first-commit");
+    let new = stop_while_writing(&old);
+    let MetaRead::Readable { meta: m, clean } = read_meta_probed(&new, Repair::Copy) else {
+        panic!("the unfinished database is readable from a repaired copy");
+    };
+    assert!(!clean);
+    assert!(m.contains_key(meta::IMPORT_SOURCE));
+    assert!(!m.contains_key(meta::IMPORT_REPORT));
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(journal_file(&new))
+        .expect("the journal")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("a line"))
+        .collect();
+    let metas = lines.iter().take_while(|v| v["op"] == "meta").count();
+    assert!(
+        lines[metas..].iter().all(|v| v["op"] != "meta"),
+        "the meta lines come before the records"
+    );
+    let keys: Vec<&str> = lines[..metas]
+        .iter()
+        .map(|v| v["env"]["key"].as_str().expect("a key"))
+        .collect();
+    assert_eq!(keys.first().copied(), Some(meta::FORMAT_VERSION));
+    assert!(keys.contains(&meta::IMPORT_SOURCE), "{keys:?}");
+    assert!(metas < lines.len(), "records follow");
 }

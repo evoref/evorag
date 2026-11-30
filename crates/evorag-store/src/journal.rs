@@ -937,6 +937,17 @@ pub(crate) fn scan_deleted(root: &Path) -> io::Result<BTreeMap<Id, String>> {
         .collect())
 }
 
+/// 書き換えずに、ジャーナルの連番の最大 (新しい版の行を含む) と、読めない行 (チェックサムの合わない行・連番の
+/// 分からない行・書きかけの末尾) か書き直しの一時のファイルがあるかを返す (`import-v04` が、照合を終えた新しい根を
+/// 消す前に、照合の後に書いていないことを確かめる、03 §12.4 の (e)・(f))。
+pub(crate) fn progress(root: &Path) -> io::Result<(u64, bool)> {
+    let p = read_pass(root, &|_| false)?;
+    let unreadable = p.partial_bytes > 0
+        || p.rows.iter().any(|r| r.bad || r.seq.is_none())
+        || has_rewrite_leftover(root)?;
+    Ok((p.max_seq, unreadable))
+}
+
 /// 書き直しの一時のファイル (`*.jsonl.tmp`) が残っているか (次に書き込みで開いたときに片付ける、03 §6)。
 pub(crate) fn has_rewrite_leftover(root: &Path) -> io::Result<bool> {
     match std::fs::read_dir(root.join(JOURNAL_DIR)) {

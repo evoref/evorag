@@ -33,6 +33,23 @@ impl Drop for TempDir {
     }
 }
 
+/// 開いたままの DB (試験で「ほかのプロセスが DB を開いている」状態を作るため)。落とすと閉じる。
+pub struct HeldDb {
+    _db: redb::Database,
+}
+
+/// データ根の DB を書き込みで開いたまま持つ (ロックのファイルは取らない。試験だけ)。
+pub fn raw_hold_db(data_root: &Path) -> HeldDb {
+    HeldDb {
+        _db: redb::Database::open(data_root.join(crate::DB_FILE)).expect("open db"),
+    }
+}
+
+/// 表の 1 つも無い DB を作る (DB を作った後・最初のコミットの前に止まった根を模す。試験だけ)。
+pub fn raw_create_empty_db(data_root: &Path) {
+    drop(redb::Database::create(data_root.join(crate::DB_FILE)).expect("create db"));
+}
+
 /// 閉じた DB の記録を 1 件、直接消す (試験で「ジャーナルにだけある状態」を作るため)。
 pub fn raw_remove_record(data_root: &Path, kind: &str, id: evorag_types::Id) {
     let db = redb::Database::create(data_root.join(crate::DB_FILE)).expect("open db");

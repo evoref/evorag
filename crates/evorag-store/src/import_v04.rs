@@ -446,6 +446,30 @@ fn check_forget_key(in_db: Option<&String>, metas: &[(String, String)]) -> Resul
     }
 }
 
+/// 照合を終えた新しい根のジャーナルの様子 ([`journal_progress`])。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalProgress {
+    /// ジャーナルのファイルの最も大きい連番 (新しい版の行を含む。行が無ければ 0)。
+    pub max_seq: u64,
+    /// 読めない行 (チェックサムの合わない行・連番の分からない行・書きかけの末尾) か、書き直しの一時のファイル
+    /// (`*.jsonl.tmp`) がある (照合の後に書いたものとみなす)。
+    pub unreadable: bool,
+}
+
+/// 新しい根 `root` のジャーナルを、書き換えずに読む (03 §12.4 の「止まった後の扱い」の (e)・(f): 照合を終えた新しい根を
+/// 消す前に、照合の後に書いていないことを確かめる。ジャーナルは DB のコミットより先に書くので、DB の
+/// `journal.last_seq` だけでは見落とす、§6 の「順序」)。呼び手は `root` のロックを持っていること。
+///
+/// # Errors
+/// ジャーナルのフォルダ・ファイルを読めないとき。
+pub fn journal_progress(root: &Path) -> io::Result<JournalProgress> {
+    let (max_seq, unreadable) = journal::progress(root)?;
+    Ok(JournalProgress {
+        max_seq,
+        unreadable,
+    })
+}
+
 /// データ根の 1 つのファイルの要約 (照合の (4))。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {

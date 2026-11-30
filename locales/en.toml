@@ -853,6 +853,7 @@ both_roots = "Both {root} and {renamed} exist, so it is unclear which one is the
 other_root = "{root} is a different data root from the source of the new root {new}, so nothing was changed. Check what {root} is, then put the old root back at {root} or move {new} elsewhere, and run the command again."
 original_unreadable = "The database of {root} cannot be read, so it is unclear whether it is the old root to import. Nothing was changed. Open {root} once with evorag v0.4 and quit, then run the command again."
 damaged_leftover = "{path} is left over, but its database cannot be read or its journal is missing, so it was left alone. The old root is unchanged. Check what is in {path} and move it elsewhere, then run the command again."
+leftover_in_use = "The database of {path} is open in another program, so it was left alone. The old root is unchanged. Check that no other evorag or backup tool is using {path}, close it, then run the command again."
 new_root_used = "The imported new root {new} was written after it was verified, and the old root changed too, so neither was deleted. Decide which conversations to keep, move the other root elsewhere, then run the command again."
 foreign_source = "The import source recorded in {new} does not belong to this data root, so nothing was changed. Move {new} elsewhere, then run the command again."
 at_startup = "This data root ({path}) is in the v0.4 format (format version {format}). v0.5 does not migrate it in place; it imports it into a new data root and opens that."
