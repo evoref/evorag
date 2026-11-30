@@ -12,7 +12,7 @@ use evorag_store::reset::{
     deleting_leftovers, prepare,
 };
 use evorag_store::root_rename::read_meta;
-use evorag_store::testutil::{TempDir, raw_set_meta};
+use evorag_store::testutil::{TempDir, raw_hold_db, raw_set_meta};
 use evorag_store::{DB_FILE, JOURNAL_DIR, OpenOptions, Store, meta};
 use evorag_types::{ManualClock, Timestamp, UuidV7Gen};
 
@@ -537,12 +537,12 @@ fn a_backup_that_cannot_be_deleted_keeps_the_database_for_the_next_reset() {
     let root = tmp.path().join("data");
     make_root(&root, 1, Some(&shared));
     let p = prepare(&current(&root, Some(&shared), &[])).expect("prepare");
-    let fail = |_: &Path| -> std::io::Result<()> { Err(std::io::Error::other("held")) };
+    let mut fail = |_: &Path| -> std::io::Result<()> { Err(std::io::Error::other("held")) };
     let done = p
         .run_with(
             &mut |v| panic!("no mark, got {v}"),
             RunHooks {
-                remove_backup: Some(&fail),
+                before_backup: Some(&mut fail),
                 ..RunHooks::default()
             },
         )
@@ -666,4 +666,350 @@ fn a_folder_replaced_by_a_link_is_not_deleted() {
     assert!(done.removed.is_empty(), "{done:?}");
     assert!(outside.join("keep.txt").is_file());
     assert!(moved.join(JOURNAL_DIR).is_dir());
+}
+
+// ---- (2) の消す順と見分け (03 §10.2、2026-11-30) ----
+
+/// 外の退避の置き場所 (`shared`) を共有する、今の根 (`data`) とほかの根 (`other`)。置き場所には利用者のメモもある。
+struct Shared {
+    tmp: TempDir,
+    shared: PathBuf,
+    root: PathBuf,
+    id: String,
+}
+
+fn shared_roots(label: &str) -> Shared {
+    let tmp = TempDir::new(label);
+    let shared = tmp.path().join("shared");
+    let root = tmp.path().join("data");
+    let id = make_root(&root, 1, Some(&shared));
+    make_root(&tmp.path().join("other"), 2, Some(&shared));
+    let notes = shared.join("daily").join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::write(notes.join("memo.txt"), b"mine").unwrap();
+    Shared {
+        tmp,
+        shared,
+        root,
+        id,
+    }
+}
+
+impl Shared {
+    fn prepare(&self) -> Result<Prepared, ResetError> {
+        prepare(&current(&self.root, Some(&self.shared), &[]))
+    }
+
+    /// 置き場所の、この根の退避 (日次と週次。名前の順)。
+    fn own(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = ["daily", "weekly"]
+            .iter()
+            .filter_map(|b| std::fs::read_dir(self.shared.join(b)).ok())
+            .flat_map(|rd| rd.filter_map(Result::ok).map(|e| e.path()))
+            .filter(|p| backup_root_id(p).as_deref() == Some(self.id.as_str()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// 置き場所の下の項目のうち、この根の退避 `own` の中でないもの (消し終えた後に残るはずのもの)。
+    fn others(&self, own: &[PathBuf]) -> Vec<String> {
+        let prefixes: Vec<String> = own
+            .iter()
+            .map(|o| format!("{}/", rel(&self.shared, o)))
+            .collect();
+        tree(&self.shared)
+            .into_iter()
+            .filter(|e| !prefixes.iter().any(|p| e.starts_with(p)))
+            .collect()
+    }
+
+    /// 前の `reset` の消しかけのフォルダ。
+    fn deleting(&self) -> Vec<PathBuf> {
+        deleting_leftovers(&self.root)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect()
+    }
+
+    /// 消しかけのフォルダが 1 つ、DB ごと残っている ((3) を行っていない)。
+    fn assert_kept_with_database(&self) {
+        let left = self.deleting();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].join(DB_FILE).is_file(), "the database is kept");
+    }
+
+    /// 消し終えた後の `reset`: 消すものが無く (1 で断る)、置き場所も変わらない。
+    fn assert_nothing_left(&self, others: &[String]) {
+        assert!(!self.root.exists());
+        assert!(self.deleting().is_empty());
+        assert_eq!(tree(&self.shared), others);
+        let err = self.prepare().expect_err("nothing left");
+        assert!(matches!(err, ResetError::NotDataRoot { .. }), "{err}");
+        assert_eq!(tree(&self.shared), others);
+    }
+}
+
+fn backup_root_id(dir: &Path) -> Option<String> {
+    evorag_store::backup::backup_root_id(dir)
+}
+
+fn rel(base: &Path, p: &Path) -> String {
+    p.strip_prefix(base)
+        .expect("under the base")
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// `dir` の下のすべての項目 (相対パス。フォルダは `/` で終える。名前の順)。
+fn tree(dir: &Path) -> Vec<String> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.push(format!("{}/", rel(base, &p)));
+                walk(base, &p, out);
+            } else {
+                out.push(rel(base, &p));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// `reset` を、試験の口の中の panic で途中で止める (強制終了と同じく、ロックは放され、そこまでの変更が残る)。
+fn run_stopped(p: Prepared, hooks: RunHooks<'_>) {
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _ = p.run_with(&mut |v| panic!("no mark, got {v}"), hooks);
+    }));
+    assert!(stopped.is_err(), "the hook stops the reset");
+}
+
+/// (2) は、1 つの退避の中を、作りかけのファイルと OS の作るファイル → DB の写し → フォルダの順に消す。DB の写しを
+/// 消す直前に止めても、次の `reset` が DB の写しから根の ID を読んで残りを消し終え、会話の写しを持つファイルは 1 つも
+/// 残らない。DB の写しを消した直後に止めても、残った空のフォルダを次の `reset` が消す。
+///
+/// verifies: AC-FR-218-1 (途中で強制終了しても、次の reset で続きが終わる)
+#[test]
+fn a_reset_stopped_inside_a_backup_is_finished_by_the_next_one() {
+    for (label, before_db) in [
+        ("reset-stop-before-db", true),
+        ("reset-stop-after-db", false),
+    ] {
+        let s = shared_roots(label);
+        let own = s.own();
+        assert_eq!(own.len(), 2, "daily and weekly");
+        let others = s.others(&own);
+        // 写し直しと退避の作成の途中で止まった作りかけのファイル (会話の写しを持つ) と、OS の作るファイル。
+        for b in &own {
+            std::fs::write(b.join("evorag.partial"), "会話の写し").unwrap();
+            std::fs::write(b.join("evorag.redb.purging"), "会話の写し").unwrap();
+            std::fs::write(b.join("Thumbs.db"), b"").unwrap();
+        }
+        let p = s.prepare().expect("prepare");
+        assert_eq!(p.outside_backups(), 2);
+        let mut stop_before = |_: &Path| -> std::io::Result<()> { panic!("stopped") };
+        let mut stop_after = |_: &Path| panic!("stopped");
+        let hooks = if before_db {
+            RunHooks {
+                before_backup_db: Some(&mut stop_before),
+                ..RunHooks::default()
+            }
+        } else {
+            RunHooks {
+                after_backup_db: Some(&mut stop_after),
+                ..RunHooks::default()
+            }
+        };
+        run_stopped(p, hooks);
+        s.assert_kept_with_database();
+        if before_db {
+            assert_eq!(siblings(&own[0]), [DB_FILE], "the database copy goes last");
+        } else {
+            assert!(siblings(&own[0]).is_empty(), "an empty folder is left");
+        }
+
+        let p = s.prepare().expect("prepare again");
+        assert_eq!(p.outside_backups(), if before_db { 2 } else { 1 });
+        let done = run_current(p);
+        assert!(
+            done.left.is_empty() && done.unreadable.is_empty(),
+            "{done:?}"
+        );
+        s.assert_nothing_left(&others);
+    }
+}
+
+/// 一時名のファイルだけのフォルダに利用者のファイルを足したものと、ほかの根の退避には触れない。この根の退避に
+/// 利用者のファイルがあれば、DB の写しを消さずに消し残しにして (3) を行わない (何度当てても同じ)。利用者がその
+/// ファイルを移した後の `reset` が消し終える。
+#[test]
+fn folders_holding_other_things_are_not_deleted() {
+    let s = shared_roots("reset-foreign");
+    let partial_only = s.shared.join("daily").join("20261120");
+    std::fs::create_dir_all(&partial_only).unwrap();
+    std::fs::write(partial_only.join("evorag.partial"), "会話の写し").unwrap();
+    std::fs::write(partial_only.join("memo.txt"), b"mine").unwrap();
+    let own = s.own();
+    let others = s.others(&own);
+    let mine = own[0].join("memo.txt");
+    std::fs::write(&mine, b"mine").unwrap();
+    std::fs::write(own[0].join("evorag.partial"), "会話の写し").unwrap();
+    for _ in 0..2 {
+        let done = run_current(s.prepare().expect("prepare"));
+        assert_eq!(done.left.len(), 1, "{done:?}");
+        s.assert_kept_with_database();
+        assert!(own[0].join(DB_FILE).is_file(), "the database copy is kept");
+        assert!(mine.is_file());
+        assert_eq!(siblings(&partial_only), ["evorag.partial", "memo.txt"]);
+    }
+    std::fs::rename(&mine, s.tmp.path().join("memo.txt")).unwrap();
+    let done = run_current(s.prepare().expect("prepare"));
+    assert!(done.left.is_empty(), "{done:?}");
+    s.assert_nothing_left(&others);
+}
+
+/// 外の退避の置き場所を調べられない (置き場所もその親も無い・`daily/` を読めない) ときは、(3) を行わずに、改名した
+/// フォルダを DB ごと残す (何度当てても同じ)。調べられるようになった後の `reset` が消し終える。
+///
+/// verifies: AC-FR-218-1 (根の ID を失わない)
+#[test]
+fn a_backup_folder_that_cannot_be_looked_at_keeps_the_database() {
+    // 置き場所とその親が無い (ドライブが外れているなど)。
+    let tmp = TempDir::new("reset-unplugged");
+    let root = tmp.path().join("data");
+    make_root(&root, 1, None);
+    let drive = tmp.path().join("drive");
+    let backups = drive.join("backups");
+    for _ in 0..2 {
+        let done = run_current(prepare(&current(&root, Some(&backups), &[])).expect("prepare"));
+        assert_eq!(done.left.len(), 1, "{done:?}");
+        assert!(done.removed.is_empty(), "{done:?}");
+        let left = deleting_leftovers(&root);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].0.join(DB_FILE).is_file(), "the database is kept");
+    }
+    // 親があって置き場所が無い: 退避は無いとして消し終える。
+    std::fs::create_dir_all(&drive).unwrap();
+    let done = run_current(prepare(&current(&root, Some(&backups), &[])).expect("prepare"));
+    assert!(done.left.is_empty(), "{done:?}");
+    assert_eq!(siblings(tmp.path()), ["drive"]);
+
+    // `daily/` を読めない (同じ名前のファイルがある)。
+    let s = shared_roots("reset-daily-not-a-folder");
+    let own = s.own();
+    let others = s.others(&own);
+    let daily_dir = s.shared.join("daily");
+    let moved = s.tmp.path().join("daily-moved");
+    std::fs::rename(&daily_dir, &moved).unwrap();
+    std::fs::write(&daily_dir, b"not a folder").unwrap();
+    for _ in 0..2 {
+        let done = run_current(s.prepare().expect("prepare"));
+        assert_eq!(done.left.len(), 1, "{done:?}");
+        s.assert_kept_with_database();
+    }
+    std::fs::remove_file(&daily_dir).unwrap();
+    std::fs::rename(&moved, &daily_dir).unwrap();
+    let done = run_current(s.prepare().expect("prepare"));
+    assert!(done.left.is_empty(), "{done:?}");
+    s.assert_nothing_left(&others);
+}
+
+/// `daily/` を権限のために読めないときも、(3) を行わない (Unix だけ。root で動くと読めてしまうので飛ばす)。
+#[cfg(unix)]
+#[test]
+fn a_backup_folder_without_permission_keeps_the_database() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = shared_roots("reset-denied");
+    let own = s.own();
+    let others = s.others(&own);
+    let daily_dir = s.shared.join("daily");
+    let set = |mode| std::fs::set_permissions(&daily_dir, std::fs::Permissions::from_mode(mode));
+    set(0o000).unwrap();
+    if std::fs::read_dir(&daily_dir).is_ok() {
+        set(0o700).unwrap();
+        eprintln!("skipped: permissions are not enforced for this user");
+        return;
+    }
+    let done = run_current(s.prepare().expect("prepare"));
+    set(0o700).unwrap();
+    assert_eq!(done.left.len(), 1, "{done:?}");
+    s.assert_kept_with_database();
+    let done = run_current(s.prepare().expect("prepare"));
+    assert!(done.left.is_empty(), "{done:?}");
+    s.assert_nothing_left(&others);
+}
+
+/// 写し直しの最中に止まった (修復の要る) 退避は、退避に書かずに外の写しを修復して根の ID を読み、消す。
+#[test]
+fn a_backup_that_needs_repair_is_identified_and_deleted() {
+    let s = shared_roots("reset-needs-repair");
+    let own = s.own();
+    let others = s.others(&own);
+    // ファイルの頭の god byte の「修復が要る」の印 (redb 4 の header.rs。root_probe の試験と同じ)。
+    let file = own[0].join(DB_FILE);
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[9] |= 2;
+    std::fs::write(&file, &bytes).unwrap();
+    assert_eq!(
+        backup_root_id(&own[0]),
+        None,
+        "a read-only open cannot read it"
+    );
+    let p = s.prepare().expect("prepare");
+    assert_eq!(p.outside_backups(), 2);
+    assert!(p.unreadable_backups().is_empty());
+    let done = run_current(p);
+    assert!(
+        done.left.is_empty() && done.unreadable.is_empty(),
+        "{done:?}"
+    );
+    assert_eq!(done.backups_removed, 2);
+    s.assert_nothing_left(&others);
+}
+
+/// ほかが開いている退避は、ID を読めないので (3) を行わずに DB ごと残す (何度当てても同じ)。閉じた後の `reset` が
+/// 消し終える。
+///
+/// verifies: AC-FR-218-1 (根の ID を失わない)
+#[test]
+fn a_backup_held_open_keeps_the_database_until_it_is_closed() {
+    let s = shared_roots("reset-in-use");
+    let own = s.own();
+    let others = s.others(&own);
+    let held = raw_hold_db(&own[0]);
+    for _ in 0..2 {
+        let done = run_current(s.prepare().expect("prepare"));
+        assert_eq!(done.left.len(), 1, "{done:?}");
+        s.assert_kept_with_database();
+        assert!(own[0].join(DB_FILE).is_file());
+    }
+    drop(held);
+    let done = run_current(s.prepare().expect("prepare"));
+    assert!(done.left.is_empty(), "{done:?}");
+    s.assert_nothing_left(&others);
+}
+
+/// 写しを修復しても読めない (壊れた) 退避は、どの根のものか分からないので消さず、(3) は止めない。確認と結果に、その
+/// パスを示す (何度当てても同じ)。
+#[test]
+fn a_broken_backup_is_kept_and_shown_without_stopping_the_reset() {
+    let s = shared_roots("reset-broken");
+    let broken = s.shared.join("daily").join("20261101");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(broken.join(DB_FILE), b"not a database").unwrap();
+    let own = s.own();
+    let others = s.others(&own);
+    let p = s.prepare().expect("prepare");
+    assert_eq!(p.unreadable_backups(), std::slice::from_ref(&broken));
+    assert_eq!(p.outside_backups(), 2);
+    let done = run_current(p);
+    assert!(done.left.is_empty(), "{done:?}");
+    assert_eq!(done.unreadable, std::slice::from_ref(&broken));
+    assert_eq!(done.backups_removed, 2);
+    assert!(broken.join(DB_FILE).is_file());
+    s.assert_nothing_left(&others);
 }
