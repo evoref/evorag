@@ -42,6 +42,8 @@ struct Hang {
     dropped: bool,
     /// 落とされたときに 1 回だけ呼ぶ関数。
     on_stop: Option<Box<dyn FnOnce() + Send>>,
+    /// 放す知らせ (放すと、ストリームは本文の後で終わる)。
+    release: Arc<tokio::sync::Notify>,
 }
 
 /// サーバの間で共有する答えの列と記録 (chat と memory のサーバが同じ列から答える)。
@@ -50,7 +52,11 @@ pub struct Shared {
     /// (種類, 要求の本文に含まれるはずの文字列 (区切りの最初の発話), 答え)。
     queue: Mutex<VecDeque<(Answer, Option<String>, Script)>>,
     log: Mutex<Vec<Logged>>,
-    hang: Mutex<Hang>,
+    hang: Arc<Mutex<Hang>>,
+    /// 次の先読みの要求 (生成を 1 トークンに限る要求、05 §4.5) を止められるまで待たせるか (`prefetch` の段)。
+    warm_armed: Mutex<bool>,
+    /// 止められるまで待つ先読みの要求の様子。
+    warm: Arc<Mutex<Hang>>,
 }
 
 impl Shared {
@@ -82,6 +88,33 @@ impl Shared {
 
     fn hang(&self) -> MutexGuard<'_, Hang> {
         self.hang.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn warm(&self) -> MutexGuard<'_, Hang> {
+        self.warm.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 次の先読みの要求を、止められる (ストリームを落とされる) まで待たせる (`prefetch` の段、飛んでいる先読み)。
+    pub fn hang_next_warm(&self) {
+        *self.warm() = Hang::default();
+        *self.warm_armed.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+
+    /// 待たせた先読みの要求が、次の出来事を待たれているか。
+    pub fn warm_waiting(&self) -> bool {
+        self.warm().waiting
+    }
+
+    /// 待たせた先読みの要求のストリームが落とされたか。
+    pub fn warm_dropped(&self) -> bool {
+        self.warm().dropped
+    }
+
+    /// 待たせた先読みの要求を放し (止められていなければ、ストリームを終える)、まだ届いていない待たせ方を取り消す。
+    /// 世代を上げるだけで先読みを止めない操作 (private など) の後も、裏の task を終えさせるため。
+    pub fn release_warm(&self) {
+        *self.warm_armed.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.warm().release.notify_one();
     }
 
     /// 待つ答えが本文を流し終え、次の出来事を待たれているか。
@@ -172,6 +205,24 @@ impl LlmClient for Server {
     fn chat(&self, req: ChatRequest) -> BoxFuture<'_, Result<Box<dyn ChatStream>, LlmError>> {
         // 次のターンを先に処理させる要求 (生成を 1 トークンに限る、05 §4.5) は、答えの列を使わない。
         if req.generation.max_tokens == Some(1) {
+            let armed = std::mem::take(
+                &mut *self
+                    .shared
+                    .warm_armed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            if armed {
+                let slot = self.shared.warm.clone();
+                let release = self.shared.warm().release.clone();
+                return Box::pin(async move {
+                    Ok(Box::new(Hanging {
+                        text: None,
+                        slot,
+                        release,
+                    }) as Box<dyn ChatStream>)
+                });
+            }
             return self.replay.chat(req);
         }
         let text: String = req
@@ -199,9 +250,11 @@ impl LlmClient for Server {
         Box::pin(async move {
             let script = match next {
                 Some((_, _, Script::Hang(text))) => {
+                    let release = shared.hang().release.clone();
                     return Ok(Box::new(Hanging {
                         text: Some(text),
-                        shared,
+                        slot: shared.hang.clone(),
+                        release,
                     }) as Box<dyn ChatStream>);
                 }
                 Some((_, _, Script::Replay(s))) => Some(s),
@@ -224,7 +277,15 @@ impl LlmClient for Server {
 /// 本文を 1 つの断片で流し、その後は止められる (落とされる) まで次の出来事を返さないストリーム (`call` の段)。
 struct Hanging {
     text: Option<String>,
-    shared: Arc<Shared>,
+    /// この答えの様子 (区切りの呼び出しか先読みの要求か)。
+    slot: Arc<Mutex<Hang>>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl Hanging {
+    fn state(&self) -> MutexGuard<'_, Hang> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 impl ChatStream for Hanging {
@@ -232,15 +293,19 @@ impl ChatStream for Hanging {
         if let Some(t) = self.text.take() {
             return Box::pin(async move { Some(Ok(ChatEvent::Delta(t))) });
         }
-        self.shared.hang().waiting = true;
-        Box::pin(std::future::pending())
+        self.state().waiting = true;
+        let release = self.release.clone();
+        Box::pin(async move {
+            release.notified().await;
+            None
+        })
     }
 }
 
 impl Drop for Hanging {
     fn drop(&mut self) {
         let f = {
-            let mut h = self.shared.hang();
+            let mut h = self.state();
             h.dropped = true;
             h.on_stop.take()
         };
