@@ -54,6 +54,17 @@ fn forget_directives(view: &ExportView<'_>) -> Option<Vec<(Id, FactDirectiveBody
     Some(out)
 }
 
+/// 書き出さない種類 (03 §11 の「含めるもの」の外): 作り直せる派生の記録 (チャンク・埋め込み・点検の結果)、手順の
+/// 記録 (job)、台帳と指示から導き直せる単位 (v0.5 の根)。ノートは含める (OQ-37 の 9)。`evorag export` と試験の
+/// 走らせる側が同じものを使う。
+pub const EXPORT_EXCLUDED_KINDS: &[&str] = &[
+    evorag_memory::KIND_MODEL_PROBE,
+    evorag_memory::KIND_CHUNK,
+    evorag_memory::KIND_EMBEDDING,
+    evorag_memory::KIND_JOB,
+    evorag_memory::KIND_UNIT,
+];
+
 /// 書き出しの確かめ ([`ExportChecks`])。最初に呼ばれたときに、同じ読み取りで材料を集める。
 #[derive(Default)]
 pub struct ExportFilter {

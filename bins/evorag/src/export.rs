@@ -56,14 +56,7 @@ pub fn run(c: &Catalog, data_root: &Path, config_file: &Path, out: &Path, now_ms
     let opts = ExportOptions {
         evorag_version: env!("CARGO_PKG_VERSION"),
         now_ms,
-        exclude: &[
-            evorag_memory::KIND_MODEL_PROBE,
-            evorag_memory::KIND_CHUNK,
-            evorag_memory::KIND_EMBEDDING,
-            evorag_memory::KIND_JOB,
-            // 単位は台帳と指示から導き直せる (v0.5 の根、03 §11)。
-            evorag_memory::KIND_UNIT,
-        ],
+        exclude: evorag_core::export_checks::EXPORT_EXCLUDED_KINDS,
         checks: &checks,
     };
     let report = match export(data_root, out, &opts) {
