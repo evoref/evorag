@@ -9,23 +9,28 @@
 //! |---|---|
 //! | `N` が無い | 何もしない (`import-v04` は取り込みから始める) |
 //! | `N` に evorag と OS の作らないものがある・形式が 0.5 でない | ロックも取らずに触れない ([`ImportError::Leftover`]) |
-//! | `N` のロックが取れない | 触れない (ほかの evorag が使っている。終了コード 2) |
-//! | `N` の DB があるのに読めない・照合の結果があるのにジャーナルが無い | 触れない ([`ImportError::DamagedLeftover`]) |
-//! | `N` の DB が無い・`import.source` があり `import.report` が無い (作りかけ) | `P` があれば `N` を消す (`import-v04` はやり直す)。`P` が無ければ触れない (2) |
+//! | `N` のロックが取れない・`N` の DB をほかが開いている | 触れない (ほかが使っている。終了コード 2) |
+//! | `N` の DB を外の写しを修復しても読めない・照合の結果があるのにジャーナルが無い | 触れない ([`ImportError::DamagedLeftover`]) |
+//! | `N` の DB が無い・空・表が無い・`import.source` があり `import.report` が無い (作りかけ) | `P` があれば `N` を消す (`import-v04` はやり直す)。`P` が無ければ触れない (2) |
 //! | `N` に `import.report` があり、`P` が古い根 (1 つ目の改名の前) | 比べて合えば 2 つの改名、合わなければ `N` を消してやり直す |
 //! | `N` に `import.report` があり、`P` が無く `R` がある (改名の間) | 比べて合えば 2 つ目の改名、合わなければ `R` を `P` に戻し、`N` を消してやり直す |
 //! | `P` と `R` の両方がある・`P` の ID が違う・`P` を読めない・どちらも無い | 何も変えずに止める (それぞれの変種) |
 //!
 //! 「比べる」は、古い根のロックを持ったまま、`import.source` の `data_root_id`・`journal_last_seq`・ファイルの要約を、
-//! 今の古い根と比べること。照合を終えた `N` を消す前には、照合の後に `N` へ書いていない (`N` の `journal.last_seq` が
-//! `import.report` の値のまま) ことも確かめる。
+//! 今の古い根と比べること。照合を終えた `N` を消す前には、照合の後に `N` へ書いていない (`N` の DB の
+//! `journal.last_seq` とジャーナルのファイルの最も大きい連番が、`import.report` の値を超えない) ことも確かめる。
+//!
+//! `N` の DB の `meta` は、03 §8 の見分け方の (1)・(2) で読む ([`read_meta_probed`]。`N` には書かない)。ロックを
+//! 取る前は読むだけで開けたときだけ判定し、読めなければロックを取ってから、`N` の外の写しを修復して読む (書き込みの
+//! 途中で止まった `N` の DB は修復が要るため)。
 
 use std::path::{Path, PathBuf};
 
 use evorag_store::import_v04::{
-    FileSnapshot, import_dir, is_os_file, remove_dir_retry, renamed_old_root,
+    FileSnapshot, import_dir, is_os_file, journal_progress, remove_dir_retry, renamed_old_root,
 };
 use evorag_store::lock::{DataRootLock, LOCK_FILE};
+use evorag_store::root_probe::{MetaRead, Repair, read_meta_probed};
 use evorag_store::root_rename::{
     Gap, RenameHooks, RootSummary, read_meta, rename_locked_root_with,
 };
@@ -150,12 +155,14 @@ enum Leftover {
         source: SourceRecord,
         /// `import.report` の、照合を終えた時点の `journal.last_seq` (無ければ `None`)。
         verified_seq: Option<u64>,
+        /// 今の DB の `journal.last_seq` (ロックを取ってから読んだもの。無ければ `None`)。
+        db_seq: Option<u64>,
     },
 }
 
 /// 新しい根のフォルダ `dir` を調べる。無ければ `None`。evorag と OS の作らないものがある・取り込みの作った根でない
-/// ときは、ロックも取らずに触れない。続ける・消すかもしれないフォルダだけ、ロックを取ってから読み直して決める。
-/// `target_exists` は元の名前の根があるか (無ければ、作りかけも消さない)。
+/// ときは、ロックも取らずに触れない。続ける・消すかもしれないフォルダだけ、ロックを取ってから読み直して決める
+/// (03 §12.4 の「止まった後の扱い」の (b)〜(d))。`target` は元の名前の根 (無ければ、作りかけも消さない)。
 fn leftover(dir: &Path, target: &Path) -> Result<Option<Leftover>, ImportError> {
     let Ok(m) = std::fs::symlink_metadata(dir) else {
         return Ok(None);
@@ -177,11 +184,9 @@ fn leftover(dir: &Path, target: &Path) -> Result<Option<Leftover>, ImportError> 
             return Err(ImportError::Leftover(dir.to_path_buf()));
         }
     }
-    let has_db = dir.join(DB_FILE).is_file();
-    // ロックを取る前に、読むだけで見分ける (取り込みの作った根でなければ、ロックのファイルも作らない)。読めない
-    // (ほかが開いている・壊れている) ときは、ロックを取ってから決める。
-    if has_db
-        && let Ok(m) = read_meta(dir)
+    // ロックを取る前は、読むだけで開けたときだけ見分ける (取り込みの作った根でなければ、ロックのファイルも作らない)。
+    // 読むだけで開けない (ほかが開いている・修復が要る・壊れている) ときは、ロックを取ってから決める。
+    if let MetaRead::Readable { meta: m, .. } = read_meta_probed(dir, Repair::No)
         && m.get(meta::FORMAT_VERSION)
             .is_some_and(|v| v.as_str() != FORMAT_V05)
     {
@@ -198,11 +203,17 @@ fn leftover(dir: &Path, target: &Path) -> Result<Option<Leftover>, ImportError> 
             })
         }
     };
-    if !has_db {
-        // 書き始める前に止まった (DB の作られる前)。
-        return unfinished(lock);
-    }
-    let m = read_meta(dir).map_err(|_| ImportError::DamagedLeftover(dir.to_path_buf()))?;
+    let m = match read_meta_probed(dir, Repair::Copy) {
+        // 書き始める前に止まった (DB が無い・空・表が無い)。
+        MetaRead::NoDatabase => return unfinished(lock),
+        MetaRead::Readable { meta, .. } => meta,
+        // ほかが DB を開いている: 壊れたとせずに触れない (2)。
+        MetaRead::InUse => return Err(ImportError::LeftoverInUse(dir.to_path_buf())),
+        // 写しを修復しても読めない。
+        MetaRead::NeedsRepair | MetaRead::Unreadable => {
+            return Err(ImportError::DamagedLeftover(dir.to_path_buf()));
+        }
+    };
     if m.get(meta::FORMAT_VERSION).map(String::as_str) != Some(FORMAT_V05) {
         return Err(ImportError::Leftover(dir.to_path_buf()));
     }
@@ -222,10 +233,12 @@ fn leftover(dir: &Path, target: &Path) -> Result<Option<Leftover>, ImportError> 
     let verified_seq = serde_json::from_str::<serde_json::Value>(report)
         .ok()
         .and_then(|v| v.get("journal_last_seq")?.as_u64());
+    let db_seq = m.get(meta::JOURNAL_LAST_SEQ).and_then(|s| s.parse().ok());
     Ok(Some(Leftover::Verified {
         lock,
         source,
         verified_seq,
+        db_seq,
     }))
 }
 
@@ -327,18 +340,30 @@ fn unchanged(source: &SourceRecord, old: &Path) -> Result<bool, ImportError> {
     Ok(files.len() == source.files && files.digest() == source.files_sha256)
 }
 
-/// 照合を終えた新しい根 `new_root` を消してよいか: 照合の後に書いていない (`journal.last_seq` が照合の時点のまま)。
-fn ensure_unused(new_root: &Path, verified_seq: Option<u64>) -> Result<(), ImportError> {
-    let now: Option<u64> = read_meta(new_root)?
-        .get(meta::JOURNAL_LAST_SEQ)
-        .and_then(|s| s.parse().ok());
-    match (verified_seq, now) {
-        (Some(v), Some(n)) if n <= v => Ok(()),
-        (Some(_), None) => Ok(()),
-        _ => Err(ImportError::NewRootUsed {
-            new_root: new_root.to_path_buf(),
-        }),
+/// 照合を終えた新しい根 `new_root` (ロックを持っていること) を消してよいか: 照合の後に書いていない (03 §12.4 の
+/// (e)・(f))。DB の `journal.last_seq` (`db_seq`。[`leftover`] がロックの下で読んだもの) と、ジャーナルのファイルの
+/// 最も大きい連番のどちらも、照合の時点の値 `verified_seq` を超えないこと。ジャーナルは DB のコミットより先に書く
+/// ので (03 §6 の「順序」)、DB の値だけでは、コミットの前に止まった書き込みを見落とす。ジャーナルに読めない行か
+/// 書き直しの一時のファイルが残っていれば、書いたものとみなす。
+fn ensure_unused(
+    new_root: &Path,
+    verified_seq: Option<u64>,
+    db_seq: Option<u64>,
+) -> Result<(), ImportError> {
+    let used = || ImportError::NewRootUsed {
+        new_root: new_root.to_path_buf(),
+    };
+    let Some(verified) = verified_seq else {
+        return Err(used());
+    };
+    if db_seq.is_some_and(|n| n > verified) {
+        return Err(used());
     }
+    let journal = journal_progress(new_root)?;
+    if journal.unreadable || journal.max_seq > verified {
+        return Err(used());
+    }
+    Ok(())
 }
 
 /// 改名の隙の規則で改名する ([`rename_locked_root_with`]。試験の関数を渡す)。
@@ -510,14 +535,15 @@ pub fn import_and_swap(
         let imported = run_inner(opts, confirm, lock, started)?;
         swap_imported(&target, imported, redone, &hooks)
     };
-    let (lock, source, verified_seq) = match leftover(&new_root, &target)? {
+    let (lock, source, verified_seq, db_seq) = match leftover(&new_root, &target)? {
         None => return fresh(confirm, None),
         Some(Leftover::Unfinished(lock)) => return fresh(confirm, Some(lock)),
         Some(Leftover::Verified {
             lock,
             source,
             verified_seq,
-        }) => (lock, source, verified_seq),
+            db_seq,
+        }) => (lock, source, verified_seq, db_seq),
     };
     let renamed = renamed_of(&target, &new_root, &source)?;
     let (at, old_lock) = locate_old(&target, &renamed, &new_root, &source)?;
@@ -549,7 +575,7 @@ pub fn import_and_swap(
         });
     }
     // 取り込みの後に古い根を v0.4 で使った: 新しい根を消して作り直す (照合の後に新しい根へ書いていれば止める)。
-    ensure_unused(&new_root, verified_seq)?;
+    ensure_unused(&new_root, verified_seq, db_seq)?;
     match at {
         OldAt::Original => {
             drop(old_lock);
@@ -607,6 +633,7 @@ pub fn resume_on_startup(data_root: &Path) -> Result<Resumed, ImportError> {
             lock,
             source,
             verified_seq,
+            db_seq,
         }) => {
             let renamed = renamed_of(&target, &new_root, &source)?;
             let (at, old_lock) = locate_old(&target, &renamed, &new_root, &source)?;
@@ -623,7 +650,7 @@ pub fn resume_on_startup(data_root: &Path) -> Result<Resumed, ImportError> {
                     new_root_lock,
                 });
             }
-            ensure_unused(&new_root, verified_seq)?;
+            ensure_unused(&new_root, verified_seq, db_seq)?;
             if at == OldAt::Renamed {
                 drop(rename(old_lock, &renamed, &target, &hooks)?);
             } else {

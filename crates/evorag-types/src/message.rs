@@ -999,6 +999,8 @@ message_keys! {
     ImportV04OriginalUnreadable => "import_v04.original_unreadable",
     /// `.v05-import` が壊れている (DB を読めない・ジャーナルが無い)。引数: `path`。
     ImportV04DamagedLeftover => "import_v04.damaged_leftover",
+    /// `.v05-import` の DB を、ほかのプログラムが開いている (壊れたとせずに触れずに止めた)。引数: `path`。
+    ImportV04LeftoverInUse => "import_v04.leftover_in_use",
     /// 照合の後に新しい根へ書いたのに、古い根も変わっている。引数: `new`。
     ImportV04NewRootUsed => "import_v04.new_root_used",
     /// `.v05-import` の取り込み元の記録が、この根のものでない。引数: `new`。
