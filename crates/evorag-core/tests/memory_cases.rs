@@ -4,7 +4,11 @@
 //! - **種を書く**: ターンの段は、コアを閉じている間に v0.5 の根へ書く (`seed.rs`。時刻は事例の `at`)。台帳の段は、
 //!   その区切りの B2 の出力を偽の llama-server (`server.rs`、09 §3.3) に積み、裏の処理を 1 回流して、コアの経路
 //!   (区切りを決め、B2 を呼び、書く前の確かめと掃除を通して台帳を書く、04 §2・§4・§5.2.1) で台帳を書かせる。書いた
-//!   台帳を事例の名前に結び、区切りの往復が事例の `segment` の段と同じことを確かめる。
+//!   台帳を事例の名前に結び、区切りの往復が事例の `segment` の段と同じことを確かめる。末尾を開いたままの区切り
+//!   (`closed = false`) の後は、区切りが閉じる時刻まで時計を進めない。
+//! - **呼び出しの途中** (`call`): 偽のサーバが、続くその区切りの台帳の段の出力を途中まで流して待ち、飛ばしたまま
+//!   次の段へ進む。続くその区切りの台帳の段は、答えを積み直さず、止めた呼び出しが書いた台帳 (か、書かなかったこと)
+//!   を名前に結ぶ。
 //! - **操作**: 忘れるは単位の一覧から行を選び、見本 (`PreviewUnitForget`) の計画のハッシュを添えて実行する
 //!   (`ForgetUnit`、04 §7.1)。`derive`・`jobs`・`sleep` は裏の処理を流す。`select` は memory の役割のモデルの記録を
 //!   付け替える (06 §3.2)。`quarantine`・`backup` はコアを閉じて書く。
@@ -42,8 +46,8 @@ use evorag_memory::{
 use evorag_store::KIND_QUARANTINE;
 use evorag_store::testutil::TempDir;
 use evorag_types::api::{
-    Command, Event, FactSubject, ForgetOptions, PrivateScope, UnitAspect, UnitList, UnitRef,
-    UnitRow,
+    BackgroundState, Command, Event, FactSubject, ForgetOptions, PrivateScope, UnitAspect,
+    UnitList, UnitRef, UnitRow,
 };
 use evorag_types::{Id, ManualClock, Timestamp, UuidV7Gen};
 use serde_json::{Value as Json, json};
@@ -90,15 +94,6 @@ const SKIPPED_FIELDS: &[(&str, &str, &str)] = &[
         "prefetch.in_flight",
         "偽の llama-server に、先読みの要求を飛ばしたまま止める口が無い。`prefetch` の段は先読みが枠を作り終えるまで \
          待ってから次の段へ進む (止める・捨てる順と、枠に値が残らないことは見る)",
-    ),
-    (
-        "FI07",
-        "case",
-        "まだ流さない (試験の関数が無い): 走らせる側に、開いた区切り (`closed = false`) の時計と、B2 を飛ばしたまま止める \
-         `call` の段が無い。加えて、止めた呼び出しの partial の台帳の保存 (ledgers/save.rs が facts_lock を取る) と、忘れるが \
-         ロックを取るのとの順が決まっておらず、先に保存されると見本の計画のハッシュが変わって忘れるが断られる \
-         (ForgetOutdated)。事例は忘れるのコミットの後に保存する順を前提にしているので、04 §7.2 の「core での実行」の順に \
-         決めてから流す",
     ),
     (
         "FI11",
@@ -308,7 +303,34 @@ fn unit_tag(b: &UnitBody) -> String {
 struct Live {
     core: Core,
     rx: UnboundedReceiver<Event>,
+    /// 読んだイベントのうち、裏の処理が手順を終えて休みに入った知らせ (`BackgroundState` の `Working` でないもの)
+    /// の数 (`call` の段の止めた呼び出しが終わるのを待つ)。
+    rested: usize,
 }
+
+impl Live {
+    /// 読んだイベントを数える。
+    fn note(&mut self, ev: &Event) {
+        if let Event::BackgroundState { state } = ev
+            && *state != BackgroundState::Working
+        {
+            self.rested += 1;
+        }
+    }
+}
+
+/// `call` の段で始めた区切りの呼び出し (飛ばしたまま次の段へ進んだもの)。
+struct InCall {
+    /// 事例の区切りの名前。
+    seg: String,
+    /// 呼び出しを始める前の台帳の ID。
+    before: BTreeSet<Id>,
+    /// 呼び出しが答えを待たれた時点の [`Live::rested`]。
+    rested: usize,
+}
+
+/// 止めた呼び出しが台帳を書かなかったときに、事例の台帳の名前に結ぶ ID (どの記録の ID とも重ならない)。
+const UNWRITTEN: Id = Id::from_bytes([0; 16]);
 
 enum Phase {
     Closed,
@@ -377,6 +399,13 @@ struct Run {
     hook: Option<PointHook>,
     /// `restore` の後に起動しない (子のプロセスが、起動の途中の点を入れてから起動する)。
     defer_start: bool,
+    /// 最後の区切りの段が末尾を開いたまま (`closed = false`) にした。起動のときに、区切りが閉じる時刻まで時計を
+    /// 進めない。
+    open: bool,
+    /// `call` の段で始めて、まだ台帳の段に結んでいない呼び出し。
+    in_call: Option<InCall>,
+    /// 次の `forget` の見本の後に始める呼び出し (区切りの名前、本文の目印、流す出力)。
+    deferred_call: Option<(String, Option<String>, String)>,
 }
 
 /// 子のプロセスが `crash` の段の前に書き、親が強制終了の後に読む状態 (`crash.rs`)。
@@ -482,6 +511,9 @@ impl Run {
             incomplete_groups: 0,
             hook: None,
             defer_start: false,
+            open: false,
+            in_call: None,
+            deferred_call: None,
         }
     }
 
@@ -580,6 +612,8 @@ impl Run {
     // ---- コアと種の切り替え ----
 
     async fn close(&mut self) {
+        // 止められなかった `call` の答えの関数が持つコアの複製を手放す。
+        self.shared.clear_on_stop();
         match std::mem::replace(&mut self.phase, Phase::Closed) {
             Phase::Up(l) => {
                 self.points.extend(l.core.take_points());
@@ -609,7 +643,8 @@ impl Run {
         }
     }
 
-    /// コアを起動する (種を閉じる)。時計は最後のターンから区切りが閉じる時間 (04 §2) より後にする。
+    /// コアを起動する (種を閉じる)。時計は最後のターンから区切りが閉じる時間 (04 §2) より後にする。最後の区切りの段が
+    /// 末尾を開いたままにしたときは、閉じる時間より前 (最後のターンの少し後) にする。
     async fn up(&mut self) {
         if matches!(self.phase, Phase::Up(_)) {
             return;
@@ -618,7 +653,11 @@ impl Run {
             self.seed().await;
         }
         self.close().await;
-        self.now = self.now.max(self.last_turn + 11 * MIN) + MIN;
+        self.now = if self.open {
+            self.now.max(self.last_turn) + MIN
+        } else {
+            self.now.max(self.last_turn + 11 * MIN) + MIN
+        };
         self.starts += 1;
         let clock = Arc::new(ManualClock::new(Timestamp::from_millis(self.now)));
         let mut aux = evorag_llm::RequestExtra::new();
@@ -671,7 +710,11 @@ impl Run {
         self.incomplete_groups = report.store.journal_incomplete_groups;
         core.hold(true);
         core.record_points(self.hook.clone());
-        self.phase = Phase::Up(Live { core, rx });
+        self.phase = Phase::Up(Live {
+            core,
+            rx,
+            rested: 0,
+        });
     }
 
     /// 止めを解き、裏の処理の手順が終わるまで待ってから、また止める。
@@ -720,7 +763,9 @@ impl Run {
     /// 届いているイベントを捨てる。
     fn drain(&mut self) {
         let live = self.live();
-        while live.rx.try_recv().is_ok() {}
+        while let Ok(ev) = live.rx.try_recv() {
+            live.note(&ev);
+        }
     }
 
     async fn event(&mut self, pred: impl Fn(&Event) -> bool) -> Event {
@@ -730,6 +775,7 @@ impl Run {
                 .await
                 .expect("an event in time")
                 .expect("open");
+            live.note(&ev);
             if pred(&ev) {
                 return ev;
             }
@@ -746,8 +792,10 @@ impl Run {
 
     // ---- 段 ----
 
-    /// 段 1 つを当てる。`next` は次の段 (`sleep` の後の台帳の段は、その段が出力を返して裏の処理を流す)。
-    async fn step(&mut self, step: &Table, next: Option<&Table>) {
+    /// 段 1 つを当てる。`rest` は続く段 (`sleep` の後の台帳の段は、その段が出力を返して裏の処理を流す。`call` の段は、
+    /// 続くその区切りの台帳の段の出力を流す)。
+    async fn step(&mut self, step: &Table, rest: &[Table]) {
+        let next = rest.first();
         if let Some(t) = step.get("turn").and_then(Value::as_table) {
             self.turn(t).await;
         } else if let Some(s) = step.get("segment").and_then(Value::as_table) {
@@ -756,10 +804,10 @@ impl Run {
                 .iter()
                 .map(|n| self.names[n.as_str()])
                 .collect();
-            if s.get("closed").and_then(Value::as_bool) == Some(false) {
-                self.fail(format!("segment {name}: the runner closes every segment"));
-            }
+            self.open = s.get("closed").and_then(Value::as_bool) == Some(false);
             self.segments.insert(name, pairs);
+        } else if let Some(c) = step.get("call").and_then(Value::as_table) {
+            self.call(c, rest).await;
         } else if let Some(l) = step.get("ledger").and_then(Value::as_table) {
             self.ledger(l).await;
         } else if let Some(op) = step.get("op").and_then(Value::as_table) {
@@ -830,6 +878,10 @@ impl Run {
             self.fail(format!("ledger {name}: the runner does not write `rules`"));
         }
         let segment = evorag_memory::segment_id(pairs[0]);
+        if self.in_call.as_ref().is_some_and(|c| c.seg == seg) {
+            self.called_ledger(&name, &seg, l).await;
+            return;
+        }
         self.up().await;
         let before: BTreeSet<Id> = self
             .core()
@@ -854,6 +906,23 @@ impl Run {
                 self.up().await;
             }
         }
+        self.bind_ledger(&name, &seg, l, &before, false);
+    }
+
+    /// 台帳の段 `l` (名前 `name`、区切り `seg`) に、`before` に無かったその区切りの台帳を結び、区切りの往復と台帳の
+    /// 項目を確かめる。`may_be_unwritten` なら、書かれなかったことを [`UNWRITTEN`] に結ぶ (止めた呼び出しの台帳を、
+    /// 書く前の確かめが捨てたとき)。
+    fn bind_ledger(
+        &mut self,
+        name: &str,
+        seg: &str,
+        l: &Table,
+        before: &BTreeSet<Id>,
+        may_be_unwritten: bool,
+    ) {
+        let name = name.to_owned();
+        let pairs = self.segments[seg].clone();
+        let segment = evorag_memory::segment_id(pairs[0]);
         let written: Vec<(Id, LedgerBody)> = self
             .core()
             .ledger_bodies()
@@ -872,6 +941,11 @@ impl Run {
                 self.fail(format!("segment {seg}: the core made the pairs {got:?}"));
             }
             None => self.fail(format!("segment {seg}: the core made no such segment")),
+        }
+        if written.is_empty() && may_be_unwritten {
+            self.ledgers.insert(name.clone(), UNWRITTEN);
+            self.ledger_seen.remove(&name);
+            return;
         }
         let [(id, body)] = written.as_slice() else {
             self.fail(format!(
@@ -908,6 +982,124 @@ impl Run {
         if status != body.status {
             self.fail(format!("ledger {name}: written as {}", body.status));
         }
+    }
+
+    /// `call`: 区切りの B2 の呼び出しを始め、飛ばしたまま次の段へ進む。偽のサーバは、続くその区切りの台帳の段の
+    /// 出力を、閉じの `}` の前まで流して待つ (止められた出力の型の上で完結した部分を採らせ、`partial` にする。全体を
+    /// 流すと、止められても全体が読めて `complete` になる、04 §5.2.1 の「止められたとき」)。止められてストリームを
+    /// 落とされたら、裏の処理を止めておく (止めた呼び出しの後に、事例に無い呼び出しを始めさせない)。
+    async fn call(&mut self, c: &Table, rest: &[Table]) {
+        let seg = str_of(c, "seg").expect("seg").to_owned();
+        let Some(pairs) = self.segments.get(&seg).cloned() else {
+            self.fail(format!("call: no segment {seg}"));
+            return;
+        };
+        let Some(l) = rest
+            .iter()
+            .filter_map(|s| s.get("ledger").and_then(Value::as_table))
+            .find(|l| str_of(l, "seg") == Some(seg.as_str()))
+        else {
+            self.fail(format!("call {seg}: no ledger step follows"));
+            return;
+        };
+        let mut text = b2_output(l);
+        text.pop();
+        self.up().await;
+        let needle = self.turn_record(pairs[0]).map(|(t, _)| t);
+        // 次の段が忘れるなら、見本を作った後 (利用者が確認の画面を見ている間) に始める。見本を作るときに世代が進んで
+        // 飛んでいる呼び出しは止まるので、先に始めると、忘れるの実行の時点では止めるものが無い。
+        let forget_next = rest.first().is_some_and(|n| {
+            n.get("op")
+                .and_then(Value::as_table)
+                .and_then(|o| str_of(o, "kind"))
+                == Some("forget")
+        });
+        if forget_next {
+            self.deferred_call = Some((seg, needle, text));
+            return;
+        }
+        self.start_call(seg, needle, text).await;
+    }
+
+    /// 区切り `seg` の止められるまで待つ呼び出しを始め、コアが答えを待つまで待つ。
+    async fn start_call(&mut self, seg: String, needle: Option<String>, text: String) {
+        self.up().await;
+        let before: BTreeSet<Id> = self
+            .core()
+            .ledger_bodies()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let core = self.core().clone();
+        self.shared
+            .push_hanging(needle, text, Box::new(move || core.hold(true)));
+        self.core().hold(false);
+        let mut waited = 0;
+        while !self.shared.hang_waiting() && waited < 1_000 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waited += 1;
+        }
+        if !self.shared.hang_waiting() {
+            self.shared.clear();
+            self.shared.clear_on_stop();
+            self.core().hold(true);
+            self.fail(format!("call {seg}: the core did not call the segment"));
+            return;
+        }
+        // 忘れるが世代を進めた直後 (ロックを取る前) で少し止め、止めた呼び出しの保存を先に走らせる。保存が忘れるの
+        // 途中の印を待たなければ、止めた呼び出しの台帳が忘れるの前に書かれて掃除を受けて残り、伏せ字にしたときに
+        // 捨てられない (04 §7.2 の「止めた区切りの呼び出しの台帳」の回帰の試験。待ちを外すと redact の型が落ちる)。
+        let pause: PointHook = Arc::new(|p| {
+            if p == "forget_touched" {
+                // worker の待ち行列をほかのスレッドへ渡してから眠る (世代を進めて起こした裏の task は、この worker の
+                // 待ち行列に入るので、そのまま眠ると、眠りが明けるまで動けない)。
+                tokio::task::block_in_place(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                });
+            }
+        });
+        self.core().record_points(Some(pause));
+        // ここまでに出たイベントを読んでから数え始める (呼び出しの前の手順の休みを数えない)。
+        self.drain();
+        let rested = self.live().rested;
+        self.in_call = Some(InCall {
+            seg,
+            before,
+            rested,
+        });
+    }
+
+    /// `call` の後の台帳の段: 答えを積み直さず、止めた呼び出しが手順を終えるまで待ち、書いた台帳 (か、書かなかった
+    /// こと) を名前に結ぶ。
+    async fn called_ledger(&mut self, name: &str, seg: &str, l: &Table) {
+        let Some(c) = self.in_call.take() else {
+            return;
+        };
+        if !self.shared.hang_dropped() {
+            self.fail(format!("ledger {name}: the call of {seg} was not stopped"));
+            self.shared.clear_on_stop();
+            self.core().hold(true);
+        }
+        let live = self.live();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while live.rested <= c.rested {
+                match live.rx.recv().await {
+                    Some(ev) => live.note(&ev),
+                    None => return false,
+                }
+            }
+            true
+        })
+        .await
+        .unwrap_or(false);
+        if !ended {
+            self.fail(format!(
+                "ledger {name}: the stopped call of {seg} did not end"
+            ));
+            return;
+        }
+        self.core().settle().await;
+        self.bind_ledger(name, seg, l, &c.before, true);
     }
 
     /// 区切り `segment` の台帳を、コアが書いた最新の台帳を型にして、今の選択と段の出力で書く (コアを閉じて書く)。
@@ -1133,6 +1325,12 @@ impl Run {
                 return;
             }
         };
+        if let Some((seg, needle, text)) = self.deferred_call.take() {
+            self.start_call(seg, needle, text).await;
+            if self.in_call.is_none() {
+                return;
+            }
+        }
         self.core().command(Command::ForgetUnit {
             target,
             options,
@@ -2436,7 +2634,7 @@ async fn run_case(file: &str, id: &str) {
         let mut run = Run::new(id, mode, strings(case.get("markers")));
         run.precompute = prefetching(&steps);
         for (i, s) in steps.iter().enumerate() {
-            run.step(s, steps.get(i + 1)).await;
+            run.step(s, &steps[i + 1..]).await;
         }
         problems.extend(run.finish().await);
     }
@@ -2527,7 +2725,7 @@ async fn run_fault(
         run.had_forget = true;
     }
     for (i, s) in steps.iter().enumerate().skip(at + 1) {
-        run.step(s, steps.get(i + 1)).await;
+        run.step(s, &steps[i + 1..]).await;
     }
     let problems = run.finish().await;
     drop(work);
@@ -2560,7 +2758,7 @@ async fn crash_child() {
         .position(|s| crash_step(s, &spec.point))
         .expect("a crash step");
     for (i, s) in steps.iter().enumerate().take(at) {
-        run.step(s, steps.get(i + 1)).await;
+        run.step(s, &steps[i + 1..]).await;
     }
     run.prepare_crash(&plan, &spec.work).await;
     run.defer_start = plan.at_start;
@@ -2569,7 +2767,7 @@ async fn crash_child() {
         serde_json::to_vec(&run.save(at)).expect("json"),
     )
     .expect("write the state");
-    run.step(&steps[at], steps.get(at + 1)).await;
+    run.step(&steps[at], &steps[at + 1..]).await;
     if plan.compacting {
         crash::reached();
     }
@@ -2702,6 +2900,15 @@ async fn fi13_delete_group_missing_its_end_line() {
 #[tokio::test(flavor = "multi_thread")]
 async fn fi06_torn_delete_group() {
     run_case("faults.toml", "FI06").await;
+}
+
+/// B2 の途中の忘れる: 飛んでいる区切りの呼び出しを止めて確かめてからスロットの消去を求め、止めた呼び出しの
+/// `partial` の台帳にも書く前の掃除が当たる。伏せ字にしたときは改訂の番号が合わずに捨てる。
+///
+/// verifies: 09 §4 (B2 の途中の忘れる), 04 §4 (台帳を書く前の確かめと掃除), 04 §5.2.1 (止められたとき), 04 §7.2 (順、止めた区切りの呼び出しの台帳), 04 §7.5 (読んだ後に足された忘れる), AC-FR-318-1
+#[tokio::test(flavor = "multi_thread")]
+async fn fi07_forget_during_b2() {
+    run_case("faults.toml", "FI07").await;
 }
 
 /// 当て直しがターンの伏せ字の行をジャーナルに書いた後・コミットの前で止めても、次の起動で取り込みと当て直しが同じ

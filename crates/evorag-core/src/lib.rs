@@ -338,6 +338,9 @@ struct Inner {
     /// 放さない。統合のほか、事実への指示・出典の無い事実の掃除・忘れる・`rebuild --facts` も取る。
     /// 落とされない保存の task には、spawn の前に取った鍵 (`lock_owned`) を渡す。
     facts_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 忘れるの途中の印 (`State::forgetting`) を下ろしたことの知らせ。台帳の保存が、印が下りるのを待つ (04 §7.2 の
+    /// 「止めた区切りの呼び出しの台帳」)。
+    forget_done: tokio::sync::Notify,
     /// 埋め込みのサーバに断られた・読めないチャンク (このプロセスの間は飛ばす)。
     embed_skip: Mutex<std::collections::HashSet<Id>>,
     /// 終えたのにまだ要るので待たせている裏の処理の手順と、その時刻 (04 §4 の「繰り返しを防ぐ」)。
@@ -770,6 +773,7 @@ impl Core {
             fact_table: Mutex::new(fact_table::State::default()),
             profile: Mutex::new(profile::State::default()),
             facts_lock: Arc::new(tokio::sync::Mutex::new(())),
+            forget_done: tokio::sync::Notify::new(),
             precompute: cfg.precompute,
             backoff: Mutex::new(std::collections::HashMap::new()),
             startup_done: std::sync::atomic::AtomicBool::new(false),
@@ -2358,7 +2362,7 @@ fn is_running(inner: &Inner) -> bool {
 }
 
 /// `/forget` を実行しているか (その間は生成を始めない)。
-fn forgetting(inner: &Inner) -> bool {
+pub(crate) fn forgetting(inner: &Inner) -> bool {
     inner
         .state
         .lock()
