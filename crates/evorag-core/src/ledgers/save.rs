@@ -213,8 +213,13 @@ pub(super) async fn save(
             Ok(req) => req,
             Err(saved) => return saved,
         };
+        // 観測の点 (試験のため): 台帳の `Immediate` のコミットの前と後 (09 §4 の台帳の書き込みの前後の強制終了)。
+        worker.points.mark("ledger_before_write");
         match crate::write_outcome(&worker, req).await {
-            Ok(_) => Saved::Written,
+            Ok(_) => {
+                worker.points.mark("ledger_commit");
+                Saved::Written
+            }
             Err(e) => {
                 // 読んでから書くまでに、ターンが変わった・消えた (伏せ字・削除)。古い本文から作った台帳を捨てる。
                 tracing::info!(error = %e, "a ledger was discarded (its turns changed while it was made)");

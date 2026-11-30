@@ -36,7 +36,12 @@
 //! - **障害の注入** (`faults.toml` の `points`): 点ごとに、子のプロセスで `crash` の段の点まで流して強制終了し、残りの段を
 //!   親で流す (`crash.rs`)。書き手の 1 つの依頼の中の点は、強制終了の後のファイルの形を作って模す。`import-v04` と
 //!   `reset` の点は、本体の試験の口 (`SwapHooks`・`RunHooks`) で止める。`points` の無い事例の `crash = "<点>"` の段も、
-//!   その点の回として同じように流す。
+//!   その点の回として同じように流す。台帳の書き込みの前後の点は、偽のサーバが出力を途中まで流して待つ間
+//!   (`call_in_flight`) か、本体の観測の点 (`ledger_before_write`・`ledger_commit`) で止める。
+//! - **`sleep` の停止** (`interrupt`): 本体に `evorag sleep` の命令がまだ無いので、同じ段取りをコアの口で模す (コアを
+//!   起動し直し、止めを解き、最初の区切りの呼び出しを逐次表示の途中で待たせる)。`ctrl_c` は利用者の中止の操作
+//!   (`hold(true)`) を送ってストリームが落とされるまでの時間を測り、07 §5 の規則で終了コードをコアの状態から決める。
+//!   `kill` は点 `call_in_flight` の `crash` の段として子のプロセスで流す。
 //!
 //! 失敗の文は事例の ID と、違った期待の項目を示す。値は事例のファイルにある文字列のほかは出さない。
 
@@ -125,6 +130,19 @@ const SKIPPED_FIELDS: &[(&str, &str, &str)] = &[
          裏の処理が S1 を呼び直す。事例にその台帳の段が無いので、出力の無い答えで終える",
     ),
     (
+        "FI10",
+        "exit",
+        "本体の口が無い: `evorag sleep` の命令がまだ無い (08 の M5.2 の残り)。走らせる側が 07 §5 の規則をコアの状態に \
+         当てて決めた値は、命令の終了コードを確かめたことにならないので比べない。命令を入れる PR で、CLI の経路で比べる",
+    ),
+    (
+        "FI10",
+        "extra_call.S2",
+        "事例の時機: S2 は L1 の段の前に閉じているので、L1 の段の裏の処理は S1 に続けて S2 も呼ぶ (最初の往復の順)。事例の \
+         S2 の呼び出しは `sleep` の段のもので、L1 の段には出力が無いので、出力の無い答え (4xx) で終え、台帳を書かせない \
+         (`sleep` の段はコアを起動し直すので、S2 をまた呼ぶ)",
+    ),
+    (
         "FI11",
         "reach.reapply_after_turn_line",
         "K1 から戻した後の起動では、ジャーナルの取り込みが忘れるの組 (伏せ字の後のターンの行を含む) を当てるので、当て直しは \
@@ -134,6 +152,8 @@ const SKIPPED_FIELDS: &[(&str, &str, &str)] = &[
 
 /// 事例 `case` で項目 `field` を比べないか。
 fn skipped(case: &str, field: &str) -> bool {
+    // 注入の点の回 (`FI10 @call_in_flight`) と型の回 (`FG03 [fallback]`) も、事例の ID で引く。
+    let case = case.split([' ', '@', '[']).next().unwrap_or(case);
     SKIPPED_FIELDS
         .iter()
         .any(|(c, f, _)| (*c == "*" || *c == case) && *f == field)
@@ -478,6 +498,13 @@ struct Run {
     /// 子のプロセスで、止める段を流している (状態を書き直す場所と段の番号)。`import_v04`・`reset` の段は、止める点
     /// の直前に状態を書き直し、本体の試験の口で止める。
     crashing: Option<(PathBuf, usize)>,
+    /// 強制終了した `crash` の台帳の段 (子が台帳を名前に結ぶ前に止まった)。続く `restart` の段で、書かれた台帳 (か、
+    /// 書かれなかったこと) に結ぶ。
+    crashed_ledger: Option<Table>,
+    /// 直前の `sleep` の `interrupt = "ctrl_c"` の終了コード (`exit`) と、停止の操作から裏の要求が止まるまでの
+    /// ミリ秒 (`stop_within_ms`)。
+    exit: Option<i64>,
+    stop_ms: Option<u128>,
 }
 
 /// データ根のファイルの要約 (相対パス → (SHA-256, 更新時刻))。ロックのファイルは除く。
@@ -624,6 +651,9 @@ impl Run {
             surround: None,
             was_reset: false,
             crashing: None,
+            crashed_ledger: None,
+            exit: None,
+            stop_ms: None,
         }
     }
 
@@ -974,8 +1004,11 @@ impl Run {
         } else if let Some(op) = step.get("op").and_then(Value::as_table) {
             self.refused = None;
             let ledger_next = next.is_some_and(|n| n.contains_key("ledger"));
-            if str_of(op, "kind") == Some("sleep") && ledger_next && !op.contains_key("interrupt") {
-                return;
+            if str_of(op, "kind") == Some("sleep") && ledger_next {
+                if !op.contains_key("interrupt") {
+                    return;
+                }
+                self.fail("the runner does not stream a ledger step into an interrupted `sleep`");
             }
             self.op(op).await;
         } else if let Some(e) = step.get("expect").and_then(Value::as_table) {
@@ -1054,6 +1087,16 @@ impl Run {
             .collect();
         let needle = self.needle(&pairs);
         let n = self.requests();
+        if self.crashing.is_some() && self.point.as_deref() == Some("call_in_flight") {
+            // 子のプロセスの止める段: 出力を閉じの `}` の前まで流して待たせ、逐次表示の受信中に強制終了する。
+            let mut text = b2_output(l);
+            text.pop();
+            if self.hang_call(needle, text).await {
+                crash::reached();
+            }
+            self.fail(format!("ledger {name}: the core did not call {seg}"));
+            return;
+        }
         self.shared
             .push(Answer::Ledger, needle, finished(&b2_output(l)));
         let called = self.core().segments_to_call().contains(&segment);
@@ -1291,6 +1334,120 @@ impl Run {
         });
     }
 
+    /// 区切りの呼び出しを、本文 `text` を流してから止められるまで待つ答えで受け、止めを解いて、コアが逐次表示の続きを
+    /// 待つまで待つ (待ったら真)。落とされても裏の処理を止めない (止める操作は呼び手がする)。待たなければ、答えを
+    /// 捨てて止める。
+    async fn hang_call(&mut self, needle: Option<String>, text: String) -> bool {
+        self.shared.push_hanging(needle, text, Box::new(|| {}));
+        self.core().hold(false);
+        let mut waited = 0;
+        while !self.shared.hang_waiting() && waited < 1_000 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waited += 1;
+        }
+        if self.shared.hang_waiting() {
+            return true;
+        }
+        self.shared.clear();
+        self.shared.clear_on_stop();
+        self.core().hold(true);
+        false
+    }
+
+    /// `sleep` の `interrupt` (`evorag sleep` の途中の停止と強制終了、09 §4)。本体に `evorag sleep` の命令がまだ無いので、
+    /// 同じ段取りをコアの口で模す: 別のプロセスとして起動し直し (開くときの手順、07 §5)、止めを解いて裏の処理を
+    /// 流し、最初の区切りの呼び出しを逐次表示の途中で待たせる (事例にこの呼び出しの出力が無いので、本文を流さない)。
+    ///
+    /// - `ctrl_c`: 利用者の中止の操作 (`hold(true)`。04 §4 の「譲る」と同じく、手順が自分で要求を止めて、止めた
+    ///   ところまでを書く) を送り、ストリームが落とされるまでの時間 (`stop_within_ms`) を測る。手順が終えるのを
+    ///   待ってから、07 §5 の終了コード (`exit`) をコアの状態から決めて閉じる (止めたか、呼ぶ区切りが残れば 1、
+    ///   ほかは 0)。
+    /// - `kill`: 子のプロセスで、受信中に強制終了する (点 `call_in_flight` の `crash` の段として流す。[`crash_step`])。
+    async fn sleep_interrupted(&mut self, how: &str) {
+        self.exit = None;
+        self.stop_ms = None;
+        match how {
+            "ctrl_c" => {}
+            "kill" if self.crashing.is_some() => {}
+            "kill" => {
+                self.fail("sleep: `kill` runs only as the crash step of a child");
+                return;
+            }
+            other => {
+                self.fail(format!("sleep: the runner does not send `{other}`"));
+                return;
+            }
+        }
+        self.close().await;
+        self.up().await;
+        self.checkpoint();
+        self.check_governed();
+        let Some(first) = self.core().segments_to_call().first().copied() else {
+            self.fail("sleep: no segment to call");
+            return;
+        };
+        let seg = self.segment_name(first);
+        let needle = self
+            .segments
+            .get(&seg)
+            .cloned()
+            .and_then(|p| self.needle(&p));
+        let n = self.requests();
+        if !self.hang_call(needle, String::new()).await {
+            self.fail(format!("sleep: the core did not call {seg}"));
+            return;
+        }
+        self.note_b2(&seg, n);
+        if how == "kill" {
+            crash::reached();
+        }
+        // ここまでに出たイベントを読んでから、手順の休みを数え始める。
+        self.drain();
+        let rested = self.live().rested;
+        let asked = std::time::Instant::now();
+        self.core().hold(true);
+        let mut waited = 0;
+        while !self.shared.hang_dropped() && waited < 500 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waited += 1;
+        }
+        self.stop_ms = self
+            .shared
+            .hang_dropped_at()
+            .map(|t| t.saturating_duration_since(asked).as_millis());
+        let live = self.live();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while live.rested <= rested {
+                match live.rx.recv().await {
+                    Some(ev) => live.note(&ev),
+                    None => return false,
+                }
+            }
+            true
+        })
+        .await
+        .unwrap_or(false);
+        if !ended {
+            self.fail("sleep: the stopped step did not end");
+        }
+        self.core().settle().await;
+        let stopped = self.shared.hang_dropped();
+        let remaining = self.core().segments_to_call().len();
+        self.exit = Some(i64::from(stopped || remaining > 0));
+        self.close().await;
+    }
+
+    /// 強制終了した `crash` の台帳の段を、起動し直した後に、書かれたその区切りの台帳 (か、書かれなかったこと) に結ぶ。
+    fn bind_crashed(&mut self) {
+        let Some(l) = self.crashed_ledger.take() else {
+            return;
+        };
+        let name = str_of(&l, "name").expect("name").to_owned();
+        let seg = str_of(&l, "seg").expect("seg").to_owned();
+        let before: BTreeSet<Id> = self.ledgers.values().copied().collect();
+        self.bind_ledger(&name, &seg, &l, &before, true);
+    }
+
     /// `call` の後の台帳の段: 答えを積み直さず、止めた呼び出しが手順を終えるまで待ち、書いた台帳 (か、書かなかった
     /// こと) を名前に結ぶ。
     async fn called_ledger(&mut self, name: &str, seg: &str, l: &Table) {
@@ -1369,12 +1526,10 @@ impl Run {
             // `order = "shuffle"` は SKIPPED_FIELDS の `order` (乱さずに導く)。
             "derive" => self.background().await,
             "jobs" => self.background().await,
-            "sleep" => {
-                if op.contains_key("interrupt") {
-                    self.fail("the runner does not interrupt `sleep`");
-                }
-                self.background().await;
-            }
+            "sleep" => match str_of(op, "interrupt") {
+                None => self.background().await,
+                Some(how) => self.sleep_interrupted(how).await,
+            },
             "forget" => self.forget(op).await,
             "private" => self.private(op).await,
             "prefetch" => self.prefetch(op).await,
@@ -1390,6 +1545,7 @@ impl Run {
                 }
                 if !self.v04 {
                     self.up().await;
+                    self.bind_crashed();
                 }
             }
             "reset" => self.reset().await,
@@ -2244,6 +2400,8 @@ impl Run {
             "root",
             "others_intact",
             "config_kept",
+            "exit",
+            "stop_within_ms",
         ];
         for k in e.keys() {
             if !KNOWN.contains(&k.as_str()) && !skipped(&self.case, k) {
@@ -2331,6 +2489,22 @@ impl Run {
             self.compare_backups(want);
         }
         self.compare_root_items(e).await;
+        if let Some(want) = e.get("exit").and_then(Value::as_integer)
+            && !skipped(&self.case, "exit")
+        {
+            match self.exit {
+                Some(have) if have == want => {}
+                Some(have) => self.fail(format!("exit: {have}")),
+                None => self.fail("exit: no command ran before"),
+            }
+        }
+        if let Some(limit) = e.get("stop_within_ms").and_then(Value::as_integer) {
+            match self.stop_ms {
+                Some(ms) if i128::try_from(ms).is_ok_and(|ms| ms <= i128::from(limit)) => {}
+                Some(ms) => self.fail(format!("stop_within_ms: stopped after {ms} ms")),
+                None => self.fail("stop_within_ms: no background request was stopped"),
+            }
+        }
         let mut points = std::mem::take(&mut self.points);
         points.extend(self.core().take_points());
         if let Some(want) = e.get("events") {
@@ -3759,6 +3933,9 @@ fn has_op(steps: &[Table], kind: &str) -> bool {
 
 /// 段が、注入の点 `point` の回の `crash` の段か (`crash = true` か、その点の名前)。
 fn crash_step(step: &Table, point: &str) -> bool {
+    if sleep_kill(step) {
+        return point == "call_in_flight";
+    }
     let body = step
         .get("op")
         .or_else(|| step.get("ledger"))
@@ -3768,6 +3945,14 @@ fn crash_step(step: &Table, point: &str) -> bool {
         Some(Value::String(p)) => p == point,
         _ => false,
     }
+}
+
+/// 段が `op = { kind = "sleep", interrupt = "kill" }` か (`evorag sleep` の強制終了。点 `call_in_flight` の `crash` の段
+/// として流す)。
+fn sleep_kill(step: &Table) -> bool {
+    step.get("op").and_then(Value::as_table).is_some_and(|op| {
+        str_of(op, "kind") == Some("sleep") && str_of(op, "interrupt") == Some("kill")
+    })
 }
 
 /// 強制終了の後に、ジャーナルの最後の組のどの行を残すか (書き手の中の点を、ファイルの形で模す、`crash.rs`)。
@@ -3811,6 +3996,12 @@ fn fault_plan(point: &str) -> Option<Plan> {
         offline: false,
     };
     Some(match point {
+        // 台帳の書き込みの前後 (`ledger` の段) と `evorag sleep` の強制終了: 呼び出しの途中は、偽のサーバが出力を途中まで
+        // 流して待つ間に止める ([`Run::ledger`]・[`Run::sleep_interrupted`])。コミットの前と後は、本体の観測の点
+        // (台帳の書き込みの依頼を出す直前と、コミットを終えた直後) で止める。
+        "call_in_flight" => plan(None, None, None),
+        "before_ledger_commit" => plan(Some(("ledger_before_write", 1)), None, None),
+        "after_ledger_commit" => plan(Some(("ledger_commit", 1)), None, None),
         "after_journal_group" | "before_txn_commit" => {
             plan(commit, Some(F::FailSwap { nth: 0 }), Some(Keep::All))
         }
@@ -3915,6 +4106,10 @@ async fn run_case(file: &str, id: &str) {
                 points.push(p.clone());
             }
         }
+        // `evorag sleep` の強制終了 (`interrupt = "kill"`) は、点 `call_in_flight` の回として流す。
+        if steps.iter().any(sleep_kill) {
+            points.push("call_in_flight".to_owned());
+        }
     }
     let mut problems = Vec::new();
     for mode in modes {
@@ -4011,6 +4206,9 @@ async fn run_fault(
     let at = state.step;
     run.resume(state);
     run.case = format!("{id} @{point}");
+    if killed && let Some(l) = steps[at].get("ledger").and_then(Value::as_table) {
+        run.crashed_ledger = Some(l.clone());
+    }
     // 止めた段の、走らせる側の覚え (操作は子が途中まで行った)。
     if let Some(op) = steps[at].get("op").and_then(Value::as_table) {
         match str_of(op, "kind") {
@@ -4288,6 +4486,24 @@ async fn fi08_import_v04_stopped_midway() {
 #[tokio::test(flavor = "multi_thread")]
 async fn fi09_reset_stopped_midway() {
     run_case("faults.toml", "FI09").await;
+}
+
+/// 台帳の書き込みの前後 (呼び出しの途中・コミットの前・コミットの後) で止めても、コミットした台帳は残り、コミットの
+/// 前の区切りは台帳が無いものとして呼び直す。会話とほかの区切りの台帳は失わない。
+///
+/// verifies: 09 §4 (台帳の書き込みの前後の強制終了), 04 §5.2.1 (台帳の有効性と needs_call), 03 §3.4, AC-FR-313-2
+#[tokio::test(flavor = "multi_thread")]
+async fn fi01_ledger_write_stopped() {
+    run_case("faults.toml", "FI01").await;
+}
+
+/// `evorag sleep` の途中の停止 (Ctrl+C) では 1 秒以内に裏の要求が止まり、書き終えた台帳が残って 1 で終わる。強制終了
+/// でも会話と台帳を失わない。
+///
+/// verifies: 09 §4 (evorag sleep の途中の停止と強制終了), 04 §4 (手動の実行), 07 §5 (evorag sleep), AC-FR-319-1
+#[tokio::test(flavor = "multi_thread")]
+async fn fi10_sleep_interrupted() {
+    run_case("faults.toml", "FI10").await;
 }
 
 /// 当て直しがターンの伏せ字の行をジャーナルに書いた後・コミットの前で止めても、次の起動で取り込みと当て直しが同じ
