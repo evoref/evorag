@@ -33,6 +33,7 @@ mod note;
 mod prefilter;
 pub mod profile;
 mod read;
+mod redo;
 mod rules;
 mod segment;
 pub mod segment_keys;
@@ -100,10 +101,10 @@ pub use kinds::{
     ChunkBody, DEGRADED_EMBED_DEADLINE, DEGRADED_NO_EMBED, DEGRADED_NO_INDEX, DEGRADED_NO_RERANK,
     DEGRADED_NO_THRESHOLD, DEGRADED_RERANK_DEADLINE, DEGRADED_RERANK_ERROR, DEGRADED_RERANK_SLOW,
     EmbeddingBody, FEEDBACK_ATTACH, FEEDBACK_IRRELEVANT, GenerationRecord, JOB_FORGET_BACKUPS,
-    JOB_PURGE_BACKUPS, JOB_PURGE_INDEXES, JobBody, KIND_CHUNK, KIND_EMBEDDING, KIND_JOB,
-    KIND_MODEL_BINDING, KIND_MODEL_PROBE, KIND_RECALL_FEEDBACK, KIND_SESSION, KIND_SETTING,
-    KIND_SIGNAL, KIND_THRESHOLD, KIND_TURN, METHOD_BUNDLED, ModelBindingBody, ModelOrigin,
-    ModelProbeBody, NoteBody, PREFETCH_NONE, Packed, PrefetchObs, QueryObs,
+    JOB_PURGE_BACKUPS, JOB_PURGE_INDEXES, JOB_REDO_LEDGERS, JobBody, KIND_CHUNK, KIND_EMBEDDING,
+    KIND_JOB, KIND_MODEL_BINDING, KIND_MODEL_PROBE, KIND_RECALL_FEEDBACK, KIND_SESSION,
+    KIND_SETTING, KIND_SIGNAL, KIND_THRESHOLD, KIND_TURN, METHOD_BUNDLED, ModelBindingBody,
+    ModelOrigin, ModelProbeBody, NoteBody, PREFETCH_NONE, Packed, PrefetchObs, QueryObs,
     RECALL_BEFORE_UTTERANCE, RECALL_SEPARATE_MESSAGE, REL_CHUNK_OF, REL_EMBEDDING_OF,
     REL_FEEDBACK_ANSWER, REL_FEEDBACK_TARGET, REL_IN_SESSION, REL_REPLY_TO, REL_TARGET, ROLE_CHAT,
     ROLE_EMBED, ROLE_MEMORY, ROLE_RERANK, RecallCandidate, RecallDecision, RecallFeedbackBody,
@@ -142,6 +143,7 @@ pub use read::{
     load_threshold, pending_user_turns, session_turns, session_turns_counted,
     turns_without_session,
 };
+pub use redo::{RedoJob, RedoPlan, RedoSegment, plan_calls, redo_ids, redo_jobs, redo_remove_ops};
 pub use rules::{
     Attribute, Attributes, Cardinality, CommonRules, CorrectionRules, LanguageRules,
     MAX_VALUE_CHARS, Prefilter, Quote, RULE_LANGUAGES, ReadingRules, SafetyRules,

@@ -6,10 +6,11 @@ use std::sync::Arc;
 use evorag_memory::b2;
 use evorag_memory::corrections::CORRECTION_V1;
 use evorag_memory::{
-    KIND_PROPOSAL, KIND_TURN, LedgerBody, LedgerRead, LedgerStatus, RuleVersions, ScrubContext,
-    SegmentBody, TurnTexts, ledger_valid, read_ledger, scrub_ledger, turn_rev_checked,
+    KIND_PROPOSAL, KIND_TURN, LedgerBody, LedgerRead, LedgerStatus, RedoJob, RuleVersions,
+    ScrubContext, SegmentBody, TurnTexts, ledger_valid, read_ledger, scrub_ledger,
+    turn_rev_checked,
 };
-use evorag_store::{Envelope, Read, ReadTxn};
+use evorag_store::{Envelope, Read, ReadTxn, WriteRequest};
 use evorag_types::Id;
 
 use super::Target;
@@ -205,6 +206,7 @@ pub(super) async fn save(
                 let ops = evorag_memory::ledger_embedding_deletes(&r, e.id).map_err(|_| Saved::Discarded)?;
                 req.ops.extend(ops);
             }
+            req.ops.extend(redo_done_ops(&r, &body, &*w.clock));
             Ok(req)
         })
         .await
@@ -228,6 +230,63 @@ pub(super) async fn save(
         }
     });
     task.await.unwrap_or(Saved::Discarded)
+}
+
+/// 呼び直しの job (`evorag rebuild --ledgers`) から、書く台帳の区切りを外す操作 (04 §5.2.1 の「呼び直しの job」の外す
+/// 時機)。台帳を今の選択で `complete` か `failed` で書くときだけ、台帳を書く依頼と同じ `Immediate` に入れる (`partial`
+/// と捨てた台帳では外さず、次の機会に呼び直す)。job を読めなければ外さない (次の機会に呼び直すだけで、台帳は書く)。
+fn redo_done_ops(
+    r: &ReadTxn<'_>,
+    body: &LedgerBody,
+    clock: &dyn evorag_types::Clock,
+) -> Vec<evorag_store::WriteOp> {
+    let Some(seg) = body.segment else {
+        return Vec::new();
+    };
+    if !matches!(body.status(), LedgerStatus::Complete | LedgerStatus::Failed) {
+        return Vec::new();
+    }
+    let jobs = match evorag_memory::redo_jobs(r) {
+        Ok(j) => j,
+        Err(e) => {
+            tracing::warn!(error = %e, "the ledger redo job could not be read; the segment stays in it");
+            return Vec::new();
+        }
+    };
+    match evorag_memory::redo_remove_ops(&jobs, &BTreeSet::from([seg]), clock.now()) {
+        Ok(ops) => ops,
+        Err(e) => {
+            tracing::warn!(error = %e, "the ledger redo job could not be updated; the segment stays in it");
+            Vec::new()
+        }
+    }
+}
+
+/// 呼び直しの job から、無くなった区切り (`gone`) を呼ばずに外す (04 §5.2.1 の「呼び直しの job」)。呼ぶ側は、job を
+/// 読んだ時から単位を書く経路のロックを持つ (その間に job を書き換えない)。外したら真。
+pub(super) async fn drop_gone(inner: &Arc<Inner>, jobs: &[RedoJob], gone: &[Id]) -> bool {
+    let remove: BTreeSet<Id> = gone.iter().copied().collect();
+    let ops = match evorag_memory::redo_remove_ops(jobs, &remove, inner.clock.now()) {
+        Ok(ops) if !ops.is_empty() => ops,
+        Ok(_) => return false,
+        Err(e) => {
+            tracing::warn!(error = %e, "the ledger redo job could not be updated");
+            return false;
+        }
+    };
+    match crate::write_outcome(inner, WriteRequest::background_durable(ops)).await {
+        Ok(_) => {
+            tracing::info!(
+                segments = remove.len(),
+                "segments that no longer exist were dropped from the ledger redo job"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "the ledger redo job could not be updated");
+            false
+        }
+    }
 }
 
 /// 直前の選択の model_key (06 §3.1 の履歴の前の model_key。`llm.memory` を設定したときは memory の、しないときは
