@@ -4057,15 +4057,18 @@ pub(crate) fn conversation(inner: &Inner, session: Id, user_turn: Id) -> Convers
         .as_ref()
         .and_then(|r| evorag_memory::session_turns(r, session).ok())
         .unwrap_or_default();
-    // 忘れるの指示と合わないターンの本文は送らず、伏せ字の印だけにする (04 §7.2)。確かめられなければ、忘れるの
-    // 指示の掛かるターンを確かめられないので、本文を送らない側に倒す。
+    // 忘れるの指示と合わないターンの本文は送らず、伏せ字の印だけにする (04 §7.2)。伏せ字にしないで忘れた範囲は
+    // `[非表示]` にする (04 §7.1 の「今のセッションの履歴」。private は残す)。確かめられなければ、忘れるの指示の
+    // 掛かるターンを確かめられないので、本文を送らない側に倒す。
     match rtx
         .as_ref()
         .and_then(|r| masking::Hide::load(r, inner.language))
     {
         Some(hide) => {
             for t in &mut turns {
-                hide.withhold(t);
+                if !hide.withhold(t) {
+                    hide.hide_forgotten(t);
+                }
             }
         }
         None => {

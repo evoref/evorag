@@ -15,7 +15,7 @@ use evorag_memory::{
     DirectiveSet, ForgetKey, KIND_PROPOSAL, KIND_SEGMENT, KIND_TURN, KIND_UNIT,
     LOOKUP_LEDGER_SEGMENT, LOOKUP_SEGMENT_SESSION, LOOKUP_UNIT_SRC, LedgerBody, LedgerStatus,
     Masker, PrivateUnit, SegmentBody, Turn, TurnForgets, TurnRole, TurnText, UnitBody,
-    hidden_marker, redaction_marker, turn_rev,
+    apply_ranges, hidden_marker, redaction_marker, turn_rev,
 };
 use evorag_store::key::Part;
 use evorag_store::{LookupRange, Read, ReadTxn};
@@ -293,6 +293,26 @@ impl Hide {
         }
         turn.body.text = self.redaction.to_owned();
         true
+    }
+
+    /// 伏せ字にしないで忘れた範囲 (`[非表示]` の範囲) を、ターン `turn` の本文に当てる (04 §7.1 の「今のセッションの
+    /// 履歴」: 今のセッションの履歴を chat に送るときも、忘れた値は伏せる。private は今のセッションの履歴に残すので
+    /// 当てない)。指示と合わないターン ([`Self::excluded`]) は、呼び手が先に [`Self::withhold`] で伏せ字の印にする。
+    /// 範囲を求められないターンは、本文の全体を `[非表示]` にする (伏せる側に倒す)。
+    pub(crate) fn hide_forgotten(&self, turn: &mut Turn) {
+        if !self.forget_turns.contains(&turn.envelope.id) || self.excluded(&turn.envelope) {
+            return;
+        }
+        match self.forgets.hidden_ranges(
+            turn.envelope.id,
+            &turn.body.text,
+            turn_rev(&turn.envelope),
+            self.redaction,
+        ) {
+            Some(ranges) if ranges.is_empty() => {}
+            Some(ranges) => turn.body.text = apply_ranges(&turn.body.text, &ranges, self.marker),
+            None => self.marker.clone_into(&mut turn.body.text),
+        }
     }
 
     /// `turns` の本文に置き換えを当てる (往復ごとに)。除くターンの本文は空にする (呼び手は、使う前に
