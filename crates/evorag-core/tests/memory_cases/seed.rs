@@ -1,4 +1,5 @@
-//! コアを閉じている間に、v0.5 の根へ事例の会話・点検の結果・隔離・退避を書く口と、退避の写しを読む口。
+//! コアを閉じている間に、v0.5 の根へ事例の会話・点検の結果・隔離・退避を書く口と、退避の写しを読む口。取り込みの
+//! 前の段 (`import_v04`) では、同じ口で v0.4 の根 (形式の版 `0.3`、v0.4.0 が書いた根) に書く。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,13 +16,15 @@ use evorag_types::{Clock, Id, IdGen, ManualClock, Timestamp, UuidV7Gen};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-/// 書き手を持って開いた v0.5 の根。
+/// 書き手を持って開いた v0.5 の根 (か、取り込みの前の v0.4 の根)。
 pub struct Seed {
     pub store: Arc<Store>,
     handle: WriterHandle,
     thread: Option<std::thread::JoinHandle<()>>,
     pub clock: Arc<ManualClock>,
     ids: Arc<UuidV7Gen>,
+    /// 書く記録の版 (封筒の `writer`)。
+    version: &'static str,
 }
 
 /// 開く (無ければ作る)。
@@ -42,6 +45,21 @@ pub fn open_store(root: &Path, clock: Arc<ManualClock>, seed: u64) -> Store {
     .0
 }
 
+/// v0.4 の根を v0.4.0 として開く (無ければ作る。`meta` の書いた版が `0.4.0` になり、`import-v04` が取り込める根に
+/// なる、03 §12.4 の取り込める根の (1))。
+pub fn open_store_v04(root: &Path, clock: Arc<ManualClock>, seed: u64) -> Store {
+    Store::open(OpenOptions {
+        data_root: root.to_path_buf(),
+        evorag_version: "0.4.0".into(),
+        kinds: evorag_memory::kinds_v04(),
+        clock: clock.clone(),
+        ids: Arc::new(UuidV7Gen::with_seed(clock, seed)),
+        config_file: None,
+    })
+    .expect("open the v0.4 root")
+    .0
+}
+
 /// 隔離の記録の本体 (03 §8。`raw` は読めない本体を模した、元の記録の JSON の文字列)。
 #[derive(Serialize)]
 struct Quarantined {
@@ -55,7 +73,19 @@ struct Quarantined {
 impl Seed {
     pub fn open(root: &Path, at: i64, seed: u64) -> Self {
         let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
-        let store = Arc::new(open_store(root, clock.clone(), seed));
+        let store = open_store(root, clock.clone(), seed);
+        Self::with(store, clock, seed, "0.5.0")
+    }
+
+    /// v0.4 の根を開く (取り込みの前の段)。
+    pub fn open_v04(root: &Path, at: i64, seed: u64) -> Self {
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
+        let store = open_store_v04(root, clock.clone(), seed);
+        Self::with(store, clock, seed, "0.4.0")
+    }
+
+    fn with(store: Store, clock: Arc<ManualClock>, seed: u64, version: &'static str) -> Self {
+        let store = Arc::new(store);
         let (writer, handle) = Writer::new(store.clone()).expect("a writer");
         let thread = std::thread::spawn(move || writer.run());
         Self {
@@ -64,6 +94,7 @@ impl Seed {
             thread: Some(thread),
             ids: Arc::new(UuidV7Gen::with_seed(clock.clone(), seed + 100)),
             clock,
+            version,
         }
     }
 
@@ -85,6 +116,14 @@ impl Seed {
             Some(Read::Ok(e)) => e,
             other => panic!("{kind} {id} is not readable: {other:?}"),
         }
+    }
+
+    /// ターンの本文。
+    pub fn turn_text(&self, id: Id) -> String {
+        self.get(KIND_TURN, id)
+            .body_as::<evorag_memory::TurnBody>()
+            .expect("a turn")
+            .text
     }
 
     pub fn session(&self, title: &str) -> Id {
@@ -166,7 +205,7 @@ impl Seed {
     pub fn quarantine(&self, kind: &str, id: Id, copy: bool) {
         let original = self.get(kind, id);
         let now = self.clock.now();
-        let mut q = Envelope::new(self.ids.next_id(), KIND_QUARANTINE, 1, now, "0.5.0");
+        let mut q = Envelope::new(self.ids.next_id(), KIND_QUARANTINE, 1, now, self.version);
         q.set_body(&Quarantined {
             kind: kind.into(),
             id: id.to_string(),
@@ -188,7 +227,7 @@ impl Seed {
     /// 新しい記録を書く (規則を通さない種。本体の版 `v`)。
     pub fn put_new<T: Serialize>(&self, kind: &str, v: u32, body: &T) -> Id {
         let id = self.ids.next_id();
-        let mut env = Envelope::new(id, kind, v, self.clock.now(), "0.5.0");
+        let mut env = Envelope::new(id, kind, v, self.clock.now(), self.version);
         env.set_body(body).expect("a body");
         self.write(vec![WriteOp::Put(env)]);
         id

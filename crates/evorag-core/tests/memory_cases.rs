@@ -13,6 +13,12 @@
 //!   (`ForgetUnit`、04 §7.1)。`derive`・`jobs`・`sleep` は裏の処理を流す。`select` は memory の役割のモデルの記録を
 //!   付け替える (06 §3.2)。`quarantine`・`backup` はコアを閉じて書く。`export` はコアを閉じて、`evorag export` と
 //!   同じ関数で書き出す (03 §11)。
+//! - **取り込み** (`import_v04`): 事例に取り込みの段があれば、データ根を一時のフォルダの `evorag` に置き、外の退避の
+//!   置き場所 (`storage.backup_dir`) を同じフォルダの `backups` にする。取り込みの前の段は v0.4 の根 (v0.4.0 として
+//!   開いた形式の版 `0.3` の根) に書き、v0.4 の事実の表を書き、v0.4 の日次の退避を外の置き場所に作ってから、
+//!   `evorag import-v04` と同じ関数 (`import_and_swap`) で取り込んで入れ替える (03 §12.4)。古い根の処分
+//!   (`dispose_old_root`) はコアの命令 (`DisposeOldRoot`、03 §10.2 と同じ関数) で行う。`changed = true` は、コアを
+//!   閉じて古い根を v0.4.0 として開き、会話を 1 つ足す (取り込みの後に v0.4 で使った)。
 //! - **呼び出し** (`call`) の後に、その区切りの台帳の段までに期待の段しか無ければ、その時点で台帳の段の出力を返す。
 //!   続く台帳の段が無ければ、出力の無い答えを返して要求だけを記録する (`b2_request`)。
 //! - **期待**: README の項目のうち、書いた項目を比べる。比べない項目は [`SKIPPED_FIELDS`] に理由と並べる。
@@ -53,8 +59,9 @@ use evorag_types::api::{
     BackgroundState, Command, Event, FactSubject, ForgetOptions, PrivateScope, UnitAspect,
     UnitList, UnitRef, UnitRow,
 };
-use evorag_types::{Id, ManualClock, Timestamp, UuidV7Gen};
+use evorag_types::{Id, ManualClock, MessageKey, Timestamp, UuidV7Gen};
 use serde_json::{Value as Json, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::UnboundedReceiver;
 use toml::{Table, Value};
 
@@ -371,7 +378,7 @@ struct Run {
     /// `faults.toml` の事例の今の注入の点。
     point: Option<String>,
     /// データ根の一時のフォルダ (子のプロセスでは親が持つので `None`)。
-    _dir: Option<TempDir>,
+    dir: Option<TempDir>,
     root: PathBuf,
     phase: Phase,
     /// これまでに使った最も新しい時刻 (種・コアの時計。戻さない)。
@@ -442,12 +449,21 @@ struct Run {
     export_no: u32,
     /// 最後に書き出せた出力先 (`export` の期待と `scan` の置き場所 `export`)。
     exported: Option<PathBuf>,
-    /// 直前の操作が断られた理由と、断られた書き出しの出力先 (`refused`)。
-    refused: Option<(&'static str, PathBuf)>,
+    /// 直前の操作が断られた理由と、断られた書き出しの出力先 (`refused`。書き出しでない操作は `None`)。
+    refused: Option<(&'static str, Option<PathBuf>)>,
     /// `others` を流せない忘れる (SKIPPED_FIELDS の `forget.others`) の後に、忘れた値を含んだまま残ったターンの
     /// 本文。`scan` は、置き場所のバイト列からこの本文を除いてから目印を探す。
     kept_others: Vec<String>,
+    /// 取り込みの前 (事例に `import_v04` の段があり、まだ流していない)。種は v0.4 の根に書く。
+    v04: bool,
+    /// 外の退避の置き場所 (`storage.backup_dir`。取り込みの事例だけ)。
+    backup_dir: Option<PathBuf>,
+    /// 取り込みの後の古い根の場所と、比べる元のファイルの要約 (`old_root` の `intact`)。
+    old_root: Option<(PathBuf, Files)>,
 }
+
+/// データ根のファイルの要約 (相対パス → (SHA-256, 更新時刻))。ロックのファイルは除く。
+type Files = BTreeMap<String, (String, std::time::SystemTime)>;
 
 /// 子のプロセスが `crash` の段の前に書き、親が強制終了の後に読む状態 (`crash.rs`)。
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -517,7 +533,7 @@ impl Run {
             case: case.to_owned(),
             mode,
             point: None,
-            _dir: dir,
+            dir,
             root,
             phase: Phase::Closed,
             now: 0,
@@ -563,7 +579,22 @@ impl Run {
             exported: None,
             refused: None,
             kept_others: Vec::new(),
+            v04: false,
+            backup_dir: None,
+            old_root: None,
         }
+    }
+
+    /// 取り込みの事例にする: データ根を一時のフォルダの `evorag` に、外の退避の置き場所を `backups` に置き (取り込みは
+    /// データ根のフォルダを同じ親の中で改名する)、取り込みの段までの種を v0.4 の根に書く。
+    fn importing(&mut self) {
+        let base = self
+            .dir
+            .as_ref()
+            .map_or_else(|| self.root.clone(), |d| d.path().to_path_buf());
+        self.root = base.join("evorag");
+        self.backup_dir = Some(base.join("backups"));
+        self.v04 = true;
     }
 
     /// 子のプロセスの状態を書き出す (`crash` の段 `step` の前)。
@@ -680,7 +711,11 @@ impl Run {
             self.close().await;
             self.seed_no += 1;
             self.now += 1_000;
-            let seed = Seed::open(&self.root, self.now, self.seed_no * 1_000);
+            let seed = if self.v04 {
+                Seed::open_v04(&self.root, self.now, self.seed_no * 1_000)
+            } else {
+                Seed::open(&self.root, self.now, self.seed_no * 1_000)
+            };
             if self.key.is_none() {
                 seed.probe("chat", &Self::chat_key());
                 self.key = Some(seed.forget_key());
@@ -699,6 +734,11 @@ impl Run {
         if matches!(self.phase, Phase::Up(_)) {
             return;
         }
+        assert!(
+            !self.v04,
+            "{}: the core starts only after the `import_v04` step",
+            self.case
+        );
         if self.key.is_none() {
             self.seed().await;
         }
@@ -737,7 +777,7 @@ impl Run {
             generation: Generation::default(),
             request_extra: Default::default(),
             reserve_for_output: None,
-            backup_dir: None,
+            backup_dir: self.backup_dir.clone(),
             allow_unsafe_location: false,
             probe: evorag_core::Probe::system(),
             model_name: "test".into(),
@@ -1316,7 +1356,177 @@ impl Run {
                 let digest = seed::read_backup(&dir).digest;
                 self.backups.insert(name, (dir, digest));
             }
+            "import_v04" => self.import_v04(op).await,
+            "dispose_old_root" => self.dispose_old_root(op).await,
             other => self.fail(format!("the runner does not run the op `{other}`")),
+        }
+    }
+
+    /// `import_v04`: 前の段で書いた v0.4 の根に事実の表を書き、v0.4 の日次の退避を外の置き場所に作ってから閉じ、
+    /// `evorag import-v04` と同じ関数 (`import_and_swap`) で取り込んで入れ替える (03 §12.4)。以後の種と起動は、
+    /// 新しい根 (元の名前) で行う。
+    async fn import_v04(&mut self, op: &Table) {
+        use evorag_core::import_v04::{ImportOptions, import_and_swap};
+        if !self.v04 {
+            self.fail("import_v04: the runner imports only once, before the core starts");
+            return;
+        }
+        if str_of(op, "old_root").unwrap_or("kept") != "kept" {
+            self.fail("import_v04: the runner keeps the old root only");
+        }
+        let v04 = op["v04"].as_table().expect("v04");
+        if v04
+            .get("directives")
+            .and_then(Value::as_array)
+            .is_some_and(|d| !d.is_empty())
+        {
+            self.fail("import_v04: the runner does not write v0.4 directives");
+        }
+        let facts = v04
+            .get("facts")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let names = self.names.clone();
+        let seed = self.seed().await;
+        let texts: BTreeMap<String, (Id, String)> = names
+            .into_iter()
+            .map(|(n, id)| (n, (id, seed.turn_text(id))))
+            .collect();
+        let key = self.key.clone().expect("a key");
+        let mut bodies = Vec::new();
+        for f in &facts {
+            let f = f.as_table().expect("a fact");
+            let state = str_of(f, "state").expect("state");
+            let value = str_of(f, "value").expect("value");
+            if state != "Live" {
+                self.fail(format!(
+                    "import_v04: the runner writes only Live v0.4 facts ({value} is {state})"
+                ));
+                continue;
+            }
+            let mut sources = Vec::new();
+            for n in strings(f.get("sources")) {
+                let (turn, text) = texts[n.as_str()].clone();
+                let Some(start) = text.find(value) else {
+                    self.fail(format!("import_v04: {value} is not in the turn {n}"));
+                    continue;
+                };
+                let at = |i: usize| u32::try_from(i).expect("fits");
+                sources.push(evorag_memory::SourceBody {
+                    turn,
+                    rev: 0,
+                    start: Some(at(start)),
+                    end: Some(at(start + value.len())),
+                });
+            }
+            bodies.push(evorag_memory::FactBody {
+                subject: str_of(f, "entity").unwrap_or("self").to_owned(),
+                attribute: str_of(f, "aspect").expect("aspect").to_owned(),
+                value: Some(value.to_owned()),
+                vk: Some(evorag_memory::value_key(&key, value).to_hex()),
+                norm: evorag_memory::NORM_V1,
+                tense: "current".into(),
+                valid_from: None,
+                valid_to: None,
+                state: "live".into(),
+                against: None,
+                by: None,
+                state_at: None,
+                recorded_at: self.last_turn,
+                private: false,
+                sources,
+            });
+        }
+        // v0.4 が閉じるときに作る日次の退避 (外の置き場所。古い根の処分が消す、03 §10.2 の手順 (2))。
+        let backups = self.backup_dir.clone().expect("a backup dir");
+        let seed = self.seed().await;
+        for b in &bodies {
+            seed.put_new(evorag_memory::KIND_FACT, 1, b);
+        }
+        seed.store
+            .daily_backup(Some(&backups))
+            .expect("a v0.4 backup");
+        self.close().await;
+        let before = root_files(&self.root);
+        self.now += 1_000;
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(self.now)));
+        self.seed_no += 1;
+        let opts = ImportOptions {
+            old_root: self.root.clone(),
+            evorag_version: "0.5.0".into(),
+            clock: clock.clone(),
+            ids: Arc::new(UuidV7Gen::with_seed(clock, self.seed_no * 1_000 + 9)),
+            location: |_| evorag_store::location::Verdict::Ok,
+            allow_unsafe_location: false,
+            before_verify: None,
+            swap_hooks: Default::default(),
+        };
+        match import_and_swap(&opts, &mut |_| true) {
+            Ok(done) => {
+                drop((done.new_root_lock, done.old_root_lock));
+                self.old_root = Some((done.renamed_old_root, before));
+            }
+            Err(e) => {
+                self.fail(format!("import_v04: {e}"));
+                return;
+            }
+        }
+        self.v04 = false;
+        // 点検の結果は取り込まない (03 §12.4)。次の種で新しい根に書き、取り込んだ忘れるの鍵を読み直す。
+        self.key = None;
+    }
+
+    /// `dispose_old_root`: コアの命令で古い根を処分する (`DisposeOldRoot`、03 §10.2 と同じ関数)。`changed = true` は、
+    /// 先にコアを閉じて古い根を v0.4.0 として開き、会話を 1 つ足す (取り込みの後に v0.4 で使った。古い根の要約が
+    /// 変わる)。比べる元の要約 (`old_root` の `intact`) は、足した後のものにする。
+    async fn dispose_old_root(&mut self, op: &Table) {
+        let Some((old, _)) = self.old_root.clone() else {
+            self.fail("dispose_old_root: no old root in the case");
+            return;
+        };
+        if op.get("changed").and_then(Value::as_bool) == Some(true) {
+            self.close().await;
+            self.now += 1_000;
+            self.seed_no += 1;
+            let seed = Seed::open_v04(&old, self.now, self.seed_no * 1_000);
+            seed.session("取り込みの後の会話");
+            drop(seed);
+            self.old_root = Some((old.clone(), root_files(&old)));
+        }
+        self.up().await;
+        let before = self.snapshot();
+        self.drain();
+        self.core()
+            .command(Command::DisposeOldRoot { missing_ok: false });
+        let ev = self
+            .event(|e| {
+                matches!(
+                    e,
+                    Event::OldRootDisposed { .. } | Event::OldRootRejected { .. }
+                )
+            })
+            .await;
+        self.core().settle().await;
+        if let Event::OldRootRejected { error, .. } = ev {
+            self.refuse("dispose_old_root", error.key, &before);
+        }
+    }
+
+    /// 操作が断られた: 理由を覚え (`refused`)、記録が操作の前 `before` と変わらないことを確かめる。README の
+    /// `refused` の名前に無い理由は食い違いにする。
+    fn refuse(&mut self, what: &str, key: MessageKey, before: &[Vec<String>; 4]) {
+        let why = match key {
+            MessageKey::ForgetOldRootKept | MessageKey::DeleteOldRootKept => "old_root_kept",
+            MessageKey::ResetOldChanged => "old_root_changed",
+            other => {
+                self.fail(format!("{what}: rejected ({})", other.as_str()));
+                return;
+            }
+        };
+        self.refused = Some((why, None));
+        if self.snapshot() != *before {
+            self.fail(format!("{what}: refused ({why}) but the records changed"));
         }
     }
 
@@ -1414,6 +1624,7 @@ impl Run {
             .collect();
         // 飛んでいる先読み (`prefetch` の段) は、忘れるが止める (04 §7.2 の順)。
         let prefetch_in_flight = self.shared.warm_waiting() && !self.shared.warm_dropped();
+        let before = self.snapshot();
         self.drain();
         self.core().command(Command::PreviewUnitForget {
             target: target.clone(),
@@ -1467,7 +1678,9 @@ impl Run {
         {
             Event::UnitForgotten { .. } => {}
             Event::UnitForgetRejected { error, .. } => {
-                self.fail(format!("forget {value}: rejected ({})", error.key.as_str()));
+                self.core().settle().await;
+                self.refuse(&format!("forget {value}"), error.key, &before);
+                self.governed_at = Some(self.requests());
                 return;
             }
             _ => unreachable!(),
@@ -1574,14 +1787,16 @@ impl Run {
             return;
         }
         self.open_session(&session).await;
-        self.core().command(Command::DeleteSession);
-        if let Event::Rejected { error } = self
-            .event(|e| matches!(e, Event::SessionDeleted { .. } | Event::Rejected { .. }))
-            .await
-        {
-            self.fail(format!("delete_session: rejected ({})", error.key.as_str()));
-        }
         self.core().settle().await;
+        let before = self.snapshot();
+        self.core().command(Command::DeleteSession);
+        let ev = self
+            .event(|e| matches!(e, Event::SessionDeleted { .. } | Event::Rejected { .. }))
+            .await;
+        self.core().settle().await;
+        if let Event::Rejected { error } = ev {
+            self.refuse("delete_session", error.key, &before);
+        }
         self.governed_at = Some(self.requests());
     }
 
@@ -1645,7 +1860,7 @@ impl Run {
             // 当て直しの済んでいない忘れると、取り込んでいないジャーナルの行は、03 §11 の同じ断り (evorag を一度
             // 起動して済ませる) なので、どちらも `reapply_pending` にする (README の `refused`)。
             Err(ExportError::PendingForget | ExportError::PendingJournal { .. }) => {
-                self.refused = Some(("reapply_pending", out));
+                self.refused = Some(("reapply_pending", Some(out)));
             }
             Err(e) => self.fail(format!("export: {e}")),
         }
@@ -1723,6 +1938,7 @@ impl Run {
             "same_as",
             "doctor",
             "doctor_absent",
+            "old_root",
         ];
         for k in e.keys() {
             if !KNOWN.contains(&k.as_str()) && !skipped(&self.case, k) {
@@ -1808,6 +2024,9 @@ impl Run {
         }
         if let Some(want) = e.get("backups").and_then(Value::as_array) {
             self.compare_backups(want);
+        }
+        if let Some(want) = e.get("old_root").and_then(Value::as_table) {
+            self.compare_old_root(want);
         }
         let mut points = std::mem::take(&mut self.points);
         points.extend(self.core().take_points());
@@ -2407,7 +2626,8 @@ impl Run {
         out
     }
 
-    /// `refused` と `export`: 直前の書き出しが断られた理由 (出力先は作らない)、書き出した台帳・単位・指示。
+    /// `refused` と `export`: 直前の操作が断られた理由 (書き出しは出力先を作らない。記録が変わらないことは断られた
+    /// 時点で確かめる)、書き出した台帳・単位・指示。
     fn compare_exported(&mut self, e: &Table) {
         if let Some(want) = str_of(e, "refused") {
             match self.refused.clone() {
@@ -2415,7 +2635,7 @@ impl Run {
                     if why != want {
                         self.fail(format!("refused: {why}"));
                     }
-                    if out.exists() {
+                    if out.is_some_and(|o| o.exists()) {
                         self.fail("refused: the export made its output");
                     }
                 }
@@ -2647,6 +2867,36 @@ impl Run {
         }
     }
 
+    /// `old_root`: 古い根のフォルダがあるか (`exists`)、すべてのファイルの SHA-256 と更新時刻が比べる元 (取り込みの
+    /// 前。`changed = true` の処分では v0.4 で使った後) と同じか (`intact`)。
+    fn compare_old_root(&mut self, want: &Table) {
+        let Some((old, before)) = self.old_root.clone() else {
+            self.fail("old_root: no old root in the case");
+            return;
+        };
+        if let Some(exists) = want.get("exists").and_then(Value::as_bool)
+            && old.exists() != exists
+        {
+            self.fail(format!("old_root: exists is {}", old.exists()));
+        }
+        if let Some(intact) = want.get("intact").and_then(Value::as_bool) {
+            let now = root_files(&old);
+            let changed: Vec<&String> = before
+                .keys()
+                .chain(now.keys())
+                .filter(|k| before.get(*k) != now.get(*k))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if changed.is_empty() != intact {
+                self.fail(format!(
+                    "old_root: intact is {}, {changed:?}",
+                    changed.is_empty()
+                ));
+            }
+        }
+    }
+
     /// `scan`: 目印の文字列が、置き場所のバイト列に無い。
     async fn scan(&mut self, want: &Table, units: &[(Id, UnitBody)]) {
         let absent = match want.get("absent") {
@@ -2751,6 +3001,30 @@ impl Run {
                     out.extend(dir_bytes(&b.dir));
                 }
                 out
+            }
+            // 取り込みの後の古い根のフォルダと、その消しかけ (`<名前>.deleting-*`)。
+            "old_root" => {
+                let (old, _) = self.old_root.as_ref()?;
+                let name = old.file_name()?.to_string_lossy().into_owned();
+                let mut out = Vec::new();
+                for e in std::fs::read_dir(old.parent()?).ok()?.flatten() {
+                    if e.file_name().to_string_lossy().starts_with(&name) {
+                        out.extend(dir_bytes(&e.path()));
+                    }
+                }
+                out
+            }
+            // 外の退避の置き場所 (`storage.backup_dir`) のうち、今の根の退避でないもの (古い根の退避。今の根の退避は
+            // まだ忘れていない値を持ってよい)。
+            "backup_dir" => {
+                let dir = self.backup_dir.as_deref()?;
+                let id = self.core().meta_value(evorag_store::meta::DATA_ROOT_ID);
+                let own: Vec<PathBuf> = evorag_store::restore::list_backups(&self.root, Some(dir))
+                    .into_iter()
+                    .filter(|b| b.dir.starts_with(dir) && id.is_some() && b.data_root_id == id)
+                    .map(|b| b.dir)
+                    .collect();
+                dir_bytes_except(dir, &own)
             }
             _ => return None,
         })
@@ -2860,6 +3134,64 @@ fn dir_bytes(dir: &Path) -> Vec<u8> {
     out
 }
 
+/// `dir` の下のファイルのバイト列 (`except` のフォルダの下を除く)。
+fn dir_bytes_except(dir: &Path, except: &[PathBuf]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if except.contains(&p) {
+                continue;
+            }
+            if p.is_dir() {
+                out.extend(dir_bytes_except(&p, except));
+            } else if let Ok(b) = std::fs::read(&p) {
+                out.extend(b);
+            }
+        }
+    }
+    out
+}
+
+/// データ根 `root` のファイルの要約 (ロックのファイルは除く。取り込みと処分が取るロックで作られる、03 §12.4 の
+/// 「読み方」)。
+fn root_files(root: &Path) -> Files {
+    fn walk(base: &Path, dir: &Path, out: &mut Files) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                walk(base, &path, out);
+                continue;
+            }
+            let rel = path
+                .strip_prefix(base)
+                .expect("under the base")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if ["lock", "lock.pid", "lock.pid.tmp"].contains(&rel.as_str()) {
+                continue;
+            }
+            let Ok(m) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let digest = hex(&Sha256::digest(std::fs::read(&path).unwrap_or_default()));
+            out.insert(
+                rel,
+                (
+                    digest,
+                    m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                ),
+            );
+        }
+    }
+    let mut out = Files::new();
+    walk(root, root, &mut out);
+    out
+}
+
 fn journal_lines(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let dir = root.join(evorag_store::JOURNAL_DIR);
@@ -2894,10 +3226,15 @@ fn steps_of(case: &Table) -> Vec<Table> {
 }
 
 fn prefetching(steps: &[Table]) -> bool {
+    has_op(steps, "prefetch")
+}
+
+/// 段に `op.kind = kind` の操作があるか。
+fn has_op(steps: &[Table], kind: &str) -> bool {
     steps.iter().any(|s| {
         s.get("op")
             .and_then(Value::as_table)
-            .is_some_and(|op| str_of(op, "kind") == Some("prefetch"))
+            .is_some_and(|op| str_of(op, "kind") == Some(kind))
     })
 }
 
@@ -3054,6 +3391,9 @@ async fn run_case(file: &str, id: &str) {
         }
         let mut run = Run::new(id, mode, strings(case.get("markers")));
         run.precompute = prefetching(&steps);
+        if has_op(&steps, "import_v04") {
+            run.importing();
+        }
         for (i, s) in steps.iter().enumerate() {
             run.step(s, &steps[i + 1..]).await;
         }
@@ -3312,6 +3652,23 @@ async fn fg15_db_file_after_restart() {
 #[tokio::test(flavor = "multi_thread")]
 async fn fg32_current_history() {
     run_case("forget.toml", "FG32").await;
+}
+
+/// 古い根が残っている間は、最初の忘れるとセッションの削除を断る。古い根を処分すると、古い根と外の退避の置き場所の
+/// 古い根の退避が消え、忘れるを実行する。
+///
+/// verifies: 09 §3.5.2 (古い根), 04 §7.1 (古い根の処分を先に求める), 03 §10.2, 03 §12.4, AC-FR-220-1
+#[tokio::test(flavor = "multi_thread")]
+async fn gv13_old_root_disposed_before_forget() {
+    run_case("governance.toml", "GV13").await;
+}
+
+/// 取り込みの後に v0.4 で古い根を使っていたら (要約が変わった)、処分を断って古い根を変えず、忘れるも断る。
+///
+/// verifies: 04 §7.1 (古い根の処分を先に求める), 03 §10.2 (手順 (0)), AC-FR-220-1
+#[tokio::test(flavor = "multi_thread")]
+async fn gv14_changed_old_root_is_kept() {
+    run_case("governance.toml", "GV14").await;
 }
 
 /// 忘れるの途中 (ジャーナルの組を書き終えた後の各点) で止めても、起動と job の後に、忘れた値が置き場所のどこにも
