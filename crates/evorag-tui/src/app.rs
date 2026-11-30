@@ -283,6 +283,9 @@ pub struct Status {
     pub background: Option<BackgroundState>,
     /// 残っている裏の処理の手順の数 (07 §2.1、v0.4)。
     pub background_pending: u32,
+    /// 区切りの呼び出しの手順が残っているときの、残りの区切りの数 (07 §2.1、v0.5)。終了の通知もこの数で決める
+    /// (終了のときに数え直さない)。
+    pub background_segments: Option<u32>,
     /// 設定 `llm.allow_remote` (`/private` の確認に、発話の本文が外の機械に出うることを書く、07 §3)。
     pub remote_llm: bool,
     /// 忘れるの状態 (合わないターン・ジャーナルの書き直しの残り、04 §7.2・§7.8)。
@@ -1141,6 +1144,17 @@ impl App {
         }
     }
 
+    /// 終了の通知 (07 §2.1、v0.5): 区切りの呼び出しが残っていれば、`evorag sleep` で済ませられると添える 1 行。数は
+    /// 閉じるときにコアに尋ねた残りの区切りの数 (`segments`、[`evorag_core::Core::pending_segments`])。無い・0 なら
+    /// `None`。画面を閉じて端末を元に戻した後に、標準エラーに出す ([`crate::run::run`] の戻り値)。
+    pub fn quit_notice(&self, segments: Option<u32>) -> Option<String> {
+        let n = segments.filter(|n| *n > 0)?;
+        Some(
+            self.catalog
+                .with(MessageKey::UiQuitSegments, &[("count", &n.to_string())]),
+        )
+    }
+
     /// 応答を待たずに残っている発話か (起動したときに「応答なし」と示す、AC-FR-201-1)。
     pub fn has_no_reply(&self, t: &TurnView) -> bool {
         t.role == Role::User
@@ -1302,8 +1316,9 @@ impl App {
             Event::BackgroundState { state } => {
                 self.status.background = Some(state);
             }
-            Event::BackgroundPending { steps } => {
+            Event::BackgroundPending { steps, segments } => {
                 self.status.background_pending = steps;
+                self.status.background_segments = segments;
             }
             Event::RecallStatus { state } => {
                 let before = self.status.recall.replace(state);
@@ -2023,6 +2038,50 @@ mod tests {
     fn type_text(a: &mut App, s: &str) {
         for ch in s.chars() {
             a.on_key(Key::Char(ch));
+        }
+    }
+
+    /// 終了の通知は、閉じるときにコアに尋ねた残りの区切りの数で決める (無い・0 なら出さない。状態の行に最後に出した
+    /// 数ではない)。どの閉じ方 (`/quit`・Ctrl+Q・Ctrl+C 2 回) でも同じで、出すのは数だけ。
+    ///
+    /// verifies: 07 §2.1 (終了するときに区切りの呼び出しが残っていれば、終了の通知に `evorag sleep` で済ませられると
+    /// 添える)
+    #[test]
+    fn the_quit_notice_names_evorag_sleep_while_segment_calls_remain() {
+        let quits: [fn(&mut App) -> Vec<Action>; 3] = [
+            |a| {
+                type_text(a, "/quit");
+                a.on_key(Key::Enter { newline: false })
+            },
+            |a| a.on_key(Key::CtrlQ),
+            |a| {
+                assert!(a.on_key(Key::CtrlC).is_empty());
+                a.on_key(Key::CtrlC)
+            },
+        ];
+        for lang in ["ja", "en"] {
+            for quit in quits {
+                let mut a = App::new(Catalog::load(lang), Status::default());
+                // 状態の行が区切りの数を受けていなくても、閉じるときの数で出す。
+                assert_eq!(a.status.background_segments, None);
+                assert_eq!(quit(&mut a), vec![Action::Quit]);
+                let line = a.quit_notice(Some(12)).expect("segment calls remain");
+                assert!(line.contains("12"), "{line}");
+                assert!(line.contains("evorag sleep"), "{line}");
+                if lang == "en" {
+                    assert!(!evorag_types::has_cjk(&line), "{line}");
+                } else {
+                    assert!(line.contains("区切り"), "{line}");
+                }
+                // 状態の行に出した数ではなく、閉じるときの数を使う (区切りの呼び出しが済んでいれば出さない)。
+                a.on_event(Event::BackgroundPending {
+                    steps: 2,
+                    segments: Some(12),
+                });
+                for segments in [None, Some(0)] {
+                    assert_eq!(a.quit_notice(segments), None, "{segments:?}");
+                }
+            }
         }
     }
 
@@ -4123,6 +4182,7 @@ mod tests {
                 }),
                 background: Some(BackgroundState::Working),
                 background_pending: 0,
+                background_segments: None,
                 remote_llm: true,
                 forget: Some(ForgetState {
                     mismatched: 2,

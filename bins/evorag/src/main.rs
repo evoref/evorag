@@ -1554,6 +1554,7 @@ fn main() -> ExitCode {
             recall: Some(report.recall),
             background: None,
             background_pending: 0,
+            background_segments: None,
             remote_llm: cfg.llm.allow_remote,
             forget: Some(evorag_types::api::ForgetState {
                 mismatched: report.forget.mismatched.len(),
@@ -1692,10 +1693,14 @@ fn main() -> ExitCode {
     }
     let state_dir = places.as_ref().map(|p| p.state_dir.clone());
     let result = evorag_tui::run::run(&core, events, app, state_dir.as_deref());
+    // 区切りの呼び出しが残っていれば、端末を戻した後に `evorag sleep` で済ませられると知らせる (07 §2.1)。
+    if let Ok(Some(line)) = &result {
+        eprintln!("{line}");
+    }
     // 生成中なら中断として書き、会話の追記を書き切ってから終わる (02 §5)。
     rt.block_on(core.shutdown());
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
             ExitCode::from(1)

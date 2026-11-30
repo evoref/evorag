@@ -1186,7 +1186,11 @@ pub enum Event {
     /// 裏の処理の状態が変わった (04 §4)。
     BackgroundState { state: BackgroundState },
     /// 残っている裏の処理の手順の数 (状態の行、07 §2.1、v0.4)。変わったときだけ届く。
-    BackgroundPending { steps: u32 },
+    ///
+    /// `segments` は、区切りの呼び出しの手順が残っているときの、残りの区切りの数 (v0.5。`evorag sleep` の
+    /// [`SleepSummary::remaining_segments`] と同じ数え方)。区切りの呼び出しが残っていない・数えられない・呼び出しを
+    /// 止めているときは `None` (0 は送らない)。
+    BackgroundPending { steps: u32, segments: Option<u32> },
     /// 想起の状態が変わった (較正が終わった、リランカーが繋がった、05 §3.7)。
     RecallStatus { state: RecallState },
     /// モデルの性質の点検が終わり、使えない機能が見つかった (06 §3.3)。

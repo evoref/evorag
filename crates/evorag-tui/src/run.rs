@@ -76,13 +76,14 @@ pub fn fold_paste_burst(keys: &mut [Key]) {
     }
 }
 
-/// 画面を開いて、終了の操作まで動かす。終わったら端末を元に戻して戻る (コアの終了は呼び出し側)。
+/// 画面を開いて、終了の操作まで動かす。終わったら端末を元に戻して戻る (コアの終了は呼び出し側)。返すのは終了の通知
+/// ([`App::quit_notice`]。呼び出し側が端末を戻した後に標準エラーに出す。無ければ `None`)。
 pub fn run(
     core: &Core,
     mut events: UnboundedReceiver<Event>,
     mut app: App,
     state_dir: Option<&std::path::Path>,
-) -> io::Result<()> {
+) -> io::Result<Option<String>> {
     // 前の起動で残った下書きを入力欄に戻す (04 §3)。
     let mut draft = state_dir.map(Draft::new);
     if let Some(text) = draft.as_mut().and_then(Draft::load) {
@@ -104,7 +105,8 @@ pub fn run(
     let r = event_loop(&mut term, core, &mut events, &mut app, draft.as_mut());
     let _ = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
-    r
+    // 端末を戻してから数える (数え直すときに全区切りを読むので、画面を止めたままにしない)。
+    r.map(|()| app.quit_notice(core.pending_segments()))
 }
 
 /// 外部のエディタを開く間だけ、端末を元に戻す。

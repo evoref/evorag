@@ -282,13 +282,19 @@ pub(crate) fn pending_steps(inner: &Inner) -> Vec<String> {
 /// 残っている裏の処理の手順 (待たせているものも含む。起動の後の点検と退避は数えない。状態の行と観測値、
 /// 07 §2.1・05 §3.6)。
 pub(crate) fn remaining_steps(inner: &Inner) -> Vec<String> {
-    if !inner.sleep.enabled {
-        return Vec::new();
-    }
-    needed_steps(inner)
+    remaining(inner)
         .into_iter()
         .map(|s| format!("{s:?}"))
         .collect()
+}
+
+/// [`remaining_steps`] の手順 (`memory.sleep_time = false` なら空)。
+fn remaining(inner: &Inner) -> Vec<Step> {
+    if inner.sleep.enabled {
+        needed_steps(inner)
+    } else {
+        Vec::new()
+    }
 }
 
 /// 要る sleep-time の手順 (待たせているものも含む。起動の後の点検と退避は数えない。`memory.sleep_time` を見ない)。
@@ -312,11 +318,30 @@ fn needed_steps(inner: &Inner) -> Vec<Step> {
     .collect()
 }
 
-/// 残っている手順の数が変わっていれば、状態の行に知らせる (07 §2.1)。
+/// 残っている手順の数と残りの区切りの数が変わっていれば、状態の行に知らせる (07 §2.1)。残りの区切りの数は全区切りを
+/// 読んで数えるので、区切りの呼び出しの手順が残っているときだけ数える ([`crate::ledgers::pending_segments`])。
 pub(crate) fn show_pending(inner: &Inner) {
-    let n = u32::try_from(remaining_steps(inner).len()).unwrap_or(u32::MAX);
-    if inner.pending_shown.swap(n, Ordering::SeqCst) != n {
-        emit(inner, Event::BackgroundPending { steps: n });
+    let steps = remaining(inner);
+    let segments = if steps.contains(&Step::Ledgers) {
+        crate::ledgers::pending_segments(inner)
+    } else {
+        None
+    };
+    let shown = (u32::try_from(steps.len()).unwrap_or(u32::MAX), segments);
+    let mut last = inner
+        .pending_shown
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if *last != shown {
+        *last = shown;
+        drop(last);
+        emit(
+            inner,
+            Event::BackgroundPending {
+                steps: shown.0,
+                segments,
+            },
+        );
     }
 }
 

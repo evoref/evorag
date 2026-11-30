@@ -378,15 +378,20 @@ pub fn draw(app: &App, f: &mut Frame) {
             _ => MessageKey::UiStatusIdle,
         });
         // 残っている裏の処理の手順の数 (07 §2.1、v0.4)。切っているときは出さない。
+        // 区切りの呼び出しの手順が残っているときは、残りの区切りの数も添える (v0.5)。
         let pending = app.status.background_pending;
         if pending > 0 && app.status.background != Some(BackgroundState::Off) {
-            s = format!(
-                "{s} ({})",
-                app.catalog.with(
-                    MessageKey::UiStatusPending,
-                    &[("count", &pending.to_string())]
-                )
-            );
+            let count = pending.to_string();
+            let text = match app.status.background_segments.filter(|n| *n > 0) {
+                Some(n) => app.catalog.with(
+                    MessageKey::UiStatusPendingSegments,
+                    &[("count", &count), ("segments", &n.to_string())],
+                ),
+                None => app
+                    .catalog
+                    .with(MessageKey::UiStatusPending, &[("count", &count)]),
+            };
+            s = format!("{s} ({text})");
         }
         s
     };
@@ -820,6 +825,7 @@ mod tests {
                 recall: None,
                 background: None,
                 background_pending: 0,
+                background_segments: None,
                 remote_llm: false,
                 forget: None,
                 memory: None,
@@ -903,6 +909,44 @@ mod tests {
         };
         assert!(draw_with(3).contains("整理中(残り3)"), "{}", draw_with(3));
         assert!(!draw_with(0).contains("残り"));
+    }
+
+    /// verifies: 07 §2.1 (状態の行: 区切りの呼び出しの手順が残っているときだけ、残りの区切りの数を添える),
+    /// AC-FR-421-1 (状態の行に、残っている裏の処理の手順の数を出す)
+    #[test]
+    fn the_status_line_adds_the_remaining_segments_only_while_segment_calls_remain() {
+        let draw_with = |lang: &str, steps: u32, segments: Option<u32>| {
+            let app = App::new(
+                Catalog::load(lang),
+                Status {
+                    endpoint: "127.0.0.1:8080".into(),
+                    background: Some(BackgroundState::Working),
+                    background_pending: steps,
+                    background_segments: segments,
+                    ..Status::default()
+                },
+            );
+            let mut term = Terminal::new(TestBackend::new(100, 8)).unwrap();
+            term.draw(|f| draw(&app, f)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..buf.area.height)
+                .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+                .map(|(x, y)| buf[(x, y)].symbol().to_owned())
+                .collect::<String>()
+                .replace(' ', "")
+        };
+        let ja = draw_with("ja", 3, Some(12));
+        assert!(ja.contains("整理中(残り3・区切り12)"), "{ja}");
+        for segments in [None, Some(0)] {
+            let ja = draw_with("ja", 3, segments);
+            assert!(ja.contains("整理中(残り3)"), "{ja}");
+            assert!(!ja.contains("区切り"), "{ja}");
+        }
+        let en = draw_with("en", 3, Some(12));
+        assert!(en.contains("Organizing(3left·12segment(s))"), "{en}");
+        let en = draw_with("en", 3, None);
+        assert!(en.contains("Organizing(3left)"), "{en}");
+        assert!(!en.contains("segment"), "{en}");
     }
 
     /// verifies: AC-FR-412-1 (画面の層: 応答の下に帯を薄く出し、印を付けたものに印を出す)

@@ -422,6 +422,8 @@ message_keys! {
     UiStatusLimited => "ui.status.limited",
     UiStatusWorking => "ui.status.working",
     UiStatusPending => "ui.status.pending",
+    /// 引数: `count`, `segments`。
+    UiStatusPendingSegments => "ui.status.pending_segments",
     UiStatusBattery => "ui.status.paused_battery",
     UiStatusLowSpace => "ui.status.paused_low_space",
     UiRecallStandard => "ui.status.recall_standard",
@@ -463,6 +465,8 @@ message_keys! {
     /// 引数: `name`。
     UiNotYet => "ui.error.not_yet",
     UiQuitHint => "ui.quit_hint",
+    /// 引数: `count`。
+    UiQuitSegments => "ui.quit_segments",
     UiDefaultSessionTitle => "ui.default_session_title",
     UiDraftRestored => "ui.notice.draft_restored",
     /// 引数: `detail`。

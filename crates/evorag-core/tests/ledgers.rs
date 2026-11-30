@@ -1275,6 +1275,149 @@ async fn rejected_calls_write_nothing_and_halt_after_three_segments() {
     core.shutdown().await;
 }
 
+/// 状態の行に知らせた残りの区切りの数 (`BackgroundPending` の `segments`)。ほかのイベントは `None`。
+fn shown_segments(e: &Event) -> Option<Option<u32>> {
+    match e {
+        Event::BackgroundPending { segments, .. } => Some(*segments),
+        _ => None,
+    }
+}
+
+/// 今までに届いたイベントのうち、状態の行に知らせた残りの区切りの数。
+fn drain_shown_segments(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>) -> Vec<Option<u32>> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|e| shown_segments(&e))
+        .collect()
+}
+
+/// 区切りの呼び出しの手順が残っている間は、状態の行の残りの手順の数に、残りの区切りの数 (`evorag sleep` の残りの
+/// 区切りの数と同じ数え方) を添えて知らせる。手順が台帳を書いたら数え直す。呼び終えて手順が残らなくなったら、添えない
+/// (`None`)。
+///
+/// verifies: 07 §2.1 (状態の行: 区切りの呼び出しの手順が残っているときだけ、残りの区切りの数を添える),
+/// AC-FR-421-1 (裏の処理の手順が残っている間、状態の行に残っている手順の数が出る)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_line_hears_the_remaining_segments_while_segment_calls_remain() {
+    let dir = TempDir::new("b2-pending-segments");
+    let root = dir.path().to_path_buf();
+    seed_sessions(&root, 3);
+    let busy = r#"{"http_error": {"status": 503, "body": "busy"}}"#.to_owned();
+    let llm = chat(&[
+        out(&ok_output()),
+        busy,
+        out(&ok_output()),
+        out(&ok_output()),
+    ]);
+    let (core, mut rx, _) = Core::start(
+        config(
+            &root,
+            NOW,
+            MemoryConfig::default(),
+            evorag_core::SleepConfig::immediate(),
+        ),
+        Arc::new(llm.clone()),
+    )
+    .await
+    .expect("start");
+    // 3 区切りのうち 1 つを呼び終え、2 つ目の呼び出しが混んでいて、手順は待たされたまま残る (起動の後に数えた 3 を
+    // 使い回さない)。
+    until(&mut rx, |e| shown_segments(e) == Some(Some(2))).await;
+    core.settle().await;
+    core.settle_background().await;
+    assert_eq!(llm.requests().len(), 2, "the second call was busy");
+    assert_eq!(core.segments_to_call().len(), 2);
+    for shown in drain_shown_segments(&mut rx) {
+        assert_eq!(shown, Some(2), "the same count as segments_to_call");
+    }
+    // 呼び終えたら、区切りの数を添えない。
+    core.retry_background_now();
+    until(&mut rx, |e| shown_segments(e) == Some(None)).await;
+    core.settle_background().await;
+    assert_eq!(llm.requests().len(), 4);
+    assert!(core.segments_to_call().is_empty());
+    for shown in drain_shown_segments(&mut rx) {
+        assert_eq!(shown, None, "no segment call is left");
+    }
+    core.shutdown().await;
+}
+
+/// 続けての失敗で区切りの呼び出しを止めたら、呼ぶ区切りが残っていても、状態の行に区切りの数を添えない (止めている間は
+/// 裏の処理では呼ばれない)。
+///
+/// verifies: 07 §2.1 (状態の行: 区切りの呼び出しの手順が残っているときだけ、残りの区切りの数を添える)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_line_drops_the_segment_count_while_calls_are_halted() {
+    let dir = TempDir::new("b2-pending-halted");
+    let root = dir.path().to_path_buf();
+    seed_sessions(&root, 4);
+    let rejected = r#"{"http_error": {"status": 400, "body": "bad request_extra"}}"#.to_owned();
+    let llm = chat(&[rejected.clone(), rejected.clone(), rejected]);
+    let (core, mut rx, _) = Core::start(
+        config(
+            &root,
+            NOW,
+            MemoryConfig::default(),
+            evorag_core::SleepConfig::immediate(),
+        ),
+        Arc::new(llm.clone()),
+    )
+    .await
+    .expect("start");
+    until(&mut rx, |e| shown_segments(e) == Some(Some(4))).await;
+    until(&mut rx, |e| shown_segments(e) == Some(None)).await;
+    core.settle().await;
+    core.settle_background().await;
+    assert_eq!(
+        core.ledger_stats().halted,
+        Some(evorag_core::HaltReason::Failures)
+    );
+    assert_eq!(core.segments_to_call().len(), 4, "the segments are left");
+    for shown in drain_shown_segments(&mut rx) {
+        assert_eq!(shown, None, "halted calls are not counted");
+    }
+    core.shutdown().await;
+}
+
+/// 終了の通知の数 (`Core::pending_segments`) は、裏の処理が一度も数えていなくても、閉じるときに数える
+/// (`evorag sleep` の残りの区切りの数と同じ)。裏の処理を切っている (`memory.sleep_time = false`) ので状態の行には
+/// 区切りの数を出していないが、区切りは `evorag sleep` で済ませられるので数える。LLM は呼ばない。
+///
+/// verifies: 07 §2.1 (終了するときに区切りの呼び出しが残っていれば、終了の通知に `evorag sleep` で済ませられると
+/// 添える)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_quit_notice_counts_segments_the_background_has_not_counted() {
+    let dir = TempDir::new("b2-quit-count");
+    let root = dir.path().to_path_buf();
+    seed_sessions(&root, 3);
+    let llm = chat(&[]);
+    let (core, mut rx, _) = Core::start(
+        config(
+            &root,
+            NOW,
+            MemoryConfig::default(),
+            evorag_core::SleepConfig {
+                enabled: false,
+                ..evorag_core::SleepConfig::immediate()
+            },
+        ),
+        Arc::new(llm.clone()),
+    )
+    .await
+    .expect("start");
+    core.settle().await;
+    core.settle_background().await;
+    assert!(
+        drain_shown_segments(&mut rx).iter().all(Option::is_none),
+        "the status line has no segment count while sleep-time is off"
+    );
+    assert_eq!(core.pending_segments(), Some(3));
+    assert_eq!(core.segments_to_call().len(), 3);
+    // 変わっていなければ、覚えた数を使う (同じ数)。
+    assert_eq!(core.pending_segments(), Some(3));
+    assert!(llm.requests().is_empty(), "counting calls nothing");
+    core.shutdown().await;
+}
+
 /// 呼ぶ前に確かめたスロットの文脈の長さが B2 に足りなければ、呼ばない。
 ///
 /// verifies: 06 §2.1 (文脈の長さ)
