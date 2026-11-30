@@ -97,6 +97,12 @@ enum Sub {
         // 事実も会話から抽出し直す
         #[arg(long)]
         facts: bool,
+        // 台帳を消さずに、すべての区切りを今のモデルで呼び直すことを頼む (v0.5)
+        #[arg(long, conflicts_with_all = ["index", "facts"])]
+        ledgers: bool,
+        // --ledgers で、尋ねずに頼む (`--index`・`--facts` と一緒なら、`requires` だけでは断られないので明示する)
+        #[arg(long, requires = "ledgers", conflicts_with_all = ["index", "facts"])]
+        yes: bool,
     },
     // 退避から戻す (その後の会話はジャーナルから足す)
     Restore {
@@ -196,6 +202,8 @@ fn localized_command(c: &Catalog) -> clap::Command {
             s.about(h(MessageKey::CliHelpRebuild))
                 .mut_arg("index", |a| a.help(h(MessageKey::CliHelpRebuildIndex)))
                 .mut_arg("facts", |a| a.help(h(MessageKey::CliHelpRebuildFacts)))
+                .mut_arg("ledgers", |a| a.help(h(MessageKey::CliHelpRebuildLedgers)))
+                .mut_arg("yes", |a| a.help(h(MessageKey::CliHelpRebuildYes)))
         })
         .mut_subcommand("restore", |s| {
             s.about(h(MessageKey::CliHelpRestore))
@@ -494,6 +502,105 @@ fn rebuild(
             MessageKey::CliRebuildFailed,
             &[("detail", &e.to_string())],
         ),
+    }
+}
+
+/// `evorag rebuild --ledgers [--yes]` (03 §10、04 §5.2.1 の「呼び直しの job」、OQ-55 の 8)。台帳を消さずに、すべての
+/// 区切りを今の選択で呼び直す job を書いて 0 で終わる。llama-server には繋がない (接続先を作らない)。区切りの数と、
+/// 点検で測った生成の速さからの時間の目安を示して確かめる (`--yes` で尋ねない。断れば何も変えずに 1)。データ根の
+/// ロックと開き方は、ほかの `rebuild` と同じ (v0.4 の根は `import-v04` を案内する)。
+fn rebuild_ledgers(
+    catalog: &Catalog,
+    data_root: &std::path::Path,
+    config_file: &std::path::Path,
+    memory_configured: bool,
+    yes: bool,
+    clock: Arc<dyn evorag_types::Clock>,
+) -> ExitCode {
+    use evorag_core::rebuild::{LedgerRedo, LedgersOptions, RebuildError};
+
+    let failed = |e: RebuildError| match e {
+        RebuildError::Open(OpenError::Lock(LockError::InUse { pid })) => {
+            data_root_in_use(catalog, data_root, pid)
+        }
+        RebuildError::Open(OpenError::NeedsImport { format }) => {
+            import::needs_import(catalog, data_root, &format)
+        }
+        RebuildError::Open(OpenError::NeedsV04Open { format }) => {
+            import::needs_v04_open(catalog, data_root, format.as_deref())
+        }
+        e => fail(
+            catalog,
+            1,
+            MessageKey::CliRebuildFailed,
+            &[("detail", &e.to_string())],
+        ),
+    };
+    let redo = match LedgerRedo::open(LedgersOptions {
+        data_root: data_root.to_path_buf(),
+        root_format: RootFormat::V05,
+        // semver だけを書く (`VERSION` は作りの情報を含み、`meta` の版として読めない)。
+        evorag_version: env!("CARGO_PKG_VERSION").to_owned(),
+        config_file: Some(config_file.to_path_buf()),
+        memory_configured,
+        ids: Arc::new(UuidV7Gen::new(clock.clone())),
+        clock,
+    }) {
+        Ok(r) => r,
+        Err(e) => return failed(e),
+    };
+    let count = redo.segments();
+    if count == 0 {
+        eprintln!("{}", catalog.key(MessageKey::CliRebuildLedgersNone));
+        return ExitCode::SUCCESS;
+    }
+    let mut lines = vec![catalog.with(
+        MessageKey::CliRebuildLedgersPlan,
+        &[("count", &count.to_string())],
+    )];
+    lines.push(match redo.estimate() {
+        Some(d) => {
+            // 分に切り上げ、2 時間からは時間に切り上げて示す (目安なので細かくしない)。
+            let minutes = d.as_secs().div_ceil(60).max(1);
+            if minutes < 120 {
+                catalog.with(
+                    MessageKey::CliRebuildLedgersEstimateMinutes,
+                    &[("minutes", &minutes.to_string())],
+                )
+            } else {
+                catalog.with(
+                    MessageKey::CliRebuildLedgersEstimateHours,
+                    &[("hours", &minutes.div_ceil(60).to_string())],
+                )
+            }
+        }
+        None => catalog.key(MessageKey::CliRebuildLedgersNoEstimate),
+    });
+    let text = lines.join("\n");
+    if yes {
+        eprintln!("{text}");
+    } else if !ask_yes(&format!(
+        "{text}\n{}",
+        catalog.key(MessageKey::CliRebuildLedgersAsk)
+    )) {
+        eprintln!("{}", catalog.key(MessageKey::CliRebuildLedgersDeclined));
+        return ExitCode::from(1);
+    }
+    match redo.write() {
+        Ok(r) => {
+            eprintln!(
+                "{}",
+                catalog.with(
+                    MessageKey::CliRebuiltLedgers,
+                    &[
+                        ("backup", &r.backup.display().to_string()),
+                        ("count", &r.segments.to_string()),
+                    ],
+                )
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => failed(e),
     }
 }
 
@@ -1233,7 +1340,20 @@ fn main() -> ExitCode {
         .and_then(|t| serde_json::to_value(t).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    if let Some(Sub::Rebuild { index, facts }) = &args.command {
+    if let Some(Sub::Rebuild {
+        ledgers: true, yes, ..
+    }) = &args.command
+    {
+        return rebuild_ledgers(
+            &catalog,
+            &data_root,
+            &config_file,
+            cfg.memory_role().is_some(),
+            *yes,
+            clock.clone(),
+        );
+    }
+    if let Some(Sub::Rebuild { index, facts, .. }) = &args.command {
         let scope = if *facts {
             RebuildScope::Facts {
                 url: url.clone(),

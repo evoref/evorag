@@ -1712,3 +1712,493 @@ async fn the_foreground_sleep_runs_without_idle_time_and_ends_when_nothing_is_le
     assert_eq!(core.ledger_bodies().len(), 1);
     core.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// 台帳の呼び直しの job (`evorag rebuild --ledgers`、04 §5.2.1 の「呼び直しの job」)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// 発話 1 つの閉じた区切りのセッションを、発話ごとに作る (`at` の時刻から)。発話のターンの ID を返す。
+fn seed_talks(root: &Path, at: i64, seed: u64, utterances: &[&str]) -> Vec<Id> {
+    let s = Seed::open(root, at, seed);
+    s.probe("chat", &chat_key());
+    utterances
+        .iter()
+        .enumerate()
+        .map(|(i, u)| {
+            let session = s.session(&format!("話 {i}"));
+            s.pair(session, u, None).0
+        })
+        .collect()
+}
+
+/// `evorag rebuild --ledgers` と同じく、呼び直しの job を書く (コアを止めている間に)。job に入れた区切りの数を返す。
+fn request_redo(root: &Path, at: i64) -> usize {
+    use evorag_core::rebuild::{LedgerRedo, LedgersOptions};
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
+    let redo = LedgerRedo::open(LedgersOptions {
+        data_root: root.to_path_buf(),
+        root_format: RootFormat::V05,
+        evorag_version: "0.5.0".into(),
+        config_file: None,
+        memory_configured: false,
+        ids: Arc::new(UuidV7Gen::with_seed(clock.clone(), 77)),
+        clock,
+    })
+    .expect("open for rebuild --ledgers");
+    let n = redo.segments();
+    let report = redo.write().expect("write the redo job");
+    assert_eq!(report.segments, n);
+    n
+}
+
+/// 呼び直しの job の `ids` (job が無ければ `None`。1 つの根に 1 つだけ)。
+fn redo_job(core: &Core) -> Option<Vec<Id>> {
+    let jobs: Vec<Vec<Id>> = core
+        .records(evorag_memory::KIND_JOB)
+        .into_iter()
+        .filter_map(|e| e.body_as::<evorag_memory::JobBody>().ok())
+        .filter(|b| b.task == evorag_memory::JOB_REDO_LEDGERS)
+        .map(|b| b.ids)
+        .collect();
+    assert!(jobs.len() <= 1, "one redo job per root: {jobs:?}");
+    jobs.into_iter().next()
+}
+
+/// コアを止めた後のデータ根の呼び直しの job の `ids`。
+fn redo_job_at(root: &Path, seed: u64) -> Option<Vec<Id>> {
+    let s = Seed::open(root, NOW + 30 * MIN, seed);
+    let r = s.store.read().expect("read");
+    let jobs = evorag_memory::redo_jobs(&r).expect("jobs");
+    assert!(jobs.len() <= 1, "one redo job per root: {jobs:?}");
+    jobs.into_iter().next().map(|j| j.ids)
+}
+
+fn ok_output() -> String {
+    output(&["暮らし"], &[unit(1, "residence", "大阪")], "")
+}
+
+/// 呼び直しの job の区切りは、`needs_call` が偽 (同じ選択の `complete` の台帳がある) でも呼ぶ。新しい区切りを先に
+/// 呼び、その後に job の区切りを古い順に呼ぶ。残りの区切りの数 (`segments_to_call`) に job の区切りを含める。
+/// 呼び直した台帳で前の台帳を置き換え、`ids` が空になった依頼で job を消す。もう一度起動しても呼ばない。
+///
+/// verifies: 04 §5.2.1 (呼び直しの job の呼ぶ判定と順・残りの数・外す時機), 04 §4 (手順 3 の新しい区切りの後に流す),
+/// AC-FR-313-1 (`rebuild --ledgers` の後の呼び直し)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redo_job_calls_every_segment_again_after_the_new_ones() {
+    let dir = TempDir::new("b2-redo-order");
+    let root = dir.path().to_path_buf();
+    let old = seed_talks(
+        &root,
+        NOW - 40 * MIN,
+        1,
+        &["私は大阪に住んでいます。", "週末は将棋を指します。"],
+    );
+    let first = chat(&[out(&ok_output()), out(&ok_output())]);
+    let before = run_core(&root, NOW, &first).await;
+    assert_eq!(before.len(), 2, "{before:?}");
+    assert_eq!(request_redo(&root, NOW + MIN), 2);
+    // job を書いた後に足した、新しい区切り。
+    let new = seed_talks(&root, NOW - 20 * MIN, 3, &["朝は紅茶を飲みます。"]);
+    let want: Vec<Id> = [new[0], old[0], old[1]]
+        .into_iter()
+        .map(evorag_memory::segment_id)
+        .collect();
+
+    // 残りの区切り: 新しい区切りの後に、job の区切りを古い順に (裏の処理を動かさずに確かめる)。
+    let (core, _rx, _) = Core::start(
+        config(
+            &root,
+            NOW + 2 * MIN,
+            MemoryConfig::default(),
+            evorag_core::SleepConfig {
+                idle: Duration::from_secs(3_600),
+                ..evorag_core::SleepConfig::immediate()
+            },
+        ),
+        Arc::new(chat(&[])),
+    )
+    .await
+    .expect("start");
+    core.settle().await;
+    assert_eq!(core.segments_to_call(), want);
+    core.shutdown().await;
+
+    let llm = chat(&[out(&ok_output()), out(&ok_output()), out(&ok_output())]);
+    let after = run_core(&root, NOW + 3 * MIN, &llm).await;
+    let texts: Vec<String> = llm.requests().iter().map(|r| user(r).to_owned()).collect();
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert!(
+        texts[0].contains("朝は紅茶"),
+        "the new segment first: {texts:?}"
+    );
+    assert!(texts[1].contains("大阪"), "{texts:?}");
+    assert!(texts[2].contains("将棋"), "{texts:?}");
+    assert_eq!(after.len(), 3, "the old ledgers are replaced: {after:?}");
+    assert!(after.iter().all(|(_, l)| l.status == "complete"));
+    assert!(
+        before
+            .iter()
+            .all(|(id, _)| after.iter().all(|(a, _)| a != id)),
+        "the ledgers were made again"
+    );
+    assert_eq!(redo_job_at(&root, 5), None, "the job is gone");
+
+    // job が無くなったので、もう呼ばない。
+    let again = chat(&[]);
+    run_core(&root, NOW + 4 * MIN, &again).await;
+    assert!(again.requests().is_empty());
+}
+
+/// `partial` の台帳では job から外さず (次の機会に呼び直す)、`failed` の台帳を書いた依頼で外す (呼び直しは
+/// `failed` で済んだとする。前の `complete` の台帳は残る)。
+///
+/// verifies: 04 §5.2.1 (呼び直しの job の外す時機: `complete` か `failed`・`partial` では外さない)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_keeps_the_segment_in_the_redo_job_and_a_failed_takes_it_off() {
+    let dir = TempDir::new("b2-redo-partial");
+    let root = dir.path().to_path_buf();
+    let u = seed_talks(&root, NOW - 40 * MIN, 1, &["私は大阪に住んでいます。"]);
+    let seg = evorag_memory::segment_id(u[0]);
+    let first = chat(&[out(&ok_output())]);
+    assert_eq!(run_core(&root, NOW, &first).await.len(), 1);
+    assert_eq!(request_redo(&root, NOW + MIN), 1);
+
+    let full = output(
+        &["大阪"],
+        &[unit(1, "residence", "大阪"), unit(1, "hobby", "大阪の散歩")],
+        "",
+    );
+    let llm = chat(&[
+        hang_before(&full, r#""a": "hobby""#),
+        out("JSON ではない"),
+        out("JSON ではない"),
+    ]);
+    let (core, mut rx, _) = Core::start(
+        config(
+            &root,
+            NOW + 2 * MIN,
+            MemoryConfig::default(),
+            evorag_core::SleepConfig::immediate(),
+        ),
+        Arc::new(llm.clone()),
+    )
+    .await
+    .expect("start");
+    core.settle().await;
+    stop_after_delivery(&core, &mut rx, &llm, 1).await;
+    let l = wait_ledgers(&core, |l| l.iter().any(|(_, b)| b.status == "partial")).await;
+    assert_eq!(l.len(), 2, "the complete ledger stays: {l:?}");
+    assert_eq!(redo_job(&core), Some(vec![seg]), "a partial keeps it");
+
+    // 次の機会に呼び直し、型が合わずに `failed` を書いた依頼で外れる。
+    core.hold(false);
+    let l = wait_ledgers(&core, |l| l.iter().any(|(_, b)| b.status == "failed")).await;
+    let statuses: Vec<&str> = l.iter().map(|(_, b)| b.status.as_str()).collect();
+    assert!(statuses.contains(&"complete"), "{statuses:?}");
+    assert_eq!(redo_job(&core), None, "a failed ledger takes it off");
+    core.settle_background().await;
+    assert_eq!(llm.requests().len(), 3);
+    core.hold(true);
+    core.shutdown().await;
+}
+
+/// job から区切りを外すのは、台帳を書く依頼と同じ `Immediate` の依頼の中: 台帳の書き込みの依頼を出す直前には、台帳も
+/// job も前のまま、コミットの直後には、新しい台帳と区切りを外した job (空になったので消した) がそろっている。
+///
+/// verifies: 04 §5.2.1 (台帳を書いた依頼と同じ `Immediate` で外す)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_redo_job_changes_in_the_same_request_as_the_ledger() {
+    let dir = TempDir::new("b2-redo-atomic");
+    let root = dir.path().to_path_buf();
+    let u = seed_talks(&root, NOW - 40 * MIN, 1, &["私は大阪に住んでいます。"]);
+    let seg = evorag_memory::segment_id(u[0]);
+    let before = run_core(&root, NOW, &chat(&[out(&ok_output())])).await;
+    assert_eq!(request_redo(&root, NOW + MIN), 1);
+
+    // 台帳の書き込みの前と後の点で止め、試験が置き場所を見てから続けさせる。
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel::<&'static str>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let reached_tx = Mutex::new(reached_tx);
+    let go_rx = Mutex::new(go_rx);
+    Core::record_points_at_start(
+        &root,
+        Arc::new(move |p: &'static str| {
+            if p == "ledger_before_write" || p == "ledger_commit" {
+                let _ = reached_tx.lock().expect("tx").send(p);
+                let _ = go_rx
+                    .lock()
+                    .expect("rx")
+                    .recv_timeout(Duration::from_secs(30));
+            }
+        }),
+    );
+    let reached = || {
+        reached_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the point is reached")
+    };
+    let llm = chat(&[out(&ok_output())]);
+    let (core, _rx, _) = Core::start(
+        config(
+            &root,
+            NOW + 2 * MIN,
+            MemoryConfig::default(),
+            evorag_core::SleepConfig::immediate(),
+        ),
+        Arc::new(llm.clone()),
+    )
+    .await
+    .expect("start");
+    assert_eq!(tokio::task::block_in_place(reached), "ledger_before_write");
+    assert_eq!(redo_job(&core), Some(vec![seg]), "not yet taken off");
+    let ids = |l: Vec<(Id, LedgerBody)>| l.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(core.ledger_bodies()),
+        ids(before.clone()),
+        "not yet written"
+    );
+    go_tx.send(()).expect("go");
+    assert_eq!(tokio::task::block_in_place(reached), "ledger_commit");
+    assert_eq!(redo_job(&core), None, "taken off in the same commit");
+    let after = core.ledger_bodies();
+    assert_eq!(after.len(), 1);
+    assert_ne!(
+        after[0].0, before[0].0,
+        "the new ledger replaced the old one"
+    );
+    go_tx.send(()).expect("go");
+    core.settle_background().await;
+    core.shutdown().await;
+}
+
+/// job にあるのに無くなった区切り (セッションの削除・末尾の区切りの作り直し) は、呼ばずに外す。残りの区切りを
+/// 呼び終えて `ids` が空になれば job を消す。
+///
+/// verifies: 04 §5.2.1 (区切りが無くなったら、呼ばずに外す・空になったら job を消す)
+#[tokio::test(flavor = "multi_thread")]
+async fn segments_gone_from_the_redo_job_are_dropped_without_a_call() {
+    let dir = TempDir::new("b2-redo-gone");
+    let root = dir.path().to_path_buf();
+    let u = seed_talks(&root, NOW - 40 * MIN, 1, &["私は大阪に住んでいます。"]);
+    let seg = evorag_memory::segment_id(u[0]);
+    assert_eq!(
+        run_core(&root, NOW, &chat(&[out(&ok_output())]))
+            .await
+            .len(),
+        1
+    );
+    // 消えた区切り (どの発話の区切りでもない ID) を入れた job。
+    let gone = evorag_memory::segment_id(Id::from_bytes([7; 16]));
+    {
+        let s = Seed::open(&root, NOW + MIN, 4);
+        let ops = s
+            .writes()
+            .redo_ledgers_job(&[], vec![gone, seg])
+            .expect("a job");
+        s.write(ops);
+    }
+    // 無くなった区切りだけの job は、呼ばずに消える。
+    let (core, _rx, _) = Core::start(
+        config(
+            &root,
+            NOW + 2 * MIN,
+            MemoryConfig::default(),
+            evorag_core::SleepConfig {
+                idle: Duration::from_secs(3_600),
+                ..evorag_core::SleepConfig::immediate()
+            },
+        ),
+        Arc::new(chat(&[])),
+    )
+    .await
+    .expect("start");
+    core.settle().await;
+    assert_eq!(
+        core.segments_to_call(),
+        [seg],
+        "the gone one is not counted"
+    );
+    core.shutdown().await;
+
+    let llm = chat(&[out(&ok_output())]);
+    run_core(&root, NOW + 3 * MIN, &llm).await;
+    assert_eq!(llm.requests().len(), 1, "only the segment that exists");
+    assert_eq!(redo_job_at(&root, 5), None);
+}
+
+/// 呼び直しの途中で止まっても (書き終えた区切りは job から外れている)、次の起動は残りの区切りから続ける。
+///
+/// verifies: 04 §4 (job による再開), 04 §5.2.1 (呼び直しの job)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_redo_continues_from_the_rest() {
+    let dir = TempDir::new("b2-redo-resume");
+    let root = dir.path().to_path_buf();
+    let u = seed_talks(
+        &root,
+        NOW - 40 * MIN,
+        1,
+        &["私は大阪に住んでいます。", "週末は将棋を指します。"],
+    );
+    let first = chat(&[out(&ok_output()), out(&ok_output())]);
+    assert_eq!(run_core(&root, NOW, &first).await.len(), 2);
+    assert_eq!(request_redo(&root, NOW + MIN), 2);
+
+    // 1 つ目を呼び直して書き、2 つ目の途中で止める。
+    let llm = chat(&[
+        out(&ok_output()),
+        r#"{"events": [{"hang": true}]}"#.to_owned(),
+    ]);
+    let (core, mut rx, _) = Core::start(
+        config(
+            &root,
+            NOW + 2 * MIN,
+            MemoryConfig::default(),
+            evorag_core::SleepConfig::immediate(),
+        ),
+        Arc::new(llm.clone()),
+    )
+    .await
+    .expect("start");
+    core.settle().await;
+    wait_for(|| llm.requests().len() == 2).await;
+    assert_eq!(
+        redo_job(&core),
+        Some(vec![evorag_memory::segment_id(u[1])]),
+        "the first one is off the job"
+    );
+    core.hold(true);
+    core.touch();
+    wait_for(|| llm.dropped_early() == 1).await;
+    until_idle(&mut rx).await;
+    core.shutdown().await;
+
+    let rest = chat(&[out(&ok_output())]);
+    run_core(&root, NOW + 3 * MIN, &rest).await;
+    let reqs = rest.requests();
+    assert_eq!(reqs.len(), 1, "only the rest is called");
+    assert!(user(&reqs[0]).contains("将棋"));
+    assert_eq!(redo_job_at(&root, 5), None);
+}
+
+/// 前景の実行 (`evorag sleep`) も呼び直しの job の区切りを流し、残りの区切りの数 (進み具合とまとめ) に job の区切りを
+/// 含める。残りが無くなって `Done` で終える。
+///
+/// verifies: 07 §5 (`evorag rebuild --ledgers` で求めた呼び直しを続けて流す・残りの区切りの数), 04 §5.2.1
+#[tokio::test(flavor = "multi_thread")]
+async fn the_foreground_sleep_runs_the_redo_job_until_nothing_is_left() {
+    use evorag_types::api::{SleepOutcome, SleepStep};
+    let dir = TempDir::new("b2-redo-foreground");
+    let root = dir.path().to_path_buf();
+    seed_talks(
+        &root,
+        NOW - 40 * MIN,
+        1,
+        &["私は大阪に住んでいます。", "週末は将棋を指します。"],
+    );
+    let first = chat(&[out(&ok_output()), out(&ok_output())]);
+    assert_eq!(run_core(&root, NOW, &first).await.len(), 2);
+    assert_eq!(request_redo(&root, NOW + MIN), 2);
+
+    let llm = chat(&[out(&ok_output()), out(&ok_output())]);
+    let (core, mut rx, _) = Core::start(
+        config(
+            &root,
+            NOW + 2 * MIN,
+            MemoryConfig::default(),
+            evorag_core::SleepConfig {
+                enabled: false,
+                idle: Duration::from_secs(3_600),
+                on_battery: evorag_core::OnBattery::Normal,
+            },
+        ),
+        Arc::new(llm.clone()),
+    )
+    .await
+    .expect("start");
+    core.command(Command::Sleep);
+    let mut progress = Vec::new();
+    let summary = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match rx.recv().await.expect("events") {
+                Event::SleepProgress {
+                    step, remaining, ..
+                } => progress.push((step, remaining)),
+                Event::SleepFinished { summary } => return summary,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the foreground sleep ends");
+    assert_eq!(summary.outcome, SleepOutcome::Done, "{summary:?}");
+    assert_eq!((summary.segments, summary.ledgers), (2, 2), "{summary:?}");
+    assert_eq!(summary.remaining_segments, Some(0), "{summary:?}");
+    assert!(
+        progress.contains(&(SleepStep::Ledgers, Some(2))),
+        "the job's segments are counted: {progress:?}"
+    );
+    assert_eq!(redo_job(&core), None);
+    assert_eq!(llm.requests().len(), 2);
+    core.shutdown().await;
+}
+
+/// `rebuild --ledgers` の時間の目安は、区切りの呼び出しの役割のモデルの、点検で測った生成とプロンプトの処理の速さと、
+/// 記録した台帳の区切り 1 つのトークン数の平均から求める。点検の結果に生成の速さが無ければ示さない。
+///
+/// verifies: 03 §10 (`--ledgers`: 点検で測った生成の速さからの時間の目安), 06 §2.1
+#[tokio::test(flavor = "multi_thread")]
+async fn the_redo_estimate_comes_from_the_measured_speed() {
+    use evorag_core::rebuild::{LedgerRedo, LedgersOptions};
+    let dir = TempDir::new("b2-redo-estimate");
+    let root = dir.path().to_path_buf();
+    seed_talks(
+        &root,
+        NOW - 40 * MIN,
+        1,
+        &["私は大阪に住んでいます。", "週末は将棋を指します。"],
+    );
+    // 台帳 1 つは、入力 120・出力 30 トークン (`out`)。
+    let first = chat(&[out(&ok_output()), out(&ok_output())]);
+    assert_eq!(run_core(&root, NOW, &first).await.len(), 2);
+    let open = |at: i64| {
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
+        LedgerRedo::open(LedgersOptions {
+            data_root: root.clone(),
+            root_format: RootFormat::V05,
+            evorag_version: "0.5.0".into(),
+            config_file: None,
+            memory_configured: false,
+            ids: Arc::new(UuidV7Gen::with_seed(clock.clone(), 78)),
+            clock,
+        })
+        .expect("open")
+    };
+    let redo = open(NOW + MIN);
+    assert_eq!(redo.segments(), 2);
+    assert_eq!(redo.estimate(), None, "no measured speed");
+    drop(redo);
+    {
+        let s = Seed::open(&root, NOW + 2 * MIN, 6);
+        let ops = s
+            .writes()
+            .save_probe(
+                None,
+                &ModelProbeBody {
+                    role: "chat".into(),
+                    model_key: chat_key(),
+                    build_info: "b1-test".into(),
+                    gen_tps: Some(10.0),
+                    prompt_tps: Some(100.0),
+                    structured_ok: Some(true),
+                    thinking_off: Some(true),
+                    b2_ok: Some(true),
+                    ..ModelProbeBody::default()
+                },
+            )
+            .expect("a probe");
+        s.write(ops);
+    }
+    // 区切りごとに 30 / 10 + 120 / 100 = 4.2 秒、2 つで 8.4 秒。
+    let est = open(NOW + 3 * MIN).estimate().expect("an estimate");
+    assert!((est.as_secs_f64() - 8.4).abs() < 0.01, "{est:?}");
+}

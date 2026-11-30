@@ -1018,6 +1018,22 @@ message_keys! {
     CliRestoreBackupV04 => "cli.restore_backup_v04",
     /// `rebuild --facts` は v0.5 では受け付けない (03 §10、OQ-55 の 5)。
     CliRebuildFactsV05 => "cli.rebuild_facts_v05",
+    /// `rebuild --ledgers` の確認の前に示す、頼む呼び直し (03 §10、04 §5.2.1)。引数: `count`。
+    CliRebuildLedgersPlan => "cli.rebuild_ledgers_plan",
+    /// `rebuild --ledgers` の時間の目安 (分)。引数: `minutes`。
+    CliRebuildLedgersEstimateMinutes => "cli.rebuild_ledgers_estimate_minutes",
+    /// `rebuild --ledgers` の時間の目安 (時間)。引数: `hours`。
+    CliRebuildLedgersEstimateHours => "cli.rebuild_ledgers_estimate_hours",
+    /// `rebuild --ledgers` で、点検で測った生成の速さが無いので時間の目安を示せない。
+    CliRebuildLedgersNoEstimate => "cli.rebuild_ledgers_no_estimate",
+    /// `rebuild --ledgers` の確認。
+    CliRebuildLedgersAsk => "cli.rebuild_ledgers_ask",
+    /// `rebuild --ledgers` の確認で y 以外を答えた (何も変えずに 1 で終わる)。
+    CliRebuildLedgersDeclined => "cli.rebuild_ledgers_declined",
+    /// `rebuild --ledgers` で、区切りが 1 つも無い (何も変えずに 0 で終わる)。
+    CliRebuildLedgersNone => "cli.rebuild_ledgers_none",
+    /// `rebuild --ledgers` で job を書いた。引数: `backup`・`count`。
+    CliRebuiltLedgers => "cli.rebuilt_ledgers",
     /// TUI の起動で v0.4 の根を開こうとした (取り込むかを尋ねる前の説明、03 §12.4)。引数: `path`・`format`。
     ImportV04AtStartup => "import_v04.at_startup",
     /// TUI の起動の取り込みの確認で y 以外を答えた (何も変えずに 2 で終わる)。
@@ -1144,6 +1160,8 @@ message_keys! {
     CliHelpRebuild => "cli.help.rebuild",
     CliHelpRebuildIndex => "cli.help.rebuild_index",
     CliHelpRebuildFacts => "cli.help.rebuild_facts",
+    CliHelpRebuildLedgers => "cli.help.rebuild_ledgers",
+    CliHelpRebuildYes => "cli.help.rebuild_yes",
     CliHelpRestore => "cli.help.restore",
     CliHelpRestoreBackup => "cli.help.restore_backup",
     CliHelpRepair => "cli.help.repair",

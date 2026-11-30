@@ -34,6 +34,9 @@ pub const JOB_PURGE_INDEXES: &str = "purge_indexes";
 /// job の手順: 忘れるの退避の写し直し (03 §7.3)。忘れるの指示の ID を任意の項目 `directive` に持ち、`ids` は
 /// 退避から除く ID だけを持つ。
 pub const JOB_FORGET_BACKUPS: &str = "forget_backups";
+/// job の手順: 台帳を今の選択で呼び直す (`evorag rebuild --ledgers`、04 §5.2.1 の「呼び直しの job」、v0.5)。`ids` は
+/// 呼び直す区切りの ID。1 つの根に 1 つだけ。
+pub const JOB_REDO_LEDGERS: &str = "redo_ledgers";
 
 /// restore で、置き換える DB から戻した DB へ引き継ぐ記録か (残っている整理の job、03 §10)。
 /// `evorag_store::restore::restore` の `carry` に渡す。

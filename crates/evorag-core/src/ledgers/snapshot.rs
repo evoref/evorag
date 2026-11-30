@@ -7,9 +7,9 @@ use evorag_memory::b2::{self, Text};
 use evorag_memory::corrections::{CORRECTION_V1, find_holes};
 use evorag_memory::{
     CallDecision, DirectiveBody, DirectiveSet, KIND_DIRECTIVE, KIND_PROPOSAL, KIND_SEGMENT,
-    LedgerBody, LedgerRead, MODE_CHAT, RuleVersions, SegmentBody, SegmentChange, SelectEnv,
-    Selection, StoredLedger, Through, Turn, TurnRole, needs_call, plan_segments, read_ledger,
-    restore_segment, turn_rev_checked,
+    LedgerBody, LedgerRead, MODE_CHAT, RedoJob, RedoSegment, RuleVersions, SegmentBody,
+    SegmentChange, SelectEnv, Selection, StoredLedger, Through, Turn, TurnRole, needs_call,
+    plan_calls, plan_segments, read_ledger, restore_segment, turn_rev_checked,
 };
 use evorag_store::{Envelope, Read, ReadTxn, Store};
 use evorag_types::{Id, PromptLanguage, Timestamp};
@@ -76,11 +76,39 @@ impl Work {
 pub(super) struct Snapshot {
     /// 書く区切り (本体と、読んだ前の記録)。最初の往復の順。
     pub(super) writes: Vec<(SegmentBody, Option<Envelope>)>,
-    /// 呼ぶ区切り (最初の往復の順、セッションをまたぐ 1 本の列)。
+    /// 呼ぶ区切り (`needs_call` が真の区切りを最初の往復の順 (セッションをまたぐ 1 本の列) に、その後に呼び直しの
+    /// job の区切りを古い順に、04 §5.2.1 の「呼び直しの job」)。
     pub(super) work: Vec<Work>,
     pub(super) due_at: Option<i64>,
     /// 入力を読んだときに見えていた最新の忘れるの指示。
     pub(super) forgets_seen: Option<Id>,
+    /// 読んだ呼び直しの job (無ければ空)。
+    pub(super) redo: Vec<RedoJob>,
+    /// 呼び直しの job にあるのに無くなった区切り (呼ばずに外す)。
+    pub(super) gone: Vec<Id>,
+}
+
+/// 区切りを決めた結果 (呼ぶかの判定の前)。
+struct Planned {
+    writes: Vec<(SegmentBody, Option<Envelope>)>,
+    due_at: Option<i64>,
+    /// 区切りと、そのセッションのターン (`session_turns` の位置)。最初の往復の順。
+    segments: Vec<(SegmentBody, usize)>,
+    session_turns: Vec<Vec<Turn>>,
+    /// 区切りを決められなかったセッションの、記録した区切り (区切りはあるので、呼び直しの job から外さない)。
+    unplanned: Vec<Id>,
+    ledgers: HashMap<Id, Vec<(Id, LedgerBody)>>,
+}
+
+impl Planned {
+    /// 今ある区切りの ID (最初の往復の順に、区切りを決められなかったセッションの区切りを後ろに)。
+    fn ids(&self) -> Vec<Id> {
+        self.segments
+            .iter()
+            .filter_map(|(b, _)| b.id())
+            .chain(self.unplanned.iter().copied())
+            .collect()
+    }
 }
 
 /// 効いている指示を読む。読めない指示があれば `None` (忘れるの範囲を確かめられないので呼ばない)。
@@ -170,6 +198,94 @@ pub(super) struct Judge<'a> {
     pub(super) unsent: &'a HashMap<Id, usize>,
 }
 
+/// 記録を読んで区切りを決める (手順 2。指示を読まない)。読めなければ `None`。
+fn plan(r: &ReadTxn<'_>, now_ms: i64) -> Option<Planned> {
+    let ledgers = load_ledgers(r)?;
+    let mut segments = load_segments(r)?;
+    let known_ids: BTreeSet<Id> = segments
+        .values()
+        .flatten()
+        .filter_map(|(_, b)| b.id())
+        .collect();
+    let mut out = Planned {
+        writes: Vec::new(),
+        due_at: None,
+        segments: Vec::new(),
+        session_turns: Vec::new(),
+        unplanned: Vec::new(),
+        ledgers: HashMap::new(),
+    };
+    let mut sessions = evorag_memory::list_sessions(r, usize::MAX).ok()?;
+    sessions.sort_by_key(|s| s.envelope.id);
+    for s in sessions {
+        if s.body.mode != MODE_CHAT {
+            continue;
+        }
+        let sid = s.envelope.id;
+        let turns = evorag_memory::session_turns(r, sid).ok()?;
+        let mut known: Vec<Known> = segments.remove(&sid).unwrap_or_default();
+        restore(
+            sid,
+            &turns,
+            &ledgers,
+            &known_ids,
+            &mut known,
+            &mut out.writes,
+        );
+        let bodies: Vec<SegmentBody> = known.iter().map(|(_, b)| b.clone()).collect();
+        let plan = match plan_segments(
+            sid,
+            &s.body.mode,
+            &turns,
+            &bodies,
+            Timestamp::from_millis(now_ms),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, "the recorded segments of a session do not fit; it is skipped");
+                out.unplanned.extend(
+                    known
+                        .iter()
+                        .filter(|(e, _)| e.is_some())
+                        .filter_map(|(_, b)| b.id()),
+                );
+                continue;
+            }
+        };
+        if plan.tail().is_some()
+            && let Some(last) = turns
+                .iter()
+                .map(|t| t.envelope.created_at.as_millis())
+                .max()
+        {
+            let at = last.saturating_add(evorag_memory::SEGMENT_CLOSE_AFTER_MS);
+            out.due_at = Some(out.due_at.map_or(at, |d| d.min(at)));
+        }
+        for seg in plan.segments {
+            if seg.change != SegmentChange::Kept {
+                let previous = known
+                    .iter()
+                    .find_map(|(e, _)| e.as_ref().filter(|e| e.id == seg.id))
+                    .cloned();
+                out.writes.push((seg.body.clone(), previous));
+            }
+            out.segments.push((seg.body, out.session_turns.len()));
+        }
+        out.session_turns.push(turns);
+    }
+    out.writes.sort_by_key(|(b, _)| b.pairs.first().copied());
+    out.segments.sort_by_key(|(b, _)| b.pairs.first().copied());
+    out.ledgers = ledgers;
+    Some(out)
+}
+
+/// 今ある区切りの ID (閉じていない末尾と、まだ書いていない区切りを含む。最初の往復の順)。`evorag rebuild --ledgers` が
+/// 呼び直しの job の `ids` にする (04 §5.2.1 の「呼び直しの job」)。何も書かない。
+pub(crate) fn segment_ids(store: &Store, now_ms: i64) -> Option<Vec<Id>> {
+    let r = store.read().ok()?;
+    Some(plan(&r, now_ms)?.ids())
+}
+
 /// 記録を読んで、区切りを決め (手順 2)、呼ぶ区切りの入力を作る (手順 3 の前半)。
 pub(super) fn read(
     store: &Store,
@@ -185,77 +301,31 @@ pub(super) fn read(
         .iter()
         .flat_map(|f| f.targets().iter().copied())
         .collect();
-    let ledgers = load_ledgers(&r)?;
-    let mut segments = load_segments(&r)?;
-    let known_ids: BTreeSet<Id> = segments
-        .values()
-        .flatten()
-        .filter_map(|(_, b)| b.id())
-        .collect();
-    let previous = judge.and_then(|j| j.previous.clone());
-
-    let mut snap = Snapshot {
-        writes: Vec::new(),
-        work: Vec::new(),
-        due_at: None,
-        forgets_seen,
+    let mut planned = plan(&r, now_ms)?;
+    let redo = match evorag_memory::redo_jobs(&r) {
+        Ok(j) => j,
+        Err(e) => {
+            tracing::warn!(error = %e, "the ledger redo job could not be read");
+            return None;
+        }
     };
-    // 区切りと、そのセッションのターン (`session_turns` の位置)。
-    let mut planned: Vec<(SegmentBody, usize)> = Vec::new();
-    let mut session_turns: Vec<Vec<Turn>> = Vec::new();
-    let mut sessions = evorag_memory::list_sessions(&r, usize::MAX).ok()?;
-    sessions.sort_by_key(|s| s.envelope.id);
-    for s in sessions {
-        if s.body.mode != MODE_CHAT {
-            continue;
-        }
-        let sid = s.envelope.id;
-        let turns = evorag_memory::session_turns(&r, sid).ok()?;
-        let mut known: Vec<Known> = segments.remove(&sid).unwrap_or_default();
-        restore(sid, &turns, &ledgers, &known_ids, &mut known, &mut snap);
-        let bodies: Vec<SegmentBody> = known.iter().map(|(_, b)| b.clone()).collect();
-        let plan = match plan_segments(
-            sid,
-            &s.body.mode,
-            &turns,
-            &bodies,
-            Timestamp::from_millis(now_ms),
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(error = %e, "the recorded segments of a session do not fit; it is skipped");
-                continue;
-            }
-        };
-        if plan.tail().is_some()
-            && let Some(last) = turns
-                .iter()
-                .map(|t| t.envelope.created_at.as_millis())
-                .max()
-        {
-            let at = last.saturating_add(evorag_memory::SEGMENT_CLOSE_AFTER_MS);
-            snap.due_at = Some(snap.due_at.map_or(at, |d| d.min(at)));
-        }
-        for seg in plan.segments {
-            if seg.change != SegmentChange::Kept {
-                let previous = known
-                    .iter()
-                    .find_map(|(e, _)| e.as_ref().filter(|e| e.id == seg.id))
-                    .cloned();
-                snap.writes.push((seg.body.clone(), previous));
-            }
-            planned.push((seg.body, session_turns.len()));
-        }
-        session_turns.push(turns);
-    }
-    snap.writes.sort_by_key(|(b, _)| b.pairs.first().copied());
+    let redo_ids = evorag_memory::redo_ids(&redo);
+    let present: BTreeSet<Id> = planned.ids().into_iter().collect();
+    let mut snap = Snapshot {
+        writes: std::mem::take(&mut planned.writes),
+        work: Vec::new(),
+        due_at: planned.due_at,
+        forgets_seen,
+        gone: redo_ids.difference(&present).copied().collect(),
+        redo,
+    };
     let Some(judge) = judge else {
         return Some(snap);
     };
 
     // 呼ぶかの判定 (04 §5.2.1 の `needs_call`)。ターンの今の改訂の番号は、読んだすべてのセッションのターンから。
     let mut revs: HashMap<Id, u32> = HashMap::new();
-    for turns in &session_turns {
+    for turns in &planned.session_turns {
         for t in turns {
             if let Some(rev) = turn_rev_checked(&t.envelope) {
                 revs.insert(t.envelope.id, rev);
@@ -265,34 +335,57 @@ pub(super) fn read(
     let env = SelectEnv {
         current: judge.target.current(),
         build_info: &judge.target.build_info,
-        previous: previous.as_deref().map(|model_key| Selection {
+        previous: judge.previous.as_deref().map(|model_key| Selection {
             variant: b2::VARIANT,
             model_key,
         }),
         versions: RuleVersions::current(CORRECTION_V1),
         turn_rev: |id: Id| revs.get(&id).copied(),
     };
-    planned.sort_by_key(|(b, _)| b.pairs.first().copied());
-    for (body, at) in &planned {
-        let turns = &session_turns[*at];
+    let mut judged: Vec<RedoSegment> = Vec::new();
+    let mut by_id: HashMap<Id, (&SegmentBody, usize)> = HashMap::new();
+    for (body, at) in &planned.segments {
         let Some(id) = body.id() else { continue };
-        if judge.unsent.get(&id) == Some(&body.pairs.len()) {
+        by_id.insert(id, (body, *at));
+        // 全部を送れなかった区切りは、往復が変わるまで (このプロセスの間) 呼ばずに置く。
+        let held = judge.unsent.get(&id) == Some(&body.pairs.len());
+        let needs = !held && {
+            let stored: Vec<StoredLedger<'_>> = planned
+                .ledgers
+                .get(&id)
+                .map(|v| {
+                    v.iter()
+                        .map(|(lid, b)| StoredLedger { id: *lid, body: b })
+                        .collect()
+                })
+                .unwrap_or_default();
+            match needs_call(body, &stored, &env) {
+                CallDecision::Call(reason) => {
+                    tracing::debug!(?reason, pairs = body.pairs.len(), "a segment is called");
+                    true
+                }
+                _ => false,
+            }
+        };
+        judged.push(RedoSegment {
+            id,
+            needs_call: needs,
+            held,
+        });
+    }
+    judged.extend(planned.unplanned.iter().map(|id| RedoSegment {
+        id: *id,
+        needs_call: false,
+        held: true,
+    }));
+    // `needs_call` の区切りの後に、呼び直しの job の区切りを古い順に (04 §5.2.1 の「呼び直しの job」)。
+    for id in plan_calls(&judged, &redo_ids).call {
+        let Some((body, at)) = by_id.get(&id) else {
             continue;
-        }
-        let stored: Vec<StoredLedger<'_>> = ledgers
-            .get(&id)
-            .map(|v| {
-                v.iter()
-                    .map(|(lid, b)| StoredLedger { id: *lid, body: b })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let decision = needs_call(body, &stored, &env);
-        if let CallDecision::Call(reason) = decision {
-            tracing::debug!(?reason, pairs = body.pairs.len(), "a segment is called");
-            snap.work
-                .push(work_of(id, body, turns, &directives, &forgotten));
-        }
+        };
+        let turns = &planned.session_turns[*at];
+        snap.work
+            .push(work_of(id, body, turns, &directives, &forgotten));
     }
     Some(snap)
 }
@@ -305,7 +398,7 @@ fn restore(
     ledgers: &HashMap<Id, Vec<(Id, LedgerBody)>>,
     known_ids: &BTreeSet<Id>,
     known: &mut Vec<Known>,
-    snap: &mut Snapshot,
+    writes: &mut Vec<(SegmentBody, Option<Envelope>)>,
 ) {
     let mine: BTreeSet<Id> = turns
         .iter()
@@ -350,7 +443,7 @@ fn restore(
     }
     for body in restored {
         // 戻した区切りは、記録した区切りとして区切りの前提にする (前の記録は無いので、閉じた新しい区切りとして書く)。
-        snap.writes.push((body.clone(), None));
+        writes.push((body.clone(), None));
         known.push((None, body));
     }
 }

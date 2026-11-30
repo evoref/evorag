@@ -37,6 +37,8 @@ fn model_key(path: &str) -> String {
 /// 偽のサーバの様子 (試験が見る)。
 #[derive(Default)]
 struct Seen {
+    /// 受けた要求の数 (種類を問わない)。
+    requests: AtomicUsize,
     /// 受けた B2 (区切りの呼び出し) の要求の数。
     b2: AtomicUsize,
     /// この番 (0 から) の B2 の要求は、本文の途中まで流して、閉じられるまで待つ。
@@ -104,6 +106,7 @@ fn answer(mut sock: TcpStream, seen: &Seen, model_path: &str) {
     let Some((head, body)) = read_request(&mut sock) else {
         return;
     };
+    seen.requests.fetch_add(1, Ordering::SeqCst);
     let line = head.lines().next().unwrap_or_default().to_owned();
     if line.starts_with("GET /props") {
         json(
@@ -537,4 +540,186 @@ fn ctrl_break_stops_within_a_second_and_keeps_the_written_ledger() {
             unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) != 0 }
         },
     );
+}
+
+/// `evorag rebuild --ledgers` を、`stdin` を渡して動かす。
+fn rebuild_ledgers(dir: &Path, url: &str, args: &[&str], stdin: &str) -> Output {
+    let cfg = write_config(dir, url);
+    let mut child = Command::new(exe())
+        .arg("--config")
+        .arg(&cfg)
+        .arg("--data-root")
+        .arg(dir.join("data"))
+        .arg("rebuild")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// データ根の呼び直しの job (`redo_ledgers`) の数と、その `ids` の数。
+fn redo_jobs(root: &Path) -> Vec<usize> {
+    let store = open_store(root, Arc::new(SystemClock));
+    let r = store.read().unwrap();
+    evorag_memory::redo_jobs(&r)
+        .unwrap()
+        .into_iter()
+        .map(|j| j.ids.len())
+        .collect()
+}
+
+/// `pre-op` の退避の数。
+fn pre_op_backups(root: &Path) -> usize {
+    std::fs::read_dir(root.join("backups").join("pre-op"))
+        .map(|d| d.flatten().count())
+        .unwrap_or(0)
+}
+
+/// `evorag rebuild --ledgers --yes` は、llama-server に繋がず (偽のサーバに要求が来ない)、退避してから、すべての区切りを
+/// 呼び直す job を書いて 0 で終わる。区切りの数と時間の目安 (点検の結果に生成の速さが無いので、示せないこと) を示す。
+/// 呼び直しは `evorag sleep` が進め、残りが無くなって 0 で終わる (同じ選択の台帳があっても呼び直す)。job は消える。
+///
+/// verifies: 03 §10 (`--ledgers`: job を書いて 0・llama-server に繋がない・区切りの数と時間の目安・`--yes`),
+/// 07 §5 (`evorag sleep` が求めた呼び直しを流す), 04 §5.2.1 (呼び直しの job), AC-FR-212-1 (先に退避する)
+#[test]
+fn rebuild_ledgers_writes_a_job_that_sleep_runs_without_contacting_llama_server() {
+    let dir = TempDir::new("cli-rebuild-ledgers");
+    let root = dir.path().join("data");
+    seed(&root);
+    let (url, seen) = fake_llama_server(MODEL, None);
+    // まだ台帳の無い根: 区切りはどれも呼ぶ区切りなので、呼び直しと重ねて 2 回だけ呼ぶ。
+    let out = rebuild_ledgers(dir.path(), &url, &["--ledgers", "--yes"], "");
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    assert_eq!(seen.requests.load(Ordering::SeqCst), 0, "no request: {all}");
+    assert!(all.contains("区切り 2 個"), "{all}");
+    assert!(
+        all.contains("時間の目安: 点検で測った生成の速さの記録が無い"),
+        "{all}"
+    );
+    assert!(all.contains("台帳の呼び直しを頼みました"), "{all}");
+    assert_no_bodies(&all);
+    assert_eq!(redo_jobs(&root), [2]);
+    assert_eq!(pre_op_backups(&root), 1, "a backup is made first");
+    let out = evorag_sleep(dir.path(), &url);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(seen.b2.load(Ordering::SeqCst), 2);
+    assert!(redo_jobs(&root).is_empty(), "the job is done");
+
+    // 台帳のある根: 同じ選択の台帳があっても、頼めばすべてを呼び直す。
+    let before = seen.requests.load(Ordering::SeqCst);
+    let out = rebuild_ledgers(dir.path(), &url, &["--ledgers", "--yes"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(seen.requests.load(Ordering::SeqCst), before, "no request");
+    assert_eq!(redo_jobs(&root), [2]);
+    let out = evorag_sleep(dir.path(), &url);
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("区切りの呼び出し: 残り 2 件"),
+        "the job's segments are counted: {all}"
+    );
+    assert_eq!(seen.b2.load(Ordering::SeqCst), 4, "called again: {all}");
+    assert_eq!(ledgers(&root), 2, "the ledgers are replaced");
+    assert!(redo_jobs(&root).is_empty());
+}
+
+/// `--yes` が無ければ区切りの数を示して尋ね、断れば何も変えずに (退避も作らずに) 1。`y` なら書く。もう一度頼むと、
+/// 残っている job を置き換える (1 つの根に 1 つ)。`--index`・`--facts` とは一緒に使えず、`--yes` だけでも断る
+/// (何も書かない)。
+///
+/// verifies: 03 §10 (`--ledgers` の確認と `--index`・`--facts` とは一緒に使えない), 04 §5.2.1 (もう一度頼んだら置き換える)
+#[test]
+fn rebuild_ledgers_asks_replaces_the_job_and_refuses_other_options() {
+    let dir = TempDir::new("cli-rebuild-ledgers-ask");
+    let root = dir.path().join("data");
+    seed(&root);
+    let (url, seen) = fake_llama_server(MODEL, None);
+
+    for args in [
+        &["--ledgers", "--index"][..],
+        &["--ledgers", "--facts"],
+        &["--yes"],
+        &["--index", "--yes"],
+    ] {
+        let out = rebuild_ledgers(dir.path(), &url, args, "y\n");
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
+        assert!(redo_jobs(&root).is_empty(), "{args:?}");
+        assert_eq!(pre_op_backups(&root), 0, "{args:?}");
+    }
+
+    let out = rebuild_ledgers(dir.path(), &url, &["--ledgers"], "n\n");
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(all.contains("区切り 2 個"), "{all}");
+    assert!(all.contains("呼び直しを頼みますか?"), "{all}");
+    assert!(all.contains("何も変えていません"), "{all}");
+    assert!(redo_jobs(&root).is_empty());
+    assert_eq!(pre_op_backups(&root), 0, "no backup when declined");
+
+    // 前に頼んだ job (区切りの一部だけが残ったもの) を、今のすべての区切りで置き換える。
+    {
+        let clock = Arc::new(SystemClock);
+        let store = Arc::new(open_store(&root, clock.clone()));
+        let (writer, handle) = Writer::new(store.clone()).unwrap();
+        let thread = std::thread::spawn(move || writer.run());
+        let ids = UuidV7Gen::new(clock.clone());
+        let w = Writes {
+            clock: &*clock,
+            ids: &ids,
+        };
+        let stale = evorag_types::Id::from_bytes([9; 16]);
+        handle
+            .submit_wait(WriteRequest::background_durable(
+                w.redo_ledgers_job(&[], vec![stale]).unwrap(),
+            ))
+            .unwrap();
+        handle.shutdown();
+        thread.join().unwrap();
+    }
+    assert_eq!(redo_jobs(&root), [1]);
+    let out = rebuild_ledgers(dir.path(), &url, &["--ledgers"], "y\n");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(redo_jobs(&root), [2], "replaced, not added");
+    assert_eq!(seen.requests.load(Ordering::SeqCst), 0);
+}
+
+/// `ui.language = "en"` でも、確認と結果を英語で示す (日本語の文字を出さない)。
+///
+/// verifies: AC-FR-908-1 (`rebuild --ledgers` の文言)
+#[test]
+fn rebuild_ledgers_speaks_english() {
+    let dir = TempDir::new("cli-rebuild-ledgers-en");
+    let root = dir.path().join("data");
+    seed(&root);
+    let (url, _seen) = fake_llama_server(MODEL, None);
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!("[ui]\nlanguage = \"en\"\n[llm.chat]\nurl = \"{url}\"\n"),
+    )
+    .unwrap();
+    let out = Command::new(exe())
+        .arg("--config")
+        .arg(&cfg)
+        .arg("--data-root")
+        .arg(&root)
+        .args(["rebuild", "--ledgers", "--yes"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    assert!(all.contains("2 segments will be called again"), "{all}");
+    assert!(all.contains("Requested calling the ledgers again"), "{all}");
+    assert!(!evorag_types::has_cjk(&all), "{all}");
 }

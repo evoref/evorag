@@ -146,8 +146,9 @@ pub(crate) fn stats(inner: &Inner) -> LedgerStats {
     }
 }
 
-/// 試験のため: 今の記録と呼ぶ先で、呼び直すかの判定 (04 §5.2.1 の `needs_call`) が真の区切りの ID (最初の往復の順)。
-/// 手順 2 と同じ読み取りで決め、何も書かない。呼ぶ先が無い (呼び出しを止めている) ときは空。
+/// 今の記録と呼ぶ先で呼ぶ区切りの ID: 呼び直すかの判定 (04 §5.2.1 の `needs_call`) が真の区切り (最初の往復の順) と、
+/// その後に呼び直しの job (`evorag rebuild --ledgers`) の区切り (古い順)。残りの区切りの数 (`evorag sleep` のまとめ) と
+/// 試験が使う。手順 2 と同じ読み取りで決め、何も書かない。呼ぶ先が無い (呼び出しを止めている) ときは空。
 pub(crate) fn segments_to_call(inner: &Inner) -> Vec<Id> {
     let MemoryRoute::Call(c) = crate::memory_role::resolve(inner).1 else {
         return Vec::new();
@@ -172,6 +173,24 @@ pub(crate) fn segments_to_call(inner: &Inner) -> Vec<Id> {
     )
     .map(|s| s.work.iter().map(|w| w.id).collect())
     .unwrap_or_default()
+}
+
+/// `evorag rebuild --ledgers` のため: 今ある区切りの ID (閉じていない末尾と、まだ書いていない区切りを含む。最初の往復の
+/// 順、04 §5.2.1 の「呼び直しの job」)。何も書かない。読めなければ `None`。
+pub(crate) fn segment_ids(store: &evorag_store::Store, now_ms: i64) -> Option<Vec<Id>> {
+    snapshot::segment_ids(store, now_ms)
+}
+
+/// 区切りの呼び出しの役割 (`llm.memory` を設定したときは memory、しないときは chat) と、その役割に記録したモデルの
+/// model_key (記録が無ければ空)。
+pub(crate) fn call_target_of(
+    r: &evorag_store::ReadTxn<'_>,
+    memory_configured: bool,
+) -> (&'static str, String) {
+    (
+        save::call_role(memory_configured),
+        save::role_model_of(r, memory_configured),
+    )
 }
 
 /// 要るか (状態から求める。突き合わせていない変更があるか、末尾の区切りが閉じる時刻が来たか)。v0.5 の根で、
@@ -340,6 +359,10 @@ pub(crate) async fn run(inner: &Arc<Inner>, generation: u64) -> Option<bool> {
         keys::touch(inner);
     }
     let wrote = save::write_segments(inner, snap.writes).await;
+    // 呼び直しの job にあるのに無くなった区切りは、呼ばずに外す (04 §5.2.1 の「呼び直しの job」)。
+    if wrote && !snap.gone.is_empty() && save::drop_gone(inner, &snap.redo, &snap.gone).await {
+        progressed = true;
+    }
     drop(lock);
     if !wrote {
         return Some(false);

@@ -9,8 +9,11 @@
 //! - `--facts` (v0.3): 全体の作り直しの前に、事実を抽出からやり直す ([`facts`] の手順。llama-server を使う)。
 //!   事実を入れ替えてから索引を作るので、語彙の索引の事実の検索の鍵も新しい事実から作る。
 //! - 正本 (会話・明示の操作・モデルの記録・しきい値・想起への操作・事実への指示) は変えない。
+//! - `--ledgers` (v0.5): 台帳を消さずに、すべての区切りを今の選択で呼び直す job を書くだけ ([`LedgerRedo`]。LLM を
+//!   使わない。呼び直しは裏の処理と `evorag sleep` が進める)。
 
 mod facts;
+mod ledgers;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,6 +24,7 @@ use evorag_store::{OpenError, OpenOptions, Read, Store, WriteOp, WriteRequest, W
 use evorag_types::{Clock, IdGen};
 
 pub use facts::{ExtractionStop, FactsRebuilt, FactsSource, FactsUnavailable, LOST_REASONS};
+pub use ledgers::{LedgerRedo, LedgersOptions, LedgersReport};
 
 /// 作り直しの設定。
 pub struct RebuildOptions {
@@ -71,6 +75,9 @@ pub enum RebuildError {
     /// `--facts` は v0.5 では受け付けない (事実は台帳からの導出になった。03 §10、OQ-55 の 5)。何も開いていない。
     #[error("--facts is not accepted in v0.5; the default rebuild derives the memory again")]
     FactsNotInV05,
+    /// `--ledgers` は v0.5 の根だけ (区切りと台帳は v0.5 の根にしか無い)。何も開いていない。
+    #[error("--ledgers needs a v0.5 data root")]
+    LedgersNeedV05,
     /// 確かめの段階で llama-server に繋がらない (退避も作らず、事実は変えていない)。
     #[error("llama-server is unreachable: {0}")]
     LlmUnreachable(LlmError),

@@ -365,10 +365,11 @@ fn commands_that_write_refuse_a_v04_root_and_point_to_import() {
     let config = format!("[llm.chat]\nurl = \"{}\"\n", closed_port());
     let before = files(&data);
     let backup = data.join("evorag.redb").display().to_string();
-    let cases: [&[&str]; 5] = [
+    let cases: [&[&str]; 6] = [
         &["repair"],
         &["rebuild"],
         &["rebuild", "--index"],
+        &["rebuild", "--ledgers", "--yes"],
         &["restore", &backup],
         &["backups", "purge", "--yes"],
     ];
@@ -427,11 +428,12 @@ fn damaged_v04_roots_are_never_repaired_or_rebuilt_in_place() {
         let tui = format!("[llm.chat]\nurl = \"{url}\"\n");
         let closed = format!("[llm.chat]\nurl = \"{}\"\n", closed_port());
         let other = tmp.path().join("other-backup").display().to_string();
-        let runs: [(&str, &[&str]); 6] = [
+        let runs: [(&str, &[&str]); 7] = [
             (tui.as_str(), &[]),
             (closed.as_str(), &["repair"]),
             (closed.as_str(), &["rebuild"]),
             (closed.as_str(), &["rebuild", "--index"]),
+            (closed.as_str(), &["rebuild", "--ledgers", "--yes"]),
             (closed.as_str(), &["restore", &other]),
             (closed.as_str(), &["backups", "purge", "--yes"]),
         ];
