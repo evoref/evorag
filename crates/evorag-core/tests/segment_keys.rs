@@ -519,7 +519,10 @@ async fn a_query_that_hits_only_a_segment_key_attaches_the_segment_turns() {
             title: "今日".into(),
         });
         until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
-        core.command(Command::Send { text: QUERY.into() });
+        core.command(Command::Send {
+            text: QUERY.into(),
+            long_inputs: Vec::new(),
+        });
         until(&mut rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
         core.settle().await;
         core.shutdown().await;
@@ -797,7 +800,10 @@ async fn forgotten_or_private_keys_are_not_hit_by_the_same_query() {
             title: "今日".into(),
         });
         until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
-        core.command(Command::Send { text: QUERY.into() });
+        core.command(Command::Send {
+            text: QUERY.into(),
+            long_inputs: Vec::new(),
+        });
         until(&mut rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
         core.settle().await;
         core.shutdown().await;
@@ -959,6 +965,7 @@ async fn a_v04_bench_root_has_no_segment_keys() {
     until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
     core.command(Command::Send {
         text: "週末は将棋を指します。".into(),
+        long_inputs: Vec::new(),
     });
     until(&mut rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
     core.hold(false);

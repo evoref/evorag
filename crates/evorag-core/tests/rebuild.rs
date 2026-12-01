@@ -152,7 +152,10 @@ async fn session(core: &Core, rx: &mut UnboundedReceiver<Event>, title: &str) {
 }
 
 async fn say(core: &Core, rx: &mut UnboundedReceiver<Event>, text: &str) -> TurnView {
-    core.command(Command::Send { text: text.into() });
+    core.command(Command::Send {
+        text: text.into(),
+        long_inputs: Vec::new(),
+    });
     let ev = until(rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
     core.settle().await;
     let Some(Event::ResponseFinished { turn, .. }) = ev.last() else {

@@ -680,6 +680,47 @@ pub struct TurnObs {
     /// 起動の突き合わせを終えた時点で残っていた裏の処理の手順 (起動の後の最初の発話のターン、v0.4)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_at_start: Option<Vec<String>>,
+    /// 1 回の読み取りで届いた長い一度の入力の範囲 (発話のターン、v0.5、04 §5.2 の「見分け方と記録の細目」)。保存した
+    /// 本文の UTF-8 のバイト位置で、書記素の境界に合わせ、重ならずに位置の順 ([`round_long_inputs`])。伏せ字で
+    /// 写し直す (04 §7.3)。無ければ書かない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub long_inputs: Vec<crate::ledger::ByteRange>,
+}
+
+impl TurnObs {
+    /// 長い一度の入力の範囲 (導出に渡す形、04 §5.3 の「導出の細目」)。記録したまま渡す。
+    #[must_use]
+    pub fn long_input_ranges(&self) -> Vec<std::ops::Range<usize>> {
+        let at = |p: u32| usize::try_from(p).unwrap_or(usize::MAX);
+        self.long_inputs
+            .iter()
+            .map(|r| at(r.start)..at(r.end))
+            .collect()
+    }
+}
+
+/// 画面が渡した長い一度の入力の範囲 `ranges` を、記録する形に丸める (04 §5.2 の「見分け方と記録の細目」の記録)。
+/// 本文 `text` に収まらない範囲 (空・逆向き・本文の外に出る) を捨て、書記素の境界でない端を外側の境界に広げ、重なりと
+/// 接する範囲をつないで位置の順に並べる (画面の誤りで、範囲の外の値を置き換えの条件から外さないため)。
+#[must_use]
+pub fn round_long_inputs(
+    text: &str,
+    ranges: &[std::ops::Range<usize>],
+) -> Vec<crate::ledger::ByteRange> {
+    let fitting = ranges
+        .iter()
+        .filter(|r| r.start < r.end && r.end <= text.len())
+        .map(|r| evorag_store::forget::widen_to_graphemes(text, r.clone()))
+        .collect();
+    evorag_store::forget::merge_ranges(fitting)
+        .into_iter()
+        .filter_map(|r| {
+            Some(crate::ledger::ByteRange {
+                start: u32::try_from(r.start).ok()?,
+                end: u32::try_from(r.end).ok()?,
+            })
+        })
+        .collect()
 }
 
 /// 候補の 1 つ (05 §3.6、v0.4)。順位は 1 から。その順位の列に無ければ無い。
@@ -1140,5 +1181,61 @@ mod derived_names {
                 .unwrap_or_else(|| panic!("no sample of {name}"));
             assert_eq!(d, &want, "{name}: derive and the declaration differ");
         }
+    }
+}
+
+#[cfg(test)]
+mod long_inputs {
+    use super::*;
+    use std::ops::Range;
+
+    use crate::ledger::ByteRange;
+
+    fn br(start: usize, end: usize) -> ByteRange {
+        ByteRange {
+            start: u32::try_from(start).unwrap(),
+            end: u32::try_from(end).unwrap(),
+        }
+    }
+
+    /// 画面が渡した範囲を丸める: 本文に収まらない範囲 (空・逆向き・本文の外に出る) を捨て、書記素の境界でない端を
+    /// 外側へ広げ、重なりと接する範囲をつないで位置の順に並べる。
+    ///
+    /// verifies: 04 §5.2 (見分け方と記録の細目の記録: 本文に収まらない範囲を捨て、書記素の境界に広げ、つなぐ)
+    #[test]
+    fn ranges_are_dropped_widened_and_joined() {
+        // 「が」は「か」+ 結合の濁点 (2 つのスカラー値、1 つの書記素)。
+        let text = "前の文。\nか\u{3099}の文書の本文。\n後ろ。";
+        let ka = text.find('か').unwrap();
+        let dakuten = ka + 'か'.len_utf8();
+        let doc_end = text.find("\n後ろ").unwrap();
+        // 端が結合文字の途中 (濁点の前) → 書記素の終わりまで広げる。始まりが文字の途中 → 文字の頭へ。
+        let mid = ka + 1..dakuten;
+        assert_eq!(
+            round_long_inputs(text, std::slice::from_ref(&mid)),
+            [br(ka, dakuten + '\u{3099}'.len_utf8())]
+        );
+        // 本文の外に出る・空・逆向きは捨てる。
+        let (empty, reversed) = (3..3, Range { start: 6, end: 2 });
+        assert!(round_long_inputs(text, &[0..text.len() + 1, empty, reversed]).is_empty());
+        // 重なる・接する範囲は 1 つ。順不同でも位置の順。
+        assert_eq!(
+            round_long_inputs(text, &[doc_end..text.len(), ka..doc_end, 0..2, 1..4]),
+            [br(0, 6), br(ka, text.len())]
+        );
+        assert!(round_long_inputs(text, &[]).is_empty());
+    }
+
+    /// 記録した範囲は、導出に渡す形 (本文のバイト位置の範囲) で読める。無い観測値は空。
+    ///
+    /// verifies: 04 §5.3 (導出の細目: 記録した範囲をそのまま渡す)
+    #[test]
+    fn recorded_ranges_are_read_for_the_derivation() {
+        let obs = TurnObs {
+            long_inputs: vec![br(3, 10), br(12, 20)],
+            ..TurnObs::default()
+        };
+        assert_eq!(obs.long_input_ranges(), [3..10, 12..20]);
+        assert!(TurnObs::default().long_input_ranges().is_empty());
     }
 }

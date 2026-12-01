@@ -243,6 +243,7 @@ async fn a_model_swapped_while_running_is_noticed_before_sending() {
     until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
     core.command(Command::Send {
         text: "一つ目".into(),
+        long_inputs: Vec::new(),
     });
     until(&mut rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
 
@@ -250,9 +251,10 @@ async fn a_model_swapped_while_running_is_noticed_before_sending() {
     *llm.0.lock().unwrap() = b.clone();
     core.command(Command::Send {
         text: "二つ目".into(),
+        long_inputs: Vec::new(),
     });
     let ev = until(&mut rx, |e| matches!(e, Event::SendRejected { .. })).await;
-    let Some(Event::SendRejected { text, error }) = ev.last() else {
+    let Some(Event::SendRejected { text, error, .. }) = ev.last() else {
         panic!()
     };
     // 送らず、入力した文章を返す。
@@ -283,6 +285,7 @@ async fn recording_a_model_unlike_the_usual_one_is_flagged() {
         until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
         core.command(Command::Send {
             text: "やあ".into(),
+            long_inputs: Vec::new(),
         });
         until(&mut rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
         core.shutdown().await;

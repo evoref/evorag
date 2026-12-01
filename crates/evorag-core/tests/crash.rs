@@ -81,7 +81,10 @@ fn crash_child() {
         });
         while let Some(ev) = rx.recv().await {
             match ev {
-                Event::SessionOpened { .. } => core.command(Command::Send { text: TEXT.into() }),
+                Event::SessionOpened { .. } => core.command(Command::Send {
+                    text: TEXT.into(),
+                    long_inputs: Vec::new(),
+                }),
                 Event::UserTurnSaved { turn } => {
                     println!("SAVED {}", turn.session);
                     use std::io::Write;

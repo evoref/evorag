@@ -357,6 +357,8 @@ pub struct App {
     /// 次の答え方の既定の知らせで、選ぶ窓を開く (`/style` を値なしで打った)。
     style_picker: bool,
     ctrl_c_armed: bool,
+    /// 今のキーが 1 回の読み取りのキーの束 (文字が 2 つ以上) の中のものか (長い一度の入力の見分け、07 §2.1)。
+    reading: bool,
     /// 単位の一覧などの番号と行の対応。
     pub units: UnitRefs,
     /// `/forget` の実行を送り、結果を待っている (その間は発話を送らない)。
@@ -384,6 +386,7 @@ impl App {
             pick: None,
             style_picker: false,
             ctrl_c_armed: false,
+            reading: false,
             units: UnitRefs::default(),
             forget_pending: false,
             pending_broken: None,
@@ -1195,10 +1198,14 @@ impl App {
                 self.turns.push(turn);
                 self.scroll = 0;
             }
-            Event::SendRejected { text, error } => {
-                // 送れなかった発話は入力欄に戻す (04 §3 の 1)。
+            Event::SendRejected {
+                text,
+                long_inputs,
+                error,
+            } => {
+                // 送れなかった発話は、長い一度の入力の範囲と一緒に入力欄に戻す (04 §3 の 1、04 §5.2)。
                 if self.input.is_empty() {
-                    self.input.set(&text);
+                    self.input.set_with_long_inputs(&text, &long_inputs);
                 }
                 let m = self.catalog.message(&error);
                 self.notice(m);
@@ -1579,6 +1586,19 @@ impl App {
         self.mode = Mode::Sessions { list, selected: 0 };
     }
 
+    /// 端末の 1 回の読み取りで届いたキーの束を受ける (07 §2.1)。文字が 2 つ以上あれば、束の文字と改行の挿入を
+    /// 1 回の読み取りの挿入として入力欄に入れる (長い一度の入力の見分け、04 §5.2)。束の中の Enter を改行にするのは
+    /// 呼び手 ([`crate::run::fold_paste_burst`])。
+    pub fn on_keys(&mut self, keys: Vec<Key>) -> Vec<Action> {
+        self.reading = keys.iter().filter(|k| matches!(k, Key::Char(_))).count() >= 2;
+        let mut actions = Vec::new();
+        for k in keys {
+            actions.extend(self.on_key(k));
+        }
+        self.reading = false;
+        actions
+    }
+
     /// キーを受ける。
     pub fn on_key(&mut self, key: Key) -> Vec<Action> {
         if key != Key::CtrlC {
@@ -1831,17 +1851,18 @@ impl App {
                 }
             }
             Key::Enter { newline: true } => {
-                self.input.insert("\n");
+                self.insert_key("\n");
                 Vec::new()
             }
             Key::Enter { newline: false } => self.submit(),
             Key::Char(c) => {
                 let mut b = [0u8; 4];
-                self.input.insert(c.encode_utf8(&mut b));
+                self.insert_key(c.encode_utf8(&mut b));
                 Vec::new()
             }
             Key::Paste(s) => {
-                self.input.insert(&s);
+                // `Event::Paste` と Ctrl+V は、それぞれ 1 回の読み取り (07 §2.1)。
+                self.input.insert_read(&s);
                 Vec::new()
             }
             Key::Backspace => {
@@ -1880,6 +1901,15 @@ impl App {
         }
     }
 
+    /// 文字か改行のキーを入力欄に入れる。読み取りの束の中なら、読み取りの挿入にする。
+    fn insert_key(&mut self, s: &str) {
+        if self.reading {
+            self.input.insert_read(s);
+        } else {
+            self.input.insert(s);
+        }
+    }
+
     fn submit(&mut self) -> Vec<Action> {
         let text = self.input.text().to_owned();
         if text.trim().is_empty() {
@@ -1901,14 +1931,21 @@ impl App {
             self.notice(m);
             return Vec::new();
         }
-        self.input.take();
-        let text = slash::unescape(&text).to_owned();
+        let (typed, long) = self.input.take_with_long_inputs();
+        let text = slash::unescape(&typed).to_owned();
+        // `//` の打ち消しで頭を除いた分だけ、範囲をずらす (07 §2.1、04 §5.2 の「入力欄で追う」)。
+        let cut = typed.len() - text.len();
+        let long_inputs = long
+            .into_iter()
+            .map(|r| r.start.saturating_sub(cut)..r.end.saturating_sub(cut))
+            .filter(|r| r.start < r.end)
+            .collect();
         let mut actions = Vec::new();
         if self.session.is_none() {
             let title = self.catalog.key(MessageKey::UiDefaultSessionTitle);
             actions.push(Action::Command(Command::NewSession { title }));
         }
-        actions.push(Action::Command(Command::Send { text }));
+        actions.push(Action::Command(Command::Send { text, long_inputs }));
         actions
     }
 
@@ -2213,7 +2250,8 @@ mod tests {
         assert_eq!(
             actions[1],
             Action::Command(Command::Send {
-                text: "こんにちは".into()
+                text: "こんにちは".into(),
+                long_inputs: Vec::new(),
             })
         );
         assert!(a.input.is_empty());
@@ -2369,6 +2407,7 @@ mod tests {
         let mut a = app();
         a.on_event(Event::SendRejected {
             text: "戻る".into(),
+            long_inputs: Vec::new(),
             error: Message::new(MessageKey::SendNotSaved).arg("detail", "disk"),
         });
         assert_eq!(a.input.text(), "戻る");
@@ -3712,7 +3751,8 @@ mod tests {
                     title: a.catalog.key(MessageKey::UiDefaultSessionTitle)
                 }),
                 Action::Command(Command::Send {
-                    text: "次の話".into()
+                    text: "次の話".into(),
+                    long_inputs: Vec::new(),
                 })
             ]
         );
@@ -4620,5 +4660,123 @@ mod tests {
 
         a.mode = Mode::ConfirmBroken { n: 2 };
         assert_english(&a, "broken");
+    }
+
+    /// 範囲 1 つの並び (clippy の single_range_in_vec_init を避ける)。
+    fn one(r: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
+        vec![r]
+    }
+
+    /// 改行を含み 401 文字の文書 (長い一度の入力の条件をちょうど満たす)。
+    fn pasted_document() -> String {
+        format!("{}\n{}", "町".repeat(200), "x".repeat(200))
+    }
+
+    /// Windows の端末の貼り付けのように、文字と Enter のキーの束で届ける (呼び手 `run` と同じに束の Enter を改行に
+    /// してから渡す)。
+    fn burst(s: &str) -> Vec<Key> {
+        let mut keys: Vec<Key> = s
+            .chars()
+            .map(|c| match c {
+                '\n' => Key::Enter { newline: false },
+                c => Key::Char(c),
+            })
+            .collect();
+        crate::run::fold_paste_burst(&mut keys);
+        keys
+    }
+
+    fn sent(actions: &[Action]) -> (String, Vec<std::ops::Range<usize>>) {
+        actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Command(Command::Send { text, long_inputs }) => {
+                    Some((text.clone(), long_inputs.clone()))
+                }
+                _ => None,
+            })
+            .expect("a send")
+    }
+
+    /// 1 回の読み取りのキーの束 (Windows の貼り付け)・`Event::Paste`・Ctrl+V で入った長い一度の入力の範囲を、送る
+    /// ときに発話と一緒にコアに渡す。1 文字ずつ打った同じ本文は範囲を持たない。
+    ///
+    /// verifies: 07 §2.1 (長い一度の入力を発話と一緒にコアに渡す), 04 §5.2 (1 回の読み取りの (a)〜(c)), AC-NFR-504-3
+    #[test]
+    fn a_long_read_is_sent_with_its_range() {
+        let doc = pasted_document();
+        // (a) キーの束。前に打った文字は範囲に入らない。
+        let mut a = app();
+        type_text(&mut a, "要約して: ");
+        let at = a.input.text().len();
+        assert!(
+            a.on_keys(burst(&doc)).is_empty(),
+            "Enter in a burst is a newline"
+        );
+        let (text, long) = sent(&a.on_keys(vec![Key::Enter { newline: false }]));
+        assert_eq!(text, format!("要約して: {doc}"));
+        assert_eq!(long, one(at..at + doc.len()));
+        // (b)・(c) `Event::Paste` と Ctrl+V は、どちらも `Key::Paste` で届く。2 つに分けて届いても接していれば 1 つ。
+        let mut a = app();
+        let (head, tail) = doc.split_at("町".len() * 33);
+        a.on_keys(vec![Key::Paste(head.to_owned())]);
+        a.on_keys(vec![Key::Paste(tail.to_owned())]);
+        let (_, long) = sent(&a.on_key(Key::Enter { newline: false }));
+        assert_eq!(long, one(0..doc.len()));
+        // 打鍵 (1 回の読み取りに 1 文字) は範囲にしない。
+        let mut a = app();
+        for k in burst(&doc) {
+            let k = match k {
+                Key::Enter { .. } => Key::Enter { newline: true },
+                k => k,
+            };
+            a.on_keys(vec![k]);
+        }
+        let (text, long) = sent(&a.on_key(Key::Enter { newline: false }));
+        assert_eq!(text, doc);
+        assert!(long.is_empty());
+    }
+
+    /// `//` の打ち消しで頭の `/` を除いて送るときは、その分だけ範囲をずらす。スラッシュコマンドと Ctrl+C で消した
+    /// 入力は範囲も捨てる。
+    ///
+    /// verifies: 04 §5.2 (入力欄で追う: `//` の打ち消しで頭を除く分をずらす), 07 §3 (`//`)
+    #[test]
+    fn the_range_shifts_with_the_double_slash_escape() {
+        let doc = pasted_document();
+        let mut a = app();
+        type_text(&mut a, "  //");
+        let at = a.input.text().len();
+        a.on_keys(vec![Key::Paste(doc.clone())]);
+        let (text, long) = sent(&a.on_key(Key::Enter { newline: false }));
+        assert_eq!(text, format!("/{doc}"));
+        let cut = "  /".len();
+        assert_eq!(long, one(at - cut..at - cut + doc.len()));
+        assert_eq!(&text[long[0].clone()], doc);
+        // Ctrl+C で消すと、範囲も残らない。
+        let mut a = app();
+        a.on_keys(vec![Key::Paste(doc.clone())]);
+        a.on_key(Key::CtrlC);
+        type_text(&mut a, "次");
+        let (_, long) = sent(&a.on_key(Key::Enter { newline: false }));
+        assert!(long.is_empty());
+    }
+
+    /// コアが送るのを断って本文を入力欄に戻したときは、範囲も戻す (送り直せば同じ範囲で渡す)。
+    ///
+    /// verifies: 04 §5.2 (入力欄で追う: 送るのを断ったら範囲も戻す), 04 §3 の 1
+    #[test]
+    fn a_rejected_send_restores_the_range() {
+        let doc = pasted_document();
+        let mut a = app();
+        a.on_event(Event::SendRejected {
+            text: format!("前置き\n{doc}"),
+            long_inputs: one(10..10 + doc.len()),
+            error: Message::new(MessageKey::SendNotSaved).arg("detail", "disk"),
+        });
+        assert_eq!(a.input.long_inputs(), one(10..10 + doc.len()));
+        let (text, long) = sent(&a.on_key(Key::Enter { newline: false }));
+        assert_eq!(text, format!("前置き\n{doc}"));
+        assert_eq!(long, one(10..10 + doc.len()));
     }
 }

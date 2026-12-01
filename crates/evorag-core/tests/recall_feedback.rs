@@ -161,7 +161,10 @@ async fn finished(core: &Core, rx: &mut UnboundedReceiver<Event>) -> TurnView {
 }
 
 async fn say(core: &Core, rx: &mut UnboundedReceiver<Event>, text: &str) -> TurnView {
-    core.command(Command::Send { text: text.into() });
+    core.command(Command::Send {
+        text: text.into(),
+        long_inputs: Vec::new(),
+    });
     finished(core, rx).await
 }
 

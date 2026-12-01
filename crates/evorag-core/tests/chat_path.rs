@@ -82,6 +82,11 @@ async fn until(rx: &mut UnboundedReceiver<Event>, pred: impl Fn(&Event) -> bool)
     }
 }
 
+/// 範囲 1 つの並び (clippy の single_range_in_vec_init を避ける)。
+fn one(r: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
+    vec![r]
+}
+
 fn finished(ev: &Event) -> bool {
     matches!(ev, Event::ResponseFinished { .. })
 }
@@ -108,6 +113,7 @@ async fn tokens_arrive_in_order_and_the_reply_is_saved_with_the_model_key() {
     new_session(&core, &mut rx).await;
     core.command(Command::Send {
         text: "こんにちは".into(),
+        long_inputs: Vec::new(),
     });
     let events = until(&mut rx, finished).await;
 
@@ -158,6 +164,7 @@ async fn interrupting_closes_the_connection_and_saves_the_partial_reply() {
     new_session(&core, &mut rx).await;
     core.command(Command::Send {
         text: "長い話を".into(),
+        long_inputs: Vec::new(),
     });
     until(&mut rx, |e| matches!(e, Event::Token { .. })).await;
     core.command(Command::Interrupt);
@@ -184,6 +191,7 @@ async fn a_failed_reply_keeps_the_utterance_and_can_be_resent() {
     new_session(&core, &mut rx).await;
     core.command(Command::Send {
         text: "質問".into(),
+        long_inputs: Vec::new(),
     });
     let events = until(&mut rx, finished).await;
     let Some(Event::ResponseFinished { turn, notice }) = events.last() else {
@@ -222,6 +230,7 @@ async fn retry_creates_a_new_reply_keeps_the_old_one_and_records_a_signal() {
     new_session(&core, &mut rx).await;
     core.command(Command::Send {
         text: "やあ".into(),
+        long_inputs: Vec::new(),
     });
     let first = until(&mut rx, finished).await;
     let Some(Event::ResponseFinished { turn: old, .. }) = first.last() else {
@@ -288,12 +297,16 @@ async fn the_context_fits_the_budget_and_token_counts_are_cached() {
     new_session(&core, &mut rx).await;
     let long = "あ".repeat(20);
     for _ in 0..3 {
-        core.command(Command::Send { text: long.clone() });
+        core.command(Command::Send {
+            text: long.clone(),
+            long_inputs: Vec::new(),
+        });
         until(&mut rx, finished).await;
     }
     let calls_before = core.tokenize_calls();
     core.command(Command::Send {
         text: "最後".into(),
+        long_inputs: Vec::new(),
     });
     until(&mut rx, finished).await;
     // 新しく数えたのは、新しい発話と前の応答 (と日時の変わらないシステムプロンプトは数えない)。
@@ -322,6 +335,7 @@ async fn sending_while_generating_is_rejected_and_shutdown_saves_the_partial_rep
     new_session(&core, &mut rx).await;
     core.command(Command::Send {
         text: "一つ目".into(),
+        long_inputs: Vec::new(),
     });
     let events = until(&mut rx, |e| matches!(e, Event::Token { .. })).await;
     // 発話の保存は最初の Token より前に来る。その前にほかの知らせ (裏の処理の状態など) が来ることがある
@@ -335,6 +349,7 @@ async fn sending_while_generating_is_rejected_and_shutdown_saves_the_partial_rep
     let sid = turn.session;
     core.command(Command::Send {
         text: "二つ目".into(),
+        long_inputs: Vec::new(),
     });
     let ev = until(&mut rx, |e| matches!(e, Event::Rejected { .. })).await;
     let Some(Event::Rejected { error }) = ev.last() else {
@@ -407,6 +422,7 @@ async fn sessions_can_be_renamed_and_deleted() {
     new_session(&core, &mut rx).await;
     core.command(Command::Send {
         text: "残す?".into(),
+        long_inputs: Vec::new(),
     });
     until(&mut rx, finished).await;
     core.command(Command::RenameSession {
@@ -428,7 +444,10 @@ async fn sessions_can_be_renamed_and_deleted() {
     assert!(core.sessions(10).is_empty());
     assert!(core.turns(session.id).is_empty());
     // 開いているセッションは無くなる。
-    core.command(Command::Send { text: "x".into() });
+    core.command(Command::Send {
+        text: "x".into(),
+        long_inputs: Vec::new(),
+    });
     let ev = until(&mut rx, |e| matches!(e, Event::Rejected { .. })).await;
     let Some(Event::Rejected { error }) = ev.last() else {
         panic!()
@@ -456,6 +475,7 @@ async fn ratings_are_recorded_against_the_last_reply() {
 
     core.command(Command::Send {
         text: "評価して".into(),
+        long_inputs: Vec::new(),
     });
     let ev = until(&mut rx, finished).await;
     let Some(Event::ResponseFinished { turn, .. }) = ev.last() else {
@@ -487,17 +507,28 @@ async fn a_journal_failure_keeps_the_utterance_out_of_the_database() {
     core.inject_journal_failure();
     core.command(Command::Send {
         text: "保存できない発話".into(),
+        long_inputs: one(3..9),
     });
     let ev = until(&mut rx, |e| matches!(e, Event::SendRejected { .. })).await;
-    let Some(Event::SendRejected { text, error }) = ev.last() else {
+    let Some(Event::SendRejected {
+        text,
+        long_inputs,
+        error,
+    }) = ev.last()
+    else {
         panic!()
     };
     assert_eq!(text, "保存できない発話");
+    // 長い一度の入力の範囲も、渡したまま返す (画面が入力欄に戻す、04 §5.2)。
+    assert_eq!(long_inputs, &one(3..9));
     assert_eq!(error.key, MessageKey::SendNotSaved);
     assert!(core.turns(sid).is_empty(), "nothing may reach the database");
     assert!(llm.requests().is_empty(), "nothing may be sent to the LLM");
     // 次は書ける。
-    core.command(Command::Send { text: "次".into() });
+    core.command(Command::Send {
+        text: "次".into(),
+        long_inputs: Vec::new(),
+    });
     until(&mut rx, finished).await;
     assert_eq!(core.turns(sid).len(), 2);
     core.shutdown().await;
@@ -518,6 +549,7 @@ async fn deleting_a_session_purges_it_from_the_backups() {
     new_session(&core, &mut rx).await;
     core.command(Command::Send {
         text: "退避から消える本文".into(),
+        long_inputs: Vec::new(),
     });
     until(&mut rx, finished).await;
     core.shutdown().await;
@@ -591,6 +623,7 @@ async fn low_space_pauses_background_work_but_the_conversation_continues() {
     new_session(&core, &mut rx).await;
     core.command(Command::Send {
         text: "空きが無くても話せる".into(),
+        long_inputs: Vec::new(),
     });
     let ev = until(&mut rx, finished).await;
     let Some(Event::ResponseFinished { turn, .. }) = ev.last() else {
@@ -621,6 +654,7 @@ async fn thinking_is_announced_once_and_not_saved() {
     new_session(&core, &mut rx).await;
     core.command(Command::Send {
         text: "考えて".into(),
+        long_inputs: Vec::new(),
     });
     let events = until(&mut rx, finished).await;
     let thinking = events
@@ -649,6 +683,7 @@ async fn a_new_data_root_is_created_owner_only_and_used() {
     new_session(&core, &mut rx).await;
     core.command(Command::Send {
         text: "ここに残す".into(),
+        long_inputs: Vec::new(),
     });
     until(&mut rx, finished).await;
     core.shutdown().await;
@@ -732,7 +767,10 @@ async fn a_session_with_a_turn_from_a_newer_version_still_opens() {
         panic!()
     };
     let sid = session.id;
-    core.command(Command::Send { text: "一".into() });
+    core.command(Command::Send {
+        text: "一".into(),
+        long_inputs: Vec::new(),
+    });
     until(&mut rx, finished).await;
     core.shutdown().await;
 
@@ -765,6 +803,7 @@ async fn a_purge_that_cannot_open_a_backup_keeps_its_job() {
     new_session(&core, &mut rx).await;
     core.command(Command::Send {
         text: "架空の消す本文".into(),
+        long_inputs: Vec::new(),
     });
     until(&mut rx, finished).await;
     // 開けない退避 (前の日の分) を置く。

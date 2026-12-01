@@ -16,7 +16,7 @@ use std::ops::Range;
 
 use evorag_store::forget::{
     HiddenRange, Mark, MarkKind, Redaction, TurnDirective, TurnOutcome, apply_to_turn,
-    display_marks, merge_ranges, turn_patch, widen_to_graphemes,
+    display_marks, merge_ranges, redacted_turn_patch, turn_patch, widen_to_graphemes,
 };
 use evorag_store::{Envelope, JournalCut, KIND_QUARANTINE, Read, ReadTxn, RevSpan, WriteOp};
 use evorag_types::api::FactKey;
@@ -654,6 +654,8 @@ pub struct UnitForgetWrite<'a> {
     pub ledgers: &'a [(Id, &'a crate::ledger::LedgerBody)],
     /// 索引と退避から除くほかの ID (忘れる単位・影響する単位・掃除した台帳の区切り)。
     pub index_ids: &'a [Id],
+    /// 伏せ字の印 (長い一度の入力の範囲を写し直すのに使う、04 §7.3)。
+    pub marker: &'a str,
 }
 
 /// [`unit_forget_ops`] の結果。
@@ -703,10 +705,18 @@ pub fn unit_forget_ops(
         ops.extend(w.writes.directive_with(*id, b)?);
     }
     for t in w.turns {
+        // 長い一度の入力の範囲 (観測値) も、同じ差し替えで写し直す (04 §7.3)。前提で改訂の番号を確かめるので、
+        // ここで読んだ観測値は書くときと同じ。
+        let fields = match (tx.get(KIND_TURN, t.id)?, t.redaction()) {
+            (Some(Read::Ok(e)), Some(r)) => {
+                redacted_turn_patch(&e, &t.text, t.rev_after, &[r], w.marker)?
+            }
+            _ => turn_patch(&t.text, t.rev_after)?,
+        };
         ops.push(WriteOp::Patch {
             kind: KIND_TURN.into(),
             id: t.id,
-            fields: turn_patch(&t.text, t.rev_after)?,
+            fields,
             updated_at: None,
         });
     }
@@ -1340,10 +1350,17 @@ pub fn plan_forget(
     ops.push(WriteOp::Put(denv.clone()));
     ops.extend(derive_directive(&denv));
     for (&turn, (r, text)) in &redactions {
+        // 長い一度の入力の範囲 (観測値) も写し直す (04 §7.3)。
+        let fields = match tx.get(KIND_TURN, turn)? {
+            Some(Read::Ok(e)) => {
+                redacted_turn_patch(&e, text, r.rev_after(), std::slice::from_ref(r), env.marker)?
+            }
+            _ => turn_patch(text, r.rev_after())?,
+        };
         ops.push(WriteOp::Patch {
             kind: KIND_TURN.into(),
             id: turn,
-            fields: turn_patch(text, r.rev_after())?,
+            fields,
             updated_at: None,
         });
     }
@@ -1899,7 +1916,7 @@ pub fn replay_forgets(tx: &ReadTxn<'_>, env: &ForgetEnv<'_>) -> Result<Replay, M
                 ops.push(WriteOp::Patch {
                     kind: KIND_TURN.into(),
                     id: turn,
-                    fields: turn_patch(&text, rev)?,
+                    fields: redacted_turn_patch(&e, &text, rev, &steps, env.marker)?,
                     updated_at: None,
                 });
                 out.patched.push(turn);

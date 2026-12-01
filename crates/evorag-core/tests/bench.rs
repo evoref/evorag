@@ -280,6 +280,7 @@ async fn bm_102_send_to_request() {
                 "前に話した{}のこと、もう一度教えて",
                 TOPICS[i % TOPICS.len()]
             ),
+            long_inputs: Vec::new(),
         });
         until(&mut rx, |e| matches!(e, Event::UserTurnSaved { .. })).await;
         let saved = Instant::now();
@@ -356,7 +357,10 @@ async fn bm_201_memory() {
     core.command(Command::OpenSession { id: latest });
     until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
     for i in 0..5 {
-        core.command(Command::Send { text: text(i) });
+        core.command(Command::Send {
+            text: text(i),
+            long_inputs: Vec::new(),
+        });
         until(&mut rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
     }
     core.settle().await;
@@ -439,6 +443,7 @@ async fn bm_102_send_to_request_with_embed_and_rerank() {
                 "前に話した{}のこと、もう一度教えて ({i})",
                 TOPICS[i % TOPICS.len()]
             ),
+            long_inputs: Vec::new(),
         });
         until(&mut rx, |e| matches!(e, Event::UserTurnSaved { .. })).await;
         let saved = Instant::now();

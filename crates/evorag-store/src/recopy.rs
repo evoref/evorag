@@ -523,7 +523,8 @@ impl Changes {
                 .and_then(|r| u32::try_from(r).ok())
                 .map_or(TurnInCopy::Dropped, |rev| TurnInCopy::Kept { rev }),
             TurnOutcome::Changed { text, rev } => {
-                let patched = forget::turn_patch(&text, rev)
+                // 長い一度の入力の範囲 (観測値) も写し直す (04 §7.3)。
+                let patched = forget::redacted_turn_patch(&env, &text, rev, steps, marker)
                     .ok()
                     .and_then(|p| env.apply_patch(&p).ok());
                 if patched.is_none() {

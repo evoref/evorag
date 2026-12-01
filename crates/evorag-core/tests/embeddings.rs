@@ -134,7 +134,10 @@ async fn talk(core: &Core, rx: &mut UnboundedReceiver<Event>, texts: &[&str]) {
     });
     until(rx, |e| matches!(e, Event::SessionOpened { .. })).await;
     for t in texts {
-        core.command(Command::Send { text: (*t).into() });
+        core.command(Command::Send {
+            text: (*t).into(),
+            long_inputs: Vec::new(),
+        });
         until(rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
         core.settle().await;
     }

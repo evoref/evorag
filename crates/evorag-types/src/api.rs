@@ -12,8 +12,13 @@ pub enum Command {
     NewSession { title: String },
     /// セッションを開く。
     OpenSession { id: Id },
-    /// 開いているセッションで発話する。
-    Send { text: String },
+    /// 開いているセッションで発話する。`long_inputs` は、1 回の読み取りで届いた長い一度の入力の範囲 (`text` の
+    /// UTF-8 のバイト位置。画面が入力欄で追ったもの、04 §5.2 の「見分け方と記録の細目」・07 §2.1)。無ければ空。
+    /// コアは丸めてから発話のターンの観測値に書く。
+    Send {
+        text: String,
+        long_inputs: Vec<std::ops::Range<usize>>,
+    },
     /// 生成を中断する。
     Interrupt,
     /// 直前の応答を作り直す (`/retry`。前の応答も残し、再生成の信号を記録する、FR-103)。
@@ -1125,8 +1130,13 @@ pub enum Event {
     },
     /// 発話を保存した (この後で LLM に送る)。
     UserTurnSaved { turn: TurnView },
-    /// 発話を保存できなかったので送らなかった。`text` は入力欄に戻す (04 §3 の 1)。
-    SendRejected { text: String, error: Message },
+    /// 発話を保存できなかったので送らなかった。`text` は入力欄に戻す (04 §3 の 1)。`long_inputs` は送られた
+    /// 長い一度の入力の範囲 (`Send` のまま)。画面は本文と一緒に入力欄に戻す (04 §5.2 の「入力欄で追う」)。
+    SendRejected {
+        text: String,
+        long_inputs: Vec<std::ops::Range<usize>>,
+        error: Message,
+    },
     /// 応答の生成を始めた。
     ResponseStarted { reply_to: Id },
     /// 応答の本文の断片。

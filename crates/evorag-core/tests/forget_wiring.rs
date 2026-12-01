@@ -178,7 +178,10 @@ async fn ask(
     text: &str,
 ) -> evorag_types::api::TurnView {
     core.hold(true);
-    core.command(Command::Send { text: text.into() });
+    core.command(Command::Send {
+        text: text.into(),
+        long_inputs: Vec::new(),
+    });
     let ev = until(rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
     core.settle().await;
     core.settle_precompute().await;
@@ -1263,6 +1266,7 @@ async fn an_outdated_plan_or_a_running_reply_stops_the_forget() {
 
     core.command(Command::Send {
         text: "続けて".into(),
+        long_inputs: Vec::new(),
     });
     until(&mut rx, |e| matches!(e, Event::Token { .. })).await;
     let hash = preview.plan.clone().unwrap();
@@ -1377,13 +1381,16 @@ async fn sending_during_a_pending_forget_is_refused() {
         options: ForgetChoices::default(),
         plan: preview.plan.clone().unwrap(),
     });
-    core.command(Command::Send { text: ASK.into() });
+    core.command(Command::Send {
+        text: ASK.into(),
+        long_inputs: Vec::new(),
+    });
     let ev = until(&mut rx, |e| {
         matches!(e, Event::SendRejected { .. } | Event::UserTurnSaved { .. })
     })
     .await;
     match ev.last() {
-        Some(Event::SendRejected { text, error }) => {
+        Some(Event::SendRejected { text, error, .. }) => {
             assert_eq!(text, ASK, "the utterance goes back to the input");
             assert_eq!(error.key, MessageKey::ForgetInProgress);
         }

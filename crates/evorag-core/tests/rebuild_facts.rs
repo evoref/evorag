@@ -520,7 +520,10 @@ async fn until(rx: &mut UnboundedReceiver<Event>, pred: impl Fn(&Event) -> bool)
 /// 裏の処理を止めたまま発話し、応答を待ってから裏の処理に戻す。発話のターンの ID を返す。
 async fn say(core: &Core, rx: &mut UnboundedReceiver<Event>, text: &str) -> Id {
     core.hold(true);
-    core.command(Command::Send { text: text.into() });
+    core.command(Command::Send {
+        text: text.into(),
+        long_inputs: Vec::new(),
+    });
     let ev = until(rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
     core.settle().await;
     core.settle_precompute().await;

@@ -187,6 +187,7 @@ async fn bm_107_ttft_by_prefetch_kind() {
             core.settle_precompute().await;
             core.command(Command::Send {
                 text: question.into(),
+                long_inputs: Vec::new(),
             });
             let Some(Event::ResponseFinished { turn, .. }) =
                 until(&mut rx, |e| matches!(e, Event::ResponseFinished { .. })).await

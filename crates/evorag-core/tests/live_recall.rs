@@ -251,7 +251,10 @@ async fn ask(
         }),
     }
     until(rx, |e| matches!(e, Event::SessionOpened { .. })).await;
-    core.command(Command::Send { text: query.into() });
+    core.command(Command::Send {
+        text: query.into(),
+        long_inputs: Vec::new(),
+    });
     let Event::ResponseFinished { turn, .. } =
         until(rx, |e| matches!(e, Event::ResponseFinished { .. })).await
     else {

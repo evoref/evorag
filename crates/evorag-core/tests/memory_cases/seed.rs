@@ -133,10 +133,18 @@ impl Seed {
     }
 
     /// 利用者の発話 (応答待ち)。`tz` は UTC からのずれ (分)。
-    pub fn utterance(&self, session: Id, text: &str, tz: Option<i32>) -> Id {
+    /// 発話。`long` は長い一度の入力の範囲 (画面が渡す形。コアの送りと同じに丸めて観測値に書く、04 §5.2)。
+    pub fn utterance(
+        &self,
+        session: Id,
+        text: &str,
+        tz: Option<i32>,
+        long: &[std::ops::Range<usize>],
+    ) -> Id {
         let s = self.get(KIND_SESSION, session);
         let obs = TurnObs {
             tz_offset: tz,
+            long_inputs: evorag_memory::round_long_inputs(text, long),
             ..TurnObs::default()
         };
         let (u, ops) = self

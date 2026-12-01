@@ -84,7 +84,7 @@ pub fn run(
     mut app: App,
     state_dir: Option<&std::path::Path>,
 ) -> io::Result<Option<String>> {
-    // 前の起動で残った下書きを入力欄に戻す (04 §3)。
+    // 前の起動で残った下書きを入力欄に戻す (04 §3)。読み取りではないので、長い一度の入力の範囲は持たない (04 §5.2)。
     let mut draft = state_dir.map(Draft::new);
     if let Some(text) = draft.as_mut().and_then(Draft::load) {
         app.input.set(&text);
@@ -118,6 +118,7 @@ fn edit_outside(term: &mut DefaultTerminal, app: &mut App, draft: &mut Draft) {
     let _ = execute!(io::stdout(), EnableBracketedPaste);
     let _ = term.clear();
     match result {
+        // エディタで書いた本文は読み取りではないので、長い一度の入力の範囲をすべて捨てる (04 §5.2)。
         Ok(text) => app.input.set(&text),
         Err(e) => {
             let m = app
@@ -173,10 +174,8 @@ fn event_loop(
                 core.touch();
             }
             fold_paste_burst(&mut keys);
-            let mut actions = Vec::new();
-            for k in keys {
-                actions.extend(app.on_key(k));
-            }
+            // 束は 1 回の読み取り (長い一度の入力の見分け、07 §2.1)。
+            let actions = app.on_keys(keys);
             if perform(term, core, app, draft.as_deref_mut(), actions) {
                 return Ok(());
             }

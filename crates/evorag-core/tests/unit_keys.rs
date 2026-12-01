@@ -287,7 +287,10 @@ async fn run_background(core: &Core) {
 
 /// 裏の処理を止めたまま発話し、応答を待つ。発話のターンの ID を返す。
 async fn ask(core: &Core, rx: &mut UnboundedReceiver<Event>, text: &str) -> Id {
-    core.command(Command::Send { text: text.into() });
+    core.command(Command::Send {
+        text: text.into(),
+        long_inputs: Vec::new(),
+    });
     let Event::ResponseFinished { turn, .. } =
         until(rx, |e| matches!(e, Event::ResponseFinished { .. })).await
     else {

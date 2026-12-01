@@ -162,7 +162,10 @@ async fn settle(core: &Core) {
 
 /// 発話し、応答を待つ (裏の処理は止めたまま、`core.hold(true)` の下で呼ぶ)。発話のターンの ID を返す。
 async fn ask(core: &Core, rx: &mut UnboundedReceiver<Event>, text: &str) -> Id {
-    core.command(Command::Send { text: text.into() });
+    core.command(Command::Send {
+        text: text.into(),
+        long_inputs: Vec::new(),
+    });
     let ev = until(rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
     core.settle().await;
     core.settle_precompute().await;
@@ -423,7 +426,10 @@ async fn extraction_yields_to_the_user_and_resumes() {
     let (core, mut rx) = start(dir.path(), &llm, 7).await;
     new_session(&core, &mut rx).await;
     core.hold(true);
-    core.command(Command::Send { text: LIVES.into() });
+    core.command(Command::Send {
+        text: LIVES.into(),
+        long_inputs: Vec::new(),
+    });
     until(&mut rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
     core.settle().await;
     core.settle_precompute().await;

@@ -97,6 +97,21 @@ pub struct RedactedTurn {
     pub text: String,
 }
 
+impl RedactedTurn {
+    /// この伏せ字の記述 (位置の写し直しに使う、04 §7.3)。範囲が無い・改訂の番号が上がらないときは `None` (計画は
+    /// 作らない)。
+    #[must_use]
+    pub fn redaction(&self) -> Option<Redaction> {
+        Redaction::new(
+            self.rev_before,
+            self.rev_after,
+            self.ranges.iter().cloned(),
+            evorag_store::forget::TextHash::of(&self.text),
+        )
+        .ok()
+    }
+}
+
 /// 掃除で変わった台帳。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScrubbedLedger {

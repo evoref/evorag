@@ -338,3 +338,142 @@ fn the_replay_scrubs_v05_ledgers_after_the_journal_group_was_imported() {
         again.ops
     );
 }
+
+/// 長い一度の入力の範囲を持つ発話 (範囲は値より後ろの貼った文書)。返すのはターンの ID・本文・値の範囲・範囲。
+fn long_input_turn(
+    env: &Env,
+) -> (
+    Id,
+    &'static str,
+    std::ops::Range<usize>,
+    std::ops::Range<usize>,
+) {
+    let (session, ops) = env.writes().create_session("住まい").unwrap();
+    env.write(ops);
+    let s = env.get(KIND_SESSION, session);
+    let text = "私は霧ヶ丘に住んでいます。\n以下は貼った町内会だよりです。";
+    let long = text.find('\n').unwrap()..text.len();
+    let obs = TurnObs {
+        long_inputs: round_long_inputs(text, std::slice::from_ref(&long)),
+        ..TurnObs::default()
+    };
+    let (turn, ops) = env.writes().user_turn_with(&s, text, Some(obs)).unwrap();
+    env.write(ops);
+    let start = text.find("霧ヶ丘").unwrap();
+    (turn, text, start..start + "霧ヶ丘".len(), long)
+}
+
+/// 記録した長い一度の入力の範囲 (導出に渡す形)。
+fn long_inputs(env: &Env, turn: Id) -> Vec<std::ops::Range<usize>> {
+    env.get(KIND_TURN, turn)
+        .body_as::<TurnBody>()
+        .unwrap()
+        .obs
+        .unwrap()
+        .long_input_ranges()
+}
+
+/// 伏せ字の後の本文で、範囲が元と同じ文字列を指す (値より後ろの範囲は、印と値の長さの差だけずれる)。
+fn assert_remapped(env: &Env, turn: Id, text: &str, long: &std::ops::Range<usize>) {
+    let t = env.get(KIND_TURN, turn);
+    let after = t.body_as::<TurnBody>().unwrap().text;
+    let moved = long_inputs(env, turn);
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(&after[moved[0].clone()], &text[long.clone()]);
+    assert_ne!(moved[0], *long, "the range moves with the redaction");
+}
+
+/// v0.5 の根の忘れるの書き込み (`unit_forget_ops`) は、伏せ字にしたターンの長い一度の入力の範囲を同じ依頼で写し
+/// 直す。
+///
+/// verifies: 04 §7.3 (伏せ字で長い一度の入力の範囲を写し直す), 04 §5.2 (伏せ字: 同じトランザクションで写す)
+#[test]
+fn the_unit_forget_remaps_the_long_input_ranges() {
+    use evorag_types::IdGen;
+    let dir = TempDir::new("v05-forget-long-inputs");
+    let env = Env::open(dir.path());
+    let (turn, text, value, long) = long_input_turn(&env);
+    let (r, after) = Redaction::plan(text, 0, std::iter::once(value.clone()), M).unwrap();
+    let mut d = DirectiveBody::new(DirectiveOp::Forget);
+    d.entity = Some("self".into());
+    d.aspect = Some("residence".into());
+    d.vks = vec![value_key(&key(), "霧ヶ丘").to_hex()];
+    d.norm = Some(1);
+    d.turns = vec![turn];
+    d.redact = true;
+    let red = govern::RedactedTurn {
+        id: turn,
+        rev_before: r.rev_before(),
+        rev_after: r.rev_after(),
+        ranges: r.ranges().to_vec(),
+        text: after.clone(),
+    };
+    let fid = env.ids.next_id();
+    let writes = env.writes();
+    let made = {
+        let tx = env.store.read().unwrap();
+        unit_forget_ops(
+            &tx,
+            &UnitForgetWrite {
+                writes: &writes,
+                forget: (fid, &d),
+                ends: &[],
+                turns: std::slice::from_ref(&red),
+                hidden: &[],
+                ledgers: &[],
+                index_ids: &[],
+                marker: M,
+            },
+        )
+        .unwrap()
+    };
+    env.write(made.ops);
+    assert_eq!(
+        env.get(KIND_TURN, turn).body_as::<TurnBody>().unwrap().text,
+        after
+    );
+    assert_remapped(&env, turn, text, &long);
+}
+
+/// 起動のときの当て直し (DB の層) で伏せ字にしたターンも、長い一度の入力の範囲を写し直す。2 回目は変えない。
+///
+/// verifies: 04 §7.3 (伏せ字で長い一度の入力の範囲を写し直す), 04 §7.2 (DB の層の当て直し)
+#[test]
+fn the_replay_remaps_the_long_input_ranges() {
+    let dir = TempDir::new("v05-forget-replay-long-inputs");
+    let env = Env::open(dir.path());
+    let (turn, text, value, long) = long_input_turn(&env);
+    let (r, after) = Redaction::plan(text, 0, std::iter::once(value), M).unwrap();
+    let mut d = DirectiveBody::new(DirectiveOp::Forget);
+    d.entity = Some("self".into());
+    d.aspect = Some("residence".into());
+    d.vks = vec![value_key(&key(), "霧ヶ丘").to_hex()];
+    d.norm = Some(1);
+    d.turns = vec![turn];
+    d.redact = true;
+    d.redactions = r
+        .ranges()
+        .iter()
+        .map(|x| DirectiveRedaction {
+            turn,
+            rev_before: r.rev_before(),
+            rev_after: r.rev_after(),
+            start: u32::try_from(x.start).unwrap(),
+            end: u32::try_from(x.end).unwrap(),
+            hash: r.hash().to_string(),
+        })
+        .collect();
+    let (_, ops) = env.writes().directive(&d).unwrap();
+    env.write(ops);
+    assert_eq!(long_inputs(&env, turn), std::slice::from_ref(&long));
+
+    assert!(env.replay().changed());
+    assert_eq!(
+        env.get(KIND_TURN, turn).body_as::<TurnBody>().unwrap().text,
+        after
+    );
+    assert_remapped(&env, turn, text, &long);
+    let moved = long_inputs(&env, turn);
+    assert!(!env.replay().changed());
+    assert_eq!(long_inputs(&env, turn), moved);
+}
