@@ -26,8 +26,7 @@
 //!   直す。
 //!
 //! `memory.forget_key` が使えないとき・指示を読めないときは、区切りの鍵の項目をすべて索引から外す (鍵の値の鍵と
-//! 忘れるの範囲を確かめられないため。03 §3.1.1 のフェイルクローズ。埋め込みは残す)。旧エンジンの根
-//! ([`crate::RootFormat::V04Bench`]) では動かさない。
+//! 忘れるの範囲を確かめられないため。03 §3.1.1 のフェイルクローズ。埋め込みは残す)。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -113,10 +112,9 @@ pub(crate) fn touch(inner: &Inner) {
     state(inner).version += 1;
 }
 
-/// 要るか (v0.5 の根で、起動時の突き合わせが済み、突き合わせていない変更があるとき)。
+/// 要るか (起動時の突き合わせが済み、突き合わせていない変更があるとき)。
 pub(crate) fn needed(inner: &Inner) -> bool {
-    if crate::old_engine(inner)
-        || inner.index.is_none()
+    if inner.index.is_none()
         || inner.facts_key.key().is_none()
         || !inner.startup_done.load(std::sync::atomic::Ordering::SeqCst)
     {
@@ -676,7 +674,7 @@ const SYNC_TRIES: usize = 3;
 /// 処理の鍵の外で行い、鍵を取ってから、その間に変更が無かったことを確かめて、落とされない task で当てる (変更が
 /// あれば読み直す)。合わせられたら `true`。
 pub(crate) async fn sync(inner: &Arc<Inner>) -> bool {
-    if crate::old_engine(inner) || inner.index.is_none() {
+    if inner.index.is_none() {
         return true;
     }
     for _ in 0..SYNC_TRIES {

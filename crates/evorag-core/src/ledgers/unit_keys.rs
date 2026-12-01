@@ -14,8 +14,6 @@
 //!   済んでいない。導出で付けた private の印を信じられない)、読めない単位がある、ときは、単位の鍵の項目をすべて
 //!   索引から外す (区切りの鍵と同じ、04 §5.5)。導き終えたら入れ直す。
 //! - 索引から除けなかったときは、除く ID を索引の整理の job に書き (04 §7.7 の 2)、次の回に指紋から入れ替え直す。
-//!
-//! 旧エンジンの根 ([`crate::RootFormat::V04Bench`]) では動かさない (事実の鍵は `fact_table.rs`)。
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -66,13 +64,10 @@ pub(crate) fn touch(inner: &Inner) {
     state(inner).version += 1;
 }
 
-/// 要るか (v0.5 の根で、起動時の突き合わせが済み、突き合わせていない変更があるとき)。鍵が使えないときも、前に
+/// 要るか (起動時の突き合わせが済み、突き合わせていない変更があるとき)。鍵が使えないときも、前に
 /// 入れた項目を外すために動かす。
 pub(crate) fn needed(inner: &Inner) -> bool {
-    if crate::old_engine(inner)
-        || inner.index.is_none()
-        || !inner.startup_done.load(std::sync::atomic::Ordering::SeqCst)
-    {
+    if inner.index.is_none() || !inner.startup_done.load(std::sync::atomic::Ordering::SeqCst) {
         return false;
     }
     let st = state(inner);
@@ -216,7 +211,7 @@ pub(crate) fn remove_recorded(root: &Path) -> std::io::Result<()> {
 /// 鍵の外で行い、鍵を取ってから、その間に変更が無かったことを確かめて、落とされない task で当てる (変更があれば
 /// 読み直す)。合わせられたら `true`。
 pub(crate) async fn sync(inner: &Arc<Inner>) -> bool {
-    if crate::old_engine(inner) || inner.index.is_none() {
+    if inner.index.is_none() {
         return true;
     }
     for _ in 0..SYNC_TRIES {

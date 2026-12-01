@@ -3,8 +3,8 @@
 //! 手順は 2 種類ある。
 //! - **起動後の点検** (モデルの点検 06 §3.3、リランカーの較正 05 §3.7): TUI を開いた後に、入力が途切れ
 //!   (`CHECK_QUIET`)、応答を作っていない間に流す。`memory.sleep_time` と `idle_seconds` には縛らない。
-//! - **sleep-time の手順** (埋め込み、ノート、事実の抽出と統合など。M2.5 から): 操作の無い時間が `idle` を
-//!   過ぎてから。
+//! - **sleep-time の手順** (忘れるの当て直し、埋め込み、区切りの呼び出し、導出、鍵、プロファイルなど): 操作の無い
+//!   時間が `idle` を過ぎてから。
 //!
 //! どちらも、利用者が操作したら ([`super::Core::touch`]) 動いている手順の future を落とす。LLM の要求は
 //! 接続ごと閉じるので、llama-server の処理も止まる (06 §4)。止めたところまでの結果は、作り直せるものだけを
@@ -111,16 +111,6 @@ pub(crate) enum Step {
     Calibrate,
     /// チャンクの埋め込みを作る (04 §4 の手順 1)。sleep-time の手順。
     Embed,
-    /// ノートの検索の鍵を作る (04 §2、04 §4 の手順 2)。sleep-time の手順。
-    Notes,
-    /// 事実の候補を抽出して統合する (04 §5.2.1、04 §4 の手順 3・5)。訂正の候補もここで見つける (04 §6)。
-    /// sleep-time の手順。
-    Extract,
-    /// 訂正の候補を検証し、検証済みの訂正を統合する (04 §6、04 §4 の手順 4・5)。抽出の後に置く (抽出の呼び出しを
-    /// すべて終えてから検証に移る)。sleep-time の手順。
-    Verify,
-    /// 事実の検索の鍵を索引に合わせ、事実の表を作り直す (04 §5.4・§5.5、04 §4 の手順 6・7)。sleep-time の手順。
-    FactTable,
     /// 自動の退避 (03 §7.1、04 §4 の手順 7)。日をまたいで動いているとき。sleep-time の手順。
     Backup,
     /// 済まなかった整理の job (消した ID を索引と退避から除く、03 §7.3、04 §7.7 の 2・5) を試し直す。
@@ -198,18 +188,6 @@ fn next_sleep(inner: &Inner, skip: &HashMap<Step, Instant>) -> Option<Step> {
     }
     if !waiting(Step::Profile) && crate::profile::needed(inner) {
         return Some(Step::Profile);
-    }
-    if !waiting(Step::Notes) && crate::notes::needed(inner) {
-        return Some(Step::Notes);
-    }
-    if !waiting(Step::Extract) && crate::extraction::needed(inner) {
-        return Some(Step::Extract);
-    }
-    if !waiting(Step::Verify) && crate::correction::needed(inner) {
-        return Some(Step::Verify);
-    }
-    if !waiting(Step::FactTable) && crate::fact_table::needed(inner) {
-        return Some(Step::FactTable);
     }
     if !waiting(Step::Cleanup)
         && inner.startup_done.load(Ordering::SeqCst)
@@ -325,10 +303,6 @@ fn needed_steps(inner: &Inner) -> Vec<Step> {
         (Step::SegmentKeys, crate::ledgers::keys::needed(inner)),
         (Step::UnitKeys, crate::ledgers::unit_keys::needed(inner)),
         (Step::Profile, crate::profile::needed(inner)),
-        (Step::Notes, crate::notes::needed(inner)),
-        (Step::Extract, crate::extraction::needed(inner)),
-        (Step::Verify, crate::correction::needed(inner)),
-        (Step::FactTable, crate::fact_table::needed(inner)),
     ]
     .into_iter()
     .filter(|(_, needed)| *needed)
@@ -538,7 +512,6 @@ fn step_name(step: Step) -> SleepStep {
         Step::Profile => SleepStep::Profile,
         Step::Cleanup => SleepStep::Cleanup,
         Step::Backup => SleepStep::Backup,
-        Step::Notes | Step::Extract | Step::Verify | Step::FactTable => SleepStep::Legacy,
     }
 }
 
@@ -778,10 +751,6 @@ async fn run_step(inner: &Arc<Inner>, step: Step, generation: u64) -> Option<Ran
                 false
             }
             Step::Embed => crate::embedding::run(inner).await,
-            Step::Notes => crate::notes::run(inner).await,
-            Step::Extract => crate::extraction::run(inner).await,
-            Step::Verify => crate::correction::run(inner).await,
-            Step::FactTable => crate::fact_table::run(inner).await,
             Step::Cleanup => crate::run_cleanup_jobs(inner).await,
             Step::Forget => {
                 crate::forgets::recheck(inner).await;

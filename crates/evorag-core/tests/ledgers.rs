@@ -980,43 +980,6 @@ async fn forgotten_text_never_reaches_the_call() {
     assert_eq!(l.inputs.input_hash, None);
 }
 
-/// v0.4 の形式の根 (比較の台) では、区切りも台帳も作らず、B2 を呼ばない。
-///
-/// verifies: 08 §2.6 (旧エンジンの根は変えない)
-#[tokio::test(flavor = "multi_thread")]
-async fn a_v04_bench_root_is_not_segmented() {
-    let dir = TempDir::new("b2-v04");
-    let root = dir.path().to_path_buf();
-    let llm = chat(&[]);
-    let mut cfg = config(
-        &root,
-        NOW,
-        MemoryConfig::default(),
-        evorag_core::SleepConfig::immediate(),
-    );
-    cfg.root_format = RootFormat::V04Bench;
-    let (core, mut rx, _) = Core::start(cfg, Arc::new(llm.clone()))
-        .await
-        .expect("start");
-    core.settle().await;
-    core.command(evorag_types::api::Command::NewSession {
-        title: "話".into()
-    });
-    loop {
-        let ev = tokio::time::timeout(Duration::from_secs(30), rx.recv())
-            .await
-            .expect("an event")
-            .expect("open");
-        if matches!(ev, evorag_types::api::Event::SessionOpened { .. }) {
-            break;
-        }
-    }
-    core.settle_background().await;
-    assert!(core.ledger_bodies().is_empty());
-    assert!(llm.requests().iter().all(|r| !is_b2(r)));
-    core.shutdown().await;
-}
-
 /// 中身を差し替えられる llama-server。
 struct Swappable(Mutex<Arc<ReplayClient>>);
 
@@ -1208,7 +1171,7 @@ async fn deleting_a_session_removes_its_segments_and_ledgers() {
             .session;
         let r = seed.store.read().expect("read");
         let s = evorag_memory::load_session(&r, session).expect("the session");
-        let ops = evorag_memory::delete_session(&r, &s.envelope, &seed.writes()).expect("ops");
+        let ops = evorag_memory::delete_session(&r, &s.envelope).expect("ops");
         let ids = evorag_memory::deleted_ids(&ops);
         assert!(ids.contains(&ledger) && ids.contains(&segment), "{ids:?}");
         session

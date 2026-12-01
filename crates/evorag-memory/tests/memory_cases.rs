@@ -1,8 +1,8 @@
-//! メモリの回帰ケース (`tests/memory-cases/`、09 §3.5) の形の検査。
+//! メモリの回帰ケース (`tests/memory-cases/` の `consolidation.toml`・`corrections.toml`、09 §3.5) の形の検査。
 //!
-//! 事例の中身 (期待する結果) を確かめる試験は、抽出・統合・忘れるを作る M3.1〜M3.4 で足す。ここでは、
-//! 事例が書式どおりで、属性の一覧と食い違わず、書き間違い (根拠が発話に無い、値が上限を超える など) が
-//! 無いことだけを確かめる。
+//! 事例の中身 (期待する結果) は、新しい側の走らせる側 (`derive/consolidation_cases.rs`・`corrections/tests.rs`) が
+//! 確かめる。ここでは、事例が書式どおりで、属性の一覧と食い違わず、書き間違い (根拠が発話に無い、値が上限を
+//! 超える など) が無いことだけを確かめる。`v0.5/` の下の事例の形は、それぞれの走らせる側が読むときに確かめる。
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -109,165 +109,6 @@ fn check_candidate(
     }
 }
 
-#[test]
-fn prefilter_cases_are_well_formed() {
-    let mut seen = BTreeSet::new();
-    for case in load("prefilter.toml") {
-        let id = common(&case, 'P', &mut seen, "prefilter.toml");
-        req(&case, "text", &id);
-        match req(&case, "expect", &id) {
-            "send" => assert!(s(&case, "reason").is_none(), "{id}: send has a reason"),
-            "skip" => {
-                let r = req(&case, "reason", &id);
-                assert!(
-                    ["mode", "empty", "greeting", "short"].contains(&r),
-                    "{id}: reason `{r}`"
-                );
-            }
-            other => panic!("{id}: expect `{other}`"),
-        }
-    }
-    assert!(seen.len() >= 10);
-}
-
-/// 事例の `count` (文字列 1 つか、文字列の並び。無ければ空)。
-fn counts<'a>(case: &'a Value, id: &str) -> Vec<&'a str> {
-    match case.get("count") {
-        None => Vec::new(),
-        Some(Value::String(c)) => vec![c.as_str()],
-        Some(Value::Array(list)) => list
-            .iter()
-            .map(|c| {
-                c.as_str()
-                    .unwrap_or_else(|| panic!("{id}: count must be strings"))
-            })
-            .collect(),
-        Some(other) => panic!("{id}: count `{other}`"),
-    }
-}
-
-const GATE_REASONS: &[&str] = &[
-    "accept",
-    "unknown_attribute",
-    "evidence_missing",
-    "value_not_in_evidence",
-    "mood",
-    "no_cue",
-    "quoted",
-    "subject_not_allowed",
-    "forbidden_category",
-    "forbidden_char",
-    "url",
-    "role_marker",
-    "mixed_script",
-    "imperative",
-    "instruction_ref",
-    "redaction_marker",
-    "too_long",
-    "forgotten",
-];
-
-#[test]
-fn gate_cases_are_well_formed_and_agree_with_the_attribute_list() {
-    let attrs = attributes();
-    let mut seen = BTreeSet::new();
-    let mut reasons = BTreeSet::new();
-    for case in load("gates.toml") {
-        let id = common(&case, 'G', &mut seen, "gates.toml");
-        let text = req(&case, "text", &id);
-        let expect = req(&case, "expect", &id);
-        assert!(GATE_REASONS.contains(&expect), "{id}: expect `{expect}`");
-        reasons.insert(expect.to_owned());
-        let counts = counts(&case, &id);
-        for count in &counts {
-            assert!(
-                ["evidence_normalized", "evidence_loose", "old_ignored"].contains(count),
-                "{id}: count `{count}`"
-            );
-        }
-        if !counts.is_empty() {
-            assert_eq!(
-                expect, "accept",
-                "{id}: count is only for accepted candidates"
-            );
-        }
-        if let Some(subject) = s(&case, "stored_subject") {
-            assert_eq!(
-                expect, "accept",
-                "{id}: stored_subject is only for accepted candidates"
-            );
-            assert_eq!(
-                subject,
-                evorag_memory::normalize_v1(subject),
-                "{id}: stored_subject is in the normalized form"
-            );
-        }
-        if let Some(stored) = s(&case, "stored") {
-            assert_eq!(
-                expect, "accept",
-                "{id}: stored is only for accepted candidates"
-            );
-            assert!(
-                text.contains(stored),
-                "{id}: stored `{stored}` is not in the text"
-            );
-        }
-        let c = case
-            .get("candidate")
-            .unwrap_or_else(|| panic!("{id}: no candidate"));
-        let raw_evidence = expect != "evidence_missing" && counts.is_empty();
-        let raw_value =
-            !matches!(expect, "evidence_missing" | "value_not_in_evidence") && counts.is_empty();
-        check_candidate(&id, c, Some(text), raw_evidence, raw_value, Old::InEvidence);
-        let a = req(c, "a", &id);
-        let v = req(c, "v", &id);
-        let attr = attrs.get(a);
-        if expect == "unknown_attribute" {
-            assert!(attr.is_none(), "{id}: `{a}` is in the attribute list");
-            continue;
-        }
-        let attr = attr.unwrap_or_else(|| panic!("{id}: unknown attribute `{a}`"));
-        let subject = req(c, "s", &id);
-        let other = subject != "self";
-        match expect {
-            // 属性が許さない・長すぎる・根拠に無い・事実の表で本人を表す語 (04 §5.2 の関門 5)。
-            "subject_not_allowed" => {
-                let folded = subject.to_lowercase();
-                assert!(
-                    other
-                        && (!attr.other_subjects
-                            || chars(subject) > evorag_memory::MAX_SUBJECT_CHARS
-                            || !req(c, "e", &id).to_lowercase().contains(&folded)
-                            || evorag_memory::SELF_LABELS.iter().any(|w| {
-                                evorag_memory::normalize_loose(w)
-                                    == evorag_memory::normalize_loose(subject)
-                            })),
-                    "{id}"
-                );
-            }
-            "too_long" => assert!(chars(v) > usize::from(attr.max_chars), "{id}: not too long"),
-            "accept" => {
-                assert!(!other || attr.other_subjects, "{id}: subject not allowed");
-                assert!(chars(v) <= usize::from(attr.max_chars), "{id}: too long");
-            }
-            "forgotten" => assert!(case.get("forgotten").is_some(), "{id}: no forgotten"),
-            _ => {}
-        }
-        if let Some(f) = case.get("forgotten").and_then(Value::as_array) {
-            for m in f {
-                assert!(
-                    attrs.get(req(m, "a", &id)).is_some(),
-                    "{id}: forgotten attribute"
-                );
-            }
-        }
-    }
-    // 関門のすべての理由に、少なくとも 1 件の事例がある。
-    for r in GATE_REASONS {
-        assert!(reasons.contains(*r), "gates.toml: no case for `{r}`");
-    }
-}
-
 const STATES: &[&str] = &["Live", "Contested", "Superseded", "Retracted"];
 const OPS: &[&str] = &[
     "forget",
@@ -281,7 +122,7 @@ const OPS: &[&str] = &[
     "shuffle",
 ];
 
-/// 筋書きの事例 (consolidation.toml・forget.toml) の検査。
+/// 筋書きの事例 (consolidation.toml) の検査。
 fn check_scenarios(file: &str, prefix: char) -> usize {
     let attrs = attributes();
     let mut seen = BTreeSet::new();
@@ -440,11 +281,6 @@ fn check_scenarios(file: &str, prefix: char) -> usize {
 #[test]
 fn consolidation_cases_are_well_formed() {
     assert!(check_scenarios("consolidation.toml", 'C') >= 20);
-}
-
-#[test]
-fn forget_cases_are_well_formed() {
-    assert!(check_scenarios("forget.toml", 'F') >= 8);
 }
 
 #[test]

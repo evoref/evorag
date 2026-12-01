@@ -64,11 +64,8 @@ impl LedgerRedo {
     /// 何も書かない (開くときの取り込みを除く)。
     ///
     /// # Errors
-    /// データ根を開けない・読むだけで開いた・区切りを読めないとき。v0.5 の根でない形式を渡したとき。
+    /// データ根を開けない・読むだけで開いた・区切りを読めないとき。
     pub fn open(o: LedgersOptions) -> Result<Self, RebuildError> {
-        if o.root_format != crate::RootFormat::V05 {
-            return Err(RebuildError::LedgersNeedV05);
-        }
         let (store, _) = o.root_format.open(
             OpenOptions {
                 data_root: o.data_root.clone(),

@@ -4039,7 +4039,7 @@ mod tests {
         // 照会を断られたときも、届いた状態で分ける (取り込んだ根でなければ削除の確認)。
         run(&mut a, "/delete");
         a.on_event(Event::OldRootRejected {
-            error: evorag_types::Message::new(MessageKey::FactsDevelopmentBuild),
+            error: evorag_types::Message::new(MessageKey::CliError).arg("detail", "x"),
             state: OldRootState::NotImported,
         });
         assert_eq!(a.mode, Mode::ConfirmDelete);

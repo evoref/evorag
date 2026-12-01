@@ -177,8 +177,8 @@ impl Hide {
         }
     }
 
-    /// 想起の経路のための読み込み ([`Self::load`] に、[`Self::unsettled`] の材料を足す)。`check` は v0.5 の根で
-    /// 導出が今の入力で済んでいるかを確かめるもの (旧エンジンの根では `None`)。
+    /// 想起の経路のための読み込み ([`Self::load`] に、[`Self::unsettled`] の材料を足す)。`check` は
+    /// 導出が今の入力で済んでいるかを確かめるもの。
     pub(crate) fn load_for_recall(
         r: &ReadTxn<'_>,
         lang: PromptLanguage,

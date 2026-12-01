@@ -17,8 +17,7 @@
 //!
 //! 導出は LLM を使わない。利用者が操作したら (と終了のとき)、段の間 (読んだ後・導くたび・書く依頼の間) で止め、
 //! 書かずに終える (関門の結果の覚えは残るので、次の機会の導出は速い)。進み具合は指紋から分かるので job を書かない
-//! (04 §4)。`memory.forget_key` が使えない・指示を読めないときは導かない (03 §3.1.1 のフェイルクローズ)。旧エンジン
-//! の根 ([`crate::RootFormat::V04Bench`]) では動かさない。
+//! (04 §4)。`memory.forget_key` が使えない・指示を読めないときは導かない (03 §3.1.1 のフェイルクローズ)。
 //!
 //! 区切りの鍵の手順 ([`super::keys`]) は、記録した指紋の成分が今と合うとき ([`recorded_matches`]) だけ鍵を入れる
 //! (導出で private の印を付けた単位の値でふるうため)。
@@ -99,12 +98,9 @@ pub(crate) fn inject(inner: &Inner, injected: Injected) {
     state(inner).injected = injected;
 }
 
-/// 要るか (v0.5 の根で、起動時の突き合わせが済み、鍵が使え、確かめていない変更があるとき)。
+/// 要るか (起動時の突き合わせが済み、鍵が使え、確かめていない変更があるとき)。
 pub(crate) fn needed(inner: &Inner) -> bool {
-    if crate::old_engine(inner)
-        || inner.facts_key.key().is_none()
-        || !inner.startup_done.load(Ordering::SeqCst)
-    {
+    if inner.facts_key.key().is_none() || !inner.startup_done.load(Ordering::SeqCst) {
         return false;
     }
     let st = state(inner);
@@ -254,7 +250,7 @@ impl UnitsCheck {
 /// 一度も [`touch`] されていないときだけ、導き終えたものとする (起動の前に入った変更を取りこぼさないため)。合えば
 /// 真。
 pub(crate) async fn check_at_start(inner: &Arc<Inner>) -> bool {
-    if crate::old_engine(inner) || inner.facts_key.key().is_none() {
+    if inner.facts_key.key().is_none() {
         return false;
     }
     let choice = Choice::of(inner);

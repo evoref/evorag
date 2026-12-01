@@ -23,8 +23,8 @@ use evorag_index::lex::Opened;
 use evorag_index::vec::{Unit, VecIndex, VecInput};
 use evorag_llm::LlmClient;
 use evorag_memory::{
-    ChunkBody, EmbeddingBody, KIND_CHUNK, KIND_NOTE, KIND_PROPOSAL, KIND_TURN, KIND_UNIT, NoteBody,
-    TurnBody, UNIT_CHUNK, UNIT_KEY, UNIT_SEGMENT_KEY, UNIT_UNIT_KEY, ValueKey,
+    ChunkBody, EmbeddingBody, KIND_CHUNK, KIND_PROPOSAL, KIND_TURN, KIND_UNIT, TurnBody,
+    UNIT_CHUNK, UNIT_KEY, UNIT_SEGMENT_KEY, UNIT_UNIT_KEY, ValueKey,
 };
 use evorag_store::Read;
 use evorag_types::Id;
@@ -92,8 +92,7 @@ pub(crate) fn current(inner: &Inner) -> Option<(String, Arc<VecIndex>)> {
 }
 
 /// 足りないチャンク (語彙の索引にあって、今のモデルのベクトルの索引に無く、飛ばしていないもの) と、全体の数。
-/// 事実の検索の鍵は埋め込まない (語彙の索引だけ、fact_table.rs) ので数えない。区切りの鍵は、区切りの鍵の手順が
-/// 突き合わせた区切りだけを数える (読む鍵がまだ分からない区切りを飛ばさないため)。
+/// 区切りの鍵は、区切りの鍵の手順が突き合わせた区切りだけを数える (読む鍵がまだ分からない区切りを飛ばさないため)。
 fn missing(inner: &Inner, key: &str) -> (Vec<Id>, usize) {
     let Some(lex) = &inner.index else {
         return (Vec::new(), 0);
@@ -102,8 +101,7 @@ fn missing(inner: &Inner, key: &str) -> (Vec<Id>, usize) {
     // 区切りの鍵と単位の鍵は、それぞれの手順が今索引に入れているものだけ (入れ替えの途中のものは埋め込まない)。
     let units = crate::ledgers::unit_keys::indexed_ids(inner);
     let all = lex.snapshot().ids_where(|d| {
-        !crate::recall::is_fact_key(d)
-            && (!crate::recall::is_segment_key(d) || segments.contains(&d.id))
+        (!crate::recall::is_segment_key(d) || segments.contains(&d.id))
             && (!crate::recall::is_unit_key(d) || units.contains(&d.id))
     });
     let have: HashSet<Id> = match current(inner) {
@@ -485,8 +483,6 @@ fn sync_previous(dir: &std::path::Path, want: &HashSet<Id>) -> Vec<Id> {
 enum Target {
     /// チャンク (出典のターンの改訂の番号、03 §3.3 の `src_rev`)。
     Chunk { src_rev: u32 },
-    /// ノートの鍵の位置 (ノートの `src_revs` で判定するので `src_rev` は持たない)。
-    Note { key: u32 },
     /// 区切りの鍵 (04 §5.5)。記録は (台帳の ID, 鍵の値の鍵) で指し、`session` は区切りのセッション。
     Segment {
         ledger: Id,
@@ -497,9 +493,9 @@ enum Target {
     Unit { vk: ValueKey },
 }
 
-/// 埋め込む 1 件 (チャンク 1 つ、ノートの鍵 1 つ、または区切りの鍵 1 つ)。
+/// 埋め込む 1 件 (チャンク 1 つ、区切りの鍵 1 つ、または単位の鍵 1 つ)。
 struct Item {
-    /// 索引の行の ID (チャンク・ノート・区切り)。
+    /// 索引の行の ID (チャンク・区切り・単位)。
     id: Id,
     /// 索引の行のセッション (区切りの鍵はセッションに結び付けない値)。
     session: Id,
@@ -553,7 +549,7 @@ fn unit_key_embeddings(
     out
 }
 
-/// 埋め込む本文を読む。チャンクは範囲を元のターンの本文から取り、ノートは鍵のそれぞれを 1 件にする。区切りは
+/// 埋め込む本文を読む。チャンクは範囲を元のターンの本文から取る。区切りは
 /// 索引に入れた鍵のそれぞれを 1 件にし、同じモデルの記録があればそのベクトルを添える。
 fn unit_texts(inner: &Inner, ids: &[Id], model_key: &str) -> Vec<(Item, Option<Vec<f32>>)> {
     let Ok(r) = inner.store.read() else {
@@ -608,23 +604,6 @@ fn unit_texts(inner: &Inner, ids: &[Id], model_key: &str) -> Vec<(Item, Option<V
                 },
                 known,
             ));
-            continue;
-        }
-        if let Ok(Some(Read::Ok(e))) = r.get(KIND_NOTE, *id)
-            && let Ok(n) = e.body_as::<NoteBody>()
-        {
-            for (i, k) in n.keys.iter().enumerate() {
-                out.push((
-                    Item {
-                        id: *id,
-                        session: n.session,
-                        target: Target::Note { key: i as u32 },
-                        text: k.clone(),
-                        reused: false,
-                    },
-                    None,
-                ));
-            }
             continue;
         }
         let Ok(Some(Read::Ok(e))) = r.get(KIND_CHUNK, *id) else {
@@ -734,8 +713,8 @@ pub(crate) async fn run(inner: &Arc<Inner>) -> bool {
                 vectors[n] = v;
             }
         }
-        // 断られ続ける単位は飛ばす (後ろを止めないため)。ノートと区切りは、鍵が 1 つでも断られたら全体を飛ばす
-        // (鍵の行はノート・区切りごとにまとめて入れ替えるので、一部だけを書かない)。
+        // 断られ続ける単位は飛ばす (後ろを止めないため)。区切りは、鍵が 1 つでも断られたら全体を飛ばす
+        // (鍵の行は区切りごとにまとめて入れ替えるので、一部だけを書かない)。
         let refused: HashSet<Id> = items
             .iter()
             .zip(&vectors)
@@ -830,15 +809,6 @@ impl Item {
                 vk: None,
                 session: self.session,
             },
-            Target::Note { key } => Record {
-                kind: KIND_NOTE,
-                target: self.id,
-                unit: UNIT_KEY,
-                key: Some(*key),
-                src_rev: None,
-                vk: None,
-                session: self.session,
-            },
             Target::Segment {
                 ledger,
                 vk,
@@ -901,8 +871,8 @@ async fn save(inner: &Arc<Inner>, key: &str, items: Vec<Item>, vectors: Vec<Vec<
                 }
             }
             let rec = item.record();
-            // 埋め込んでいる間に消えたチャンク・ノート・台帳は書かない (削除・区切りの作り直し・ノートの作り直しと
-            // 区切りの鍵の入れ替えは、この鍵の下で行う)。
+            // 埋め込んでいる間に消えたチャンク・台帳・単位は書かない (削除・区切りの作り直しと区切りの鍵の入れ替えは、
+            // この鍵の下で行う)。
             if !matches!(r.get(rec.kind, rec.target), Ok(Some(Read::Ok(_)))) {
                 continue;
             }
@@ -947,7 +917,7 @@ async fn save(inner: &Arc<Inner>, key: &str, items: Vec<Item>, vectors: Vec<Vec<
                 session: item.session,
                 unit: match item.target {
                     Target::Chunk { .. } => Unit::Chunk,
-                    Target::Note { .. } | Target::Segment { .. } | Target::Unit { .. } => Unit::Key,
+                    Target::Segment { .. } | Target::Unit { .. } => Unit::Key,
                 },
                 vector: v,
             });

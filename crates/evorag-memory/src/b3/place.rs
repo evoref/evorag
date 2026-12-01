@@ -15,11 +15,6 @@ use crate::prefilter::Prefiltered;
 use crate::rules::{LanguageRules, Quote};
 use crate::value_key::{Edges, Mapped, normalize_loose, normalize_v1};
 
-/// 改行 (04 §6 の文の区切り)。旧エンジンの `correction::is_line_break` を写したもの。
-fn is_line_break(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}')
-}
-
 /// 後ろに `.` が付いても文の終わりにしない語 (小文字で比べる)。文の分け方 v1 (`sentences.rs` の
 /// `ABBREVIATIONS`) と同じ一覧を写したもの (試験 `abbreviations_match_splitter_v1` で v1 と同じことを確かめる)。
 pub(super) const ABBREVIATIONS: &[&str] = &[
@@ -37,22 +32,13 @@ pub(super) enum Cut {
     KeepAbbreviations,
 }
 
-/// 元の本文の書記素 `cluster` が文の区切りか (04 §6 の「区切りの文字の判定」)。全角の `。．！？` は常に、半角の
-/// `.!?` は後ろが空白・改行・本文の終わりのときだけ区切り (小数・URL で文を切らない)。旧エンジンの
-/// `correction::delimits` を写し、[`Cut::KeepAbbreviations`] を足したもの。
+/// 元の本文の書記素 `cluster` が文の区切りか (04 §6 の「区切りの文字の判定」、[`crate::chars::delimits`])。
+/// [`Cut::KeepAbbreviations`] では、略語の後ろの半角の `.` を区切りにしない。
 fn delimits(text: &str, cluster: &Range<usize>, cut: Cut) -> bool {
-    match &text[cluster.clone()] {
-        "。" | "．" | "！" | "？" | "｡" => true,
-        s @ ("." | "!" | "?") => {
-            let at_end = text[cluster.end..]
-                .chars()
-                .next()
-                .is_none_or(char::is_whitespace);
-            at_end
-                && !(s == "." && cut == Cut::KeepAbbreviations && after_abbreviation(text, cluster))
-        }
-        _ => false,
-    }
+    crate::chars::delimits(text, cluster)
+        && !(&text[cluster.clone()] == "."
+            && cut == Cut::KeepAbbreviations
+            && after_abbreviation(text, cluster))
 }
 
 /// `.` (`cluster`) の前の語 (空白から `.` まで。頭の `(`・`"`・`'`・`“`・`‘` を除く) が略語か。文の分け方 v1 の
@@ -72,7 +58,10 @@ pub(super) fn sentences_at(text: &str, pos: &Range<usize>, cut: Cut) -> Vec<Rang
     let mut sentences: Vec<Range<usize>> = Vec::new();
     let mut start = 0;
     for cluster in graphemes(text) {
-        if text[cluster.clone()].chars().any(is_line_break) {
+        if text[cluster.clone()]
+            .chars()
+            .any(crate::chars::is_line_break)
+        {
             if start < cluster.start {
                 sentences.push(start..cluster.start);
             }

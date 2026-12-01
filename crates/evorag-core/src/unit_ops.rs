@@ -2,8 +2,7 @@
 //!
 //! 一覧は記録した単位から作る (導き直しを待たずに出すため)。導出が今の入力で済んでいない間は注記
 //! ([`UnitsNote::Deriving`]) を付ける。操作 (忘れるなど) は、ロックの下で今の入力から導き直した結果で照合し、
-//! 一覧と食い違えば「一覧が更新されました」で新しい一覧を返す (04 §7.1 の「番号」)。旧エンジンの根
-//! ([`crate::RootFormat::V04Bench`]) では断る (事実の照会は `fact_ops.rs`)。
+//! 一覧と食い違えば「一覧が更新されました」で新しい一覧を返す (04 §7.1 の「番号」)。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -42,16 +41,6 @@ pub(crate) enum Query {
 
 /// 照会に答える (裏のスレッドで記録を読む)。
 pub(crate) fn show(inner: &Arc<Inner>, q: Query) {
-    if crate::old_engine(inner) {
-        crate::emit(
-            inner,
-            Event::UnitOpRejected {
-                error: Message::new(MessageKey::FactsDevelopmentBuild),
-                list: None,
-            },
-        );
-        return;
-    }
     let worker = inner.clone();
     tokio::spawn(async move {
         let w = worker.clone();
@@ -349,10 +338,6 @@ fn rejected(inner: &Inner, key: MessageKey, list: Option<UnitList>) {
 /// 操作は落とされない task で行い、命令の待ち行列を鍵の待ちで止めない。終了の処理は、この task を `background`
 /// で待つ (書いてから知らせるまでを途中で止めない)。
 pub(crate) fn run(inner: &Arc<Inner>, req: OpRequest) {
-    if crate::old_engine(inner) {
-        rejected(inner, MessageKey::FactsDevelopmentBuild, None);
-        return;
-    }
     if inner.facts_key.key().is_none() {
         rejected(inner, MessageKey::FactsDisabled, None);
         return;
@@ -613,10 +598,6 @@ fn forget_rejected(
 
 /// 見本と実行に共通の、依頼を受け付けるかの確かめ。受け付けなければ断りを知らせて `None`。
 fn forget_options(inner: &Inner, options: ApiForgetOptions) -> Option<ForgetOptions> {
-    if crate::old_engine(inner) {
-        forget_rejected(inner, MessageKey::FactsDevelopmentBuild, None, None);
-        return None;
-    }
     if inner.facts_key.key().is_none() {
         forget_rejected(inner, MessageKey::FactsDisabled, None, None);
         return None;

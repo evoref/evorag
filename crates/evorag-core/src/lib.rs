@@ -18,11 +18,7 @@ mod sleep;
 mod unit_ops;
 pub use sleep::{OnBattery, SleepConfig};
 mod context;
-mod correction;
 pub mod export_checks;
-mod extraction;
-mod fact_ops;
-mod fact_table;
 mod forget_ops;
 mod forgets;
 pub use forgets::ForgetStatus;
@@ -34,7 +30,6 @@ pub use ledgers::{HaltReason, LedgerStats};
 mod masking;
 mod memory_role;
 pub use memory_role::{MemoryCall, MemoryConfig, MemoryRoute, VerifyError};
-mod notes;
 mod orphans;
 mod points;
 #[doc(hidden)]
@@ -299,8 +294,6 @@ struct Inner {
     startup_done: std::sync::atomic::AtomicBool,
     /// 起動の突き合わせを終えた時点で残っていた裏の処理の手順 (起動の後の最初の発話の観測値、05 §3.6)。
     pending_at_start: Mutex<Option<Vec<String>>>,
-    /// セッションごとに置いている事実の表 (05 §4.1 の「事実の表の差し替え」)。
-    placed: Mutex<std::collections::HashMap<Id, Placed>>,
     /// 状態の行に知らせた、残っている裏の処理の手順の数と残りの区切りの数 (07 §2.1)。
     pending_shown: Mutex<(u32, Option<u32>)>,
     /// 今の埋め込みのモデルのベクトルの索引 (05 §2.2)。
@@ -319,8 +312,6 @@ struct Inner {
     /// 先に済ませる処理 (05 §4.5) の task と、入力が止まったときの処理を動かすか。
     pre: precompute::Tasks,
     precompute: bool,
-    /// ノートの手順の状態 (04 §2)。
-    notes: Mutex<notes::State>,
     /// 区切りと区切りの呼び出し (B2) の手順の状態 (04 §4 の手順 2・3、v0.5 の根)。
     ledgers: Mutex<ledgers::State>,
     /// 区切りの鍵を索引に入れる手順の状態 (04 §5.5、v0.5 の根)。
@@ -329,16 +320,11 @@ struct Inner {
     unit_keys: Mutex<ledgers::unit_keys::State>,
     /// 全件の導出の手順の状態 (04 §5.3、v0.5 の根。関門の結果の覚えを含む)。
     derive: Mutex<ledgers::derive::State>,
-    /// 事実の抽出の手順の状態 (04 §5.2.1)。
-    extraction: Mutex<extraction::State>,
-    /// 訂正の候補の検証の手順の状態 (04 §6)。
-    correction: Mutex<correction::State>,
-    /// 事実の表と事実の検索の鍵の状態 (04 §5.4・§5.5)。
-    fact_table: Mutex<fact_table::State>,
     /// プロファイルと、セッションごとに置いたものの状態 (04 §5.4、05 §4.1、v0.5 の根)。
     profile: Mutex<profile::State>,
-    /// 事実を書く経路のロック (04 §5.2.1 の「書き込みの直列化」)。記録を読む前に取り、書き手が書き終えるまで
-    /// 放さない。統合のほか、事実への指示・出典の無い事実の掃除・忘れる・`rebuild --facts` も取る。
+    /// 記憶を書く経路のロック (04 §5.2.1 の「書き込みの直列化」)。記録を読む前に取り、書き手が書き終えるまで
+    /// 放さない。台帳の保存・導出の書き込み・統治の操作・忘れる (と当て直し)・セッションの削除・出典の無い記録の
+    /// 掃除が取る。
     /// 落とされない保存の task には、spawn の前に取った鍵 (`lock_owned`) を渡す。
     facts_lock: Arc<tokio::sync::Mutex<()>>,
     /// 忘れるの途中の印 (`State::forgetting`) を下ろしたことの知らせ。台帳の保存が、印が下りるのを待つ (04 §7.2 の
@@ -771,14 +757,10 @@ impl Core {
             query_cache: Arc::new(recall::QueryCache::default()),
             rerank_cache: Arc::new(recall::RerankCache::default()),
             pre: precompute::Tasks::with_points(points.clone()),
-            notes: Mutex::new(notes::State::default()),
             ledgers: Mutex::new(ledgers::State::default()),
             segment_keys: Mutex::new(ledgers::keys::State::default()),
             unit_keys: Mutex::new(ledgers::unit_keys::State::default()),
             derive: Mutex::new(ledgers::derive::State::default()),
-            extraction: Mutex::new(extraction::State::default()),
-            correction: Mutex::new(correction::State::default()),
-            fact_table: Mutex::new(fact_table::State::default()),
             profile: Mutex::new(profile::State::default()),
             facts_lock: Arc::new(tokio::sync::Mutex::new(())),
             forget_done: tokio::sync::Notify::new(),
@@ -787,7 +769,6 @@ impl Core {
             slow_rechecked: Mutex::new(std::collections::HashSet::new()),
             startup_done: std::sync::atomic::AtomicBool::new(false),
             pending_at_start: Mutex::new(None),
-            placed: Mutex::new(std::collections::HashMap::new()),
             pending_shown: Mutex::new((0, None)),
             aux_request_extra: cfg.aux_request_extra,
             background_checks: cfg.probe_models,
@@ -868,9 +849,7 @@ impl Core {
             // 単位の鍵も同じく合わせる (導出が今の入力で済んでいなければ、すべて外す、04 §5.5)。
             ledgers::unit_keys::sync(&worker).await;
             tracing::debug!(derived, "segment keys checked at startup");
-            // 事実の表 (v0.4 の比べる台の根) とプロファイル (v0.5 の根) を作っておく (最初の応答の経路で数えない
-            // ように、04 §5.4)。
-            fact_table::prepare(&worker).await;
+            // プロファイルを作っておく (最初の応答の経路で数えないように、04 §5.4)。
             profile::prepare(&worker).await;
             // 前の起動で済まなかった整理の job (強制終了・索引や退避を除けなかった分) を続ける (04 §7.7 の 2・5)。
             run_cleanup_jobs(&worker).await;
@@ -1024,26 +1003,6 @@ impl Core {
         forgets::status(&self.inner)
     }
 
-    /// 試験のため: 忘れるを実行する (04 §7.1〜§7.3。見本を確かめずに、既定の計画で書く)。画面からの操作は
-    /// `/forget` の命令 (`Command::ForgetFact`) が同じ経路を通す。書いたら忘れるの指示の ID。
-    ///
-    /// # Errors
-    /// 応答を生成している、中止した (04 §7.1 の「中止」)、記録を読めない・書けないとき (理由の文)。
-    #[doc(hidden)]
-    pub async fn forget_now(
-        &self,
-        target: evorag_types::api::FactKey,
-        options: evorag_memory::ForgetOptions,
-    ) -> Result<Id, String> {
-        match forgets::execute(&self.inner, target, options, None).await {
-            forgets::Executed::Done { directive, .. } => Ok(directive),
-            forgets::Executed::Changed { hash, .. } => Err(format!("the plan changed ({hash})")),
-            forgets::Executed::Aborted(a) => Err(a.to_string()),
-            forgets::Executed::Busy => Err("a reply is being generated".into()),
-            forgets::Executed::Failed(e) => Err(e),
-        }
-    }
-
     /// 試験のため: 索引を書き換える経路の鍵を取って持つ (落とすまで、忘れる・削除などがロックを待つ。忘れるの
     /// 途中の操作をまねる)。
     #[doc(hidden)]
@@ -1129,28 +1088,12 @@ impl Core {
             && write(&self.inner, vec![WriteOp::Put(env)]).await.is_ok()
     }
 
-    /// 試験のため: 事実を private にする (事実への指示を足し、次のターンの前に事実の表を作り直させる、
-    /// 04 §7.5・§5.4)。画面からの操作は `Command::SetFactPrivate`。書けたら `true`。
-    #[doc(hidden)]
-    pub async fn make_fact_private(&self, subject: &str, attribute: &str, value: &str) -> bool {
-        fact_table::make_private(&self.inner, subject, attribute, value).await
-    }
-
-    /// 試験のため: 語彙の索引に今ある事実の検索の鍵の数 (04 §5.5)。
-    #[doc(hidden)]
-    pub fn indexed_fact_keys(&self) -> usize {
-        self.inner
-            .index
-            .as_deref()
-            .map_or(0, |ix| recall::indexed_fact_keys(ix).len())
-    }
-
     /// `/tokenize` を呼んだ回数 (キャッシュの試験のため)。
     pub fn tokenize_calls(&self) -> usize {
         self.inner.tokens.calls()
     }
 
-    /// 事実の機能 (抽出・統合・事実の表) が使えるか。`memory.forget_key` が使えないときは止める
+    /// 記憶の機能 (区切りの呼び出し・導出・プロファイル) が使えるか。`memory.forget_key` が使えないときは止める
     /// (03 §3.1.1 のフェイルクローズ)。
     pub fn facts_enabled(&self) -> bool {
         self.inner.facts_key.key().is_some()
@@ -1236,17 +1179,16 @@ impl Core {
     }
 
     /// 終了の通知のため (07 §2.1、v0.5): 残りの区切りの数 (`evorag sleep` の残りの区切りの数と同じ数え方)。区切りの
-    /// 呼び出しを出さない (v0.5 の根でない・起動時の突き合わせの前・呼ぶ先が無い・`memory.forget_key` が使えない・
+    /// 呼び出しを出さない (起動時の突き合わせの前・呼ぶ先が無い・`memory.forget_key` が使えない・
     /// 続けての失敗で止めた) とき、呼ぶ区切りが無いときは `None`。状態の行に出した後に会話・指示・呼ぶ先が変わって
     /// いなければ、その数を使い (読み直さない)、変わっていれば全区切りを読んで数え直す (話し終えてすぐ閉じたときに、
     /// 裏の処理がまだ数えていない区切りを落とさないため)。`memory.sleep_time` は見ない (裏の処理を切っていても、
     /// 区切りは `evorag sleep` で済ませられるため)。
     pub fn pending_segments(&self) -> Option<u32> {
-        if old_engine(&self.inner)
-            || !self
-                .inner
-                .startup_done
-                .load(std::sync::atomic::Ordering::SeqCst)
+        if !self
+            .inner
+            .startup_done
+            .load(std::sync::atomic::Ordering::SeqCst)
         {
             return None;
         }
@@ -1574,7 +1516,7 @@ impl Core {
         }
         // 落とされない保存 (埋め込み) が終わるのを待つ (書き手を止める前に、ストアを手放させるため)。
         drop(self.inner.index_lock.lock().await);
-        // 落とされない事実の書き込み (抽出・統合) も同じく待つ。
+        // 落とされない書き込みの経路の保存 (台帳・単位) も同じく待つ。
         drop(self.inner.facts_lock.lock().await);
         // 落とされない整理 (索引と退避から消した ID を除く) も待つ。
         drop(self.inner.cleanup_lock.lock().await);
@@ -2372,12 +2314,12 @@ fn reject(inner: &Inner, key: MessageKey) {
     );
 }
 
-/// 書き手に送り、結果を待つ。
-/// 想起が、導出が今の入力で済んでいるかを確かめるためのもの (v0.5 の根だけ、04 §7.5 の「想起での private」)。
+/// 想起が、導出が今の入力で済んでいるかを確かめるためのもの (04 §7.5 の「想起での private」)。
 pub(crate) fn units_check(inner: &Inner) -> Option<ledgers::derive::UnitsCheck> {
-    (!old_engine(inner)).then(|| ledgers::derive::UnitsCheck::of(inner))
+    Some(ledgers::derive::UnitsCheck::of(inner))
 }
 
+/// 書き手に送り、結果を待つ。
 async fn write(inner: &Inner, ops: Vec<WriteOp>) -> Result<(), String> {
     write_with(inner, WriteRequest::conversation(ops)).await
 }
@@ -2520,24 +2462,6 @@ async fn handle_command(inner: &Arc<Inner>, cmd: Command) {
         Command::Style { set } => style(inner, set).await,
         Command::InputIdle { text } => precompute::input_idle(inner, text),
         Command::Memory => show_memory(inner),
-        Command::ShowFacts => fact_ops::show_facts(inner),
-        Command::ShowFactHistory { group } => fact_ops::show_history(inner, &group),
-        Command::ShowForgotten => fact_ops::show_forgotten(inner),
-        Command::SetFactPrivate { target, scope } => {
-            fact_ops::run(inner, fact_ops::Request::Private { target, scope });
-        }
-        Command::UnsetFactPrivate { target } => {
-            fact_ops::run(inner, fact_ops::Request::PrivateOff(target));
-        }
-        Command::AcceptFact { target } => fact_ops::run(inner, fact_ops::Request::Accept(target)),
-        Command::RevertFact { target } => fact_ops::run(inner, fact_ops::Request::Revert(target)),
-        Command::UnblockFact { target } => fact_ops::run(inner, fact_ops::Request::Unblock(target)),
-        Command::PreviewForget { target, options } => forget_ops::preview(inner, target, options),
-        Command::ForgetFact {
-            target,
-            options,
-            plan,
-        } => forget_ops::run(inner, target, options, plan),
         Command::DiscardBroken => forget_ops::discard_broken(inner),
         // 単位への照会 (07 §3 の `/memory`・`/memory history`・`/memory forgotten`)。
         Command::ShowUnits => unit_ops::show(inner, unit_ops::Query::Units),
@@ -2622,30 +2546,22 @@ async fn delete(inner: &Arc<Inner>) {
         return;
     };
     // 取り込んだ古い根が残っている間は消さない (古い根に消す会話が残るため、04 §7.1 の「古い根の処分を先に求める」)。
-    if !old_engine(inner)
-        && inner.store.read().is_ok_and(|r| {
-            matches!(
-                unit_ops::old_root(&r),
-                evorag_types::api::OldRootState::Kept(_)
-            )
-        })
-    {
+    if inner.store.read().is_ok_and(|r| {
+        matches!(
+            unit_ops::old_root(&r),
+            evorag_types::api::OldRootState::Kept(_)
+        )
+    }) {
         reject(inner, MessageKey::DeleteOldRootKept);
         return;
     }
-    // 利用者の操作として世代を進める (v0.5 の根: 裏の導出が単位を書く経路のロックを持っていれば、段の間で手放させる、
-    // 04 §4)。旧エンジンの根では、流れている抽出を止めない (従来どおり)。
-    if !old_engine(inner) {
-        inner.activity.touch();
-    }
+    // 利用者の操作として世代を進める (裏の導出が単位を書く経路のロックを持っていれば、段の間で手放させる、04 §4)。
+    inner.activity.touch();
     // 関係を読んでから索引から除くまでを、チャンクと索引の鍵の下で行う (保存中の埋め込みや、作り直し中の
     // チャンクが、消した会話に残らないように)。
     let _lock = inner.index_lock.lock().await;
-    // 事実を書く経路のロックも取る (統合が出典の改訂の番号を照合してから書き終えるまでの間に、出典のターンを
+    // 書き込みの経路のロックも取る (台帳の保存が出典の改訂の番号を照合してから書き終えるまでの間に、出典のターンを
     // 消さないように、04 §4)。鍵の順は index_lock → facts_lock (逆の順で取る経路は無い)。
-    // 事実は、そのセッションの出典を外し、出典の無くなった事実を同じ依頼で消す (04 §7.1・§7.4)。private で
-    // なくなる値には、その値だけの private の指示を同じ依頼で足す (04 §7.5)。消した事実の ID (= 事実の検索の
-    // 鍵の ID、04 §5.5) は、下で退避と索引から除く ID に入る。
     let facts_guard = inner.facts_lock.lock().await;
     let failed = |detail: String| {
         emit(
@@ -2664,8 +2580,8 @@ async fn delete(inner: &Arc<Inner>) {
             Err(evorag_memory::MemoryError::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e.to_string()),
         };
-        let mut ops = evorag_memory::delete_session(&rtx, &s.envelope, &writes(&worker))
-            .map_err(|e| e.to_string())?;
+        let mut ops =
+            evorag_memory::delete_session(&rtx, &s.envelope).map_err(|e| e.to_string())?;
         // v0.5 の根: そのセッションのターンを根拠に持つ単位を同じ依頼で消し、導出の指紋を消す (次の導出で全件を
         // 導き直す。04 §7.1・§7.2 の表の `evorag.redb` の行)。
         if rtx.is_v05_root() {
@@ -2732,15 +2648,12 @@ async fn delete(inner: &Arc<Inner>) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .session = None;
-    notes::touch(inner);
-    extraction::touch(inner);
     ledgers::touch(inner);
     // 消したセッションの台帳が無くなったので導き直す (04 §7.1 の表の「単位は全件を導き直す」)。
     ledgers::derive::touch(inner);
     ledgers::keys::touch(inner);
     ledgers::unit_keys::touch(inner);
-    // 削除の後は、次のターンの前に事実の表とプロファイルを作り直す (04 §5.4 の「作り直す時機」)。
-    fact_table::invalidate(inner);
+    // 削除の後は、次のターンの前にプロファイルを作り直す (04 §5.4 の「作り直す時機」)。
     profile::invalidate(inner);
     // 応答のモデルのスロットのキャッシュの消去を求める (06 §4。断られたら無視する)。知らせる前に `background` に
     // 載せる (知らせを受けてから裏の処理を待つ呼び手が、この task を見落とさないため)。
@@ -2967,13 +2880,6 @@ pub(crate) fn enough_space(inner: &Inner) -> bool {
         }
         _ => true,
     }
-}
-
-/// 旧エンジン (ノート・事実の抽出と統合・訂正の検証・事実の表と、事実への操作) を動かす根か (08 §2.6)。v0.5 の
-/// 根では動かさない (新しい根に `fact`・`note`・`correction`・`fact_directive` を書かないため)。動かすのは、比較の
-/// 台が開く v0.4 の形式の根 ([`RootFormat::V04Bench`]) だけ。
-pub(crate) fn old_engine(inner: &Inner) -> bool {
-    !inner.store.is_v05_root()
 }
 
 /// 裏の処理に足りる空きがあるか (知らせは出さない。裏の処理の判定で毎秒見る、03 §8)。
@@ -3215,9 +3121,7 @@ async fn regenerate(inner: &Arc<Inner>, retry: bool) {
 
 /// 書いたターンを裏でチャンクに分け、チャンクを記録して語彙の索引に足す (05 §2.3・§2.4)。
 fn index_turns(inner: &Arc<Inner>, ids: Vec<Id>) {
-    // 話題の区切りが変わったかもしれない (04 §2)。事実を抽出する発話が増えたかもしれない (04 §5.2.1)。
-    notes::touch(inner);
-    extraction::touch(inner);
+    // 区切りが変わったかもしれない (04 §2)。
     ledgers::touch(inner);
     if inner.index.is_none() {
         return;
@@ -3389,11 +3293,7 @@ async fn sync_chunks(inner: &Arc<Inner>, rebuild: bool) -> Vec<Id> {
             ms = started.elapsed().as_millis() as u64,
             "lexical index synced"
         ),
-        _ => {
-            tracing::warn!("lexical index sync failed");
-            // 事実の鍵は、sleep-time の手順で索引の中身から合わせ直す (04 §5.5)。
-            fact_table::touch(inner);
-        }
+        _ => tracing::warn!("lexical index sync failed"),
     }
     gone
 }
@@ -3968,7 +3868,7 @@ fn start_generation(inner: &Arc<Inner>, session: Id, user_turn: Id, extra: Vec<I
     }
 }
 
-/// 凍結の核・選べる既定・順 4 (`frame`: 事実の表かプロファイルの本文) のシステムプロンプト (05 §4.1 の順 1〜4)。
+/// 凍結の核・選べる既定・順 4 (`frame`: プロファイルの本文) のシステムプロンプト (05 §4.1 の順 1〜4)。
 /// 答え方の既定と順 4 が変わらなければ、ターンをまたいで同じバイト列になる (ADR-0017、AC-FR-304-5・AC-FR-316-1)。
 fn system_with(
     inner: &Inner,
@@ -3980,43 +3880,6 @@ fn system_with(
         text = prompt::with_fact_table(text, t);
     }
     ChatMessage::new(Role::System, text)
-}
-
-/// セッションに置いている事実の表 (05 §4.1 の「事実の表の差し替え」、v0.4 の比べる台の根)。
-#[derive(Clone)]
-pub(crate) struct Placed {
-    table: Option<evorag_memory::FactTable>,
-    /// 置いたときの、忘れる・private・削除の回数 (`fact_table::invalidations`)。
-    invalidations: u64,
-}
-
-/// 次のターンに置く事実の表を選ぶ (05 §4.1、FR-419)。新しい表 `new` に差し替えるのは、このセッションで
-/// まだ置いていない (新しいセッション・起動の後の最初)、忘れる・private・削除の後、版が同じ、履歴が短い
-/// (`evorag_memory::profile::SWAP_HISTORY_TOKENS` 未満)、のどれかのとき。ほかは前に置いた表のまま待つ (先頭を
-/// 変えると履歴の全体を処理し直すため)。
-fn choose_table(
-    inner: &Inner,
-    session: Id,
-    new: Option<evorag_memory::FactTable>,
-    history_tokens: usize,
-) -> Option<evorag_memory::FactTable> {
-    let placed = inner
-        .placed
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&session)
-        .cloned();
-    match placed {
-        None => new,
-        Some(p) if p.invalidations < fact_table::invalidations(inner) => new,
-        Some(p) if table_version(&p.table) == table_version(&new) => new,
-        Some(_) if history_tokens < evorag_memory::profile::SWAP_HISTORY_TOKENS => new,
-        Some(p) => p.table,
-    }
-}
-
-fn table_version(t: &Option<evorag_memory::FactTable>) -> Option<String> {
-    t.as_ref().map(|t| t.version.clone())
 }
 
 /// 履歴 (前のターンが始めた位置から) のトークン数の見積もり。
@@ -4033,93 +3896,36 @@ fn history_estimate(conv: &Conversation) -> usize {
         .sum()
 }
 
-/// 次のターンのシステムプロンプトの順 4 に置くもの (05 §4.1)。v0.4 の比べる台の根では事実の表、v0.5 の根では
-/// プロファイル (04 §5.4)。要求を組み立てる前に選び、古い発言を省いたと分かったら [`Frame::compacted`] で選び
-/// 直し、応答の要求では [`Frame::commit`] で置いたものを覚える。
-pub(crate) enum Frame {
-    Table {
-        /// 今の事実から作った表。
-        new: Option<evorag_memory::FactTable>,
-        /// 置く表。
-        chosen: Option<evorag_memory::FactTable>,
-    },
-    Profile(profile::Pick),
-}
+/// 次のターンのシステムプロンプトの順 4 に置くプロファイル (05 §4.1、04 §5.4)。要求を組み立てる前に選び、古い
+/// 発言を省いたと分かったら [`Frame::compacted`] で選び直し、応答の要求では [`Frame::commit`] で置いたものを覚える。
+pub(crate) struct Frame(profile::Pick);
 
 impl Frame {
     /// セッション `session` の次のターン (会話 `conv`) に置くもの。
     pub(crate) async fn of(inner: &Arc<Inner>, session: Id, conv: &Conversation) -> Self {
         let history = history_estimate(conv);
-        if old_engine(inner) {
-            let new = fact_table::for_turn(inner, session).await;
-            let chosen = choose_table(inner, session, new.clone(), history);
-            Self::Table { new, chosen }
-        } else {
-            Self::Profile(profile::Pick::of(inner, session, history).await)
-        }
+        Self(profile::Pick::of(inner, session, history).await)
     }
 
     /// 置く本文。
     pub(crate) fn text(&self) -> Option<&str> {
-        match self {
-            Self::Table { chosen, .. } => chosen.as_ref().map(|t| t.text.as_str()),
-            Self::Profile(p) => p.chosen().map(|p| p.text.as_str()),
-        }
-    }
-
-    /// 置く事実の表の版 (応答のターンの観測値 `fact_table`、05 §3.6)。
-    fn table_version(&self) -> Option<String> {
-        match self {
-            Self::Table { chosen, .. } => table_version(chosen),
-            Self::Profile(_) => None,
-        }
+        self.0.chosen().map(|p| p.text.as_str())
     }
 
     /// 置くプロファイルの版 (応答のターンの観測値 `profile`、05 §3.6)。
     fn profile_version(&self) -> Option<String> {
-        match self {
-            Self::Table { .. } => None,
-            Self::Profile(p) => p.chosen().map(|p| p.version.clone()),
-        }
+        self.0.chosen().map(|p| p.version.clone())
     }
 
     /// 古い発言をまとめて省いた (どのみち処理し直すので、新しいものに差し替える、05 §4.1)。置くものが変わったら
     /// 真 (呼び手は組み立て直す)。
     fn compacted(&mut self) -> bool {
-        match self {
-            Self::Table { new, chosen } => {
-                if table_version(chosen) == table_version(new) {
-                    return false;
-                }
-                chosen.clone_from(new);
-                true
-            }
-            Self::Profile(p) => p.compacted(),
-        }
+        self.0.compacted()
     }
 
     /// 応答の要求に置いたものを覚える。差し替えたら、先読みの世代を上げる (05 §4.5)。
     fn commit(&self, inner: &Inner, session: Id) {
-        match self {
-            Self::Table { chosen, .. } => {
-                let swapped = {
-                    let mut placed = inner.placed.lock().unwrap_or_else(|e| e.into_inner());
-                    let before = placed.get(&session).map(|p| table_version(&p.table));
-                    placed.insert(
-                        session,
-                        Placed {
-                            table: chosen.clone(),
-                            invalidations: fact_table::invalidations(inner),
-                        },
-                    );
-                    before.is_some_and(|b| b != table_version(chosen))
-                };
-                if swapped {
-                    drop(inner.pre.bump());
-                }
-            }
-            Self::Profile(p) => p.commit(inner, session),
-        }
+        self.0.commit(inner, session);
     }
 }
 
@@ -4339,7 +4145,7 @@ async fn generate(
     let n_ctx = server.n_ctx as usize;
     let reserve = context::reserve_for_output(n_ctx, inner.reserve);
     let conv = conversation(inner, session, user_turn);
-    // システムプロンプトは凍結の核・選べる既定・順 4 (事実の表かプロファイル) だけ。日時と引用は今の発話の側に置く
+    // システムプロンプトは凍結の核・選べる既定・順 4 (プロファイル) だけ。日時と引用は今の発話の側に置く
     // (ADR-0017)。
     let defaults = *inner.answer.lock().unwrap_or_else(|e| e.into_inner());
     // 順 4 は、差し替えの時機が来たときだけ新しいものにする (05 §4.1、FR-419)。
@@ -4445,7 +4251,7 @@ async fn generate(
         band: recall_obs.band,
         user_attached: recall_obs.user_attached,
         degraded: recall_obs.degraded,
-        fact_table: frame.table_version(),
+        fact_table: None,
         profile: frame.profile_version(),
         candidates: recall_obs.candidates,
         query: recall_obs.query,

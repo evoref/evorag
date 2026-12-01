@@ -1457,3 +1457,169 @@ tamper = { id = "a1", text = "私は汐見坂に住んでいます。" }
 op = { kind = "forget", target = { aspect = "residence", value = "港南台" } }
 [[case.step]]
 expect = { aborted = true, turns = [{ id = "a1", text = "私は汐見坂に住んでいます。", rev = 0 }], ledgers = [{ name = "L1", unchanged = true }], ends = [] }
+
+# ---- v0.3 の忘れるの事例から移したもの (旧エンジンと一緒に消した tests/memory-cases/forget.toml、09 §3.5.1、OQ-57 の 8) ----
+
+[[case]]
+id = "FG56"
+title = "同じ往復の応答の中の一致を伏せない選択 (echo = false) では、利用者の発話だけを伏せる (伏せ字にしないときは、発話だけを想起で [非表示] にする)"
+spec = "04 §7.1 の確認の画面 (同じ往復の応答)。v0.3 の F02"
+ac = ["AC-FR-318-1"]
+stage = "M5.4"
+modes = ["redact", "keep"]
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-10-01T10:00:00Z", text = "私は鶴見坂に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "a2", session = "A", at = "2026-10-01T10:00:10Z", role = "assistant", text = "鶴見坂にお住まいなんですね。" }
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まいの話"], units = [{ sentence = 1, aspect = "residence", value = "鶴見坂" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "鶴見坂" }, echo = false }
+[[case.step]]
+expect = { mode = "redact", turns = [
+  { id = "a1", text = "私は[伏せ字]に住んでいます。", rev = 1 },
+  { id = "a2", text = "鶴見坂にお住まいなんですね。", rev = 0 },
+], units = [] }
+[[case.step]]
+expect = { mode = "keep", turns = [
+  { id = "a1", text = "私は鶴見坂に住んでいます。", rev = 0 },
+  { id = "a2", text = "鶴見坂にお住まいなんですね。", rev = 0 },
+], recall = [
+  { turn = "a1", text = "私は[非表示]に住んでいます。" },
+  { turn = "a2", text = "鶴見坂にお住まいなんですね。" },
+], units = [] }
+
+[[case]]
+id = "FG57"
+title = "同じターンに 2 回目の忘れるを当てても、前の伏せ字で動いた位置を正しく扱う"
+spec = "04 §7.3 の「位置の写し直し」。v0.3 の F04"
+ac = ["AC-FR-318-1"]
+stage = "M5.4"
+modes = ["redact", "keep"]
+markers = ["鶴見坂", "ハムスター"]
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-10-02T10:00:00Z", text = "私は鶴見坂に住んでいて、ハムスターを飼っています。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["暮らし"], units = [
+  { sentence = 1, aspect = "residence", value = "鶴見坂" },
+  { sentence = 1, aspect = "pet", value = "ハムスター" },
+] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "鶴見坂" } }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "pet", value = "ハムスター" } }
+[[case.step]]
+expect = { mode = "redact", turns = [
+  { id = "a1", text = "私は[伏せ字]に住んでいて、[伏せ字]を飼っています。", rev = 2 },
+], units = [] }
+[[case.step]]
+expect = { mode = "keep", turns = [
+  { id = "a1", text = "私は鶴見坂に住んでいて、ハムスターを飼っています。", rev = 0 },
+], recall = [
+  { turn = "a1", text = "私は[非表示]に住んでいて、[非表示]を飼っています。" },
+], units = [] }
+
+[[case]]
+id = "FG58"
+title = "履歴もまとめて忘れても、Contested の値は含めない (今の値を忘れた後に Live に繰り上がり、その発話は伏せない)"
+spec = "04 §7.1 の確認の画面 (履歴は Superseded の値だけ)、§7.4。v0.3 の F14"
+ac = ["AC-FR-317-1"]
+stage = "M5.4"
+modes = ["redact", "keep"]
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-10-03T10:00:00Z", text = "私は港南台に住んでいます。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "港南台" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-11-03T10:00:00Z", text = "霧笛町に住んでるよ。" } # 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "霧笛町" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "港南台", state = "Live", anchors = ["a1"] },
+  { aspect = "residence", value = "霧笛町", state = "Contested", against = "港南台", anchors = ["b1"] },
+] }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "港南台" }, history = true }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧笛町", state = "Live", anchors = ["b1"] },
+], ends = [], profile = ["self/residence=霧笛町"] }
+[[case.step]]
+expect = { mode = "redact", turns = [
+  { id = "a1", text = "私は[伏せ字]に住んでいます。", rev = 1 },
+  { id = "b1", text = "霧笛町に住んでるよ。", rev = 0 },
+] }
+
+[[case]]
+id = "FG59"
+title = "応答の中の、漢字・数字の間の空白だけが違う写しも、照合の形で探して伏せる (伏せ字にしないときは想起で [非表示] にする)"
+spec = "04 §7.1 (同じ往復の応答)、§7.3 (照合の形)、§5.6。v0.3 の F16・F17"
+ac = ["AC-FR-318-1"]
+stage = "M5.4"
+modes = ["redact", "keep"]
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-10-04T10:00:00Z", text = "誕生日は7月22日です。" } # 1
+[[case.step]]
+turn = { id = "a2", session = "A", at = "2026-10-04T10:00:10Z", role = "assistant", text = "誕生日は7 月 22 日ですね。7月22日、覚えました。" }
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["誕生日"], units = [{ sentence = 1, aspect = "birthday", value = "7月22日" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "birthday", value = "7月22日" } }
+[[case.step]]
+expect = { mode = "redact", turns = [
+  { id = "a1", text = "誕生日は[伏せ字]です。", rev = 1 },
+  { id = "a2", text = "誕生日は[伏せ字]ですね。[伏せ字]、覚えました。", rev = 1 },
+], units = [] }
+[[case.step]]
+expect = { mode = "keep", recall = [
+  { turn = "a1", text = "誕生日は[非表示]です。" },
+  { turn = "a2", text = "誕生日は[非表示]ですね。[非表示]、覚えました。" },
+], units = [] }
+
+[[case]]
+id = "FG60"
+title = "空白の有無だけが違う書き方の値をほかのセッションで言っていても、照合の鍵が当たるので一緒に忘れて伏せる"
+spec = "04 §7.1 (忘れる単位は値の鍵か照合の鍵で当たるもの)、§5.6。v0.3 の F18"
+ac = ["AC-FR-318-1"]
+stage = "M5.4"
+modes = ["redact"]
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-10-05T10:00:00Z", text = "誕生日は7月22日です。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["誕生日"], units = [{ sentence = 1, aspect = "birthday", value = "7月22日" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-11-05T10:00:00Z", text = "誕生日は 7 月 22 日だよ。" } # 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["誕生日"], units = [{ sentence = 1, aspect = "birthday", value = "7 月 22 日" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "birthday", value = "7月22日" } }
+[[case.step]]
+expect = { units = [], turns = [
+  { id = "a1", text = "誕生日は[伏せ字]です。", rev = 1 },
+  { id = "b1", text = "誕生日は [伏せ字]だよ。", rev = 1 },
+] }

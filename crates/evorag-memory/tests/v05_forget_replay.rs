@@ -82,9 +82,7 @@ impl Env {
         let key = key();
         let env = ForgetEnv {
             key: &key,
-            attributes: attributes(),
             marker: M,
-            hidden_marker: "[非表示]",
             ids: &*self.ids,
             now: Timestamp::from_millis(T0 + 60_000),
         };

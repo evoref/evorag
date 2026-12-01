@@ -7,7 +7,6 @@ mod dist;
 mod facts_compare;
 mod i18n;
 mod lme;
-mod memory_compare;
 mod metadata;
 mod trace;
 mod verify_tag;
@@ -45,14 +44,6 @@ commands:
   facts-compare --base FILE... --new FILE... [--out FILE]
                            paired comparison of EVAL-facts results: answers, stored facts and the
                            wrong-fact rate (McNemar exact test, 09 §5.3)
-  memory-compare           old engine vs the new derivation on the same cases (09 §3.5.1; dev only)
-      [--server URL] [--model NAME]  llama-server (default http://127.0.0.1:8080)
-      [--cases PATH...]    case files or folders (default tests/memory-cases, tests/facts)
-      [--only IDS]         only these case IDs (ID or <file stem>:ID, comma separated)
-      [--record DIR | --replay DIR]  record the LLM calls to DIR/llm.json, or replay them
-      [--settle SECS]      wait for the background steps up to SECS per case and engine (600)
-      [--out REPORT.md]    report (default target/memory-compare/REPORT.md; JSON next to it)
-      [--from FILE.json]   only render the report from earlier results
   verify-release DIR       check SHA256SUMS, release.json and the minisign signatures (AC-FR-801-1)
       [--pubkey FILE] [--require-signatures]";
 
@@ -73,7 +64,6 @@ fn main() -> ExitCode {
         Some("longmemeval") => longmemeval(&root, &args[1..]),
         Some("lme-compare") => done("lme-compare", lme::compare(&args[1..])),
         Some("facts-compare") => done("facts-compare", facts_compare::compare(&root, &args[1..])),
-        Some("memory-compare") => done("memory-compare", memory_compare::run(&root, &args[1..])),
         Some("dist") => done("dist", dist::dist(&root, &args[1..])),
         Some("verify-tag") => done("verify-tag", verify_tag::verify_tag(&root, &args[1..])),
         Some("verify-release") => done("verify-release", dist::verify_release(&root, &args[1..])),

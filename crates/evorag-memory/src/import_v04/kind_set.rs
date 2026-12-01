@@ -155,22 +155,6 @@ impl IndexEntry {
             },
         }
     }
-
-    pub(crate) fn delete(&self, kind: &str, id: Id) -> WriteOp {
-        match self {
-            IndexEntry::Lookup { field, value } => WriteOp::DeleteLookup {
-                kind: kind.into(),
-                field: (*field).into(),
-                value: OwnedPart::Str(value.clone()),
-                id,
-            },
-            IndexEntry::Link { rel, to } => WriteOp::DeleteLink {
-                from: id,
-                rel: (*rel).into(),
-                to: *to,
-            },
-        }
-    }
 }
 
 /// `fact` の関係と副索引の集合 (本体から決まる)。

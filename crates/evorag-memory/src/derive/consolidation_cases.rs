@@ -1,5 +1,5 @@
-//! v0.3 の置き換えの回帰ケース (`tests/memory-cases/consolidation.toml`。旧エンジンの `fold_cases.rs` が流す
-//! AC-FR-305-1 の事例) を、辞書の属性の `world` の単位に読み替えて、新しい導出 (B4、04 §5.3) で走らせる
+//! v0.3 の置き換えの回帰ケース (`tests/memory-cases/consolidation.toml`。v0.4 までは旧エンジンの `fold_cases.rs` が
+//! 流した AC-FR-305-1 の事例) を、辞書の属性の `world` の単位に読み替えて、新しい導出 (B4、04 §5.3) で走らせる
 //! (09 §3.5.1 の「置き換えと時制」)。
 //!
 //! 読み替えの規則 (事例の書式は `tests/memory-cases/README.md`):

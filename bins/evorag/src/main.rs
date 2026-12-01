@@ -261,12 +261,6 @@ enum RebuildScope {
     Index,
     /// 派生データの全体。
     Derived,
-    /// 事実も抽出し直す (`--facts`)。llama-server の接続先と API キーの環境変数 (案内に示す) と使い方を持つ。
-    Facts {
-        url: String,
-        api_key_env: Option<String>,
-        source: evorag_core::rebuild::FactsSource,
-    },
 }
 
 /// llama-server の失敗のうち、起動と作り直しで同じ案内にするもの (API キーの誤り・ルーターモード、06 §2)。
@@ -307,41 +301,8 @@ fn llm_setup_failure(
     })
 }
 
-/// 事実を作り直せない理由の文言 (07 §5。値の鍵の理由は、理由ごとの文言を `detail` に入れる)。
-fn facts_unavailable(
-    catalog: &Catalog,
-    why: evorag_core::rebuild::FactsUnavailable,
-) -> (MessageKey, Vec<(&'static str, String)>) {
-    use evorag_core::forget_key::FactsKeyProblem;
-    use evorag_core::rebuild::FactsUnavailable;
-    match why {
-        FactsUnavailable::NotProbed => (MessageKey::CliRebuildFactsNoProbe, Vec::new()),
-        FactsUnavailable::ProbeFailed => (MessageKey::CliRebuildFactsProbeFailed, Vec::new()),
-        FactsUnavailable::ContextTooSmall { n_ctx } => (
-            MessageKey::CliRebuildFactsContextTooSmall,
-            vec![("n_ctx", n_ctx.to_string())],
-        ),
-        FactsUnavailable::Key(problem) => {
-            let cause = match problem {
-                FactsKeyProblem::Conflict => MessageKey::CliFactsKeyConflict,
-                FactsKeyProblem::MissingWithDirectives => MessageKey::CliFactsKeyMissing,
-                FactsKeyProblem::Malformed => MessageKey::CliFactsKeyMalformed,
-                FactsKeyProblem::ReadOnly => MessageKey::CliFactsKeyReadOnly,
-            };
-            (
-                MessageKey::CliRebuildFactsKeyUnusable,
-                vec![("detail", catalog.key(cause))],
-            )
-        }
-        FactsUnavailable::ForgetPending => (MessageKey::CliRebuildFactsForgetPending, Vec::new()),
-        FactsUnavailable::NewerFacts { count } => (
-            MessageKey::CliRebuildFactsNewer,
-            vec![("count", count.to_string())],
-        ),
-    }
-}
-
-/// `evorag rebuild [--index] [--facts]` (03 §10、FR-212)。
+/// `evorag rebuild [--index]` (03 §10、FR-212)。`--facts` は v0.5 では受け付けない (呼ぶ側がデータ根を開く前に
+/// 断る、03 §10)。
 fn rebuild(
     catalog: &Catalog,
     data_root: &std::path::Path,
@@ -350,32 +311,10 @@ fn rebuild(
     rt: &tokio::runtime::Runtime,
     clock: Arc<dyn evorag_types::Clock>,
 ) -> ExitCode {
-    use evorag_core::rebuild::{ExtractionStop, RebuildError};
+    use evorag_core::rebuild::RebuildError;
 
     let ids = Arc::new(UuidV7Gen::new(clock.clone()));
     let index_only = matches!(scope, RebuildScope::Index);
-    let (url, api_key_env, facts) = match scope {
-        RebuildScope::Facts {
-            url,
-            api_key_env,
-            source,
-        } => {
-            eprintln!("{}", catalog.key(MessageKey::CliRebuildingFacts));
-            (url, api_key_env, Some(source))
-        }
-        RebuildScope::Index | RebuildScope::Derived => (String::new(), None, None),
-    };
-    // 繋がらない・断られたときの案内 (API キーとルーターモードは起動と同じ案内にする)。
-    let llm_failed = |key: MessageKey, e: &evorag_llm::LlmError| {
-        llm_setup_failure(catalog, &url, api_key_env.as_deref(), e).unwrap_or_else(|| {
-            fail(
-                catalog,
-                3,
-                key,
-                &[("url", &url), ("detail", &e.to_string())],
-            )
-        })
-    };
     match rt.block_on(evorag_core::rebuild::run(
         evorag_core::rebuild::RebuildOptions {
             data_root: data_root.to_path_buf(),
@@ -384,31 +323,13 @@ fn rebuild(
             evorag_version: env!("CARGO_PKG_VERSION").to_owned(),
             config_file: Some(config_file.to_path_buf()),
             index_only,
-            facts,
             clock,
             ids,
         },
     )) {
         Ok(r) => {
             let backup = r.backup.display().to_string();
-            let m = if let Some(f) = &r.facts {
-                catalog.with(
-                    MessageKey::CliRebuiltFacts,
-                    &[
-                        ("backup", &backup),
-                        ("removed", &r.removed.to_string()),
-                        ("docs", &r.docs.to_string()),
-                        ("utterances", &f.utterances.to_string()),
-                        ("facts", &f.facts.to_string()),
-                        ("old", &f.removed.to_string()),
-                        ("skipped", &f.not_sent().to_string()),
-                        ("filtered", &f.filtered().to_string()),
-                        ("too_long", &f.skipped_for("too_long").to_string()),
-                        ("mismatch", &f.skipped_for("forget_mismatch").to_string()),
-                        ("corrections", &f.corrections.to_string()),
-                    ],
-                )
-            } else if index_only {
+            let m = if index_only {
                 catalog.with(
                     MessageKey::CliRebuiltIndex,
                     &[("backup", &backup), ("docs", &r.docs.to_string())],
@@ -424,19 +345,6 @@ fn rebuild(
                 )
             };
             eprintln!("{m}");
-            // 抽出できずに飛ばした発話があれば、作り直しが部分的だったことを理由ごとに示す。
-            if let Some(f) = r.facts.as_ref().filter(|f| f.lost() > 0) {
-                let n = |reason: &str| f.skipped_for(reason).to_string();
-                let m = catalog.with(
-                    MessageKey::CliRebuiltFactsPartial,
-                    &[
-                        ("lost", &f.lost().to_string()),
-                        ("truncated", &n("truncated")),
-                        ("invalid", &n("invalid_output")),
-                    ],
-                );
-                eprintln!("{}", m.replace("\\n", "\n"));
-            }
             ExitCode::SUCCESS
         }
         Err(RebuildError::Open(OpenError::Lock(LockError::InUse { pid }))) => {
@@ -447,54 +355,6 @@ fn rebuild(
         }
         Err(RebuildError::Open(OpenError::NeedsV04Open { format })) => {
             import::needs_v04_open(catalog, data_root, format.as_deref())
-        }
-        Err(RebuildError::FactsNotInV05) => fail(catalog, 1, MessageKey::CliRebuildFactsV05, &[]),
-        // 事実の作り直しを、何も書かずに止めた (07 §5 の終了コード: 3 は llama-server、4 はルーターの設定、6 は
-        // モデルの違い)。
-        Err(
-            RebuildError::LlmUnreachable(e)
-            | RebuildError::Extraction(ExtractionStop::Unreachable(e)),
-        ) => llm_failed(MessageKey::CliRebuildFactsUnreachable, &e),
-        Err(RebuildError::Extraction(ExtractionStop::Rejected(e))) => {
-            llm_failed(MessageKey::CliRebuildFactsRejected, &e)
-        }
-        Err(RebuildError::Extraction(ExtractionStop::Failed { attempts, detail })) => fail(
-            catalog,
-            3,
-            MessageKey::CliRebuildFactsFailed,
-            &[
-                ("url", &url),
-                ("attempts", &attempts.to_string()),
-                ("detail", &detail),
-            ],
-        ),
-        Err(RebuildError::AfterFacts { backup, source, .. }) => fail(
-            catalog,
-            1,
-            MessageKey::CliRebuildFailedAfterFacts,
-            &[
-                ("backup", &backup.display().to_string()),
-                ("detail", &source.to_string()),
-            ],
-        ),
-        Err(RebuildError::ModelMismatch {
-            recorded,
-            connected,
-        }) => fail(
-            catalog,
-            6,
-            MessageKey::CliRebuildFactsModelMismatch,
-            &[("recorded", &recorded), ("connected", &connected)],
-        ),
-        Err(RebuildError::FactsUnavailable(why)) => {
-            // 新しい版のデータは、データ根が使えないときと同じ終了コード 2 (07 §5)。
-            let code = match why {
-                evorag_core::rebuild::FactsUnavailable::NewerFacts { .. } => 2,
-                _ => 1,
-            };
-            let (key, args) = facts_unavailable(catalog, why);
-            let args: Vec<(&str, &str)> = args.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            fail(catalog, code, key, &args)
         }
         Err(e) => fail(
             catalog,
@@ -647,12 +507,11 @@ fn repair(
             );
             eprintln!("{}", m.replace("\\n", "\n"));
             let f = &r.forgets;
-            if f.patched + f.retracted + f.deleted + f.mismatched > 0 {
+            if f.patched + f.deleted + f.mismatched > 0 {
                 let m = catalog.with(
                     MessageKey::CliRepairedForgets,
                     &[
                         ("patched", &n(f.patched)),
-                        ("retracted", &n(f.retracted)),
                         ("deleted", &n(f.deleted)),
                         ("mismatched", &n(f.mismatched)),
                     ],
@@ -1354,17 +1213,11 @@ fn main() -> ExitCode {
         );
     }
     if let Some(Sub::Rebuild { index, facts, .. }) = &args.command {
-        let scope = if *facts {
-            RebuildScope::Facts {
-                url: url.clone(),
-                api_key_env: cfg.llm.chat.api_key_env.clone(),
-                source: evorag_core::rebuild::FactsSource {
-                    llm: llm.clone(),
-                    aux_request_extra: aux_request_extra.clone(),
-                    prompt_language,
-                },
-            }
-        } else if *index {
+        // v0.5 は事実を抽出し直さない。データ根を開く前に断る (03 §10、OQ-55 の 5)。
+        if *facts {
+            return fail(&catalog, 1, MessageKey::CliRebuildFactsV05, &[]);
+        }
+        let scope = if *index {
             RebuildScope::Index
         } else {
             RebuildScope::Derived

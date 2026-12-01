@@ -945,43 +945,6 @@ async fn unreadable_directives_withdraw_the_segment_keys() {
     assert_eq!(embedding_ids(&root), before);
 }
 
-/// v0.4 の形式の根 (比較の台) では、区切りの鍵を作らず、指紋のファイルも書かない。
-///
-/// verifies: 08 §2.6 (旧エンジンの根は変えない)
-#[tokio::test(flavor = "multi_thread")]
-async fn a_v04_bench_root_has_no_segment_keys() {
-    let dir = TempDir::new("segkeys-v04");
-    let root = dir.path().to_path_buf();
-    let mut cfg = config(&root, NOW, None);
-    cfg.root_format = RootFormat::V04Bench;
-    let llm = chat(&[out("はい")]);
-    let (core, mut rx, _) = Core::start(cfg, Arc::new(llm.clone()))
-        .await
-        .expect("start");
-    core.settle().await;
-    core.hold(true);
-    core.command(Command::NewSession {
-        title: "話".into()
-    });
-    until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
-    core.command(Command::Send {
-        text: "週末は将棋を指します。".into(),
-        long_inputs: Vec::new(),
-    });
-    until(&mut rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
-    core.hold(false);
-    core.settle_background().await;
-    assert!(core.indexed_segment_keys().is_empty());
-    core.shutdown().await;
-    assert!(
-        !root
-            .join("index")
-            .join("memory")
-            .join("segment-keys.json")
-            .exists()
-    );
-}
-
 /// 届いたイベントのうち、`pred` に合うものまで待つ。
 async fn until(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,

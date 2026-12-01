@@ -813,42 +813,6 @@ async fn directives_lost_from_the_database_are_imported_from_the_journal() {
     assert_eq!(after.2, before.2, "the same fingerprint");
 }
 
-/// v0.4 の形式の根 (比較の台) では導かず、単位も指紋も書かない。
-///
-/// verifies: 08 §2.6 (旧エンジンの根は変えない)
-#[tokio::test(flavor = "multi_thread")]
-async fn a_v04_bench_root_is_not_derived() {
-    let dir = TempDir::new("derive-v04");
-    let root = dir.path().to_path_buf();
-    let mut cfg = config(&root, NOW);
-    cfg.root_format = RootFormat::V04Bench;
-    let (core, _rx, _) = Core::start(cfg, Arc::new(chat(&[]))).await.expect("start");
-    core.settle().await;
-    core.settle_background().await;
-    let stats = core.ledger_stats();
-    core.shutdown().await;
-    assert_eq!(stats.derive_runs, 0);
-    assert_eq!(stats.derive_skipped, 0);
-    let (kinds, plan) = (
-        evorag_memory::kinds(),
-        evorag_store::migrate::FormatPlan::current(),
-    );
-    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(NOW)));
-    let (store, _) = Store::open_with(
-        OpenOptions {
-            data_root: root.clone(),
-            evorag_version: "0.5.0".into(),
-            kinds,
-            clock: clock.clone(),
-            ids: Arc::new(UuidV7Gen::with_seed(clock, 3)),
-            config_file: None,
-        },
-        plan,
-    )
-    .expect("open the v0.4 root");
-    assert_eq!(store.meta(meta::DERIVE_FINGERPRINT).expect("meta"), None);
-}
-
 /// `import-v04` で作った根では、v0.4 で今の値でなかった値の表 (`import.v04_ended`) の値が導出で `Live` になったら、
 /// その値の `end` を足して導き直す (`origin` は `import`)。取り込んだターンの区切りに台帳がそろったら、照らし終えた
 /// 印を書く。

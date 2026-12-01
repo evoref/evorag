@@ -110,15 +110,6 @@ pub enum Origin {
     Delete,
 }
 
-impl Origin {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Origin::User => ORIGIN_USER,
-            Origin::Delete => ORIGIN_DELETE,
-        }
-    }
-}
-
 /// 指示の `op`: 忘れる (04 §7.5)。
 pub const OP_FORGET: &str = "forget";
 pub(crate) const OP_PRIVATE: &str = "private";

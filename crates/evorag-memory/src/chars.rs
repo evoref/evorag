@@ -217,6 +217,25 @@ pub(crate) fn grapheme_boundaries(text: &str) -> Vec<usize> {
     b.push(text.len());
     b
 }
+/// 改行 (04 §5.2 の行の区切り、04 §6 の文の区切り)。訂正の型の照合と関門 (B3) が使う。
+pub(crate) fn is_line_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}')
+}
+
+/// 元の本文の書記素 `cluster` が文の区切りか (04 §6 の「区切りの文字の判定」)。全角の `。．！？` は常に、半角の
+/// `.!?` は後ろが空白・改行・本文の終わりのときだけ区切り (小数・URL で文を切らない)。文番号の文の分け方 v1
+/// (04 §2) には寄せない。訂正の型の照合と関門 (B3) が使う (関門は略語の扱いを足す、`b3/place.rs`)。
+pub(crate) fn delimits(text: &str, cluster: &Range<usize>) -> bool {
+    match &text[cluster.clone()] {
+        "。" | "．" | "！" | "？" | "｡" => true,
+        "." | "!" | "?" => text[cluster.end..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

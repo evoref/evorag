@@ -242,7 +242,6 @@ async fn rebuild(dir: &TempDir, index_only: bool) -> evorag_core::rebuild::Rebui
         evorag_version: "0.0.6".into(),
         config_file: None,
         index_only,
-        facts: None,
         clock: clock.clone(),
         ids: Arc::new(UuidV7Gen::with_seed(clock, 11)),
     })

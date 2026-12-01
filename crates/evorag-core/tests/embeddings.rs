@@ -566,7 +566,7 @@ async fn a_crash_before_the_indexes_are_cleaned_is_finished_on_the_next_start() 
         let mut ops = {
             let r = store.read().unwrap();
             let s = evorag_memory::load_session(&r, first).unwrap();
-            evorag_memory::delete_session(&r, &s.envelope, &w).unwrap()
+            evorag_memory::delete_session(&r, &s.envelope).unwrap()
         };
         let ids = evorag_memory::deleted_ids(&ops);
         ops.push(evorag_memory::purge_job(&w, ids).unwrap().1);
