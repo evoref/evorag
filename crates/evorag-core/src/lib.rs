@@ -346,8 +346,12 @@ struct Inner {
     forget_done: tokio::sync::Notify,
     /// 埋め込みのサーバに断られた・読めないチャンク (このプロセスの間は飛ばす)。
     embed_skip: Mutex<std::collections::HashSet<Id>>,
-    /// 終えたのにまだ要るので待たせている裏の処理の手順と、その時刻 (04 §4 の「繰り返しを防ぐ」)。
+    /// 終えたのにまだ要るので待たせている裏の処理の手順と、待ちが明ける時刻 (04 §4 の「繰り返しを防ぐ」と
+    /// 「応答のスロットが使用中のとき」)。
     backoff: Mutex<std::collections::HashMap<sleep::Step, std::time::Instant>>,
+    /// このプロセスで測り直した、速さで使えない (`rerank_slow`) 点検の結果の役割・model_key・`build_info` (起動の
+    /// たびに 1 度だけ測り直す、06 §3.3 の「速さの値を測り直す条件」)。
+    slow_rechecked: Mutex<std::collections::HashSet<(String, String, String)>>,
     /// 途中まで済んだ較正 (リランカーの model_key と、済んだ問いの結果)。裏の処理で落とされたら続きから。
     calib_progress: Mutex<Option<(String, CalibProgress)>>,
     aux_request_extra: evorag_llm::RequestExtra,
@@ -780,6 +784,7 @@ impl Core {
             forget_done: tokio::sync::Notify::new(),
             precompute: cfg.precompute,
             backoff: Mutex::new(std::collections::HashMap::new()),
+            slow_rechecked: Mutex::new(std::collections::HashSet::new()),
             startup_done: std::sync::atomic::AtomicBool::new(false),
             pending_at_start: Mutex::new(None),
             placed: Mutex::new(std::collections::HashMap::new()),
@@ -1441,8 +1446,8 @@ impl Core {
             .and_then(|e| e.body_as::<evorag_memory::TurnBody>().ok())
     }
 
-    /// 試験のため: 待たせている裏の処理の手順 (終えたのにまだ要る手順、sleep.rs の `BACKOFF`) を、待たずに
-    /// 次の見直しで試し直させる。
+    /// 試験のため: 待たせている裏の処理の手順 (終えたのにまだ要る手順と、応答のスロットの空きを待つ手順。sleep.rs の
+    /// `BACKOFF` と `SLOT_RECHECK`) を、待たずに次の見直しで試し直させる。
     #[doc(hidden)]
     pub fn retry_background_now(&self) {
         self.inner
@@ -1699,7 +1704,8 @@ fn ignored_config_notices(
     fresh
 }
 
-/// まだ点検していないモデル (役割・model_key・`build_info` ごと) を点検して保存する (06 §3.3、裏の処理の手順)。
+/// まだ点検していないモデル (役割・model_key・`build_info` ごと) と、点検し直すモデル ([`probe_due`]) を点検して
+/// 保存する (06 §3.3、裏の処理の手順)。
 /// 使えない機能が見つかれば知らせる。chat の点検は、裏の処理と同じく最後のスロットを使う (06 §4)。
 /// 役割ごとに保存するので、途中で落とされても、済んだ役割は次の機会に飛ばす。
 pub(crate) async fn probe_unprobed(inner: &Arc<Inner>) {
@@ -1710,9 +1716,13 @@ pub(crate) async fn probe_unprobed(inner: &Arc<Inner>) {
             .ok()
             .and_then(|r| evorag_memory::load_probe(&r, role, &key, &build).ok())
             .flatten();
-        if old.as_ref().is_some_and(|(_, p)| probe_fresh(inner, p)) {
+        if old.as_ref().is_some_and(|(_, p)| !probe_due(inner, p)) {
             continue;
         }
+        // 速さで使えない記録を、起動の後に 1 度だけ測り直す (06 §3.3 の「速さの値を測り直す条件」)。
+        let slow_recheck = old
+            .as_ref()
+            .is_some_and(|(_, p)| probe_fresh(inner, p) && slow_unchecked(inner, p));
         let mut body = match role {
             evorag_memory::ROLE_CHAT => {
                 probe::chat(&*client, &key, &build, &inner.aux_request_extra, slot).await
@@ -1746,6 +1756,19 @@ pub(crate) async fn probe_unprobed(inner: &Arc<Inner>) {
             failed = body.error.is_some(),
             "model probed"
         );
+        if slow_recheck {
+            inner
+                .slow_rechecked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(slow_key(&body));
+            // 測れなかった (繋がらない・答えが読めない) ときは、遅さの記録を残す (失敗の記録で置き換えて、遅い
+            // リランカーを使い始めないため)。次の起動で測り直す。
+            if body.rerank6_ms.is_none() {
+                tracing::warn!(role, error = ?body.error, "the slow model could not be measured again; its record is kept");
+                continue;
+            }
+        }
         // 型縛りの確かめが接続の失敗や締切切れで終わったものは保存せず、次の機会に点検し直す (06 §3.3 の例外)。
         if !probe::worth_saving(&body) || b2_unfinished(inner, &body) {
             tracing::warn!(role, "the model probe did not finish; it is retried later");
@@ -1765,6 +1788,42 @@ pub(crate) fn probe_fresh(inner: &Inner, p: &evorag_memory::ModelProbeBody) -> b
     !probe::needs_retry(p, &inner.aux_request_extra)
         && probe::is_current(p, inner.probe_extra(&p.role))
         && !b2_unfinished(inner, p)
+}
+
+/// 保存した点検の結果を、点検し直すか (06 §3.3)。点検し直す結果 ([`probe_fresh`] でないもの) と、速さで使えない
+/// 結果のうち、このプロセスでまだ測り直していないもの (「速さの値を測り直す条件」、OQ-57 の 7)。
+fn probe_due(inner: &Inner, p: &evorag_memory::ModelProbeBody) -> bool {
+    !probe_fresh(inner, p) || slow_unchecked(inner, p)
+}
+
+/// 速さで使えない点検の結果 (rerank の `rerank_slow`) で、このプロセスでまだ測り直していないか (起動のたびに、起動の
+/// 後の点検で 1 度だけ測り直す、06 §3.3 の「速さの値を測り直す条件」)。速い記録のまま遅くなったときは測り直さない
+/// (応答の経路のリランクの締切が要求ごとに縮退させる)。
+fn slow_unchecked(inner: &Inner, p: &evorag_memory::ModelProbeBody) -> bool {
+    p.role == evorag_memory::ROLE_RERANK
+        && recall_rerank_top(p.rerank6_ms).is_none()
+        && !inner
+            .slow_rechecked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&slow_key(p))
+}
+
+fn slow_key(p: &evorag_memory::ModelProbeBody) -> (String, String, String) {
+    (p.role.clone(), p.model_key.clone(), p.build_info.clone())
+}
+
+/// 点検で測った往復 6 件のリランクの時間から、応答の経路でリランクする往復の数 (05 §3.4・§3.5)。締切を超えるときは
+/// 往復の数を減らし、3 件でも超えるなら `None` (リランクしない、`rerank_slow`)。測っていなければ既定の数。
+fn recall_rerank_top(rerank6_ms: Option<u32>) -> Option<usize> {
+    let deadline = recall::RERANK_DEADLINE.as_millis() as f64;
+    match rerank6_ms {
+        Some(ms) if f64::from(ms) > deadline => {
+            let n = (deadline / (f64::from(ms) / 6.0)).floor() as usize;
+            (n >= 3).then_some(n)
+        }
+        _ => Some(evorag_retrieval::calibrate::TOP),
+    }
 }
 
 /// B2 の型で点検する役割か (06 §3.3、v0.5 の根の chat と memory)。
@@ -2023,16 +2082,8 @@ impl Inner {
             })
             .flatten()
             .and_then(|(_, p)| p.rerank6_ms);
-        let deadline = recall::RERANK_DEADLINE.as_millis() as f64;
-        let top = match ms {
-            Some(ms) if f64::from(ms) > deadline => {
-                let n = (deadline / (f64::from(ms) / 6.0)).floor() as usize;
-                if n < 3 {
-                    return recall::RerankMode::Lexical(evorag_memory::DEGRADED_RERANK_SLOW);
-                }
-                n
-            }
-            _ => evorag_retrieval::calibrate::TOP,
+        let Some(top) = recall_rerank_top(ms) else {
+            return recall::RerankMode::Lexical(evorag_memory::DEGRADED_RERANK_SLOW);
         };
         let threshold = self
             .threshold
@@ -2183,7 +2234,8 @@ pub(crate) async fn calibrate_now(inner: &Arc<Inner>) {
     );
 }
 
-/// まだ点検していないモデルがあるか (06 §3.3)。
+/// まだ点検していないモデルか、点検し直すモデル ([`probe_due`]。速さで使えない結果は起動のたびに 1 度) があるか
+/// (06 §3.3)。
 pub(crate) fn needs_probe(inner: &Inner) -> bool {
     probe_targets(inner).iter().any(|(role, _, key, build, _)| {
         inner
@@ -2192,7 +2244,7 @@ pub(crate) fn needs_probe(inner: &Inner) -> bool {
             .ok()
             .and_then(|r| evorag_memory::load_probe(&r, role, key, build).ok())
             .flatten()
-            .is_none_or(|(_, p)| !probe_fresh(inner, &p))
+            .is_none_or(|(_, p)| probe_due(inner, &p))
     })
 }
 

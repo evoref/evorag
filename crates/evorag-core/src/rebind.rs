@@ -177,13 +177,25 @@ impl DataRootModels {
             .map_err(|e| e.to_string())
     }
 
-    /// 点検の結果を保存する。
+    /// 点検の結果を保存する。同じ役割・model_key・`build_info` の前の結果は置き換える (setup は点検し直すたびに
+    /// 保存するので、結果を積み増さない、06 §3.3)。
     pub fn save_probe(&self, body: &evorag_memory::ModelProbeBody) -> Result<(), String> {
         let w = Writes {
             clock: &*self.clock,
             ids: &*self.ids,
         };
-        let ops = w.save_probe(None, body).map_err(|e| e.to_string())?;
+        let old = self
+            .store
+            .read()
+            .ok()
+            .and_then(|r| {
+                evorag_memory::load_probe(&r, &body.role, &body.model_key, &body.build_info).ok()
+            })
+            .flatten()
+            .map(|(e, _)| e);
+        let ops = w
+            .save_probe(old.as_ref(), body)
+            .map_err(|e| e.to_string())?;
         self.handle
             .submit_wait(WriteRequest::conversation(ops))
             .map(drop)

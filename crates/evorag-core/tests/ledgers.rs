@@ -2345,3 +2345,240 @@ async fn the_redo_estimate_comes_from_the_measured_speed() {
     let est = open(NOW + 3 * MIN).estimate().expect("an estimate");
     assert!((est.as_secs_f64() - 8.4).abs() < 0.01, "{est:?}");
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// 応答のスロットが使用中のとき (04 §4 の「応答のスロットが使用中のとき」、06 §4)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `/slots` の応答のスロット (0) を、処理中にも空きにもできる llama-server。`/slots` を問われた時刻と、`/tokenize` の
+/// 回数を残す。
+struct SlotGate {
+    inner: ReplayClient,
+    busy: AtomicBool,
+    asked: Mutex<Vec<Instant>>,
+    counted: AtomicUsize,
+}
+
+impl SlotGate {
+    fn new(inner: ReplayClient, busy: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            busy: AtomicBool::new(busy),
+            asked: Mutex::new(Vec::new()),
+            counted: AtomicUsize::new(0),
+        })
+    }
+
+    fn asked(&self) -> Vec<Instant> {
+        self.asked.lock().expect("lock").clone()
+    }
+
+    /// `/slots` を `n` 回問われるまで待つ (`limit` まで)。
+    async fn asked_at_least(&self, n: usize, limit: Duration) -> Vec<Instant> {
+        let started = Instant::now();
+        loop {
+            let asked = self.asked();
+            if asked.len() >= n {
+                return asked;
+            }
+            assert!(
+                started.elapsed() < limit,
+                "/slots was asked {} times, not {n}",
+                asked.len()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+impl LlmClient for SlotGate {
+    fn health(&self) -> BoxFuture<'_, Result<(), LlmError>> {
+        self.inner.health()
+    }
+    fn server_info(&self) -> BoxFuture<'_, Result<ServerInfo, LlmError>> {
+        self.inner.server_info()
+    }
+    fn count_tokens<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<usize, LlmError>> {
+        self.counted.fetch_add(1, Ordering::SeqCst);
+        self.inner.count_tokens(text)
+    }
+    fn chat(&self, req: ChatRequest) -> BoxFuture<'_, Result<Box<dyn ChatStream>, LlmError>> {
+        self.inner.chat(req)
+    }
+    fn slots(&self) -> BoxFuture<'_, Result<Vec<evorag_llm::SlotState>, LlmError>> {
+        self.asked.lock().expect("lock").push(Instant::now());
+        let busy = self.busy.load(Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(vec![evorag_llm::SlotState {
+                id: 0,
+                is_processing: busy,
+            }])
+        })
+    }
+}
+
+/// 確かめ直す間 (sleep.rs の `SLOT_RECHECK`、暫定 5 秒)。時刻の測り方の差の分だけ緩める。
+const RECHECK_AT_LEAST: Duration = Duration::from_millis(4_900);
+
+/// 今までに届いたイベントのうち、最後の裏の処理の状態。
+fn last_background_state(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
+) -> Option<evorag_types::api::BackgroundState> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|e| match e {
+            Event::BackgroundState { state } => Some(state),
+            _ => None,
+        })
+        .last()
+}
+
+/// 応答のスロットが処理中なら、区切りの計画を立てる前 (`/tokenize` で数える前) に、要求を出さずに手順を終え、5 分
+/// 待たせずに 5 秒以上あけて確かめ直す。空いたら呼んで台帳を書く。待つ間の裏の処理の状態は「待機中」。
+///
+/// verifies: AC-FR-504-1 (裏の処理は応答のスロットを使わない。処理中なら要求を出さない), 04 §4 (応答のスロットが使用中のとき: 5 分待たせず、5 秒以上あけて確かめ直す), 06 §4 (`is_processing` を見て出さない)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_reply_slot_is_checked_again_within_seconds_without_a_backoff() {
+    let dir = TempDir::new("b2-slot-busy");
+    let root = dir.path().to_path_buf();
+    seed_sessions(&root, 1);
+    let replay = chat(&[out(&ok_output())]);
+    let gate = SlotGate::new(replay.clone(), true);
+    let (core, mut rx, _) = Core::start(
+        config(
+            &root,
+            NOW,
+            MemoryConfig::default(),
+            evorag_core::SleepConfig::immediate(),
+        ),
+        gate.clone() as Arc<dyn LlmClient>,
+    )
+    .await
+    .expect("start");
+    // 処理中の間は、確かめるだけで要求を出さない。確かめ直す間は 5 秒以上あける (問い続けない)。
+    let asked = gate.asked_at_least(2, Duration::from_secs(20)).await;
+    assert!(
+        asked[1] - asked[0] >= RECHECK_AT_LEAST,
+        "checked again after {:?}",
+        asked[1] - asked[0]
+    );
+    assert!(
+        replay.requests().is_empty(),
+        "no request while the slot is busy"
+    );
+    assert_eq!(
+        gate.counted.load(Ordering::SeqCst),
+        0,
+        "the call is not planned while the slot is busy"
+    );
+    assert!(core.ledger_bodies().is_empty());
+    // 待っている間の状態は「待機中」。
+    assert_eq!(
+        last_background_state(&mut rx),
+        Some(evorag_types::api::BackgroundState::Idle)
+    );
+    // 空いたら、5 分待たずに次の確かめ直しで呼ぶ。
+    gate.busy.store(false, Ordering::SeqCst);
+    let freed = Instant::now();
+    let ledgers = wait_ledgers(&core, |l| l.len() == 1).await;
+    assert!(
+        freed.elapsed() < Duration::from_secs(10),
+        "called {:?} after the slot was freed",
+        freed.elapsed()
+    );
+    assert_eq!(ledgers[0].1.status, "complete");
+    assert_eq!(replay.requests().len(), 1);
+    assert!(core.segments_to_call().is_empty());
+    core.shutdown().await;
+}
+
+/// 締切切れ・5xx は、応答のスロットの空きと違い、今までどおり裏の処理の「繰り返しを防ぐ」で待たせる (確かめ直しの
+/// 5 秒を過ぎても送り直さない)。
+///
+/// verifies: 04 §4 (締切切れ・5xx・続けての失敗は今までどおり 5 分待たせる), 04 §5.2.1 (失敗の扱い: 次の機会は「繰り返しを防ぐ」の後)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_error_still_backs_off_unlike_a_busy_slot() {
+    let dir = TempDir::new("b2-5xx-backoff");
+    let root = dir.path().to_path_buf();
+    seed_sessions(&root, 1);
+    let unavailable = r#"{"http_error": {"status": 503, "body": "unavailable"}}"#.to_owned();
+    let replay = chat(&[unavailable, out(&ok_output())]);
+    let gate = SlotGate::new(replay.clone(), false);
+    let (core, _rx, _) = Core::start(
+        config(
+            &root,
+            NOW,
+            MemoryConfig::default(),
+            evorag_core::SleepConfig::immediate(),
+        ),
+        gate.clone() as Arc<dyn LlmClient>,
+    )
+    .await
+    .expect("start");
+    let started = Instant::now();
+    while replay.requests().is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(20), "no call");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // 確かめ直しの間 (5 秒) を十分に過ぎても、送り直さない (5 分待たせている)。
+    tokio::time::sleep(RECHECK_AT_LEAST * 2).await;
+    assert_eq!(replay.requests().len(), 1, "the 5xx is not sent again soon");
+    assert_eq!(gate.asked().len(), 1, "the slot is not checked again soon");
+    assert!(core.ledger_bodies().is_empty());
+    assert_eq!(core.segments_to_call().len(), 1);
+    core.shutdown().await;
+}
+
+/// 前景の実行 (`evorag sleep`) でも、応答のスロットが処理中なら要求を出さずに 5 秒以上あけて確かめ直し、空いたら
+/// 呼んで `Done` で終える (処理中を失敗として終えない)。
+///
+/// verifies: AC-FR-319-1 (残りの区切りのある根で実行すると、残りが 0 になって 0 で終わる), 04 §4 (応答のスロットが使用中のとき。手動の実行にも同じく当てる)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_foreground_sleep_waits_for_a_busy_reply_slot() {
+    use evorag_types::api::SleepOutcome;
+    let dir = TempDir::new("b2-slot-busy-foreground");
+    let root = dir.path().to_path_buf();
+    seed_sessions(&root, 1);
+    let replay = chat(&[out(&ok_output())]);
+    let gate = SlotGate::new(replay.clone(), true);
+    let cfg = config(
+        &root,
+        NOW,
+        MemoryConfig::default(),
+        evorag_core::SleepConfig {
+            enabled: false,
+            idle: Duration::from_secs(3_600),
+            on_battery: evorag_core::OnBattery::Normal,
+        },
+    );
+    let (core, mut rx, _) = Core::start(cfg, gate.clone() as Arc<dyn LlmClient>)
+        .await
+        .expect("start");
+    core.command(Command::Sleep);
+    // 1 度目と 2 度目の確かめの間は 5 秒以上。2 度目の後に空ける。
+    let asked = gate.asked_at_least(2, Duration::from_secs(20)).await;
+    assert!(
+        asked[1] - asked[0] >= RECHECK_AT_LEAST,
+        "checked again after {:?}",
+        asked[1] - asked[0]
+    );
+    assert!(
+        replay.requests().is_empty(),
+        "no request while the slot is busy"
+    );
+    gate.busy.store(false, Ordering::SeqCst);
+    let summary = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Event::SleepFinished { summary } = rx.recv().await.expect("events") {
+                return summary;
+            }
+        }
+    })
+    .await
+    .expect("the foreground sleep ends");
+    assert_eq!(summary.outcome, SleepOutcome::Done, "{summary:?}");
+    assert_eq!(summary.exit_code(), 0);
+    assert_eq!((summary.segments, summary.ledgers), (1, 1), "{summary:?}");
+    assert_eq!(summary.remaining_segments, Some(0), "{summary:?}");
+    assert_eq!(replay.requests().len(), 1);
+    core.shutdown().await;
+}

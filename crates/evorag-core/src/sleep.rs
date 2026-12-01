@@ -17,7 +17,7 @@
 //! 要求を落とし、止めたところまでを書いて終える。流している間は、裏の回 ([`run`]) は手順を動かさない (手順の鍵
 //! `Foreground::steps` を前景の実行が持つ)。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -31,6 +31,24 @@ use crate::{Inner, emit, is_running};
 const CHECK_QUIET: Duration = Duration::from_secs(2);
 /// 終えた直後にまだ要る手順 (結果を保存できなかったなど) を、次に試すまでの間 (要求を送り続けないため)。
 const BACKOFF: Duration = Duration::from_secs(300);
+/// 応答のスロットが処理中で、LLM の要求を出さずに終えた手順を、確かめ直すまでの間 (暫定。ほかのクライアントが長く
+/// 生成している間に `/slots` を問い続けないため、04 §4 の「応答のスロットが使用中のとき」)。
+const SLOT_RECHECK: Duration = Duration::from_secs(5);
+
+/// 手順を終えた結果 ([`run_step`])。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ran {
+    /// 終えた。進んだか (進まずにまだ要るなら、[`BACKOFF`] の間待たせる)。
+    Finished(bool),
+    /// 応答のスロットが処理中で、LLM の要求を出さずに終えた。失敗ではないので、[`SLOT_RECHECK`] の後に確かめ直す
+    /// (04 §4 の「応答のスロットが使用中のとき」、06 §4)。
+    SlotBusy,
+}
+
+/// 待たせている手順の、待ちが明ける時刻 (`skip` の値) を過ぎていないか。
+fn waiting_in(skip: &HashMap<Step, Instant>, step: Step) -> bool {
+    skip.get(&step).is_some_and(|until| Instant::now() < *until)
+}
 
 /// 電池で動いている間の扱い (07 §4.2 の `memory.on_battery`)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,7 +177,7 @@ fn sleep_ready(inner: &Inner) -> Result<(), BackgroundState> {
 
 /// 要る sleep-time の手順 (状態から求める)。
 fn next_sleep(inner: &Inner, skip: &HashMap<Step, Instant>) -> Option<Step> {
-    let waiting = |s: Step| skip.get(&s).is_some_and(|t| t.elapsed() < BACKOFF);
+    let waiting = |s: Step| waiting_in(skip, s);
     if !waiting(Step::Forget) && crate::forgets::needed(inner) {
         return Some(Step::Forget);
     }
@@ -250,7 +268,7 @@ fn next_check(inner: &Inner, skip: &HashMap<Step, Instant>) -> Option<Step> {
     if !inner.background_checks {
         return None;
     }
-    let waiting = |s: Step| skip.get(&s).is_some_and(|t| t.elapsed() < BACKOFF);
+    let waiting = |s: Step| waiting_in(skip, s);
     if !waiting(Step::Probe) && crate::needs_probe(inner) {
         return Some(Step::Probe);
     }
@@ -414,18 +432,35 @@ async fn round(inner: &Arc<Inner>) -> bool {
             tracing::info!(?step, ?result, "background step");
             set_state(inner, resting(inner));
             show_pending(inner);
-            if let Some(progressed) = result {
-                // 終えたのに、進まずにまだ要る (保存できなかったなど) なら、しばらく待たせる。
-                // 少しでも進んだ手順は待たせない (残りは次の回で続ける)。
-                if !progressed && next(inner, &backoff) == Ok(step) {
-                    tracing::warn!(?step, "background step still needed; backing off");
+            match result {
+                // 応答のスロットが処理中: 失敗ではないので 5 分待たせず、数秒あけて確かめ直す (その間の状態は
+                // 「待機中」、04 §4 の「応答のスロットが使用中のとき」)。
+                Some(Ran::SlotBusy) => {
+                    tracing::info!(
+                        ?step,
+                        "the reply slot is busy; the step is checked again soon"
+                    );
                     inner
                         .backoff
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(step, Instant::now());
+                        .insert(step, Instant::now() + SLOT_RECHECK);
+                    return true;
                 }
-                return true;
+                Some(Ran::Finished(progressed)) => {
+                    // 終えたのに、進まずにまだ要る (保存できなかったなど) なら、しばらく待たせる。
+                    // 少しでも進んだ手順は待たせない (残りは次の回で続ける)。
+                    if !progressed && next(inner, &backoff) == Ok(step) {
+                        tracing::warn!(?step, "background step still needed; backing off");
+                        inner
+                            .backoff
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(step, Instant::now() + BACKOFF);
+                    }
+                    return true;
+                }
+                None => {}
             }
         }
         Err(BackgroundState::Idle) => set_state(inner, resting(inner)),
@@ -608,6 +643,8 @@ async fn foreground(inner: &Arc<Inner>) -> SleepSummary {
     }
     let base = crate::ledgers::counters(inner);
     let mut skip: HashMap<Step, Instant> = HashMap::new();
+    // 応答のスロットが処理中で待たせている手順 (失敗で待たせた手順と違い、待ちが明けたら確かめ直す)。
+    let mut slot_waits: HashSet<Step> = HashSet::new();
     let mut outcome = None;
     loop {
         if stopped() || steps_lock.is_none() {
@@ -621,7 +658,21 @@ async fn foreground(inner: &Arc<Inner>) -> SleepSummary {
             break;
         }
         let Some(step) = next_foreground(inner, &skip) else {
-            break;
+            // ほかに動かす手順が無くても、応答のスロットの空きを待っている手順があれば、待ちが明けるまで待って確かめ
+            // 直す (04 §4 の「応答のスロットが使用中のとき」。待つ間も中止の操作で止める)。
+            let now = Instant::now();
+            let wake = slot_waits
+                .iter()
+                .filter_map(|s| skip.get(s).copied())
+                .filter(|until| *until > now)
+                .min();
+            let Some(wake) = wake else {
+                break;
+            };
+            while !stopped() && Instant::now() < wake {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            continue;
         };
         if step != Step::Ledgers {
             // 区切りの呼び出しは、区切りを読んだ後に手順が残りの数を知らせる。
@@ -642,13 +693,25 @@ async fn foreground(inner: &Arc<Inner>) -> SleepSummary {
                 outcome = Some(SleepOutcome::Stopped);
                 break;
             }
+            // 応答のスロットが処理中: 失敗ではないので、裏の処理と同じく数秒あけて確かめ直す (空けば続ける)。
+            Some(Ran::SlotBusy) => {
+                tracing::info!(
+                    ?step,
+                    "the reply slot is busy; the step is checked again soon"
+                );
+                skip.insert(step, Instant::now() + SLOT_RECHECK);
+                slot_waits.insert(step);
+            }
             // 終えたのに、進まずにまだ要る (失敗した・繋がらない) 手順は、裏の処理と同じく待たせる (同じ失敗を
             // 繰り返さない)。待たせた手順が残れば、手順の一部が失敗したとして終える。
-            Some(false) if next_foreground(inner, &skip) == Some(step) => {
+            Some(Ran::Finished(false)) if next_foreground(inner, &skip) == Some(step) => {
                 tracing::warn!(?step, "foreground step still needed; it is left for later");
-                skip.insert(step, Instant::now());
+                skip.insert(step, Instant::now() + BACKOFF);
+                slot_waits.remove(&step);
             }
-            Some(_) => {}
+            Some(Ran::Finished(_)) => {
+                slot_waits.remove(&step);
+            }
         }
     }
     drop(steps_lock);
@@ -677,8 +740,9 @@ async fn foreground(inner: &Arc<Inner>) -> SleepSummary {
 }
 
 /// 手順を 1 つ動かす。利用者が操作したら future を落として止め、`None` を返す。終えたら、進んだか
-/// (埋め込みは 1 件でも足せたか飛ばしたか。ほかの手順は「進まなかった」として、まだ要れば待たせる)。
-async fn run_step(inner: &Arc<Inner>, step: Step, generation: u64) -> Option<bool> {
+/// (埋め込みは 1 件でも足せたか飛ばしたか。ほかの手順は「進まなかった」として、まだ要れば待たせる)。区切りの呼び出しが
+/// 応答のスロットの処理中で呼ばずに終えたら [`Ran::SlotBusy`]。
+async fn run_step(inner: &Arc<Inner>, step: Step, generation: u64) -> Option<Ran> {
     if matches!(step, Step::Ledgers | Step::Derive) {
         // 落とすと止めたところまでを書けない (台帳) か、関門の結果の覚えを失う (導出) ので、手順が自分で操作を
         // 見て止める (04 §5.2.1 の「止められたとき」、04 §4 の「譲る」)。世代は、手順が待つ準備をした後に確かめる。
@@ -686,7 +750,9 @@ async fn run_step(inner: &Arc<Inner>, step: Step, generation: u64) -> Option<boo
         let done = if step == Step::Ledgers {
             crate::ledgers::run(inner, generation).await
         } else {
-            crate::ledgers::derive::run(inner, generation).await
+            crate::ledgers::derive::run(inner, generation)
+                .await
+                .map(Ran::Finished)
         };
         inner.working.store(false, Ordering::SeqCst);
         return done;
@@ -734,7 +800,7 @@ async fn run_step(inner: &Arc<Inner>, step: Step, generation: u64) -> Option<boo
         }
     };
     let done = tokio::select! {
-        progressed = work => Some(progressed),
+        progressed = work => Some(Ran::Finished(progressed)),
         () = touched => None,
     };
     inner.working.store(false, Ordering::SeqCst);

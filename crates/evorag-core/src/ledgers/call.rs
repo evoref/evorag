@@ -172,7 +172,8 @@ pub(super) enum Done {
     Unsent,
     /// 4xx で書かなかった (続けての失敗に数えた)。次へ進む。
     Rejected,
-    /// 応答のスロットが処理中 (待たせる)。
+    /// 応答のスロットが処理中で、要求を出さなかった。失敗ではないので 5 分待たせず、数秒後に確かめ直す (04 §4 の
+    /// 「応答のスロットが使用中のとき」)。
     Busy,
     /// 利用者の操作で止めた (止めたところまでを書いた後)。手順を終える。
     Stopped,
@@ -352,6 +353,19 @@ impl Calling<'_> {
                 return Done::Skipped;
             }
         };
+        // 応答のスロットの空きは、要求を出す前 (計画を立てる前) に確かめる。処理中なら要求を出さずに終え、手順は
+        // 待たせずに数秒後に確かめ直す (04 §4 の「応答のスロットが使用中のとき」、06 §4)。送る文の無い区切りは
+        // 要求を出さないので確かめない。
+        if !layout.is_empty() {
+            match stop
+                .run(crate::notes::response_slot_busy(&*self.call.client))
+                .await
+            {
+                None => return Done::Stopped,
+                Some(true) => return Done::Busy,
+                Some(false) => {}
+            }
+        }
         let through = work.through();
         let (mut plan, mut call) = match self.fit(&layout, through, stop).await {
             Err(Unfit::Stopped) => return Done::Stopped,
@@ -370,9 +384,6 @@ impl Calling<'_> {
             Ok(Some(x)) => x,
         };
         state(inner).unsent.remove(&work.id);
-        if !call.requests.is_empty() && crate::notes::response_slot_busy(&*self.call.client).await {
-            return Done::Busy;
-        }
 
         let started = Instant::now();
         let mut tokens = LedgerTokens::default();

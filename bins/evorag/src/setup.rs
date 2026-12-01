@@ -770,7 +770,9 @@ pub fn run(
         }
     }
 
-    // 5. 使うモデルの性質を点検する (06 §3.3)。前回の点検と model_key・`build_info` が同じなら行わない。
+    // 5. 使うモデルの性質を点検する (06 §3.3)。前回の点検と model_key・`build_info` が同じでも、記録したすべての役割を
+    //    点検し直す (利用者が構成を変えたときに測り直しを求める口。GPU と CPU の違いは model_key にも `build_info` にも
+    //    表れない。06 §3.3 の「速さの値を測り直す条件」、OQ-57 の 7)。
     let aux_extra = cfg.chat_aux_request_extra();
     let memory_extra = cfg.memory_request_extra();
     let rerank_use = usable_roles
@@ -778,24 +780,6 @@ pub fn run(
         .find(|(r, _, _)| *r == "rerank")
         .map(|(_, o, c)| (o.model_key.clone(), Arc::clone(c)));
     for (role, o, client) in usable_roles {
-        // 前回と同じモデルと版なら点検しない。ただし、v0.3 までの点検で思考を切れなかった chat は思考を切る指定を
-        // 試して確かめ直し (OQ-52)、chat と memory は、要求の付け足しを直したときと、前回の点検に通らなかったとき
-        // (llama-server の `--reasoning-budget 0` などを直したかもしれない) に点検し直す (06 §3.3 の例外)。
-        let extra = if role == "memory" {
-            &memory_extra
-        } else {
-            &aux_extra
-        };
-        if models
-            .probe(role, &o.model_key, &o.build_info)
-            .is_some_and(|p| {
-                !evorag_core::probe::needs_retry(&p, &aux_extra)
-                    && evorag_core::probe::is_current(&p, extra)
-                    && !(matches!(role, "chat" | "memory") && evorag_core::probe::failed(&p))
-            })
-        {
-            continue;
-        }
         say(MessageKey::CliSetupProbing, &[("role", role)]);
         let body = rt.block_on(async {
             match role {

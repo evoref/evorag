@@ -42,6 +42,7 @@ use evorag_memory::b2::{self, Request};
 use evorag_memory::{Current, Selection};
 use evorag_types::Id;
 
+use crate::sleep::Ran;
 use crate::{Inner, MemoryCall, MemoryRoute};
 use call::{Calling, Done, Yield};
 
@@ -362,16 +363,25 @@ fn target_lost(inner: &Arc<Inner>, call: &MemoryCall) -> Option<bool> {
 }
 
 /// 手順を動かす。利用者が操作したら、流れている要求を止め、止めたところまでを書いて `None` を返す。終えたら、
-/// 進んだか (区切りか台帳を 1 つでも書いたか。すぐに続けるときも真)。
-pub(crate) async fn run(inner: &Arc<Inner>, generation: u64) -> Option<bool> {
+/// 進んだか (区切りか台帳を 1 つでも書いたか。すぐに続けるときも真)。応答のスロットが処理中で区切りを呼ばずに
+/// 終えたときは [`Ran::SlotBusy`] (進んだかを問わない。04 §4 の「応答のスロットが使用中のとき」)。
+pub(crate) async fn run(inner: &Arc<Inner>, generation: u64) -> Option<Ran> {
     // 始めた時と終えた時に数える (状態の行に出す残りの区切りの数を、手順が書いた後に数え直させる)。
     state(inner).runs += 1;
-    let result = run_inner(inner, generation).await;
+    let mut busy = false;
+    let result = run_inner(inner, generation, &mut busy).await;
     state(inner).runs += 1;
-    result
+    result.map(|progressed| {
+        if busy {
+            Ran::SlotBusy
+        } else {
+            Ran::Finished(progressed)
+        }
+    })
 }
 
-async fn run_inner(inner: &Arc<Inner>, generation: u64) -> Option<bool> {
+/// `busy` は、応答のスロットが処理中で区切りを呼ばずに終えたら真にする。
+async fn run_inner(inner: &Arc<Inner>, generation: u64, busy: &mut bool) -> Option<bool> {
     let mut stop = Yield::new(inner);
     if inner.activity.generation() != generation {
         return None;
@@ -486,9 +496,15 @@ async fn run_inner(inner: &Arc<Inner>, generation: u64) -> Option<bool> {
             }
             Done::Skipped | Done::Unsent | Done::Rejected => {}
             Done::Stopped => return None,
+            // 応答のスロットが処理中: 失敗ではないので 5 分待たせず、裏の処理が数秒後に確かめ直す (04 §4 の
+            // 「応答のスロットが使用中のとき」)。
+            Done::Busy => {
+                *busy = true;
+                return Some(progressed);
+            }
             // 次の機会に送り直す (すぐには送り直さず、裏の処理の「繰り返しを防ぐ」で待たせる、04 §4)。止めた
-            // ときは、次の回の突き合わせで、呼ぶ先が変わるまで呼ばない。応答のスロットが処理中のときも待たせる。
-            Done::Busy | Done::Retry | Done::Halted => return Some(false),
+            // ときは、次の回の突き合わせで、呼ぶ先が変わるまで呼ばない。
+            Done::Retry | Done::Halted => return Some(false),
             Done::Unreachable => return target_lost(inner, &call),
         }
         crate::sleep::ledger_progress(inner, snap.work.len() - i - 1);
