@@ -1,6 +1,6 @@
 //! 関門 6a: 機微な情報 (04 §5.2、OQ-56)。
 //!
-//! - 語の一覧 (`rules/b3.toml` の `[<言語>.sensitive.words]`): 日本語の語は部分一致、英語の語は ASCII の英数字で
+//! - 語の一覧 (`rules/<言語>.toml` の `[sensitive.words]`): 日本語の語は部分一致、英語の語は ASCII の英数字で
 //!   決めた語の境界で当てる (末尾の `*` は語の頭だけの境界)。除外の語 (`exclude`) の一致 1 つにすっかり収まる一致は
 //!   数えない。
 //! - 番地・号室・郵便番号の形の型 (`address_shapes`)。
@@ -19,9 +19,9 @@ pub(super) fn is_sensitive(rules: &Rules<'_>, text: &str) -> bool {
     if forms.iter().any(|f| has_structured(f)) {
         return true;
     }
-    rules.extras().iter().any(|(r, x)| {
+    rules.languages.iter().any(|r| {
         let bounded = word_bounded(&r.language);
-        let s = &x.sensitive;
+        let s = &r.sensitive;
         forms.iter().any(|f| {
             let excluded = Exclusions::new(f, &s.exclude, bounded);
             s.all_words().any(|w| {

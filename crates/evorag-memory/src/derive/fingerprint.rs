@@ -9,7 +9,6 @@ use evorag_types::Id;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::dates::DateRules;
 use crate::b3::{Dictionary, RuleVersions, Rules};
 use crate::corrections::CORRECTION_V1;
 use crate::ledger_select::{Current, Selection};
@@ -17,7 +16,8 @@ use crate::segment_keys::SEGMENT_KEYS_VERSION;
 use crate::unit::UnitLayer;
 
 /// 畳みの規則の版 (`derive`、04 §5.3 の指紋の成分)。畳みの規則 (このモジュールの `fold`・`correct`) か、単位の
-/// 本体の作り方 (日付の選び方・根拠の並び・private の印) を変えたら上げる。
+/// 本体の作り方 (日付の選び方・根拠の並び・private の印) か、日付の読み方のコード (`dates`) を変えたら上げる
+/// (日付の規則の語は `rules/<言語>.toml` の `[dates]` で、その版は言語ごとの規則の版)。
 pub const DERIVE_VERSION: u32 = 2;
 
 /// 指紋のラベル。
@@ -90,19 +90,17 @@ pub struct DirectiveStamp {
 }
 
 /// 指紋に入る版 (04 §5.3: 辞書の版、規則 (前のふるい・文の分け方・関門・読み取り・訂正の型・日付・機微) の版、
-/// 畳みの規則の版、プロファイルの規則の版、区切りの鍵の作り方の版)。読み取りの規則の版は `rules/<言語>.toml` の
-/// 版 (`rules.languages`)、機微の規則の版は `rules/b3.toml` の版 (`rules.b3`) が持つ。
+/// 畳みの規則の版、プロファイルの規則の版、区切りの鍵の作り方の版)。読み取り・関門 3b・機微・日付の規則の版は
+/// `rules/<言語>.toml` の版 (`rules.languages`) が持つ (M5.5 で `rules/b3.toml`・`rules/dates.toml` から移した、04 §5.2
+/// の「規則のファイルの移し」)。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Versions {
     /// 辞書の版。
     pub dictionary: u32,
-    /// 関門の規則の版 (関門の実装・`rules/common.toml`・`rules/<言語>.toml`・`rules/b3.toml`・前のふるい・文の
-    /// 分け方)。
+    /// 関門の規則の版 (関門の実装・`rules/common.toml`・`rules/<言語>.toml`・前のふるい・文の分け方)。
     pub rules: RuleVersions,
     /// 訂正の字句の型の版。
     pub correction: u32,
-    /// 日付の規則の版。
-    pub dates: u32,
     /// 畳みの規則の版 ([`DERIVE_VERSION`])。
     pub derive: u32,
     /// プロファイルの規則の版 (プロファイルを作る側が渡す)。
@@ -112,19 +110,13 @@ pub struct Versions {
 }
 
 impl Versions {
-    /// この版の規則と、辞書 `dictionary`・規則 `rules`・日付の規則 `dates`・プロファイルの規則の版 `profile` の版。
+    /// この版の規則と、辞書 `dictionary`・規則 `rules` (日付の規則を含む)・プロファイルの規則の版 `profile` の版。
     #[must_use]
-    pub fn new(
-        dictionary: &Dictionary,
-        rules: &Rules<'_>,
-        dates: &DateRules,
-        profile: u32,
-    ) -> Self {
+    pub fn new(dictionary: &Dictionary, rules: &Rules<'_>, profile: u32) -> Self {
         Self {
             dictionary: dictionary.version(),
             rules: rules.versions(),
             correction: CORRECTION_V1,
-            dates: dates.version,
             derive: DERIVE_VERSION,
             profile,
             segment_keys: SEGMENT_KEYS_VERSION,
@@ -147,11 +139,9 @@ impl Versions {
                 .map(|(lang, v)| (format!("version.language.{lang}"), n(*v))),
         );
         out.extend([
-            ("version.b3".to_owned(), n(r.b3)),
             ("version.prefilter".to_owned(), n(r.prefilter)),
             ("version.splitter".to_owned(), n(r.splitter)),
             ("version.correction".to_owned(), n(self.correction)),
-            ("version.dates".to_owned(), n(self.dates)),
             ("version.derive".to_owned(), n(self.derive)),
             ("version.profile".to_owned(), n(self.profile)),
             ("version.segment_keys".to_owned(), n(self.segment_keys)),
@@ -325,7 +315,6 @@ pub struct Stamp {
 
 #[cfg(test)]
 mod tests {
-    use super::super::dates::date_rules;
     use super::*;
     use crate::b3::Rules;
 
@@ -337,7 +326,30 @@ mod tests {
     }
 
     fn versions() -> Versions {
-        Versions::new(Dictionary::bundled(), &Rules::bundled(), date_rules(), 1)
+        Versions::new(Dictionary::bundled(), &Rules::bundled(), 1)
+    }
+
+    /// 規則の版の成分は、規則のファイルの名前に合わせる (M5.5 で `rules/b3.toml`・`rules/dates.toml` を
+    /// `rules/<言語>.toml` などへ移したので、`version.b3`・`version.dates` は無い。04 §5.2 の「規則のファイルの移し」)。
+    #[test]
+    fn version_components_follow_the_rule_files() {
+        let names: Vec<String> = versions().pairs().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            names,
+            [
+                "version.dictionary",
+                "version.gates",
+                "version.common",
+                "version.language.en",
+                "version.language.ja",
+                "version.prefilter",
+                "version.splitter",
+                "version.correction",
+                "version.derive",
+                "version.profile",
+                "version.segment_keys",
+            ]
+        );
     }
 
     const M1: Selection<'static> = Selection {
@@ -451,10 +463,10 @@ mod tests {
             match k {
                 0 => w.dictionary += 1,
                 1 => w.rules.gates += 1,
-                2 => w.rules.b3 += 1,
+                2 => w.rules.common += 1,
                 3 => w.rules.prefilter += 1,
                 4 => w.correction += 1,
-                5 => w.dates += 1,
+                5 => w.rules.splitter += 1,
                 6 => w.derive += 1,
                 7 => w.profile += 1,
                 _ => w.segment_keys += 1,

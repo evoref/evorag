@@ -8,7 +8,6 @@ use std::ops::Range;
 
 use unicode_normalization::UnicodeNormalization;
 
-use super::rules::LanguageExtra;
 use crate::chars::{graphemes, is_separator, is_unspaced_letter};
 use crate::lexical::{Exclusions, any_outside, find_all, word_bounded};
 use crate::prefilter::Prefiltered;
@@ -185,7 +184,7 @@ pub(super) fn clause_at(
     text: &str,
     sentence: &Range<usize>,
     pos: &Range<usize>,
-    extras: &[(&LanguageRules, &LanguageExtra)],
+    languages: &[&LanguageRules],
 ) -> Range<usize> {
     let s = &text[sentence.clone()];
     let maps = [Mapped::new(s), Mapped::loose(s)];
@@ -194,9 +193,9 @@ pub(super) fn clause_at(
     }
     let (mut start, mut end) = (sentence.start, sentence.end);
     let value = pos.start.max(sentence.start)..pos.end.min(sentence.end);
-    for (r, x) in extras {
+    for r in languages {
         let edges = if bounded(r) { Edges::Word } else { Edges::Any };
-        for w in &x.polarity_clause_break {
+        for w in &r.polarity.polarity_clause_break {
             for (m, needle) in maps
                 .iter()
                 .flatten()
@@ -224,28 +223,26 @@ pub(super) fn has_negation(
     text: &str,
     clause: &Range<usize>,
     pos: &Range<usize>,
-    extras: &[(&LanguageRules, &LanguageExtra)],
+    languages: &[&LanguageRules],
 ) -> bool {
     let head = Forms::new(
         text.get(clause.start..pos.start.max(clause.start))
             .unwrap_or(""),
     );
     let tail = Forms::new(text.get(pos.end.min(clause.end)..clause.end).unwrap_or(""));
-    extras.iter().any(|(r, x)| {
+    languages.iter().any(|r| {
         let b = bounded(r);
-        let hit = |f: &Forms<'_>| f.mention_outside(&x.negation_mark, &x.negation_mark_exclude, b);
+        let p = &r.polarity;
+        let hit = |f: &Forms<'_>| f.mention_outside(&p.negation_mark, &p.negation_mark_exclude, b);
         hit(&tail) || (b && hit(&head))
     })
 }
 
 /// 関門 3b: 文に、値の意味が否定を含む属性の否定を終える語 (どれかの言語の `negative_end`) があるか。
-pub(super) fn has_negative_end(
-    sentence: &Forms<'_>,
-    extras: &[(&LanguageRules, &LanguageExtra)],
-) -> bool {
-    extras
+pub(super) fn has_negative_end(sentence: &Forms<'_>, languages: &[&LanguageRules]) -> bool {
+    languages
         .iter()
-        .any(|(r, x)| sentence.mention(&x.negative_end, bounded(r)))
+        .any(|r| sentence.mention(&r.polarity.negative_end, bounded(r)))
 }
 
 /// 送る本文 (前のふるいの後) の、引用の括弧の内側の範囲と、その括弧の属性の例外 (関門 4)。旧エンジンの

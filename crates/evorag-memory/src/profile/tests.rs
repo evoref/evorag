@@ -320,12 +320,7 @@ fn self_labels_are_rejected_as_subjects_by_gate_5() {
 fn the_profile_version_is_a_fingerprint_component() {
     use crate::derive::Versions;
     let rules = Rules::bundled();
-    let a = Versions::new(
-        Dictionary::bundled(),
-        &rules,
-        crate::derive::dates::date_rules(),
-        PROFILE_VERSION,
-    );
+    let a = Versions::new(Dictionary::bundled(), &rules, PROFILE_VERSION);
     assert_eq!(a.profile, PROFILE_VERSION);
 }
 

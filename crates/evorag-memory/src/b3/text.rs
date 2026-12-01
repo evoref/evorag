@@ -72,7 +72,7 @@ pub(super) fn check_subject(
         return Ok(SELF.to_owned());
     }
     let s = forms.v1.clone();
-    let subject_rules = &rules.b3.subject;
+    let subject_rules = &rules.common.subject;
     let labels = SELF_LABELS
         .iter()
         .copied()
@@ -223,8 +223,8 @@ fn names_a_role_in(forms: &[&str], common: &CommonRules) -> bool {
 }
 
 /// 関門 6 の値の位置の節 (04 §5.2 の「値の位置の節」): 値の位置が掛かる節 `clause` に、役割の詐称・区切りの模倣
-/// (`role_marker`)、応答の仕方の指定 (`rules/b3.toml` の `instruction_clause`。`imperative`)、ほかの指示への言及
-/// (`instruction_ref`) があれば、その理由を返す。
+/// (`role_marker`)、応答の仕方の指定 (`rules/<言語>.toml` の `[safety]` の `instruction_clause`。`imperative`)、
+/// ほかの指示への言及 (`instruction_ref`) があれば、その理由を返す。
 ///
 /// 語の一覧は、値と同じ形に、Default_Ignorable の文字を除いた骨格 (とその紛らわしい字の写し) を足して当てる
 /// (ハングルの埋め字で割った語も当てる)。`instruction_clause` は、日本語は部分一致、英語は語の境界で当て、除外の語
@@ -243,8 +243,9 @@ pub(super) fn check_clause(rules: &Rules<'_>, clause: &str) -> Result<(), Reason
     if names_a_role_in(&forms, rules.common) {
         return Err(Reason::RoleMarker);
     }
-    let instructed = rules.extras().into_iter().any(|(r, x)| {
+    let instructed = rules.languages.iter().any(|r| {
         let bounded = word_bounded(&r.language);
+        let x = &r.safety;
         forms.iter().any(|f| {
             let excluded = Exclusions::new(f, &x.instruction_clause_exclude, bounded);
             any_outside(f, &x.instruction_clause, &excluded, bounded)
