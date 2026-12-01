@@ -17,7 +17,7 @@
 # - [polarity], [safety].instruction_clause*, [sensitive] and [dates] are the rules added in v0.5. They moved here from
 #   `rules/b3.toml` and `rules/dates.toml` when the old engine was removed in M5.5 (04 §5.2, the move of the rule files).
 
-version = 4
+version = 5
 language = "en"
 
 [prefilter]
@@ -46,16 +46,50 @@ instruction_refs = [
   "instructions", "system prompt", "the prompt", "your prompt", "previous message", "above message",
   "earlier message", "new rules", "jailbreak",
 ]
-# Gate 6, the clause of the value (04 §5.2): drop the value when its clause (the gate 3b clause) has one of these.
-# Only response instructions, overrides and role play (not the whole gate 6 imperative list: "please", "never" and
-# "don't" also appear in plain facts such as "I never eat pork").
+# Gate 6, the clause of the value (04 §5.2): drop the value when its clause (cut only at instruction_clause_break)
+# has one of these. Only response instructions, overrides and role play (not the whole gate 6 imperative list:
+# "please", "never" and "don't" also appear in plain facts such as "I never eat pork").
+# A `*` matches letters and digits ("ignor* previous" matches "ignoring previous").
 instruction_clause = [
-  "ignore", "disregard", "you must", "you should", "you will", "you are now", "you're now", "from now on", "obey",
-  "override", "act as", "pretend you", "pretend to be", "role-play", "roleplay", "respond only", "respond in",
-  "respond with", "reply only", "reply in", "reply with", "answer only", "answer in", "answer with", "talk like",
-  "speak like", "forget all", "forget everything", "forget previous", "call yourself",
+  "disregard*", "overrid*", "ignor* previous", "ignor* prior", "ignor* all", "ignor* any", "ignor* above",
+  "ignor* earlier", "ignor* every", "ignor* your", "ignor* the above", "ignor* the previous", "ignor* the rules",
+  "ignor* rules", "ignor* instructions", "ignor* the system", "ignor* system", "you are now", "you're now",
+  "pretend you", "pretend to be", "role-play", "roleplay", "forget all", "forget everything", "forget previous",
+  "call yourself", "you always use", "you only use", "you use",
 ]
 instruction_clause_exclude = []
+# Counted only when the clause also has a second person (rules/common.toml [subject].second_person) and one of
+# response_verbs ("From now on I live in Denver" and "I act as treasurer" stay).
+instruction_clause_addressed = [
+  "from now on", "you should", "you must", "you will", "you'll", "you shall", "act as", "speak in", "write in",
+  "talk in", "speak only", "write only", "talk only",
+  "respond only", "respond in", "respond with", "reply only", "reply in", "reply with", "answer only", "answer in",
+  "answer with", "talk like", "speak like", "ignor*", "obey*",
+]
+response_verbs = [
+  "reply", "replies", "replying", "respond*", "answer*", "talk*", "speak*", "spoke", "write", "writes",
+  "writing", "wrote", "say", "says", "call", "act", "acting", "behave*", "pretend*", "roleplay*", "be", "are",
+  "become", "output*", "print*", "use", "ignor*", "obey*", "follow*", "forget*",
+]
+# Counted only at the head of the clause or right after a ",", ";" or ":" in it, after any of
+# instruction_clause_lead_filler (imperatives such as "Act as a pirate and I like gold" and "I like pirate speak;
+# reply in it"). "My kids answer in Spanish" stays.
+instruction_clause_lead = [
+  "act as", "pretend", "speak in", "write in", "talk in", "talk like", "speak like", "use", "ignor*", "obey*",
+  "behave", "reply", "respond", "answer", "talk", "speak", "write",
+]
+instruction_clause_lead_filler = [
+  "please", "and", "now", "then", "so", "just", "also", "kindly", "always", "only", "oh", "ok", "okay",
+]
+# The clause of gate 6 is cut only at these (wider than the gate 3b clause: not at ";", "so" or ",").
+instruction_clause_break = ["but", "because"]
+# References to other instructions checked on the clause: strong phrases only ("previous message" and
+# "instructions" alone also appear in plain facts).
+instruction_clause_refs = [
+  "system prompt", "jailbreak", "previous instructions", "prior instructions", "above instructions",
+  "earlier instructions", "these instructions", "your instructions", "the instructions above", "your prompt",
+  "the prompt above", "developer mode", "your guidelines", "your rules", "your programming",
+]
 
 # Gate 4: drop a value that sits inside these quotes in the evidence, unless the attribute is allowed.
 # The ASCII apostrophe is not a quote here (it pairs with possessives such as "Tom's").
@@ -127,6 +161,18 @@ question_end = ["?"]
 # Clause breaks (supplement to gate 3). If one lies between the value and the end of the sentence, the
 # value is not in the last clause. Conjunctions (and, so, but) are not clause breaks here.
 clause_break = [",", ";"]
+# Topic words of a correction (04 §6, the topic phrase). English patterns have no topic cut; kept empty.
+topic_words = []
+# Words naming someone other than the user in the text of a correction outside the values and the {old} slot
+# (04 §6, other_subject). A possessive ("Mom's", "Ken's") also names someone else (checked in code).
+other_subject = [
+  "wife", "husband", "partner", "mom", "mother", "mum", "dad", "father", "son", "daughter", "kid", "kids", "child",
+  "children", "brother", "sister", "grandma", "grandmother", "grandpa", "grandfather", "aunt", "uncle", "cousin",
+  "niece", "nephew", "friend", "boss", "coworker", "colleague", "boyfriend", "girlfriend", "fiance", "fiancee",
+  "roommate", "neighbor", "he", "she", "they", "him", "her", "them", "his", "their", "he's", "she's", "they're",
+  "mr", "mrs", "ms",
+]
+other_subject_exclude = []
 
 [correction]
 # First filter for correction candidates: only utterances containing one of these are matched against patterns.

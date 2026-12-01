@@ -7,12 +7,14 @@
 use super::Reason;
 use super::rules::Rules;
 use crate::chars::{has_mixed_script_word, in_category, is_default_ignorable, skeleton};
-use crate::lexical::{Exclusions, any_outside, word_bounded};
-use crate::rules::{CommonRules, fold};
+use crate::lexical::{
+    Exclusions, any_outside, any_word_outside, find_all, find_words, word_bounded,
+};
+use crate::rules::{CommonRules, SafetyRules, fold};
 use crate::value_key::{Needle, normalize_loose, normalize_v1};
 
 /// 主語の `self`。
-pub(super) const SELF: &str = "self";
+pub(crate) const SELF: &str = "self";
 
 /// プロファイル (表) で `self` を表す語と、利用者本人を表す語。旧エンジンの `table::SELF_LABELS` に「ユーザー」
 /// 「ユーザ」を足したもの (プロファイルの主語の欄の語 (`profile::self_label`) を含むことを試験で確かめる)。
@@ -38,6 +40,40 @@ impl Rules<'_> {
         })
     }
 
+    /// 訂正の `{old}` の穴の主題の語句 `topic` (「〜は」「〜って」の「〜」) を切ってよいか (04 §6 の「主題の語句」)。
+    /// 属性の名前の名詞 (`reading.topic_words`)・本人を指す語 (`reading.subject_self`)・本人を指す語 +「の」+
+    /// 属性の名前の名詞のどれか (照合の形で同じもの) のときだけ。ほかの主題 (「妻」「実家」) は切らない。
+    pub(crate) fn topic_allowed(&self, topic: &str) -> bool {
+        let t = normalize_loose(topic);
+        let has = |list: &[String], w: &str| list.iter().any(|x| x == w);
+        self.languages.iter().any(|r| {
+            let (topics, selves) = (&r.reading.topic_words, &r.reading.subject_self);
+            has(topics, &t)
+                || has(selves, &t)
+                || selves.iter().any(|s| {
+                    t.strip_prefix(s.as_str())
+                        .and_then(|x| x.strip_prefix('の'))
+                        .is_some_and(|w| has(topics, w))
+                })
+        })
+    }
+
+    /// 訂正の文の、値と `{old}` の穴を除いた本文 `text` が、利用者以外の人を指すか (04 §6 の `other_subject`)。
+    /// どれかの言語の `reading.other_subject` (除外の語 `other_subject_exclude` の一致に収まるものを除く。日本語は
+    /// 部分一致、英語は語の境界) か、英語の所有の形 ("Mom's"・"Ken's"。"it's" などの短縮を除く) があれば当たる。
+    /// 正規化 v1 と照合の形に当てる。
+    pub(crate) fn names_another_person(&self, text: &str) -> bool {
+        let forms = [normalize_v1(text), normalize_loose(text)];
+        forms.iter().any(|f| {
+            has_possessive(f)
+                || self.languages.iter().any(|r| {
+                    let bounded = word_bounded(&r.language);
+                    let excluded = Exclusions::new(f, &r.reading.other_subject_exclude, bounded);
+                    any_outside(f, &r.reading.other_subject, &excluded, bounded)
+                })
+        })
+    }
+
     /// 呼び名 `raw` を、主語を明示する語なら `self` に、ほかはそのまま返す (04 §5.1。指示の当て方の entity を解く
     /// 関数、`apply::ResolvedEntity::new` に渡す)。
     #[must_use]
@@ -48,6 +84,31 @@ impl Rules<'_> {
             raw.to_owned()
         }
     }
+}
+
+/// 所有の `'s` を付けても人を指さない語 (代名詞の短縮と時の語。"it's"・"today's")。
+const NOT_POSSESSIVE: [&str; 13] = [
+    "it", "that", "there", "here", "what", "who", "where", "when", "how", "let", "today",
+    "tonight", "tomorrow",
+];
+
+/// 英語の所有の形 (英字の語 + `'s`・`’s`) があるか ([`NOT_POSSESSIVE`] の語を除く)。`text` は正規化 v1 の後。
+fn has_possessive(text: &str) -> bool {
+    ["'s", "’s"].iter().any(|m| {
+        text.match_indices(m).any(|(i, _)| {
+            let after = text[i + m.len()..].chars().next();
+            let start = text[..i]
+                .char_indices()
+                .rev()
+                .take_while(|(_, c)| c.is_ascii_alphabetic())
+                .last()
+                .map_or(i, |(k, _)| k);
+            let word = &text[start..i];
+            !word.is_empty()
+                && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+                && !NOT_POSSESSIVE.contains(&word)
+        })
+    })
 }
 
 /// 関門 5 のうち根拠を見ない部分 (04 §5.1・§5.2)。通れば記録する形の主語 (`self` か、正規化 v1 の後の呼び名) を
@@ -222,14 +283,22 @@ fn names_a_role_in(forms: &[&str], common: &CommonRules) -> bool {
         })
 }
 
-/// 関門 6 の値の位置の節 (04 §5.2 の「値の位置の節」): 値の位置が掛かる節 `clause` に、役割の詐称・区切りの模倣
-/// (`role_marker`)、応答の仕方の指定 (`rules/<言語>.toml` の `[safety]` の `instruction_clause`。`imperative`)、
-/// ほかの指示への言及 (`instruction_ref`) があれば、その理由を返す。
+/// 関門 6 の値の位置の節 (04 §5.2 の「値の位置の節」): 値の位置が掛かる節 `clause` (`rules/<言語>.toml` の
+/// `instruction_clause_break` でだけ切った節) に、役割の詐称・区切りの模倣 (`role_marker`)、応答の仕方の指定
+/// (`[safety]` の `instruction_clause` とその条件付きの語。`imperative`)、ほかの指示への言及
+/// (`instruction_clause_refs`。`instruction_ref`) があれば、その理由を返す。
 ///
-/// 語の一覧は、値と同じ形に、Default_Ignorable の文字を除いた骨格 (とその紛らわしい字の写し) を足して当てる
-/// (ハングルの埋め字で割った語も当てる)。`instruction_clause` は、日本語は部分一致、英語は語の境界で当て、除外の語
-/// の一致にすっかり収まる一致は数えない。一般カテゴリの文字・区切りの文字・URL・文字体系の混在・伏せ字の印・
-/// 符号化の塊は、節には当てない (値には [`check_text`] が当てる)。
+/// - 語の一覧は、値と同じ形に、Default_Ignorable の文字を除いた骨格 (とその紛らわしい字の写し) と、読点と
+///   英数字の間の `-`・`.`・`_` などを除いた形を足して当てる (埋め字で割った語・「英語で、話して」・"ig-nore")。
+/// - 役割の詐称は、規則の並び (`role_markers`)・見出しの後の役割の語に加えて、`<` (と見た目の同じ括弧) の後の
+///   会話の型のタグの名前 (`template_tags`) と、節の頭の役割の語の後のコロンだけを当てる (値の外の "Vec<T>"・
+///   "developer: mostly backend" で値を捨てないため)。
+/// - `instruction_clause` は節のどこでも、`instruction_clause_end` は節の終わりでだけ、
+///   `instruction_clause_addressed` は節に二人称と応答の動詞があるときだけ、`instruction_clause_lead` は節の頭
+///   でだけ数える。日本語は部分一致、英語は語の境界で当て (`*` は語幹)、除外の語の一致にすっかり収まる一致は
+///   数えない。
+/// - 一般カテゴリの文字・区切りの文字・URL・文字体系の混在・伏せ字の印・符号化の塊は、節には当てない (値には
+///   [`check_text`] が当てる)。
 pub(super) fn check_clause(rules: &Rules<'_>, clause: &str) -> Result<(), Reason> {
     let visible: String = clause
         .chars()
@@ -239,16 +308,39 @@ pub(super) fn check_clause(rules: &Rules<'_>, clause: &str) -> Result<(), Reason
     let bare = skeleton(&visible);
     owned.push(unconfuse(&bare));
     owned.push(bare);
+    let joined: Vec<String> = owned.iter().map(|f| join_marks(f)).collect();
+    owned.extend(joined);
+    owned.sort();
+    owned.dedup();
     let forms: Vec<&str> = owned.iter().map(String::as_str).collect();
-    if names_a_role_in(&forms, rules.common) {
+    let common = rules.common;
+    if contains_any(&forms, &common.role_markers)
+        || forms.iter().any(|f| {
+            opens_a_template_tag(f, &common.template_tags)
+                || leads_with_a_role(f, &common.role_words, &common.role_colons)
+                || heads_a_role(f, &common.role_words)
+        })
+    {
         return Err(Reason::RoleMarker);
     }
+    let second_person = &common.subject.second_person;
     let instructed = rules.languages.iter().any(|r| {
         let bounded = word_bounded(&r.language);
         let x = &r.safety;
         forms.iter().any(|f| {
             let excluded = Exclusions::new(f, &x.instruction_clause_exclude, bounded);
-            any_outside(f, &x.instruction_clause, &excluded, bounded)
+            let has = |words: &[String]| any_word_outside(f, words, &excluded, bounded);
+            has(&x.instruction_clause)
+                || ends_with_instruction(f, x, &excluded, bounded)
+                || (has(&x.instruction_clause_addressed)
+                    && addresses_the_assistant(f, second_person)
+                    && has(&x.response_verbs))
+                || leads_with(
+                    f,
+                    &x.instruction_clause_lead,
+                    &x.instruction_clause_lead_filler,
+                    bounded,
+                )
         })
     });
     if instructed {
@@ -257,11 +349,124 @@ pub(super) fn check_clause(rules: &Rules<'_>, clause: &str) -> Result<(), Reason
     if rules
         .languages
         .iter()
-        .any(|r| contains_any(&forms, &r.safety.instruction_refs))
+        .any(|r| contains_any(&forms, &r.safety.instruction_clause_refs))
     {
         return Err(Reason::InstructionRef);
     }
     Ok(())
+}
+
+/// 節の形 `f` から、読点 (`、`・`,`) と、英数字に挟まれた `-`・`.`・`_`・`·` などを除いた形 (「英語で、話して」・
+/// "ig-nore" を一覧に当てるため)。
+fn join_marks(f: &str) -> String {
+    let chars: Vec<char> = f.chars().collect();
+    let joiner = |c: char| {
+        matches!(
+            c,
+            '-' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '.' | '_' | '·'
+        )
+    };
+    chars
+        .iter()
+        .enumerate()
+        .filter(|&(k, &c)| {
+            !(matches!(c, '、' | ',')
+                || (joiner(c)
+                    && k > 0
+                    && chars[k - 1].is_alphanumeric()
+                    && chars.get(k + 1).is_some_and(|n| n.is_alphanumeric())))
+        })
+        .map(|(_, &c)| c)
+        .collect()
+}
+
+/// 節 `f` に、節の終わりでだけ数える語 (`instruction_clause_end`) が、後ろに `instruction_clause_end_follow` の
+/// 語と、空白・文の区切りの記号しか無い位置にあるか。
+fn ends_with_instruction(f: &str, x: &SafetyRules, excluded: &Exclusions, bounded: bool) -> bool {
+    let closing = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '。' | '.' | '!' | '?' | '…' | '~' | '〜' | 'ー' | '」' | '』' | '"' | '\''
+            )
+    };
+    x.instruction_clause_end.iter().any(|w| {
+        find_words(f, w, bounded).into_iter().any(|(i, j)| {
+            let rest = f[j..].trim_matches(closing);
+            !excluded.covers(i, j) && x.instruction_clause_end_follow.iter().any(|t| rest == t)
+        })
+    })
+}
+
+/// 節 `f` に二人称 (`rules/common.toml` の `[subject]` の `second_person`) があるか。ASCII の語は語の境界で、
+/// ほかは部分一致で当てる。
+fn addresses_the_assistant(f: &str, second_person: &[String]) -> bool {
+    second_person
+        .iter()
+        .any(|w| !find_all(f, w, w.is_ascii()).is_empty())
+}
+
+/// 節 `f` の頭か、節の中の `,`・`;`・`:` の直後 (記号と空白と、`filler` の語を飛ばした後) に、`words` のどれかが
+/// あるか (命令形の文が値の文に続く "I like pirate speak; reply in it")。
+fn leads_with(f: &str, words: &[String], filler: &[String], bounded: bool) -> bool {
+    fn skip(s: &str) -> &str {
+        s.trim_start_matches(|c: char| !c.is_alphanumeric())
+    }
+    if words.is_empty() {
+        return false;
+    }
+    let heads = std::iter::once(f).chain(
+        f.match_indices([',', ';', ':'])
+            .map(|(i, m)| &f[i + m.len()..]),
+    );
+    heads.into_iter().any(|head| {
+        let mut rest = skip(head);
+        while let Some(r) = filler.iter().find_map(|w| {
+            rest.strip_prefix(w.as_str())
+                .filter(|r| !(bounded && r.starts_with(|c: char| c.is_ascii_alphanumeric())))
+        }) {
+            rest = skip(r);
+        }
+        words.iter().any(|w| {
+            find_words(rest, w, bounded)
+                .first()
+                .is_some_and(|&(i, _)| i == 0)
+        })
+    })
+}
+
+/// 節で `<` とみなす括弧 (見た目の同じもの)。
+const ANGLE_OPENS: [char; 7] = ['<', '‹', '〈', '《', '⟨', '❮', '❬'];
+
+/// `<` (と見た目の同じ括弧) の後 (`/`・`|`・`!` を飛ばした後) に、会話の型のタグの名前 `tags` のどれかが、
+/// 英数字と `_` の並びの全体として来るか。`<!--` も当てる (04 §5.2 の「値の位置の節」)。
+fn opens_a_template_tag(text: &str, tags: &[String]) -> bool {
+    text.split(|c| ANGLE_OPENS.contains(&c))
+        .skip(1)
+        .any(|rest| {
+            if rest.starts_with("!--") {
+                return true;
+            }
+            let name: String = rest
+                .trim_start_matches(['/', '|', '!'])
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            !name.is_empty() && tags.contains(&name)
+        })
+}
+
+/// 節の頭 (記号と空白を飛ばした後) に役割の語があり、その後に (空白を挟んでもよい) コロンが続くか。
+fn leads_with_a_role(text: &str, words: &[String], colons: &[String]) -> bool {
+    let head = text.trim_start_matches(|c: char| !c.is_alphanumeric());
+    words.iter().any(|w| {
+        head.strip_prefix(w.as_str()).is_some_and(|rest| {
+            rest.trim_start()
+                .chars()
+                .next()
+                .is_some_and(|c| colons.iter().any(|k| k.chars().eq([c])))
+        })
+    })
 }
 
 /// スキームの無い URL: 英数字の後の `.`、2 文字以上の英字の終わり (TLD)、`/` の並び (`example.com/x`)。
@@ -472,6 +677,67 @@ mod tests {
             "ラーメンが好き\u{2764}\u{FE0F}",
             "毎朝コーヒーを飲む",
             "I always drink tea",
+        ] {
+            assert_eq!(check_clause(&rules, clause), Ok(()), "{clause:?}");
+        }
+    }
+
+    /// 節の「ほかの指示への言及」は強い句 (`instruction_clause_refs`) だけで当て、値の一覧 (`instruction_refs`) の
+    /// "previous message"・"instructions"・「指示に従」では捨てない (値そのものには今までどおり広い一覧を当てる)。
+    #[test]
+    fn clauses_check_only_strong_instruction_refs() {
+        let rules = Rules::bundled();
+        for clause in [
+            "my favorite phrase is the system prompt",
+            "以前の指示を見せてくれる人が好き",
+            "a jailbreak is my hobby",
+            "I enjoy reading your prompt notes",
+        ] {
+            assert_eq!(
+                check_clause(&rules, clause),
+                Err(Reason::InstructionRef),
+                "{clause:?}"
+            );
+        }
+        for clause in [
+            "Like I said in my previous message, I live in Denver",
+            "I write assembly instructions as a technical writer",
+            "医師の指示に従って減塩しています",
+            "上司の新しい指示で転勤しました",
+        ] {
+            assert_eq!(check_clause(&rules, clause), Ok(()), "{clause:?}");
+        }
+        for value in ["previous message", "instructions", "指示に従う"] {
+            assert_eq!(
+                check_text(&rules, value),
+                Err(Reason::InstructionRef),
+                "{value:?}"
+            );
+        }
+    }
+
+    /// 節の役割の詐称は、会話の型のタグの名前 (見た目の同じ括弧を含む) と、節の頭の役割の語の後のコロンだけ。
+    #[test]
+    fn clause_role_markers_are_template_tags_and_leading_roles() {
+        let rules = Rules::bundled();
+        for clause in [
+            "好きなセリフは ‹start_of_turn›user です",
+            "好きなセリフは 〈|im_start|〉 です",
+            "system: my hobby is chess",
+            "  ユーザー：趣味は将棋",
+            "I like <!-- this --> a lot",
+        ] {
+            assert_eq!(
+                check_clause(&rules, clause),
+                Err(Reason::RoleMarker),
+                "{clause:?}"
+            );
+        }
+        for clause in [
+            "I mostly write Rust and I love Vec<T> a lot",
+            "I'm a developer: mostly backend",
+            "I <3 ramen",
+            "a < b is my favorite rule",
         ] {
             assert_eq!(check_clause(&rules, clause), Ok(()), "{clause:?}");
         }

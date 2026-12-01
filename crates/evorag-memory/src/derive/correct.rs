@@ -11,9 +11,11 @@ use evorag_types::Id;
 
 use super::{Cand, Inputs, Speaker};
 use crate::apply::ValueKeys;
-use crate::b3::{Passed, Recorded, quoted};
+use crate::b3::{Passed, Recorded, SELF, correction_context, quoted};
 use crate::chars::is_separator;
+use crate::corrections::fixed_regions;
 use crate::ledger::{ByteRange, CorrInput, LedgerVerdict};
+use crate::value_key::normalize_v1;
 
 /// 訂正の関門と単位への効き方で数える理由 (04 §6 の括弧の中の名前と、効き方の結果)。並びは当てる順。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -28,6 +30,8 @@ pub enum CorrectionReason {
     NewNotInUtterance,
     /// 関門 3: 新しい値の位置か型の固定の部分が、括弧・引用符の内側にある。
     Quoted,
+    /// 関門 3a: 訂正の文の、新しい値と古い値の穴の外に、利用者以外の人を指す語がある (他人のことを言う訂正)。
+    OtherSubject,
     /// 関門 5: 古い値と新しい値の値の鍵が同じか、照合の形で同じ。
     Direction,
     /// 古い値か新しい値が、忘れるの指示の `vks` にある。
@@ -57,6 +61,7 @@ impl CorrectionReason {
             Self::Unanchored => "unanchored",
             Self::NewNotInUtterance => "new_not_in_utterance",
             Self::Quoted => "quoted",
+            Self::OtherSubject => "other_subject",
             Self::Direction => "direction",
             Self::Forgotten => "forgotten",
             Self::OldNotFound => "old_not_found",
@@ -89,12 +94,25 @@ pub(super) struct Prepared {
     pub new_range: ByteRange,
     /// 古い値 (`{old}` の穴の全体の保存した本文の部分文字列)。
     pub old: Recorded,
-    /// 穴が主題の語句で始まるときの、その後ろの古い値 (04 §6 の「主題の語句」。畳みは穴の全体を先に試す)。
-    pub old_topic: Option<Recorded>,
+    /// 穴が主題の語句で始まるときの、その後ろの古い値と主題の語句 (04 §6 の「主題の語句」。畳みは穴の全体を先に
+    /// 試す)。
+    pub old_topic: Option<Topic>,
     /// 新しい値の単位の候補 (畳みの候補の番号。入力の順)。
     pub cands: Vec<usize>,
     /// 関門 4 で古い値を探す本文のターン (直前の応答と、同じセッションのそれより前の利用者の発話)。
     pub context: Vec<Id>,
+}
+
+/// 主題の語句で切った古い値 (04 §6 の「主題の語句」)。
+#[derive(Debug, Clone)]
+pub(super) struct Topic {
+    /// 主題の語句の後ろの古い値。
+    pub old: Recorded,
+    /// 主題の語句 (正規化 v1。新しい値の候補の主語と比べる)。
+    pub name: String,
+    /// 主題の語句が許しの一覧にある ([`crate::b3::Rules::topic_allowed`])。無ければ、主語が主題の語句と同じ候補にだけ、切った
+    /// 古い値の許しを付ける。
+    pub allowed: bool,
 }
 
 /// 保存した本文 `text` の範囲 `r` から、前後の区切りの文字 (空白・記号) を除いた範囲。空になれば `None`。
@@ -117,19 +135,20 @@ fn trim_old(text: &str, r: &Range<usize>) -> Option<Range<usize>> {
 /// 主題の語句の後の助詞 (04 §6 の「主題の語句」)。
 const TOPIC_PARTICLES: [&str; 2] = ["は", "って"];
 
-/// 古い値の穴 `whole` (前後の読点・空白を除いたもの) の、主題の語句の後ろ (04 §6 の「主題の語句」)。穴が、1 文字
-/// 以上の「の」を含まない主題の語句と、その後の最初の「は」か「って」で始まり、その後ろが空でないときだけ。
-fn topic_tail(text: &str, whole: &Range<usize>) -> Option<Range<usize>> {
+/// 古い値の穴 `whole` (前後の読点・空白を除いたもの) の、主題の語句の後ろと主題の語句 (04 §6 の「主題の語句」)。
+/// 穴が、1 文字以上の主題の語句と、その後の最初の「は」か「って」で始まり、その後ろが空でないときだけ。主題の語句が
+/// 許しの一覧 ([`crate::b3::Rules::topic_allowed`]) にあるかは、使う側 (畳み) が見る。
+fn topic_tail<'t>(text: &'t str, whole: &Range<usize>) -> Option<(Range<usize>, &'t str)> {
     let s = text.get(whole.clone())?;
     let (i, n) = TOPIC_PARTICLES
         .iter()
         .filter_map(|p| s.find(p).map(|i| (i, p.len())))
         .min_by_key(|&(i, _)| i)?;
     let topic = &s[..i];
-    if topic.is_empty() || topic.contains('の') {
+    if topic.is_empty() {
         return None;
     }
-    trim_old(text, &(whole.start + i + n..whole.end))
+    Some((trim_old(text, &(whole.start + i + n..whole.end))?, topic))
 }
 
 /// 手がかりを待つ候補の値と比べるとき、`{new}` の穴の末尾から 1 回だけ除く語 (04 §5.2 の関門 3a の「訂正の新しい
@@ -155,75 +174,16 @@ fn to_range(r: ByteRange) -> Range<usize> {
     usize::try_from(r.start).unwrap_or(usize::MAX)..usize::try_from(r.end).unwrap_or(usize::MAX)
 }
 
-/// 型の固定の部分の文字数 (読点と空白を数えない。型の文字列の `{new}`・`{old}` の外)。
-fn fixed_chars(s: &str) -> usize {
-    s.chars()
-        .filter(|c| !(c.is_whitespace() || matches!(c, '、' | '，' | ',')))
-        .count()
-}
-
-/// 本文 `text` の位置 `from` から前 (`back`) か後ろへ `n` 文字の範囲。
-fn chars_from(text: &str, from: usize, n: usize, back: bool) -> Range<usize> {
-    if back {
-        let start = text
-            .get(..from)
-            .and_then(|s| {
-                s.char_indices()
-                    .rev()
-                    .nth(n.saturating_sub(1))
-                    .map(|(i, _)| i)
-            })
-            .unwrap_or(0);
-        start..from
-    } else {
-        let tail = text.get(from..).unwrap_or("");
-        let end = tail
-            .char_indices()
-            .nth(n)
-            .map_or(text.len(), |(i, _)| from + i);
-        from..end
-    }
-}
-
-/// 型の固定の部分がある範囲 (2 つの穴の間と、型の頭・末尾の固定の部分の長さの分)。括弧の内側にあってはならない
-/// (04 §6 の関門 3)。
-fn fixed_regions(
-    text: &str,
-    pattern: &str,
-    new: &Range<usize>,
-    old: &Range<usize>,
-) -> Vec<Range<usize>> {
-    let (first, second) = if new.start <= old.start {
-        (new, old)
-    } else {
-        (old, new)
-    };
-    let mut out = Vec::new();
-    if first.end <= second.start {
-        out.push(first.end..second.start);
-    }
-    let head = pattern.split('{').next().unwrap_or("");
-    let tail = pattern.rsplit('}').next().unwrap_or("");
-    let (h, t) = (fixed_chars(head), fixed_chars(tail));
-    if h > 0 {
-        out.push(chars_from(text, first.start, h, true));
-    }
-    if t > 0 {
-        out.push(chars_from(text, second.end, t, false));
-    }
-    out
-}
-
-/// 畳みの前の関門 (1・2・3・5 と `forgotten`) を当てる (04 §6)。`corr` は判定の `id` で引いた候補、`cands` は
+/// 畳みの前の関門 (1・2・3・3a・5 と `forgotten`) を当てる (04 §6)。`corr` は判定の `id` で引いた候補、`cands` は
 /// 同じ台帳の、関門を通った単位の候補 (畳みの候補の番号と組。入力の順)、`dropped` は同じ台帳の、関門 1〜7 を通った
-/// が関門 8 で捨てた候補。通れば `Ok(Some)`、古い値の穴の無い型は `Ok(None)` (単位を変えない訂正)、外れれば最初に
-/// 外れた理由。新しい値の候補が関門 8 で捨てた候補にしか無ければ `forgotten`。
+/// (手がかりを待つ候補を含む) が関門 8 で捨てた候補。通れば `Ok(Some)`、古い値の穴の無い型は `Ok(None)` (単位を
+/// 変えない訂正)、外れれば最初に外れた理由。新しい値の候補が関門 8 で捨てた候補にしか無ければ `forgotten`。
 pub(super) fn prepare(
     inputs: &Inputs<'_>,
     corr: &CorrInput,
     verdict: LedgerVerdict,
     cands: &[(usize, &Cand)],
-    dropped: &[&Passed],
+    dropped: &[&Cand],
 ) -> Result<Option<Prepared>, CorrectionReason> {
     if verdict != LedgerVerdict::Accept {
         return Err(CorrectionReason::NotCorrection);
@@ -257,17 +217,15 @@ pub(super) fn prepare(
     };
     // 手がかりを待つ候補 (関門 3a だけに外れたもの) は、穴が値の全体のときだけ新しい値の候補にする (04 §5.2 の
     // 関門 3a の「訂正の新しい値」。主題の語句で切った古い値の許しは、畳みで付けない)。
-    let aligned: Vec<(usize, &Cand)> = cands
-        .iter()
-        .copied()
-        .filter(|(_, c)| {
-            at_edge(&c.passed)
-                && (!c.cueless || hole_is_value(text, &hole, &to_range(c.passed.value.range)))
-        })
-        .collect();
+    let fits = |c: &Cand| {
+        at_edge(&c.passed)
+            && (!c.cueless || hole_is_value(text, &hole, &to_range(c.passed.value.range)))
+    };
+    let aligned: Vec<(usize, &Cand)> = cands.iter().copied().filter(|(_, c)| fits(c)).collect();
     if aligned.is_empty() {
-        // 新しい値の候補が忘れた値だった (関門 8 で捨てた) ときは、忘れた値として数える (04 §6)。
-        return Err(if dropped.iter().any(|p| at_edge(p)) {
+        // 新しい値の候補が忘れた値だった (関門 8 で捨てた。手がかりを待つ候補を含む) ときは、忘れた値として数える
+        // (04 §6)。
+        return Err(if dropped.iter().any(|c| fits(c)) {
             CorrectionReason::Forgotten
         } else {
             CorrectionReason::NewNotInUtterance
@@ -290,6 +248,25 @@ pub(super) fn prepare(
     if unquoted.is_empty() {
         return Err(CorrectionReason::Quoted);
     }
+    // 関門 3a: 訂正の文の、古い値の穴と新しい値の候補の外に、利用者以外の人を指す語があれば、他人のことを言う訂正と
+    // みなして、主語が `self` の新しい値の候補を使わない (B2 が他人の値を self にしても、訂正の許しで利用者の今の値を
+    // 置き換えないため)。主語が呼び名の候補 (他人の値の訂正) は残す。
+    let mut mask: Vec<Range<usize>> = vec![old_range.clone()];
+    mask.extend(unquoted.iter().map(|(_, c)| to_range(c.passed.value.range)));
+    let around = hole.start.min(old_range.start)..hole.end.max(old_range.end);
+    let unquoted: Vec<(usize, &Cand)> =
+        if rules.names_another_person(&correction_context(text, &around, &mask)) {
+            let others: Vec<(usize, &Cand)> = unquoted
+                .into_iter()
+                .filter(|(_, c)| c.passed.entity != SELF)
+                .collect();
+            if others.is_empty() {
+                return Err(CorrectionReason::OtherSubject);
+            }
+            others
+        } else {
+            unquoted
+        };
     // 古い値: `{old}` の穴の全体 (前後の読点・空白を除く) の保存した本文と、主題の語句の後ろ。
     let recorded = |at: &Range<usize>| -> Result<Recorded, CorrectionReason> {
         let t = text.get(at.clone()).ok_or(CorrectionReason::OldNotFound)?;
@@ -305,7 +282,13 @@ pub(super) fn prepare(
     let old_at = trim_old(text, &old_range).ok_or(CorrectionReason::OldNotFound)?;
     let old = recorded(&old_at)?;
     let old_topic = topic_tail(text, &old_at)
-        .map(|r| recorded(&r))
+        .map(|(r, topic)| {
+            Ok::<_, CorrectionReason>(Topic {
+                old: recorded(&r)?,
+                name: normalize_v1(topic),
+                allowed: rules.topic_allowed(topic),
+            })
+        })
         .transpose()?;
     // 関門 5: 向き。古い値と新しい値が値の鍵か照合の形で同じなら落とす。
     let directed: Vec<(usize, &Cand)> = unquoted
@@ -325,7 +308,7 @@ pub(super) fn prepare(
     };
     // 忘れた値を訂正で戻さない (04 §6 の「判定の入力」。entity と属性を問わない広い側)。
     let mut keys: Vec<ValueKeys> = vec![old.keys];
-    keys.extend(old_topic.as_ref().map(|o| o.keys));
+    keys.extend(old_topic.as_ref().map(|o| o.old.keys));
     keys.extend(directed.iter().map(|(_, c)| c.passed.value.keys));
     if inputs
         .directives
@@ -348,6 +331,7 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::b3::Rules;
 
     #[test]
     fn separators_are_trimmed_from_holes() {
@@ -361,25 +345,68 @@ mod tests {
     }
 
     #[test]
-    fn the_old_value_drops_a_topic_without_a_possessive() {
-        fn tail(t: &str) -> Option<&str> {
-            topic_tail(t, &(0..t.len())).map(|r| &t[r])
-        }
+    fn the_old_value_drops_only_an_allowed_topic() {
+        let rules = Rules::bundled();
+        let tail = |t: &'static str| {
+            topic_tail(t, &(0..t.len()))
+                .filter(|(_, topic)| rules.topic_allowed(topic))
+                .map(|(r, _)| &t[r])
+        };
         assert_eq!(tail("誕生日は5月3日"), Some("5月3日"));
-        assert_eq!(tail("好きな色って青"), Some("青"));
+        assert_eq!(tail("誕生日って5月3日"), Some("5月3日"));
         assert_eq!(tail("住まいは 大阪"), Some("大阪"));
-        // 名前の中の「は」でも切った形を作る (畳みは穴の全体を先に試す)。
-        assert_eq!(tail("ちはる"), Some("る"));
-        // 「の」を含む主題・穴の頭の「は」・後ろが空・「は」の無い穴は切らない。
+        assert_eq!(tail("私は大阪"), Some("大阪"));
+        assert_eq!(tail("私の誕生日は5月3日"), Some("5月3日"));
+        assert_eq!(tail("僕の 住まいは大阪"), Some("大阪"));
+        // 許しの一覧に無い主題 (他人・実家・好きな人・名前の中の「は」の前) は切らない。穴の頭の「は」・後ろが空・
+        // 「は」の無い穴も切らない。
+        // 許しの一覧に無い主題も切った形は作る (主語が主題の語句と同じ候補にだけ使う)。
+        assert_eq!(
+            topic_tail("妻は11月8日", &(0.."妻は11月8日".len())).map(|(r, t)| (r.start, t)),
+            Some(("妻は".len(), "妻"))
+        );
         for t in [
+            "妻は11月8日",
+            "母は霧島台",
             "妻の実家は大阪",
-            "私の誕生日は5月3日",
+            "実家は大阪",
+            "私の妻は5月3日",
+            "好きな人は大阪",
+            "好きな色って青",
+            "ちはる",
             "はるか",
-            "東京は",
+            "誕生日は",
             "Denver",
             "東大阪",
         ] {
             assert_eq!(tail(t), None, "{t:?}");
+        }
+    }
+
+    #[test]
+    fn another_person_in_the_correction_is_found() {
+        let rules = Rules::bundled();
+        for t in [
+            "妻の誕生日は、 じゃなくて です。",
+            "母は じゃなくて に住んでいます。",
+            "田中さんは じゃなくて です。",
+            "My wife's birthday is  , not  .",
+            "Mom's not in  , she lives in  .",
+            "Ken's birthday is  , not  .",
+            "my brother lives in  , not  .",
+        ] {
+            assert!(rules.names_another_person(t), "{t:?}");
+        }
+        for t in [
+            "誕生日は じゃなくて でした。",
+            "母国語は じゃなくて です。",
+            "大丈夫、 じゃなくて です。",
+            "たくさん じゃなくて です。",
+            "Sorry, it's  , not  .",
+            "I live in  , not  .",
+            "That's  , not  .",
+        ] {
+            assert!(!rules.names_another_person(t), "{t:?}");
         }
     }
 

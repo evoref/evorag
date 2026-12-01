@@ -97,6 +97,77 @@ pub(crate) fn find_all(hay: &str, needle: &str, bounded: bool) -> Vec<usize> {
         .collect()
 }
 
+/// 語 `w` の `hay` の中の一致の範囲。`*` は英数字の 0 文字以上の並びに当たる (語幹。`ignor*` は "ignore"・
+/// "ignoring" に、`ignor* previous` は "ignoring previous" に当たる)。`bounded` なら [`find_all`] と同じく語の端の
+/// 外が英数字でない位置に限り、`*` で終わる語は頭だけに境界を求める (04 §5.2 の関門 6a・6)。
+pub(crate) fn find_words(hay: &str, w: &str, bounded: bool) -> Vec<(usize, usize)> {
+    if !w.contains('*') {
+        return find_all(hay, w, bounded)
+            .into_iter()
+            .map(|i| (i, i + w.len()))
+            .collect();
+    }
+    let parts: Vec<&str> = w.split('*').collect();
+    let head = parts[0];
+    let Some(first) = head.chars().next() else {
+        return Vec::new();
+    };
+    let tail = parts[parts.len() - 1];
+    let mut out = Vec::new();
+    'hits: for (i, _) in hay.match_indices(head) {
+        if bounded && is_word_char(first) && hay[..i].chars().next_back().is_some_and(is_word_char)
+        {
+            continue;
+        }
+        let mut j = i + head.len();
+        for part in &parts[1..] {
+            j += hay[j..]
+                .bytes()
+                .take_while(u8::is_ascii_alphanumeric)
+                .count();
+            if !hay[j..].starts_with(part) {
+                continue 'hits;
+            }
+            j += part.len();
+        }
+        if bounded
+            && tail.chars().next_back().is_some_and(is_word_char)
+            && hay[j..].chars().next().is_some_and(is_word_char)
+        {
+            continue;
+        }
+        out.push((i, j));
+    }
+    out
+}
+
+/// 語幹の書き方が正しいか: `*` は英字の後にだけ置け、その後ろは語の終わりか英数字でない文字。
+pub(crate) fn valid_stem(w: &str) -> bool {
+    let chars: Vec<char> = w.chars().collect();
+    chars.iter().enumerate().all(|(k, &c)| {
+        c != '*'
+            || (k > 0
+                && chars[k - 1].is_ascii_alphabetic()
+                && chars
+                    .get(k + 1)
+                    .is_none_or(|n| !n.is_ascii_alphanumeric() && *n != '*'))
+    })
+}
+
+/// `words` (語幹を含む、[`find_words`]) のどれかが `hay` に、除外の語の一致に収まらずに当たるか。
+pub(crate) fn any_word_outside(
+    hay: &str,
+    words: &[String],
+    exclusions: &Exclusions,
+    bounded: bool,
+) -> bool {
+    words.iter().any(|w| {
+        find_words(hay, w, bounded)
+            .into_iter()
+            .any(|(i, j)| !exclusions.covers(i, j))
+    })
+}
+
 /// 除外の語が当たった範囲 (04 §5.2)。規則の語の一致は、除外の語の一致 1 つの中にすっかり収まるときだけ
 /// 数えない (はみ出す一致は数える。「無視してくれる」の「無視して」は「してくれる」に収まらない)。
 ///
@@ -194,6 +265,32 @@ mod tests {
         assert!(signals("Ken lives in Kyoto", "ken").explicit_subject);
         // 英語の呼び名は語の境界で当てる ("ken" は "Kenji" に当たらない)。
         assert!(!signals("Kenji lives in Kyoto", "ken").explicit_subject);
+    }
+
+    #[test]
+    fn stems_match_word_forms() {
+        fn hits<'h>(hay: &'h str, w: &str) -> Vec<&'h str> {
+            find_words(hay, w, true)
+                .into_iter()
+                .map(|(i, j)| &hay[i..j])
+                .collect()
+        }
+        assert_eq!(hits("ignoring all", "ignor*"), ["ignoring"]);
+        assert_eq!(hits("signore", "ignor*"), Vec::<&str>::new());
+        assert_eq!(
+            hits("ignored previous rules", "ignor* previous"),
+            ["ignored previous"]
+        );
+        assert_eq!(
+            hits("ignore previously", "ignor* previous"),
+            Vec::<&str>::new()
+        );
+        assert_eq!(hits("the pregnancy", "pregnan*"), ["pregnancy"]);
+        assert_eq!(hits("reply in", "reply in"), ["reply in"]);
+        assert!(valid_stem("ignor*") && valid_stem("ignor* previous") && valid_stem("reply"));
+        for bad in ["*x", "ab*c", "a**", "1*"] {
+            assert!(!valid_stem(bad), "{bad}");
+        }
     }
 
     #[test]

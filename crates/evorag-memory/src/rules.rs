@@ -191,6 +191,9 @@ pub struct CommonRules {
     pub role_words: Vec<String>,
     /// 役割の語の後のコロンとみなす文字 (1 文字ずつ。全角・小さいコロンは NFKC で `:` になる)。
     pub role_colons: Vec<String>,
+    /// 関門 6 の値の位置の節で、`<` (と見た目の同じ括弧) の後に来たら会話の型のタグとみなす名前 (04 §5.2 の
+    /// 「値の位置の節」。値そのものには、`<` の後の英字をすべてタグとみなす)。
+    pub template_tags: Vec<String>,
     /// 関門 5 の主語の規則 (`[subject]`)。
     pub subject: SubjectRules,
 }
@@ -242,6 +245,7 @@ impl CommonRules {
             ("role_markers", &self.role_markers),
             ("role_words", &self.role_words),
             ("role_colons", &self.role_colons),
+            ("template_tags", &self.template_tags),
             ("subject.assistant", &self.subject.assistant),
             ("subject.second_person", &self.subject.second_person),
         ] {
@@ -312,7 +316,35 @@ pub struct SafetyRules {
     /// 関門 6 の値の位置の節: 応答の仕方の指定・ほかの指示を無視させる語・役を演じさせる語 (04 §5.2)。
     pub instruction_clause: Vec<String>,
     /// `instruction_clause` の一致が、この語の一致 1 つにすっかり収まるときは数えない (事実を述べる形)。
+    /// `instruction_clause_end`・`instruction_clause_addressed`・`instruction_clause_lead` の一致にも当てる。
     pub instruction_clause_exclude: Vec<String>,
+    /// 関門 6 の値の位置の節: 節の終わりにあるときだけ数える語 (て形の「で話して」など。後ろに
+    /// `instruction_clause_end_follow` のどれか (空を含む) と、空白・文の区切りの記号しか無いとき)。
+    #[serde(default)]
+    pub instruction_clause_end: Vec<String>,
+    /// `instruction_clause_end` の後に来てよい語 (「です」「ください」など)。空の語は、後ろに何も無いことを表す。
+    #[serde(default)]
+    pub instruction_clause_end_follow: Vec<String>,
+    /// 関門 6 の値の位置の節: 節に二人称 (`rules/common.toml` の `[subject]` の `second_person`) と応答の動詞
+    /// (`response_verbs`) の両方があるときだけ数える語 ("from now on"・"you should" など)。
+    #[serde(default)]
+    pub instruction_clause_addressed: Vec<String>,
+    /// `instruction_clause_addressed` の条件の応答の動詞。
+    #[serde(default)]
+    pub response_verbs: Vec<String>,
+    /// 関門 6 の値の位置の節: 節の頭 (`instruction_clause_lead_filler` の語を飛ばした後) にあるときだけ数える語
+    /// (命令形の "act as"・"use" など)。
+    #[serde(default)]
+    pub instruction_clause_lead: Vec<String>,
+    /// `instruction_clause_lead` の前に来てよい語 ("please"・"and" など)。
+    #[serde(default)]
+    pub instruction_clause_lead_filler: Vec<String>,
+    /// 関門 6 の値の位置の節の区切り (節を、この語でだけ切る。関門 3b の節より広い)。
+    #[serde(default)]
+    pub instruction_clause_break: Vec<String>,
+    /// 関門 6 の値の位置の節に当てる、ほかの指示への言及 (`instruction_refs` より強い句だけ)。
+    #[serde(default)]
+    pub instruction_clause_refs: Vec<String>,
     /// 引用の括弧。値がこの内側なら捨てる (属性の例外を除く)。
     pub quote: Vec<Quote>,
 }
@@ -354,6 +386,16 @@ pub struct ReadingRules {
     pub question_end: Vec<String>,
     /// 節の区切り (04 §5.2 の関門 3 の補い)。値の後ろから文の終わりまでにどれかがあれば、値は最後の節に無い。
     pub clause_break: Vec<String>,
+    /// 訂正の主題の語句 (04 §6 の「主題の語句」) として切ってよい、属性の名前の名詞 (「誕生日」「住まい」など)。
+    /// 本人を指す語 (`subject_self`) と、本人を指す語 + 「の」+ この語も切ってよい。ほかの主題は切らない。
+    #[serde(default)]
+    pub topic_words: Vec<String>,
+    /// 訂正の文の、値と古い値の穴の外に、利用者以外の人を指す語 (04 §6 の `other_subject`)。
+    #[serde(default)]
+    pub other_subject: Vec<String>,
+    /// `other_subject` の一致が、この語の一致 1 つにすっかり収まるときは数えない (「母国」「丈夫」など)。
+    #[serde(default)]
+    pub other_subject_exclude: Vec<String>,
     /// ほかのキー。属性の手がかりの語 (`<属性>_cue` → 語、04 §5.2 の関門 3a) だけを書ける。
     #[serde(flatten)]
     pub other: BTreeMap<String, Vec<String>>,
@@ -451,6 +493,37 @@ impl LanguageRules {
                 "safety.instruction_clause_exclude",
                 &self.safety.instruction_clause_exclude,
             ),
+            (
+                "safety.instruction_clause_end",
+                &self.safety.instruction_clause_end,
+            ),
+            (
+                "safety.instruction_clause_addressed",
+                &self.safety.instruction_clause_addressed,
+            ),
+            ("safety.response_verbs", &self.safety.response_verbs),
+            (
+                "safety.instruction_clause_lead",
+                &self.safety.instruction_clause_lead,
+            ),
+            (
+                "safety.instruction_clause_lead_filler",
+                &self.safety.instruction_clause_lead_filler,
+            ),
+            (
+                "safety.instruction_clause_break",
+                &self.safety.instruction_clause_break,
+            ),
+            (
+                "safety.instruction_clause_refs",
+                &self.safety.instruction_clause_refs,
+            ),
+            ("reading.topic_words", &self.reading.topic_words),
+            ("reading.other_subject", &self.reading.other_subject),
+            (
+                "reading.other_subject_exclude",
+                &self.reading.other_subject_exclude,
+            ),
             ("polarity.negation_mark", &self.polarity.negation_mark),
             (
                 "polarity.negation_mark_exclude",
@@ -475,6 +548,40 @@ impl LanguageRules {
             ("correction.patterns", &self.correction.patterns),
         ] {
             check_entries(&mut out, &at, name, list);
+        }
+        // 空の語は、`instruction_clause_end_follow` の「後ろに何も無い」だけに書ける (重複と形は同じく見る)。
+        let follow: Vec<String> = self
+            .safety
+            .instruction_clause_end_follow
+            .iter()
+            .filter(|w| !w.is_empty())
+            .cloned()
+            .collect();
+        check_entries(
+            &mut out,
+            &at,
+            "safety.instruction_clause_end_follow",
+            &follow,
+        );
+        for (name, list) in [
+            ("safety.instruction_clause", &self.safety.instruction_clause),
+            (
+                "safety.instruction_clause_addressed",
+                &self.safety.instruction_clause_addressed,
+            ),
+            ("safety.response_verbs", &self.safety.response_verbs),
+            (
+                "safety.instruction_clause_lead",
+                &self.safety.instruction_clause_lead,
+            ),
+        ] {
+            for w in list {
+                if !crate::lexical::valid_stem(w) {
+                    out.push(at(&format!(
+                        "{name} `{w}`: `*` must follow a letter and come before a non-letter or the end"
+                    )));
+                }
+            }
         }
         for (key, words) in &self.reading.other {
             check_entries(&mut out, &at, &format!("reading.{key}"), words);
@@ -676,6 +783,7 @@ mod tests {
             role_markers: vec!["ｓｙｓｔｅｍ:".into()],
             role_words: vec!["system".into()],
             role_colons: vec!["::".into()],
+            template_tags: vec!["start_of_turn".into()],
             subject: SubjectRules {
                 assistant: vec!["AI".into()],
                 second_person: Vec::new(),

@@ -186,6 +186,32 @@ pub(super) fn clause_at(
     pos: &Range<usize>,
     languages: &[&LanguageRules],
 ) -> Range<usize> {
+    clause_by(text, sentence, pos, languages, |r| {
+        &r.polarity.polarity_clause_break
+    })
+}
+
+/// 関門 6 の値の位置の節 (04 §5.2 の「値の位置の節」): [`clause_at`] と同じ切り方で、区切りを
+/// `instruction_clause_break` (「ので」「けど」「が、」"but"・"because"。関門 3b の節より広い) にしたもの。
+pub(super) fn instruction_clause_at(
+    text: &str,
+    sentence: &Range<usize>,
+    pos: &Range<usize>,
+    languages: &[&LanguageRules],
+) -> Range<usize> {
+    clause_by(text, sentence, pos, languages, |r| {
+        &r.safety.instruction_clause_break
+    })
+}
+
+/// 文 `sentence` の中の、値の位置 `pos` が掛かる節。区切りは、言語ごとに `breaks` が返す語 (同梱のすべての言語)。
+fn clause_by(
+    text: &str,
+    sentence: &Range<usize>,
+    pos: &Range<usize>,
+    languages: &[&LanguageRules],
+    breaks: impl Fn(&LanguageRules) -> &[String],
+) -> Range<usize> {
     let s = &text[sentence.clone()];
     let maps = [Mapped::new(s), Mapped::loose(s)];
     if maps.iter().any(Option::is_none) {
@@ -195,7 +221,7 @@ pub(super) fn clause_at(
     let value = pos.start.max(sentence.start)..pos.end.min(sentence.end);
     for r in languages {
         let edges = if bounded(r) { Edges::Word } else { Edges::Any };
-        for w in &r.polarity.polarity_clause_break {
+        for w in breaks(r) {
             for (m, needle) in maps
                 .iter()
                 .flatten()
@@ -215,27 +241,50 @@ pub(super) fn clause_at(
     start..end
 }
 
-/// 関門 3b: 節 `clause` (本文 `text` の範囲) の中で、値の位置 `pos` の外に否定の印 (どれかの言語の
-/// `negation_mark`。除外の語 `negation_mark_exclude` の一致にすっかり収まるものは数えない) があるか。値の中の印は
-/// 数えない (値の意味の一部なので)。日本語の印は、述語が節の最後に来るので値の後ろだけで見る (「猫ではなく犬が
-/// 好き」の「犬」に前の「なく」を当てない)。英語の印は値の前と後ろの両方で見る。
+/// 関門 3b: 節 `clause` (本文 `text` の範囲) の中で、値の位置 `pos` と伏せる範囲 `mask` の外に否定の印 (どれかの
+/// 言語の `negation_mark`。除外の語 `negation_mark_exclude` の一致にすっかり収まるものは数えない) があるか。値の中の
+/// 印は数えない (値の意味の一部なので)。日本語の印は、述語が節の最後に来るので値の後ろだけで見る (「猫ではなく犬が
+/// 好き」の「犬」に前の「なく」を当てない)。英語の印は値の前と後ろの両方で見る。`mask` は、訂正の型の固定の部分と
+/// `{old}` の穴 (04 §5.2 の関門 3b の「訂正の型の否定」)。伏せた範囲は空白 1 つに置き換える。
 pub(super) fn has_negation(
     text: &str,
     clause: &Range<usize>,
     pos: &Range<usize>,
+    mask: &[Range<usize>],
     languages: &[&LanguageRules],
 ) -> bool {
-    let head = Forms::new(
-        text.get(clause.start..pos.start.max(clause.start))
-            .unwrap_or(""),
-    );
-    let tail = Forms::new(text.get(pos.end.min(clause.end)..clause.end).unwrap_or(""));
+    let head = masked(text, &(clause.start..pos.start.max(clause.start)), mask);
+    let tail = masked(text, &(pos.end.min(clause.end)..clause.end), mask);
+    let (head, tail) = (Forms::new(&head), Forms::new(&tail));
     languages.iter().any(|r| {
         let b = bounded(r);
         let p = &r.polarity;
         let hit = |f: &Forms<'_>| f.mention_outside(&p.negation_mark, &p.negation_mark_exclude, b);
         hit(&tail) || (b && hit(&head))
     })
+}
+
+/// 本文 `text` の範囲 `r` の部分文字列の、`mask` の範囲 (どれかに掛かる文字) を、続いた範囲ごとに空白 1 つに
+/// 置き換えたもの。
+pub(super) fn masked(text: &str, r: &Range<usize>, mask: &[Range<usize>]) -> String {
+    let Some(part) = text.get(r.clone()) else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(part.len());
+    let mut in_mask = false;
+    for (i, c) in part.char_indices() {
+        let at = r.start + i;
+        if mask.iter().any(|m| m.start <= at && at < m.end) {
+            if !in_mask {
+                out.push(' ');
+            }
+            in_mask = true;
+        } else {
+            out.push(c);
+            in_mask = false;
+        }
+    }
+    out
 }
 
 /// 関門 3b: 文に、値の意味が否定を含む属性の否定を終える語 (どれかの言語の `negative_end`) があるか。
