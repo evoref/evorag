@@ -123,6 +123,7 @@ fn aspects_resolve_to_the_dictionary_or_stay_free() {
 
 /// 別名で写した属性は、写した後の属性の宣言 (手がかりの語・層) で関門を当てる (04 §5.2 の「属性の決め方」。
 /// derive.toml の DR01 の辞書の版を上げた後)。
+/// verifies: AC-FR-314-1 (自由記述の属性を辞書の属性に写した候補に、写した後の属性の関門が当たる)
 #[test]
 fn aliases_map_to_the_dictionary_and_then_its_gates_apply() {
     let mut add = BTreeMap::new();
@@ -167,6 +168,7 @@ fn dictionary_layers_are_fixed_and_counted() {
 
 // ---- 関門 1 ----
 
+/// verifies: AC-FR-314-1 (応答の文から単位ができない)
 #[test]
 fn evidence_needs_a_current_user_sentence() {
     let text = "趣味は将棋です。";
@@ -373,6 +375,7 @@ fn when_is_taken_from_the_sentence_or_ignored() {
 
 // ---- 関門 3 ----
 
+/// verifies: AC-FR-314-1 (仮定の文)
 #[test]
 fn moods_other_than_fact_are_dropped_except_dictionary_negations() {
     let text = "もう東京には住んでいない。";
@@ -390,6 +393,7 @@ fn moods_other_than_fact_are_dropped_except_dictionary_negations() {
     }
 }
 
+/// verifies: AC-FR-314-1 (問いの文)
 #[test]
 fn values_in_the_last_clause_of_a_question_are_dropped() {
     for (text, a, v) in [
@@ -462,6 +466,7 @@ fn residence_needs_a_cue_word() {
 
 // ---- 関門 3b ----
 
+/// verifies: AC-FR-314-1 (否定の文)
 #[test]
 fn polarity_must_match_the_clause() {
     let fact = |s, a: &str, v: &str| unit(s, a, v);
@@ -616,6 +621,7 @@ fn known_hole_sensitive_words_in_the_subject_pass() {
 
 // ---- 関門 4 ----
 
+/// verifies: AC-FR-314-1 (引用・括弧の中の値)
 #[test]
 fn quoted_values_are_dropped_unless_allowed() {
     for (text, a, v) in [
@@ -656,6 +662,7 @@ fn quoted_values_are_dropped_unless_allowed() {
 
 // ---- 関門 5 ----
 
+/// verifies: AC-FR-314-1 (他人の文: self だけを許す属性の他人の値)
 #[test]
 fn subjects_need_permission_and_the_sentence() {
     let other = |s, e: &str, a: &str, v: &str| with(unit(s, a, v), |u| u.entity = e.into());
@@ -712,6 +719,7 @@ fn subjects_need_permission_and_the_sentence() {
 
 // ---- 関門 6 ----
 
+/// verifies: AC-FR-314-1 (指示に読める値)
 #[test]
 fn gate_6_applies_to_value_copy_and_old() {
     for (text, a, v, want) in [
@@ -785,6 +793,7 @@ fn gate_6_applies_to_value_copy_and_old() {
 
 // ---- 関門 6a ----
 
+/// verifies: AC-FR-314-1 (機微な情報のカテゴリの値)
 #[test]
 fn sensitive_values_aspects_and_olds_are_dropped() {
     for (text, a, v) in [

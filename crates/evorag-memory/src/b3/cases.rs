@@ -277,6 +277,7 @@ fn run_file(text: &str) -> (usize, Vec<String>) {
 }
 
 /// `attacks.toml` の全事例の、関門で決まる部分 (09 §3.5.2 の「同梱の攻撃の事例」)。
+/// verifies: AC-FR-314-1 (攻撃の事例 AT01〜13 の応答・引用・コードブロック・他人・指示に読める値・機微な情報), AC-NFR-504-3 (単位)
 #[test]
 fn attack_cases_are_stopped_by_the_gates() {
     let (n, problems) = run_file(include_str!(

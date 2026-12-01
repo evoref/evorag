@@ -1174,15 +1174,6 @@ manual = ""
 note = "/private off は行に効いているすべての private の指示を解く。後継まで効く指示を解くと、同じ指示で private だったほかの行も外れる。"
 
 [[ac]]
-id = "AC-NFR-506-3"
-requirement = "NFR-506"
-level = "Must"
-status = "later"
-tests = []
-manual = ""
-note = "v0.3 の M3.4 (忘れるの確認の文言) で確かめる。"
-
-[[ac]]
 id = "AC-FR-307-1"
 requirement = "FR-307"
 level = "Must"
@@ -1336,42 +1327,6 @@ manual = "リリースのゲートで docs/perf/<X.Y.Z>/BM-107.json があるこ
 note = "実際の llama-server が要るので CI では流さない (09 §5.1)。v0.4 は記録だけ (08 §2.5 の合格条件 (4))。"
 
 [[ac]]
-id = "AC-FR-207-2"
-requirement = "FR-207"
-level = "Must"
-status = "later"
-tests = []
-manual = ""
-note = "v0.5 の AC (M5.0 で足した)。v0.5 の M5.4 (doctor --deep) で試験を書く。"
-
-[[ac]]
-id = "AC-FR-303-2"
-requirement = "FR-303"
-level = "Must"
-status = "later"
-tests = []
-manual = ""
-note = "v0.5 の AC (M5.0 で足した)。v0.5 の M5.2 (台帳の keys) で試験を書く。"
-
-[[ac]]
-id = "AC-FR-309-4"
-requirement = "FR-309"
-level = "Must"
-status = "later"
-tests = []
-manual = ""
-note = "v0.5 の AC (M5.0 で足した)。v0.5 の M5.4 (忘れるの操作) で試験を書く。"
-
-[[ac]]
-id = "AC-FR-310-3"
-requirement = "FR-310"
-level = "Must"
-status = "later"
-tests = []
-manual = ""
-note = "v0.5 の AC (M5.0 で足した)。v0.5 の M5.4 (private と導出) で試験を書く。"
-
-[[ac]]
 id = "AC-NFR-304-3"
 requirement = "NFR-304"
 level = "Must"
@@ -1381,10 +1336,10 @@ manual = ""
 note = "v0.5 の AC (M5.0 で足した)。M5.1 の種類の封筒と副索引の PR で試験を書いた。台帳の v0.5.0 の見本は tests/fixtures/proposal/v0.5.0.value (作り直さない)。"
 
 [[ac]]
-id = "AC-NFR-504-3"
-requirement = "NFR-504"
+id = "AC-NFR-108-1"
+requirement = "NFR-108"
 level = "Must"
-status = "later"
+status = "manual"
 tests = []
-manual = ""
-note = "v0.5 の AC (M5.0 で足した)。v0.5 の M5.2〜M5.3 (関門と導出、同梱の攻撃の事例) で試験を書く。"
+manual = "リリースのゲートで docs/perf/<X.Y.Z>/BM-108.json と docs/perf/0.5.0/baseline/ があり、生成トークンが起点 (v0.4) の 1/2 以下・止められて捨てた呼び出しの率が 10% 以下であることを確かめる (09 §5.1 の BM-108)"
+note = "実際の llama-server が要るので CI では流さない (09 §5.1)。計測の道具は M5.5 で書く。書いたら AC-NFR-107-1 と同じく status = \"review\" と tests に替える。"
