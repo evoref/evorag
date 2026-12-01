@@ -111,6 +111,7 @@ fn fault_child() {
                     out("READY".into());
                     core.command(Command::Send {
                         text: format!("u{}-{n}", std::process::id()),
+                        long_inputs: Vec::new(),
                     });
                 }
                 Event::UserTurnSaved { turn } => out(format!("SAVED {}", turn.text)),
@@ -121,6 +122,7 @@ fn fault_child() {
                     n += 1;
                     core.command(Command::Send {
                         text: format!("u{}-{n}", std::process::id()),
+                        long_inputs: Vec::new(),
                     });
                 }
                 _ => {}

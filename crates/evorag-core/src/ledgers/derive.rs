@@ -699,12 +699,27 @@ pub(super) fn derive_from(
     )
 }
 
+/// 発話のターンの長い一度の入力の範囲 (観測値 `obs.long_inputs` を記録したまま、04 §5.3 の「導出の細目」)。範囲の
+/// ある発話のターンだけを持つ (応答のターンと、v0.5 より前に書いたターンは範囲が無いものとして導く、04 §5.2)。
+/// [`turn_inputs`] に渡す。
+pub(super) fn long_inputs_of(turns: &[Turn]) -> BTreeMap<Id, Vec<std::ops::Range<usize>>> {
+    turns
+        .iter()
+        .filter(|t| t.body.role == TurnRole::User)
+        .filter_map(|t| {
+            let ranges = t.body.obs.as_ref()?.long_input_ranges();
+            (!ranges.is_empty()).then_some((t.envelope.id, ranges))
+        })
+        .collect()
+}
+
 /// 導出に渡すターン (同じセッションの 1 つ前のターンを指す形、04 §5.3)。鎖はセッションのすべてのターンの ID で
 /// 作り、読めない・改訂の番号を読めないターンは渡さない (鎖の欠けになり、その先の訂正は `context_missing` に
-/// 倒れる)。
+/// 倒れる)。長い一度の入力の範囲は `long` ([`long_inputs_of`]) から渡す (導出の指紋には入れない、04 §5.2)。
 pub(super) fn turn_inputs<'t>(
     turns: &'t [Turn],
     chains: &[(Id, Vec<Id>)],
+    long: &'t BTreeMap<Id, Vec<std::ops::Range<usize>>>,
 ) -> BTreeMap<Id, TurnInput<'t>> {
     let by_id: HashMap<Id, &Turn> = turns.iter().map(|t| (t.envelope.id, t)).collect();
     let mut out = BTreeMap::new();
@@ -727,8 +742,7 @@ pub(super) fn turn_inputs<'t>(
                         rev,
                         text: &t.body.text,
                         tz_offset: t.body.obs.as_ref().and_then(|o| o.tz_offset),
-                        // 長い一度の入力の範囲は、まだターンの観測値に記録していない (M5.5 で入れる)。
-                        long_inputs: &[],
+                        long_inputs: long.get(id).map_or(&[], Vec::as_slice),
                     },
                 );
             }
@@ -825,7 +839,8 @@ fn prepare(
     let revs = revs_of(&snap.turns);
     let mut complete: BTreeSet<Id> = BTreeSet::new();
     let selected = select_all(&snap.ledgers, choice, &revs, &mut complete);
-    let turns = turn_inputs(&snap.turns, &snap.chains);
+    let long = long_inputs_of(&snap.turns);
+    let turns = turn_inputs(&snap.turns, &snap.chains, &long);
     let lang = inner.language;
     let mut bodies = snap.directives.clone();
     let directive_set = |bodies: &[(Id, DirectiveBody)]| {
@@ -1311,7 +1326,8 @@ pub(crate) fn deep_check(
         }
     };
     let revs = revs_of(&snap.turns);
-    let turns = turn_inputs(&snap.turns, &snap.chains);
+    let long = long_inputs_of(&snap.turns);
+    let turns = turn_inputs(&snap.turns, &snap.chains, &long);
     let basis = Basis {
         key: &key,
         lang,

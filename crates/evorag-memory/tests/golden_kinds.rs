@@ -523,3 +523,149 @@ fn v0_4_observations_are_read_by_the_v0_3_shape() {
     assert_eq!(old.error, None);
     assert_eq!(old.session, body.session);
 }
+
+/// v0.5 の長い一度の入力の範囲 (`obs.long_inputs`、04 §5.2) は任意の項目で、`turn` の `v` と形式の版を変えない。項目の
+/// 無い前の版の見本のターンは、範囲の無いターンとして読める。範囲を書いたターンは、前の版の形 (v0.3.0) でも読める。
+///
+/// verifies: 03 §3.3 (`turn` の `long_inputs`), 03 §4.2 の規則 4・7, AC-NFR-304-1
+#[test]
+fn long_inputs_are_an_optional_field_of_the_turn() {
+    let dir = fixtures(KIND_TURN);
+    let back = Envelope::decode(
+        &std::fs::read(dir.join("v1-key.bin")).unwrap(),
+        &std::fs::read(dir.join("v1.value")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(back.v, 1);
+    let old: TurnBody = back.body_as().unwrap();
+    assert!(
+        old.obs
+            .expect("the sample has observations")
+            .long_inputs
+            .is_empty()
+    );
+
+    let rid = id("019a6a2b-0000-7000-8000-000000000021");
+    let body = TurnBody {
+        session: id("019a6a2b-0000-7000-8000-000000000001"),
+        role: TurnRole::User,
+        state: TurnState::Pending,
+        text: "見本の前置き。\n見本の貼った文書。".into(),
+        model_key: None,
+        generation: None,
+        attached: Vec::new(),
+        reply_to: None,
+        error: None,
+        recall: None,
+        obs: Some(TurnObs {
+            tz_offset: Some(540),
+            long_inputs: vec![ByteRange { start: 22, end: 49 }],
+            ..TurnObs::default()
+        }),
+    };
+    let mut e = Envelope::new(rid, KIND_TURN, 1, Timestamp::from_millis(1), "0.5.0");
+    e.set_body(&body).unwrap();
+    let mut k = KeyBuf::new();
+    k.str(KIND_TURN).id(rid);
+    let key = k.into_bytes();
+    let back = Envelope::decode(&key, &e.encode(&key)).unwrap();
+    assert_eq!(back.v, 1, "the version of the turn stays");
+    assert_eq!(back.body_as::<TurnBody>().unwrap(), body);
+    let json = evorag_store::envelope_to_json(&back);
+    assert_eq!(
+        json["body"]["obs"]["long_inputs"],
+        serde_json::json!([{"start": 22, "end": 49}])
+    );
+    let v03 = back.body_as::<v03::TurnBody>().unwrap();
+    assert_eq!(v03.text, body.text);
+    assert_eq!(v03.obs.unwrap().source_base, None);
+    // 範囲の無い観測値は項目を書かない。
+    let mut plain = e.clone();
+    plain
+        .set_body(&TurnBody {
+            obs: Some(TurnObs::default()),
+            ..body
+        })
+        .unwrap();
+    let json = evorag_store::envelope_to_json(&plain);
+    assert!(json["body"]["obs"].get("long_inputs").is_none(), "{json}");
+}
+
+/// 新しい版が観測値と範囲の要素に足した知らない項目は、発話の状態の差し替え (応答の後) と伏せ字の差し替え (範囲の
+/// 写し直しを含む) で書き直しても残る。
+///
+/// verifies: 03 §4.2 の規則 7 (知らない項目を残す), 04 §7.3 (伏せ字で長い一度の入力の範囲を写し直す)
+#[test]
+fn unknown_fields_next_to_long_inputs_survive_rewrites() {
+    let rid = id("019a6a2b-0000-7000-8000-000000000022");
+    let text = "見本の値は霧ヶ丘です。\n貼った文書の本文。";
+    let mut e = Envelope::new(rid, KIND_TURN, 1, Timestamp::from_millis(1), "0.6.0");
+    e.set_body(&TurnBody {
+        session: id("019a6a2b-0000-7000-8000-000000000001"),
+        role: TurnRole::User,
+        state: TurnState::Pending,
+        text: text.into(),
+        model_key: None,
+        generation: None,
+        attached: Vec::new(),
+        reply_to: None,
+        error: None,
+        recall: None,
+        obs: None,
+    })
+    .unwrap();
+    // 新しい版が書いた観測値 (知らない項目 `paste_seen` と、範囲の要素の知らない項目 `kind`)。
+    let start = text.find('\n').unwrap();
+    let obs = serde_json::json!({
+        "tz_offset": 540,
+        "paste_seen": true,
+        "long_inputs": [{"start": start, "end": text.len(), "kind": "paste"}],
+    });
+    let patch = evorag_store::BodyPatch::new()
+        .set(
+            "obs",
+            &evorag_store::RawValue::from_serialize(&obs).unwrap(),
+        )
+        .unwrap();
+    e.apply_patch(&patch).unwrap();
+    let read: TurnBody = e.body_as().unwrap();
+    assert_eq!(
+        read.obs.as_ref().unwrap().long_inputs,
+        [ByteRange {
+            start: u32::try_from(start).unwrap(),
+            end: u32::try_from(text.len()).unwrap(),
+        }]
+    );
+    // 発話の状態の差し替え。
+    e.apply_patch(
+        &evorag_store::BodyPatch::new()
+            .set("state", &TurnState::Confirmed)
+            .unwrap(),
+    )
+    .unwrap();
+    // 伏せ字の差し替え (値は範囲より前なので、範囲は印との長さの差だけずれる)。
+    let m = "[伏せ字]";
+    let value = text.find("霧ヶ丘").unwrap();
+    let (r, after) = evorag_store::forget::Redaction::plan(
+        text,
+        0,
+        std::iter::once(value..value + "霧ヶ丘".len()),
+        m,
+    )
+    .unwrap();
+    let before = e.clone();
+    e.apply_patch(&evorag_store::forget::redacted_turn_patch(&before, &after, 1, &[r], m).unwrap())
+        .unwrap();
+    let json = evorag_store::envelope_to_json(&e);
+    let body = &json["body"];
+    assert_eq!(body["state"], "confirmed");
+    assert_eq!(body["text"], after.as_str());
+    assert_eq!(body["obs"]["paste_seen"], true);
+    assert_eq!(body["obs"]["tz_offset"], 540);
+    let moved = start + m.len() - "霧ヶ丘".len();
+    assert_eq!(
+        body["obs"]["long_inputs"],
+        serde_json::json!([{"start": moved, "end": after.len(), "kind": "paste"}])
+    );
+    assert!(after[moved..].starts_with('\n'));
+}

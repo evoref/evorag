@@ -2483,9 +2483,9 @@ async fn handle_command(inner: &Arc<Inner>, cmd: Command) {
                 precompute::warm_next(inner, id);
             }
         }
-        Command::Send { text } => {
+        Command::Send { text, long_inputs } => {
             inner.activity.touch();
-            send(inner, text).await;
+            send(inner, text, long_inputs).await;
         }
         Command::Interrupt => {
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3084,7 +3084,9 @@ fn open_session(inner: &Inner, id: Id) {
     );
 }
 
-async fn send(inner: &Arc<Inner>, text: String) {
+/// 発話を送る。`long_inputs` は画面が渡した長い一度の入力の範囲 (`text` の位置)。丸めて発話のターンの観測値に書き
+/// (04 §5.2 の「見分け方と記録の細目」)、送るのを断って本文を入力欄に戻すときは、渡されたまま返す。
+async fn send(inner: &Arc<Inner>, text: String, long_inputs: Vec<std::ops::Range<usize>>) {
     if is_running(inner) {
         reject(inner, MessageKey::Busy);
         return;
@@ -3095,6 +3097,7 @@ async fn send(inner: &Arc<Inner>, text: String) {
             inner,
             Event::SendRejected {
                 text,
+                long_inputs,
                 error: Message::new(MessageKey::ForgetInProgress),
             },
         );
@@ -3110,18 +3113,29 @@ async fn send(inner: &Arc<Inner>, text: String) {
     };
     // 0. 応答のモデルが記録と違えば送らない。発話は入力欄に戻す (06 §3)。
     if let Err(error) = check_chat_model(inner).await {
-        emit(inner, Event::SendRejected { text, error });
+        emit(
+            inner,
+            Event::SendRejected {
+                text,
+                long_inputs,
+                error,
+            },
+        );
         return;
     }
     // 1. 発話を先に確定する (04 §3 の 1、FR-201)。確定できなければ送らない。
-    let (uid, ops) = match writes(inner).user_turn_with(&session, &text, Some(user_obs(inner, sid)))
-    {
+    let obs = evorag_memory::TurnObs {
+        long_inputs: evorag_memory::round_long_inputs(&text, &long_inputs),
+        ..user_obs(inner, sid)
+    };
+    let (uid, ops) = match writes(inner).user_turn_with(&session, &text, Some(obs)) {
         Ok(v) => v,
         Err(e) => {
             emit(
                 inner,
                 Event::SendRejected {
                     text,
+                    long_inputs,
                     error: Message::new(MessageKey::SendNotSaved).arg("detail", e.to_string()),
                 },
             );
@@ -3133,6 +3147,7 @@ async fn send(inner: &Arc<Inner>, text: String) {
             inner,
             Event::SendRejected {
                 text,
+                long_inputs,
                 error: Message::new(MessageKey::SendNotSaved).arg("detail", e),
             },
         );

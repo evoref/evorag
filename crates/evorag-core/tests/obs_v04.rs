@@ -70,6 +70,11 @@ async fn until(rx: &mut UnboundedReceiver<Event>, pred: impl Fn(&Event) -> bool)
     }
 }
 
+/// 範囲 1 つの並び (clippy の single_range_in_vec_init を避ける)。
+fn one(r: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
+    vec![r]
+}
+
 fn turns(root: &Path) -> Vec<TurnBody> {
     let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_millis(START)));
     let (store, _) = Store::open(OpenOptions {
@@ -107,11 +112,13 @@ async fn utterances_and_answers_keep_the_v0_4_observations() {
     until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
     core.command(Command::Send {
         text: "最初の発話".into(),
+        long_inputs: Vec::new(),
     });
     until(&mut rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
     clock.advance(90_000);
     core.command(Command::Send {
         text: "二つ目の発話".into(),
+        long_inputs: Vec::new(),
     });
     until(&mut rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
     core.shutdown().await;
@@ -154,5 +161,62 @@ async fn utterances_and_answers_keep_the_v0_4_observations() {
     for t in &all {
         let o = serde_json::to_string(&t.obs).unwrap();
         assert!(!o.contains("発話"), "{o}");
+    }
+}
+
+/// 発話と一緒に渡した長い一度の入力の範囲を、丸めて (本文の外を捨て、書記素の境界へ広げ、重なり・接するものを
+/// つないで) 発話のターンの観測値 `long_inputs` に書く。範囲の無い発話と応答のターンは項目を持たない。
+///
+/// verifies: 04 §5.2 (見分け方と記録の細目の記録), 05 §3.6 (発話のターンの `long_inputs`), 03 §3.3
+#[tokio::test(flavor = "multi_thread")]
+async fn an_utterance_keeps_the_rounded_long_input_ranges() {
+    let dir = TempDir::new("core-obs-long-inputs");
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(START)));
+    let (core, mut rx, _) = Core::start(config(dir.path(), clock.clone()), Arc::new(cassette()))
+        .await
+        .unwrap();
+    core.settle().await;
+    core.command(Command::NewSession {
+        title: "試験".into(),
+    });
+    until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
+    // 「が」は「か」+ 結合の濁点。範囲の始まりは濁点の前 (書記素の途中)。
+    let text = format!(
+        "前置き。\nか\u{3099}{}\n終わり。",
+        "文書の本文。".repeat(70)
+    );
+    let ka = text.find('か').unwrap();
+    let doc_end = text.rfind('\n').unwrap();
+    core.command(Command::Send {
+        text: text.clone(),
+        long_inputs: vec![
+            ka + 'か'.len_utf8()..doc_end,
+            doc_end - 3..doc_end,
+            doc_end..doc_end + 1,
+            0..text.len() + 1,
+        ],
+    });
+    until(&mut rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
+    clock.advance(1_000);
+    core.command(Command::Send {
+        text: "短い発話".into(),
+        long_inputs: Vec::new(),
+    });
+    until(&mut rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
+    core.shutdown().await;
+
+    let all = turns(dir.path());
+    let users: Vec<&TurnBody> = all.iter().filter(|t| t.role == TurnRole::User).collect();
+    let long = &users[0].obs.as_ref().expect("observations").long_inputs;
+    assert_eq!(
+        long.iter()
+            .map(|r| r.start as usize..r.end as usize)
+            .collect::<Vec<_>>(),
+        one(ka..doc_end + 1),
+        "widened to the grapheme, joined, and the range outside the text dropped"
+    );
+    assert!(users[1].obs.as_ref().unwrap().long_inputs.is_empty());
+    for t in all.iter().filter(|t| t.role == TurnRole::Assistant) {
+        assert!(t.obs.as_ref().is_none_or(|o| o.long_inputs.is_empty()));
     }
 }

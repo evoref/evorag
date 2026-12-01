@@ -73,7 +73,10 @@ async fn until(rx: &mut UnboundedReceiver<Event>, pred: impl Fn(&Event) -> bool)
 }
 
 async fn say(core: &Core, rx: &mut UnboundedReceiver<Event>, text: &str) -> TurnView {
-    core.command(Command::Send { text: text.into() });
+    core.command(Command::Send {
+        text: text.into(),
+        long_inputs: Vec::new(),
+    });
     let Event::ResponseFinished { turn, .. } =
         until(rx, |e| matches!(e, Event::ResponseFinished { .. })).await
     else {

@@ -18,7 +18,8 @@ use evorag_types::Id;
 use evorag_types::api::{UnitLabel, UnitRef};
 
 use super::derive::{
-    Basis, OldUnit, Snapshot, derive_from, read_all, revs_of, turn_inputs, unit_diff,
+    Basis, OldUnit, Snapshot, derive_from, long_inputs_of, read_all, revs_of, turn_inputs,
+    unit_diff,
 };
 use super::keys::Choice;
 use crate::Inner;
@@ -97,6 +98,7 @@ impl Ready {
                 hidden: &self.hidden,
                 ledgers: &ledgers,
                 index_ids: &index_ids,
+                marker: evorag_memory::redaction_marker(inner.language.as_str()),
             },
         )
         .map_err(|e| e.to_string())?;
@@ -127,7 +129,8 @@ pub(crate) fn plan(
         choice: &choice,
     };
     let revs = revs_of(&snap.turns);
-    let turns = turn_inputs(&snap.turns, &snap.chains);
+    let long = long_inputs_of(&snap.turns);
+    let turns = turn_inputs(&snap.turns, &snap.chains, &long);
     let mut cache = GateCache::default();
     let before = derive_from(
         &basis,
@@ -187,12 +190,24 @@ pub(crate) fn plan(
             }
         }
     }
+    // 伏せ字にするターンの長い一度の入力の範囲は、伏せ字の後の位置に写す (書くときと同じ、04 §7.3)。
+    let long_after: BTreeMap<Id, Vec<std::ops::Range<usize>>> = plan
+        .turns
+        .iter()
+        .filter_map(|t| {
+            let ranges = long.get(&t.id)?;
+            Some((t.id, t.redaction()?.remap_ranges(ranges, marker)))
+        })
+        .collect();
     let mut turns_after = turns.clone();
     let mut revs_after = revs.clone();
     for t in &plan.turns {
         if let Some(input) = turns_after.get_mut(&t.id) {
             input.text = &t.text;
             input.rev = t.rev_after;
+            if let Some(r) = long_after.get(&t.id) {
+                input.long_inputs = r;
+            }
         }
         revs_after.insert(t.id, t.rev_after);
     }
@@ -366,7 +381,8 @@ pub(crate) fn delete_directives(
         choice: &choice,
     };
     let revs = revs_of(&snap.turns);
-    let turns = turn_inputs(&snap.turns, &snap.chains);
+    let long = long_inputs_of(&snap.turns);
+    let turns = turn_inputs(&snap.turns, &snap.chains, &long);
     let mut cache = GateCache::default();
     let before = derive_from(
         &basis,

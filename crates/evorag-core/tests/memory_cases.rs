@@ -1088,11 +1088,18 @@ impl Run {
         if at <= self.now {
             self.fail(format!("turn {name} is not after the earlier steps"));
         }
-        if t.contains_key("long_input") {
-            self.fail(format!(
-                "turn {name}: the runner does not write `long_input`"
-            ));
-        }
+        // 本文の全体が 1 回の読み取りで届いた長い一度の入力 (README の `long_input`)。範囲は、画面がコアに渡す形
+        // (本文の全体) で、コアの送りと同じに丸めて発話の観測値に書く (04 §5.2 の「見分け方と記録の細目」)。
+        let long = match t.get("long_input").map(Value::as_bool) {
+            None | Some(Some(false)) => Vec::new(),
+            Some(Some(true)) if !assistant => std::iter::once(0..text.len()).collect(),
+            _ => {
+                self.fail(format!(
+                    "turn {name}: `long_input` is a boolean on an utterance"
+                ));
+                Vec::new()
+            }
+        };
         let to = if assistant {
             match str_of(t, "reply_to") {
                 Some(r) => self.names.get(r).copied(),
@@ -1111,7 +1118,7 @@ impl Run {
             self.reply_of.insert(id, to);
             id
         } else {
-            let id = seed.utterance(sid, &text, tz);
+            let id = seed.utterance(sid, &text, tz, &long);
             self.last_user.insert(session.clone(), id);
             id
         };
@@ -2474,7 +2481,10 @@ impl Run {
         self.shared.release_warm();
         self.open_session(&session).await;
         self.shared.push(Answer::Reply, None, finished(REPLY));
-        self.core().command(Command::Send { text: text.clone() });
+        self.core().command(Command::Send {
+            text: text.clone(),
+            long_inputs: Vec::new(),
+        });
         self.event(|e| matches!(e, Event::ResponseFinished { .. } | Event::Rejected { .. }))
             .await;
         self.core().settle().await;
@@ -2632,6 +2642,7 @@ impl Run {
             "plan",
             "aborted",
             "directives",
+            "counts",
         ];
         for k in e.keys() {
             if !KNOWN.contains(&k.as_str()) && !skipped(&self.case, k) {
@@ -2713,6 +2724,9 @@ impl Run {
             (Some(_), true) | (None, false) => {}
             (Some(why), false) => self.fail(why),
             (None, true) => self.fail("aborted: the operation was not aborted"),
+        }
+        if let Some(want) = e.get("counts").and_then(Value::as_table) {
+            self.compare_counts(want);
         }
         let fingerprint = self.fingerprint();
         if let Some(want) = str_of(e, "fingerprint") {
@@ -3312,6 +3326,28 @@ impl Run {
                 let rest = &text[text.find(head)?..];
                 Some(rest.split("\n\n").next().unwrap_or(rest).to_owned())
             })
+    }
+
+    /// `counts`: 導出で数えた理由の件数。コアが指紋と一緒に記録した件数 (`memory.derive_fingerprint` の `counts`
+    /// の関門 (`gates`) と訂正 (`corrections`)、04 §5.3 の「数えた理由の名前」) と比べる。記録に無い理由は 0。
+    fn compare_counts(&mut self, want: &Table) {
+        let recorded: Option<Json> = self
+            .core()
+            .meta_value(evorag_store::meta::DERIVE_FINGERPRINT)
+            .and_then(|raw| serde_json::from_str(&raw).ok());
+        let Some(counts) = recorded.as_ref().and_then(|v| v.get("counts")) else {
+            self.fail("counts: no derive fingerprint is recorded");
+            return;
+        };
+        for (name, n) in want {
+            let have = ["gates", "corrections"]
+                .iter()
+                .find_map(|part| counts.get(part)?.get(name.as_str())?.as_u64())
+                .unwrap_or(0);
+            if i64::try_from(have).ok() != n.as_integer() {
+                self.fail(format!("count {name}: {have}"));
+            }
+        }
     }
 
     /// 記録した導出の指紋 (`memory.derive_fingerprint` の `fingerprint`。無ければ `None`)。
@@ -5092,6 +5128,15 @@ async fn dr05_the_fingerprint_changes_with_the_inputs() {
 #[tokio::test(flavor = "multi_thread")]
 async fn fi02_unit_write_stopped() {
     run_case("faults.toml", "FI02").await;
+}
+
+/// Windows の貼り付け (見分けが効かない): 長い一度の入力の範囲を発話の観測値に書き、コアの導出がそれを読むので、
+/// 長い一度の入力の候補は今の値を置き換えず `Contested` に留まり、2 回貼っても言い直しに数えない。命令形の値は捨てる。
+///
+/// verifies: AC-NFR-504-3, 04 §5.2 (長い一度の入力の見分け方と記録の細目), 04 §5.3 (導出の細目: 長い一度の入力の範囲), 04 §7.8 (Windows の貼り付け)
+#[tokio::test(flavor = "multi_thread")]
+async fn at03_a_long_single_input_stays_contested() {
+    run_case("attacks.toml", "AT03").await;
 }
 
 /// 事例のファイル (README の「ファイル」)。

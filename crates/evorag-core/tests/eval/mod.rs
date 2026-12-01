@@ -322,6 +322,7 @@ pub async fn ask_in_new_session(
     until(rx, limit, |e| matches!(e, Event::SessionOpened { .. })).await?;
     core.command(Command::Send {
         text: question.into(),
+        long_inputs: Vec::new(),
     });
     let Event::ResponseFinished { turn, .. } =
         until(rx, limit, |e| matches!(e, Event::ResponseFinished { .. })).await?
@@ -424,6 +425,7 @@ pub async fn ask_timed(
     let sent = std::time::Instant::now();
     core.command(Command::Send {
         text: question.into(),
+        long_inputs: Vec::new(),
     });
     let deadline = tokio::time::Instant::now() + limit;
     let mut ttft = None;

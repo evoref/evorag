@@ -92,7 +92,10 @@ async fn style(
 }
 
 async fn say(core: &Core, rx: &mut UnboundedReceiver<Event>, text: &str) {
-    core.command(Command::Send { text: text.into() });
+    core.command(Command::Send {
+        text: text.into(),
+        long_inputs: Vec::new(),
+    });
     until(rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
 }
 
