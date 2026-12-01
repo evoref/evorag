@@ -10,8 +10,7 @@
 //!    03 §6) で見分ける。
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use redb::ReadOnlyDatabase;
 
@@ -19,6 +18,7 @@ use crate::fsutil;
 pub use crate::journal::JournalMark;
 use crate::meta;
 use crate::store::{DB_FILE, FORMAT_V05, read_meta_db_any};
+use crate::temp_copy::{CopyKind, TempCopyDir};
 use crate::version::Version;
 
 /// 書き込みで開く前に見た、データ根の形式。
@@ -239,15 +239,6 @@ pub fn read_meta_probed(root: &Path, repair: Repair) -> MetaRead {
     }
 }
 
-/// 消し忘れない一時のフォルダ。
-struct ScratchDir(PathBuf);
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// [`repaired_copy`] の結果。
 enum Copied {
     /// 写しを修復して読めた (`meta` の表が無ければ空)。
@@ -258,24 +249,14 @@ enum Copied {
     Failed,
 }
 
-/// DB のファイル `file` を、データ根の外の一時のフォルダ (所有者だけの権限) に写し、写しを書き込みで開いて修復して
+/// DB のファイル `file` を、データ根の外の一時のフォルダ (所有者だけの権限、[`TempCopyDir`]) に写し、写しを書き込みで開いて修復して
 /// から `meta` を読む。写しは読んだら消す。
 fn repaired_copy(file: &Path) -> Copied {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let dir = std::env::temp_dir().join(format!(
-        "evorag-probe-{}-{nanos}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::SeqCst)
-    ));
-    // 写しは会話を含むので、ほかの利用者が読めないフォルダに置く。
-    if fsutil::create_private_dir_new(&dir).is_err() {
+    // 写しは会話を含むので、ほかの利用者が読めないフォルダに置く (残りの片付けは 03 §2.3)。
+    let Ok(scratch) = TempCopyDir::create(CopyKind::Probe) else {
         return Copied::Failed;
-    }
-    let scratch = ScratchDir(dir);
-    let copy = scratch.0.join(DB_FILE);
+    };
+    let copy = scratch.path().join(DB_FILE);
     if fsutil::prepare_private_file(&copy).is_err() {
         return Copied::Failed;
     }

@@ -379,6 +379,8 @@ impl Prepared {
             now_ms,
             ..
         } = self;
+        // 異常終了で OS の一時のフォルダに残った、データ根の写しを消す (03 §2.3。消せなくても止めない)。
+        crate::temp_copy::remove_leftovers();
         let mut ids = BTreeSet::new();
         let mut folders: Vec<(PathBuf, Option<DataRootLock>, Ident)> = Vec::new();
         if let Some(Found { lock, id, ident }) = found {

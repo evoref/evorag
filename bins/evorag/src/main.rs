@@ -1061,6 +1061,8 @@ fn main() -> ExitCode {
             &[("detail", "no home directory")],
         );
     };
+    // 前に強制終了・電源断で OS の一時のフォルダに残った、データ根の写しを消す (03 §2.3)。消せなくても止めない。
+    evorag_store::temp_copy::remove_leftovers();
 
     let url = cfg.chat_url();
     let api_key = cfg.chat_api_key();
