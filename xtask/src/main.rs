@@ -1,9 +1,10 @@
 //! 開発用の作業コマンド (`cargo xtask <コマンド>`)。
 //!
-//! 仕様: 02 §4.1, 02 §4.3, 09 §3.5.1, 09 §5.2, 09 §6.2, 09 §7, 11 §6。
+//! 仕様: 02 §4.1, 02 §4.3, 09 §3.5.1, 09 §5.2, 09 §5.3, 09 §6.2, 09 §7, 11 §6。
 
 mod deps;
 mod dist;
+mod facts_compare;
 mod i18n;
 mod lme;
 mod memory_compare;
@@ -31,7 +32,7 @@ commands:
                            (09 §5.2) at EVORAG_LIVE_LLM_URL, recall at EVORAG_LIVE_EMBED_URL and
                            EVORAG_LIVE_RERANK_URL; eval results (EVAL-*.json) to --out
   longmemeval --data FILE  LongMemEval at EVORAG_LIVE_LLM_URL (09 §5.2); results to docs/perf/<X.Y.Z>
-      [--out DIR]          (default)
+      [--out DIR]          (default), with the evidence turn coverage (EVAL-coverage*.json, 09 §5.3)
       [--set S]            dev (default, the tuning subset), holdout:<slice> or s (judging only)
       [--roots DIR]        save each question's ingested data root and reuse it later
       [--ingest-only]      ingest (and save) without asking; allowed for sealed slices
@@ -40,6 +41,9 @@ commands:
       [--limit N]          only the first N questions (a smoke run; marked partial)
   lme-compare --base FILE... --new FILE... [--out FILE]
                            paired comparison of LongMemEval results (McNemar exact test, 09 §5.2)
+  facts-compare --base FILE... --new FILE... [--out FILE]
+                           paired comparison of EVAL-facts results: answers, stored facts and the
+                           wrong-fact rate (McNemar exact test, 09 §5.3)
   memory-compare           old engine vs the new derivation on the same cases (09 §3.5.1; dev only)
       [--server URL] [--model NAME]  llama-server (default http://127.0.0.1:8080)
       [--cases PATH...]    case files or folders (default tests/memory-cases, tests/facts)
@@ -67,6 +71,7 @@ fn main() -> ExitCode {
         Some("live-llm") => live_llm(&root, &args[1..]),
         Some("longmemeval") => longmemeval(&root, &args[1..]),
         Some("lme-compare") => done("lme-compare", lme::compare(&args[1..])),
+        Some("facts-compare") => done("facts-compare", facts_compare::compare(&root, &args[1..])),
         Some("memory-compare") => done("memory-compare", memory_compare::run(&root, &args[1..])),
         Some("dist") => done("dist", dist::dist(&root, &args[1..])),
         Some("verify-tag") => done("verify-tag", verify_tag::verify_tag(&root, &args[1..])),
