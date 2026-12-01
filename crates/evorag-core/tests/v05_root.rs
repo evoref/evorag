@@ -192,7 +192,6 @@ async fn say(core: &Core, rx: &mut UnboundedReceiver<Event>, text: &str) {
     core.settle().await;
 }
 
-/// 事実への操作の相手 (v0.5 の根には事実が無いので、どの行でもよい)。
 /// 新しいデータ根は v0.5 の形式で作る (`format.version`・`min_read`・`min_write` が `0.5`)。忘れるの鍵も作る。
 ///
 /// verifies: AC-FR-219-1 (新しい根の形式の版は `0.5`)
