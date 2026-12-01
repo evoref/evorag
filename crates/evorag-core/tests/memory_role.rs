@@ -13,11 +13,14 @@ use evorag_types::api::{Command, Event, MemoryFallback, MemoryState, RoleStatus}
 use evorag_types::{ManualClock, Timestamp, UuidV7Gen};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-/// 型縛りの課題に型どおりに答え、速さの課題に答える (点検に通る)。
+/// 型縛りの課題に型どおりに答え、速さの課題に答え、B2 の型の点検 (v0.5 の根、06 §3.3) に型どおりに答える
+/// (点検に通る)。
 const GOOD: &str = r#"
   {"events": [{"delta": "{\"n\": 3}"}, {"done": {}}]},
   {"events": [{"delta": "1"}, {"wait_ms": 20}, {"delta": " 2 3"},
-              {"done": {"prompt_tokens": 300, "completion_tokens": 11}}]}"#;
+              {"done": {"prompt_tokens": 300, "completion_tokens": 11}}]},
+  {"events": [{"delta": "{\"keys\": [\"大阪\"], \"units\": [{\"s\": 1, \"l\": \"world\", \"e\": \"self\", \"a\": \"residence\", \"v\": \"大阪\", \"m\": \"fact\", \"tn\": \"current\", \"old\": \"\", \"when\": \"\"}], \"corrections\": []}"},
+              {"done": {"prompt_tokens": 120, "completion_tokens": 30}}]}"#;
 
 /// 思考を出し、型縛りの出力が空になる。思考を切る指定を足しても変わらない (点検に通らない)。
 const NEVER_OFF: &str = r#"
@@ -62,7 +65,7 @@ fn config(root: &Path, seed: u64, memory: MemoryConfig, probe_models: bool) -> C
         serde_json::json!({"enable_thinking": false}),
     );
     CoreConfig {
-        root_format: evorag_core::RootFormat::V04Bench,
+        root_format: evorag_core::RootFormat::V05,
         data_root: root.to_path_buf(),
         config_file: None,
         evorag_version: "0.0.6".into(),

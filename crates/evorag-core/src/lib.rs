@@ -1458,10 +1458,12 @@ impl Core {
         self.inner.activity.kick();
     }
 
-    /// 試験のため: 裏の処理の要る手順が無くなるまで待つ (10 秒で終わらなければ panic する)。
+    /// 試験のため: 裏の処理の要る手順が無くなるまで待つ (60 秒で終わらなければ panic する)。落ち着けばすぐに
+    /// 返るので、上限は止まった試験を見つけるためだけのもの。混んだ CI の Windows の実行機では、埋め込み・
+    /// 退避・導出の手順が 10 秒を越えて落ちることが続いたので、10 秒から上げた (2026-12-01)。
     #[doc(hidden)]
     pub async fn settle_background(&self) {
-        self.settle_background_within(std::time::Duration::from_secs(10))
+        self.settle_background_within(std::time::Duration::from_secs(60))
             .await;
     }
 
