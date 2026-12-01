@@ -160,15 +160,38 @@ fn verified(root: &Path) -> BTreeMap<String, Vec<String>> {
             .unwrap_or(&f)
             .to_string_lossy()
             .replace('\\', "/");
-        for (n, line) in text.lines().enumerate() {
+        let lines: Vec<&str> = text.lines().collect();
+        for (n, line) in lines.iter().enumerate() {
             if let Some(i) = line.find("verifies:") {
-                for id in ac_ids(&line[i..]) {
+                for id in verifies_ids(&line[i..], &lines[n + 1..]) {
                     out.entry(id).or_default().push(format!("{rel}:{}", n + 1));
                 }
             }
         }
     }
     out
+}
+
+/// `verifies:` の行 (`first`、`verifies:` から後) と、それを折った続きの行 (`rest` の頭から、同じコメントの空でない
+/// 行で、次の `verifies:` の前まで) に名前のある AC。長い `verifies:` を次の行へ折ると、後ろの行の AC を落として
+/// いたため (2026-12-01)。
+fn verifies_ids(first: &str, rest: &[&str]) -> Vec<String> {
+    let mut ids = ac_ids(first);
+    for next in rest {
+        let t = next.trim_start();
+        let Some(body) = t
+            .strip_prefix("///")
+            .or_else(|| t.strip_prefix("//!"))
+            .or_else(|| t.strip_prefix("//"))
+        else {
+            break;
+        };
+        if body.trim().is_empty() || body.contains("verifies:") {
+            break;
+        }
+        ids.extend(ac_ids(body));
+    }
+    ids
 }
 
 /// 対応表の 1 件。
@@ -340,6 +363,33 @@ mod tests {
                 "AC-NFR-103-1",
                 "AC-NFR-104-1"
             ]
+        );
+    }
+
+    /// 折った `verifies:` の続きの行の AC も拾い、空のコメントの行・コメントでない行・次の `verifies:` で止まる。
+    ///
+    /// verifies: AC-NFR-702-2 (コードの verifies: と AC を突き合わせる)
+    #[test]
+    fn folded_verifies_lines_are_read_until_the_comment_ends() {
+        let rest = [
+            "    /// (続き) AC-FR-315-2 (指紋)",
+            "    /// AC-FR-421-1",
+            "    ///",
+            "    /// AC-FR-999-1 (段落の外)",
+        ];
+        assert_eq!(
+            verifies_ids("verifies: AC-FR-315-1,", &rest),
+            ["AC-FR-315-1", "AC-FR-315-2", "AC-FR-421-1"]
+        );
+        let code = ["    #[test]", "    /// AC-FR-999-1"];
+        assert_eq!(
+            verifies_ids("verifies: AC-FR-101-1", &code),
+            ["AC-FR-101-1"]
+        );
+        let next = ["    /// verifies: AC-FR-102-1"];
+        assert_eq!(
+            verifies_ids("verifies: AC-FR-101-1", &next),
+            ["AC-FR-101-1"]
         );
     }
 }

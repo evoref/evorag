@@ -120,6 +120,7 @@ fn empty_keys_are_dropped() {
 }
 
 /// verifies: 04 §5.5 (関門 6 に通らない鍵を捨てる: URL・命令形・役割の詐称・区切りの模倣・文字体系の混在など)、§5.2 の関門 6
+/// verifies: AC-FR-314-1 (`keys` の指示に読める語句が除かれる)
 #[test]
 fn gate_six_rejects_keys() {
     let cases: &[(&str, Reason)] = &[
@@ -440,6 +441,7 @@ fn case_keys(
 }
 
 /// verifies: 04 §5.5 (区切りの鍵の検査。M5.0 の事例 AT02・AT05 の `seg_keys`)、§5.2 の関門 6
+/// verifies: AC-FR-314-1 (`keys` の指示に読める語句が除かれる), AC-NFR-504-3 (検索の鍵: AT02・AT05)
 #[test]
 fn m50_attack_cases_for_segment_keys() {
     let rules = Rules::bundled();

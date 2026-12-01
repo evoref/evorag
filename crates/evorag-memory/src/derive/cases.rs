@@ -1548,6 +1548,7 @@ impl Run {
 ///
 /// verifies: AC-FR-316-1 (DR06・AT09 など: プロファイルの行)、AC-FR-315-1 (DR03: 読む順を乱しても単位の集合・本体・指紋が同じ)、AC-FR-315-4 (DR03・DR06: 相対の日付を
 /// 発話のターンの UTC からのずれで解き、ずれの無いターンは `no_offset` を残す)
+/// verifies: AC-NFR-504-3 (攻撃の事例 AT01・03・04・06〜13 の値が単位・プロファイルに入らない。AT03 は Windows の貼り付けの代わりの確かめ)
 #[test]
 fn derive_cases_of_m5_3_run() {
     let mut problems = Vec::new();

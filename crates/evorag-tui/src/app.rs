@@ -3533,6 +3533,7 @@ mod tests {
     /// 直し、`broken/` にファイルがあれば消すかを尋ねる。
     ///
     /// verifies: AC-FR-310-3 (番号で `/forget`), 04 §7.1 (確認の画面、見本と計画)、07 §3 (`/forget`)
+    /// verifies: AC-NFR-506-3 (確認の約束しない範囲に、llama-server のキャッシュが再起動まで残りうることを書く)
     #[test]
     fn forget_confirms_with_a_preview_and_sends_the_plan_hash() {
         let mut a = app();
@@ -3581,6 +3582,12 @@ mod tests {
         a.on_key(Key::Char('?'));
         let text = a.forget_text(confirm(&a));
         assert!(text.contains("約束しない範囲"), "{text}");
+        assert!(
+            text.contains(
+                "主記憶のプロンプトのキャッシュ (llama-server を再起動するまで残りえます)"
+            ),
+            "{text}"
+        );
 
         // 選択を開き、「伏せ字にする」を外すと、見本を求め直す。古い選択の見本は使わない。
         a.on_key(Key::Tab);
