@@ -759,6 +759,8 @@ ledger = { name = "L2", seg = "S2", keys = ["引っ越し"], units = [{ sentence
 [[case.step]]
 op = { kind = "derive" }
 [[case.step]]
+expect = { profile = ["self/residence=汐見坂"] } # 削除の前の期待 (下の requests を削除の後の要求だけにする)
+[[case.step]]
 op = { kind = "delete_session", session = "B" }
 [[case.step]]
 expect = { label = "after_delete", units = [
