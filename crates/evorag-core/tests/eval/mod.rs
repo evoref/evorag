@@ -1,5 +1,6 @@
 //! 評価 (09 §5.2・§5.3) の道具: 実際の llama-server への接続、コアの設定、会話の書き込み、待ち合わせ、点検の結果の
-//! 持ち越し、事実の一覧と単位の読み出し、決定論の判定。`live_facts.rs`・`live_ttft.rs`・`longmemeval.rs` が使う。
+//! 持ち越し、事実の一覧と単位の読み出し、決定論の判定。`live_facts.rs`・`live_ttft.rs`・`live_background.rs`・
+//! `longmemeval.rs` が使う。
 //!
 //! データ根は v0.5 の根 ([`ROOT_FORMAT`]) で作る (09 §5.3: v0.5 は書き込みの経路を変えた版なので、取り込みから
 //! やり直す)。起点 (v0.4.0 のエンジン) は、コミット `03ad9ac` の別の作業ツリーで流す (08 §2.6 の「M5.5 の PR の
@@ -330,13 +331,23 @@ impl Checks {
     ///
     /// データ根を開けない・書けないとき。
     pub fn seed(&self, root: &Path) {
+        self.seed_as(root, ROOT_FORMAT);
+    }
+
+    /// [`Self::seed`] と同じに書く。データ根を `format` の形式で開く (BM-108 は、比較の台の v0.4 の形式の根にも
+    /// 書く)。
+    ///
+    /// # Panics
+    ///
+    /// データ根を開けない・書けないとき。
+    pub fn seed_as(&self, root: &Path, format: RootFormat) {
         if self.probes.is_empty() && self.threshold.is_none() {
             return;
         }
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let m = DataRootModels::open(
             root,
-            ROOT_FORMAT,
+            format,
             env!("CARGO_PKG_VERSION"),
             clock.clone(),
             Arc::new(UuidV7Gen::new(clock)),
