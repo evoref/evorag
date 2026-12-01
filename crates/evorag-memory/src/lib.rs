@@ -62,7 +62,7 @@ pub use correction::{
 pub use directive::{
     DirectiveBody, DirectiveOp, DirectiveOrigin, DirectiveRedaction, KIND_DIRECTIVE,
     LOOKUP_DIRECTIVE_ENT, LOOKUP_DIRECTIVE_TURN, LOOKUP_DIRECTIVE_VK, PrivateScope,
-    REL_DIRECTIVE_CANCELS, TurnSpan,
+    REL_DIRECTIVE_CANCELS, TurnSpan, is_forget_record,
 };
 pub use extract::{
     BUDGET_MARGIN, Batch, Counting, EXTRACT_MAX_TOKENS, EXTRACT_VERSION, ExtractJobBody,
