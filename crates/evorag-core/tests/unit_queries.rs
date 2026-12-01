@@ -913,6 +913,232 @@ fn llm_again() -> ReplayClient {
     chat(&[output(&["汐見坂"], &[unit(1, "residence", "汐見坂")])])
 }
 
+/// 一覧の住まいの値の行の値。
+fn residences(list: &evorag_types::api::UnitList) -> Vec<String> {
+    value_rows(list, "residence")
+        .into_iter()
+        .map(|r| r.1)
+        .collect()
+}
+
+/// 一覧を照会する。
+async fn show_units(core: &Core, rx: &mut UnboundedReceiver<Event>) -> evorag_types::api::UnitList {
+    core.command(Command::ShowUnits);
+    let Event::UnitsInfo { list } = event_of(rx, |e| matches!(e, Event::UnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    list
+}
+
+/// 住まいの値 `value` の行を、見本の計画のハッシュで忘れる。見本を 2 回作ってハッシュが同じことと、実行が断られない
+/// (実行の計画のハッシュが見本と同じ) ことを確かめ、実行の後の一覧を返す。
+async fn forget_residence(
+    core: &Core,
+    rx: &mut UnboundedReceiver<Event>,
+    value: &str,
+) -> evorag_types::api::UnitList {
+    let list = show_units(core, rx).await;
+    let target = value_rows(&list, "residence")
+        .into_iter()
+        .find(|r| r.1 == value)
+        .unwrap_or_else(|| panic!("no row {value}: {list:?}"))
+        .0;
+    let options = evorag_types::api::ForgetOptions {
+        redact: true,
+        history: false,
+        echo: true,
+        others: false,
+    };
+    let mut hashes = Vec::new();
+    for _ in 0..2 {
+        core.command(Command::PreviewUnitForget {
+            target: target.clone(),
+            options,
+        });
+        // 計画が収まらなければ、見本は断られる (`UnitForgetRejected`)。
+        let ev = event_of(rx, |e| {
+            matches!(
+                e,
+                Event::UnitForgetPreviewInfo { .. } | Event::UnitForgetRejected { .. }
+            )
+        })
+        .await;
+        let Event::UnitForgetPreviewInfo { preview } = ev else {
+            panic!("the preview was refused: {ev:?}");
+        };
+        hashes.push(preview.plan.clone().expect("a plan (the ends settle)"));
+    }
+    assert_eq!(hashes[0], hashes[1], "the plan hash is deterministic");
+    core.command(Command::ForgetUnit {
+        target,
+        options,
+        plan: hashes.remove(0),
+    });
+    let ev = event_of(rx, |e| {
+        matches!(
+            e,
+            Event::UnitForgotten { .. } | Event::UnitForgetRejected { .. }
+        )
+    })
+    .await;
+    let Event::UnitForgotten { list, .. } = ev else {
+        panic!("not forgotten: {ev:?}");
+    };
+    list.expect("a list")
+}
+
+/// セッションを開いて消す。削除が断られない (`error.delete_failed` にならない) ことを確かめ、導き直した後の一覧を返す。
+async fn delete_settled(
+    core: &Core,
+    rx: &mut UnboundedReceiver<Event>,
+    session: Id,
+) -> evorag_types::api::UnitList {
+    core.command(Command::OpenSession { id: session });
+    event_of(rx, |e| matches!(e, Event::SessionOpened { .. })).await;
+    core.command(Command::DeleteSession);
+    let ev = event_of(rx, |e| {
+        matches!(e, Event::SessionDeleted { .. } | Event::Rejected { .. })
+    })
+    .await;
+    assert!(
+        matches!(ev, Event::SessionDeleted { .. }),
+        "the delete was refused: {ev:?}"
+    );
+    run_background(core).await;
+    show_units(core, rx).await
+}
+
+/// 港南台 (A) → 汐見坂 (B、引っ越し) → 霧笛町 (C、手がかりなし。Contested) の根。セッション B の ID。
+fn seed_later_contested(root: &Path) -> (Id, ReplayClient) {
+    let seed = Seed::open(root, NOW - 90 * MIN, 1);
+    seed.probe();
+    let a = seed.session("住まい");
+    seed.pair(a, "私は港南台に住んでいます。", "いい街ですね。");
+    seed.clock.advance(10 * MIN);
+    let b = seed.session("引っ越し");
+    seed.pair(b, "先月、汐見坂に引っ越しました。", "新しい街ですね。");
+    seed.clock.advance(10 * MIN);
+    let c = seed.session("近況");
+    seed.pair(c, "霧笛町に住んでるよ。", "そうなんですね。");
+    let llm = chat(&[
+        output(&["港南台"], &[unit(1, "residence", "港南台")]),
+        output(&["引っ越し"], &[unit(1, "residence", "汐見坂")]),
+        output(&["霧笛町"], &[unit(1, "residence", "霧笛町")]),
+    ]);
+    (b, llm)
+}
+
+/// 今の値より後に言った `Contested` の値がある組で今の値を忘れる・消す: 計画が収まり (見本と実行のハッシュが同じで
+/// 実行でき、削除は断られない)、前の値は戻らず、後に言った値が今の値になる (事例 FG25・FG27 のコアの経路)。
+///
+/// verifies: AC-FR-317-1, AC-FR-309-4, 04 §7.4 (「`end` を足すとき」: 根拠がすべて位置より後の値・止め方), 04 §7.1 (見本と計画、セッションの削除)
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_or_deleting_with_a_later_contested_value_settles() {
+    // 忘れる。
+    let dir = TempDir::new("unit-forget-later-contested");
+    let root = dir.path().to_path_buf();
+    let (_, llm) = seed_later_contested(&root);
+    let (core, mut rx) = start(&root, NOW, &llm).await;
+    run_background(&core).await;
+    let list = show_units(&core, &mut rx).await;
+    assert_eq!(residences(&list), ["汐見坂", "霧笛町"], "{list:?}");
+    let list = forget_residence(&core, &mut rx, "汐見坂").await;
+    assert_eq!(residences(&list), ["霧笛町"], "{list:?}");
+    core.shutdown().await;
+
+    // 汐見坂のセッションを消す。
+    let dir = TempDir::new("unit-delete-later-contested");
+    let root = dir.path().to_path_buf();
+    let (b, llm) = seed_later_contested(&root);
+    let (core, mut rx) = start(&root, NOW, &llm).await;
+    run_background(&core).await;
+    let list = delete_settled(&core, &mut rx, b).await;
+    core.shutdown().await;
+    assert_eq!(residences(&list), ["霧笛町"], "{list:?}");
+}
+
+/// 港南台 (A) → 汐見坂 (B、引っ越し) の根で港南台を戻す (`revert`)。セッション A の ID と、起動したコア。
+async fn seed_reverted(root: &Path) -> (Id, Core, UnboundedReceiver<Event>) {
+    let a = {
+        let seed = Seed::open(root, NOW - 90 * MIN, 1);
+        seed.probe();
+        let a = seed.session("住まい");
+        seed.pair(a, "私は港南台に住んでいます。", "いい街ですね。");
+        seed.clock.advance(10 * MIN);
+        let b = seed.session("引っ越し");
+        seed.pair(b, "先月、汐見坂に引っ越しました。", "新しい街ですね。");
+        a
+    };
+    let llm = chat(&[
+        output(&["港南台"], &[unit(1, "residence", "港南台")]),
+        output(&["引っ越し"], &[unit(1, "residence", "汐見坂")]),
+    ]);
+    let (core, mut rx) = start(root, NOW, &llm).await;
+    run_background(&core).await;
+    core.command(Command::ShowUnitHistory {
+        group: FactGroupKey {
+            subject: FactSubject::User,
+            attribute: "residence".into(),
+        },
+    });
+    let Event::UnitHistoryInfo { history } =
+        event_of(&mut rx, |e| matches!(e, Event::UnitHistoryInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    core.command(Command::RevertUnit {
+        target: history.items[0].key.clone(),
+    });
+    let list = updated(&mut rx).await;
+    assert_eq!(residences(&list), ["港南台"], "{list:?}");
+    (a, core, rx)
+}
+
+/// 戻した値を忘れる・消す: 計画が収まり (見本と実行のハッシュが同じで実行でき、削除は断られない)、退けた値 (汐見坂)
+/// は戻すの指示の位置で終わって今の値にならない (事例 GV07・GV08 のコアの経路)。
+///
+/// verifies: AC-FR-317-1, AC-FR-309-4, 04 §7.4 (「`end` を足すとき」: 採る・戻すの指示の位置), 04 §7.1 (見本と計画、セッションの削除), 04 §7.5 (revert)
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_or_deleting_a_reverted_value_settles() {
+    // 忘れる。
+    let dir = TempDir::new("unit-forget-reverted");
+    let root = dir.path().to_path_buf();
+    let (_, core, mut rx) = seed_reverted(&root).await;
+    let list = forget_residence(&core, &mut rx, "港南台").await;
+    assert!(residences(&list).is_empty(), "{list:?}");
+    let ends: Vec<DirectiveBody> = core
+        .records(evorag_memory::KIND_DIRECTIVE)
+        .into_iter()
+        .filter_map(|e| e.body_as::<DirectiveBody>().ok())
+        .filter(|b| b.op() == DirectiveOp::End)
+        .collect();
+    let reverts: Vec<Id> = core
+        .records(evorag_memory::KIND_DIRECTIVE)
+        .into_iter()
+        .filter(|e| {
+            e.body_as::<DirectiveBody>()
+                .is_ok_and(|b| b.op() == DirectiveOp::Revert)
+        })
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(
+        ends[0].turn,
+        reverts.first().copied(),
+        "ended at the revert"
+    );
+    core.shutdown().await;
+
+    // 戻した値のセッションを消す。
+    let dir = TempDir::new("unit-delete-reverted");
+    let root = dir.path().to_path_buf();
+    let (a, core, mut rx) = seed_reverted(&root).await;
+    let list = delete_settled(&core, &mut rx, a).await;
+    core.shutdown().await;
+    assert!(residences(&list).is_empty(), "{list:?}");
+}
+
 /// 忘れるで伏せ字にしたターンのチャンクは、起動し直さなくても今の改訂の番号で作り直され、語彙の索引に入る
 /// (前の番号のチャンクは索引から除かれる)。
 ///

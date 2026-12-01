@@ -42,8 +42,8 @@ use crate::b3::{Dictionary, Rules};
 use crate::corrections::{CORRECTION_V1, find_holes};
 use crate::directive::{DirectiveBody, DirectiveOp, DirectiveOrigin, PrivateScope};
 use crate::govern::{
-    ForgetOptions, ForgetWorld, Planned, TurnView, adopt_body, plan_ends, plan_forget,
-    plan_lost_privates, private_body, privates_on, release_body,
+    ForgetOptions, ForgetWorld, Planned, PlannedEnd, PlannedPrivate, Settle, TurnView, Unsettled,
+    adopt_body, plan_forget, private_body, privates_on, release_body, settle_ends,
 };
 use crate::ledger::{ByteRange, CALL_SEGMENT, CorrInput, LedgerBody, LedgerOutput, SentenceSpan};
 use crate::ledger_select::{Stage, StoredLedger};
@@ -58,22 +58,9 @@ const KEY: ForgetKey = ForgetKey::from_bytes_const([7; 32]);
 /// 新しい導出で意味を持たないので除く事例 (ID と理由)。v0.3 の事例は、すべて読み替えて通す。
 const EXCLUDED: &[(&str, &str)] = &[];
 
-/// 今の実装で通らない事例 (ID と見立て)。どちらも、導き直すと `Live` になる値の根拠が、`end` の位置 (除いた候補の
-/// 根拠の最も新しいターン) より後にしか無いので、足した `end` が効かず、`plan_ends` が同じ `end` を返し続けて
-/// 計画が収まらない (core の `ledgers::forget` の忘れると削除の計画も同じ繰り返しで、`the forget ends do not
-/// settle`・`the delete ends do not settle` で断る)。04 §7.4 の「組ごとに、除いた候補の数で止まる」の止め方が
-/// 実装に無い。v0.3 の期待 (新しい矛盾の値が今の値になる) は、04 §7.4 の位置の決め方 (後で言った値を巻き込まない)
-/// とも合うので、期待は変えない。
-const KNOWN_GAPS: &[(&str, &str)] = &[
-    (
-        "C21",
-        "今の値のセッションを消すと、より新しい Contested の値が Live になり、効かない end を足し続ける",
-    ),
-    (
-        "C34",
-        "今の値を忘れると、より新しい Contested の値が Live になり、効かない end を足し続ける",
-    ),
-];
+/// 今の実装で通らない事例 (ID と見立て)。C21・C34 (今の値を消すと、より新しい `Contested` の値が `Live` になる) は、
+/// 04 §7.4 の「根拠がすべて位置より後の値には `end` を足さない」と止め方 (`govern::settle_ends`) で塞いだ。
+const KNOWN_GAPS: &[(&str, &str)] = &[];
 
 fn cases() -> Vec<Table> {
     let dir = std::env::var_os("CARGO_MANIFEST_DIR")
@@ -502,22 +489,36 @@ impl Run {
         self.turns.retain(|t| t.session != session);
         self.ledgers.retain(|t, _| !gone.contains(t));
         self.outputs.retain(|t, _| !gone.contains(t));
-        for _ in 0..8 {
-            let after = self.derive();
-            let ends = plan_ends(&before, &after, &KEY, DirectiveOrigin::Delete);
-            let privates = plan_lost_privates(&before, &after, &KEY, DirectiveOrigin::Delete);
-            if ends.is_empty() && privates.is_empty() {
-                return;
-            }
-            for b in ends
-                .iter()
-                .map(|e| e.body())
-                .chain(privates.iter().map(|p| p.body()))
-            {
-                self.push_directive(b);
-            }
+        let existing = self.directives.clone();
+        let settled = settle_ends(
+            Settle {
+                before: &before,
+                key: &KEY,
+                origin: DirectiveOrigin::Delete,
+                privates: true,
+                directives: &existing,
+            },
+            |ends, privates| {
+                for b in ends
+                    .iter()
+                    .map(PlannedEnd::body)
+                    .chain(privates.iter().map(PlannedPrivate::body))
+                {
+                    self.push_directive(b);
+                }
+                self.derive()
+            },
+        );
+        self.settled(settled.map(|s| s.fallback), "delete");
+    }
+
+    /// 繰り返しの結果を確かめる: 受け皿は想定の外なので、事例では使わない (04 §7.4)。
+    fn settled(&mut self, fallback: Result<usize, Unsettled>, op: &str) {
+        match fallback {
+            Ok(0) => {}
+            Ok(n) => self.fail(format!("the {op} ends used the fallback {n} times")),
+            Err(_) => self.fail(format!("the {op} ends do not settle")),
         }
-        self.fail("the delete ends do not settle".to_owned());
     }
 
     /// `forget`: 計画を作って当て (伏せ字・指示・台帳の掃除)、導き直して `end` を足す (04 §7.1〜§7.4)。
@@ -610,19 +611,25 @@ impl Run {
                 x.1 = l.body.clone();
             }
         }
-        for _ in 0..8 {
-            let after = self.derive();
-            let ends = plan_ends(&before, &after, &KEY, DirectiveOrigin::User);
-            if ends.is_empty() {
-                return;
-            }
-            for e in ends {
-                let mut b = e.body();
-                b.cause = Some(id);
-                self.push_directive(b);
-            }
-        }
-        self.fail("the forget ends do not settle".to_owned());
+        let existing = self.directives.clone();
+        let settled = settle_ends(
+            Settle {
+                before: &before,
+                key: &KEY,
+                origin: DirectiveOrigin::User,
+                privates: false,
+                directives: &existing,
+            },
+            |ends, _| {
+                for e in ends {
+                    let mut b = e.body();
+                    b.cause = Some(id);
+                    self.push_directive(b);
+                }
+                self.derive()
+            },
+        );
+        self.settled(settled.map(|s| s.fallback), "forget");
     }
 
     fn expect(&mut self, e: &Table) {

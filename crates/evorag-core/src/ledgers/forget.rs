@@ -2,15 +2,16 @@
 //!
 //! 計画は、記録した単位ではなく、今の入力で導いた結果で立てる (04 §7.4 の「比べ方の細目」)。計画を当てた入力
 //! (足した忘れるの指示・伏せ字の後のターン・掃除した台帳) をメモリの上で導き直し、終える値 (`end`) が出なく
-//! なるまで繰り返す (`end` を足すと導き直しの結果が変わりうるため、最大 [`END_ROUNDS`] 回)。見本は、この結果から
-//! 作る。計画のハッシュ ([`plan_hash`]) は、見本と実行の間に計画が変わっていないかを確かめる。
+//! なるまで繰り返す (`end` を足すと導き直しの結果が変わりうるため。止め方と受け皿は 04 §7.4 の「`end` を足すとき」で、
+//! 純粋な関数 [`settle_ends`] が決める)。見本は、この結果から作る。計画のハッシュ ([`plan_hash`]) は、見本と実行の
+//! 間に計画が変わっていないかを確かめる。
 
 use std::collections::{BTreeMap, HashMap};
 
 use evorag_memory::derive::{Derived, DerivedUnit, GateCache};
 use evorag_memory::govern::{
-    ForgetOptions, ForgetPlan, ForgetWarning, ForgetWorld, Planned, PlannedEnd, TurnView,
-    affected_units, find_unit, plan_ends, plan_forget, plan_hash, unit_ref,
+    ForgetOptions, ForgetPlan, ForgetWarning, ForgetWorld, Planned, PlannedEnd, PlannedPrivate,
+    Settle, TurnView, affected_units, find_unit, plan_forget, plan_hash, settle_ends, unit_ref,
 };
 use evorag_memory::{DirectiveBody, DirectiveOrigin, LedgerBody, TurnRole, turn_rev};
 use evorag_types::Id;
@@ -21,9 +22,6 @@ use super::derive::{
 };
 use super::keys::Choice;
 use crate::Inner;
-
-/// 終える値を足して導き直す回数の上限。
-const END_ROUNDS: usize = 8;
 
 /// 計画の結果。
 pub(crate) enum Outcome {
@@ -198,75 +196,95 @@ pub(crate) fn plan(
         }
         revs_after.insert(t.id, t.rev_after);
     }
+    // 終える値 (`end`、きっかけは忘れるの指示) を足して導き直すことを、足すものが無くなるまで繰り返す (止め方と受け皿
+    // は 04 §7.4 の「`end` を足すとき」)。
     let mut ends: Vec<(Id, DirectiveBody)> = Vec::new();
-    let mut planned_ends: Vec<PlannedEnd> = Vec::new();
-    for _ in 0..END_ROUNDS {
-        let after = derive_from(
-            &basis,
-            &by_segment,
-            &turns_after,
-            &directives,
-            &revs_after,
-            &mut cache,
+    let settled = settle_ends(
+        Settle {
+            before: &before,
+            key: &key,
+            origin: DirectiveOrigin::User,
+            privates: false,
+            directives: &snap.directives,
+        },
+        |found, _| {
+            for e in found {
+                let mut b = e.body();
+                b.cause = Some(id);
+                let eid = inner.ids.next_id();
+                directives.push((eid, b.clone()));
+                ends.push((eid, b));
+            }
+            derive_from(
+                &basis,
+                &by_segment,
+                &turns_after,
+                &directives,
+                &revs_after,
+                &mut cache,
+            )
+        },
+    )
+    .map_err(|_| "the forget ends do not settle".to_owned())?;
+    log_fallback("forget", settled.fallback);
+    let after = settled.after;
+    let affected: Vec<DerivedUnit> = affected_units(&before, &after, &plan.forgotten)
+        .into_iter()
+        .cloned()
+        .collect();
+    let affected_ids: Vec<Id> = affected.iter().map(|u| u.id).collect();
+    // 受け皿の `end` は位置を持たない (`None`) ので、ハッシュに新しく作る ID は入らない (見本と実行で同じ)。
+    let hash = plan_hash(&plan, &affected_ids, &settled.ends);
+    let forgotten = plan
+        .forgotten
+        .iter()
+        .filter_map(|f| before.units.iter().find(|u| u.id == *f).cloned())
+        .collect();
+    let before_texts = snap
+        .turns
+        .iter()
+        .filter(|t| {
+            plan.turns.iter().any(|r| r.id == t.envelope.id)
+                || plan
+                    .directive
+                    .hidden
+                    .iter()
+                    .any(|h| h.turn == t.envelope.id)
+        })
+        .map(|t| (t.envelope.id, (t.body.role, t.body.text.clone())))
+        .collect();
+    let mut hidden: Vec<(Id, u32)> = plan
+        .directive
+        .hidden
+        .iter()
+        .map(|h| (h.turn, h.rev))
+        .collect();
+    hidden.sort_unstable();
+    hidden.dedup();
+    Ok(Outcome::Ready(Box::new(Ready {
+        facts,
+        id,
+        plan,
+        ends,
+        forgotten,
+        affected,
+        after,
+        before_texts,
+        hash,
+        old: snap.units.clone(),
+        hidden,
+    })))
+}
+
+/// 受け皿を使った件数をログに残す (値は書かない、04 §7.4・NFR-502)。
+fn log_fallback(op: &str, count: usize) {
+    if count > 0 {
+        tracing::warn!(
+            op,
+            count,
+            "ends were settled by the fallback (ended at the time of the operation)"
         );
-        let found = plan_ends(&before, &after, &key, DirectiveOrigin::User);
-        if found.is_empty() {
-            let affected: Vec<DerivedUnit> = affected_units(&before, &after, &plan.forgotten)
-                .into_iter()
-                .cloned()
-                .collect();
-            let affected_ids: Vec<Id> = affected.iter().map(|u| u.id).collect();
-            let hash = plan_hash(&plan, &affected_ids, &planned_ends);
-            let forgotten = plan
-                .forgotten
-                .iter()
-                .filter_map(|f| before.units.iter().find(|u| u.id == *f).cloned())
-                .collect();
-            let before_texts = snap
-                .turns
-                .iter()
-                .filter(|t| {
-                    plan.turns.iter().any(|r| r.id == t.envelope.id)
-                        || plan
-                            .directive
-                            .hidden
-                            .iter()
-                            .any(|h| h.turn == t.envelope.id)
-                })
-                .map(|t| (t.envelope.id, (t.body.role, t.body.text.clone())))
-                .collect();
-            let mut hidden: Vec<(Id, u32)> = plan
-                .directive
-                .hidden
-                .iter()
-                .map(|h| (h.turn, h.rev))
-                .collect();
-            hidden.sort_unstable();
-            hidden.dedup();
-            return Ok(Outcome::Ready(Box::new(Ready {
-                facts,
-                id,
-                plan,
-                ends,
-                forgotten,
-                affected,
-                after,
-                before_texts,
-                hash,
-                old: snap.units.clone(),
-                hidden,
-            })));
-        }
-        for e in found {
-            let mut b = e.body();
-            b.cause = Some(id);
-            let eid = inner.ids.next_id();
-            directives.push((eid, b.clone()));
-            ends.push((eid, b));
-            planned_ends.push(e);
-        }
     }
-    Err("the forget ends do not settle".to_owned())
 }
 
 /// 計画に渡すターン (台帳の根拠のターンのセッションの、読めたターン)。
@@ -320,7 +338,8 @@ pub(crate) fn label(u: &DerivedUnit) -> UnitLabel {
 /// セッション `session` を消すときに、同じ依頼で足す指示 (04 §7.1 の「セッションの削除」、§7.4・§7.5)。消した後の
 /// 入力 (そのセッションのターンと、それを出典に持つ台帳を除く) をメモリの上で導き直し、今の値が消えて前の値が戻る
 /// 組の `end` (`origin` は `delete`) と、後継でなくなって private でなくなる値の「この値だけ」の private を、足すもの
-/// が無くなるまで繰り返して求める (足すと導き直しの結果が変わりうるため、最大 [`END_ROUNDS`] 回)。ID と本体。
+/// が無くなるまで繰り返して求める ([`settle_ends`]。止め方と受け皿は 04 §7.4 の「`end` を足すとき」)。ID と本体。
+/// 受け皿でも収まらなければ `Err` (削除を断る)。
 pub(crate) fn delete_directives(
     inner: &Inner,
     session: Id,
@@ -369,34 +388,35 @@ pub(crate) fn delete_directives(
     });
     let mut directives = snap.directives.clone();
     let mut out: Vec<(Id, DirectiveBody)> = Vec::new();
-    for _ in 0..END_ROUNDS {
-        let after = derive_from(
-            &basis,
-            &ledgers,
-            &turns_after,
-            &directives,
-            &revs,
-            &mut cache,
-        );
-        let ends = plan_ends(&before, &after, &key, DirectiveOrigin::Delete);
-        let privates = evorag_memory::govern::plan_lost_privates(
-            &before,
-            &after,
-            &key,
-            DirectiveOrigin::Delete,
-        );
-        if ends.is_empty() && privates.is_empty() {
-            return Ok(out);
-        }
-        for b in ends.iter().map(PlannedEnd::body).chain(
-            privates
+    let settled = settle_ends(
+        Settle {
+            before: &before,
+            key: &key,
+            origin: DirectiveOrigin::Delete,
+            privates: true,
+            directives: &snap.directives,
+        },
+        |ends, privates| {
+            for b in ends
                 .iter()
-                .map(evorag_memory::govern::PlannedPrivate::body),
-        ) {
-            let id = inner.ids.next_id();
-            directives.push((id, b.clone()));
-            out.push((id, b));
-        }
-    }
-    Err("the delete ends do not settle".to_owned())
+                .map(PlannedEnd::body)
+                .chain(privates.iter().map(PlannedPrivate::body))
+            {
+                let id = inner.ids.next_id();
+                directives.push((id, b.clone()));
+                out.push((id, b));
+            }
+            derive_from(
+                &basis,
+                &ledgers,
+                &turns_after,
+                &directives,
+                &revs,
+                &mut cache,
+            )
+        },
+    )
+    .map_err(|_| "the delete ends do not settle".to_owned())?;
+    log_fallback("delete", settled.fallback);
+    Ok(out)
 }

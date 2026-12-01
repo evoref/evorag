@@ -3194,6 +3194,16 @@ impl Run {
             self.fail(format!("ends: {} ends, want {}", ends.len(), want.len()));
         }
         let key = self.key.clone().expect("a key");
+        // 採る・戻すの指示の ID (04 §7.4: `end` の位置になりうる)。
+        let adoptions: BTreeMap<Id, &str> = self
+            .directives()
+            .into_iter()
+            .filter_map(|(id, b)| match b.op() {
+                DirectiveOp::Accept => Some((id, "(accept)")),
+                DirectiveOp::Revert => Some((id, "(revert)")),
+                _ => None,
+            })
+            .collect();
         for w in want {
             let w = w.as_table().expect("an end");
             let aspect = str_of(w, "aspect").expect("aspect");
@@ -3205,7 +3215,9 @@ impl Run {
             let found = ends.iter().any(|(id, b)| {
                 let at_name = match b.turn {
                     None => "(self)".to_owned(),
-                    Some(t) => self.name_of_turn(t),
+                    Some(t) => adoptions
+                        .get(&t)
+                        .map_or_else(|| self.name_of_turn(t), |n| (*n).to_owned()),
                 };
                 let _ = id;
                 (if free {
@@ -4854,6 +4866,48 @@ async fn fg24_deleting_the_session_that_ended_a_free_aspect_value() {
     run_case("forget.toml", "FG24").await;
 }
 
+/// 今の値を忘れると前の値は `end` で終わり、今の値より後に言った `Contested` の値は `Live` になる (その値には `end` を
+/// 足さず、忘れるは断られない)。伏せ字にしてもしなくても、起動し直しても同じ。
+///
+/// verifies: AC-FR-317-1, AC-FR-318-3, 04 §7.4 (end を足すとき: 根拠がすべて位置より後の値・止め方), 10 OQ-49
+#[tokio::test(flavor = "multi_thread")]
+async fn fg25_a_later_contested_value_becomes_live_after_a_forget() {
+    run_case("forget.toml", "FG25").await;
+}
+
+/// 今の値と後に言った `Contested` の値だけの組で今の値を忘れると、`Contested` の値が `Live` になり `end` は足さない。
+///
+/// verifies: AC-FR-317-1, AC-FR-318-3, 04 §7.4 (end を足すとき), 10 OQ-49
+#[tokio::test(flavor = "multi_thread")]
+async fn fg26_forgetting_the_current_value_promotes_a_later_contested_value() {
+    run_case("forget.toml", "FG26").await;
+}
+
+/// FG25 をセッションの削除で: 削除は断られず、前の値は `end` (origin = delete) で終わり、後の値が `Live` になる。
+///
+/// verifies: AC-FR-309-4, AC-FR-317-1, AC-FR-318-3, 04 §7.1 (セッションの削除), 04 §7.4 (end を足すとき)
+#[tokio::test(flavor = "multi_thread")]
+async fn fg27_deleting_the_current_value_with_a_later_contested_value() {
+    run_case("forget.toml", "FG27").await;
+}
+
+/// FG26 をセッションの削除で: 削除は断られず、後の `Contested` の値が `Live` になり `end` は足さない。
+///
+/// verifies: AC-FR-309-4, AC-FR-317-1, 04 §7.1 (セッションの削除), 04 §7.4 (end を足すとき)
+#[tokio::test(flavor = "multi_thread")]
+async fn fg28_deleting_the_current_value_promotes_a_later_contested_value() {
+    run_case("forget.toml", "FG28").await;
+}
+
+/// 置き換えた値を忘れると、`end` の前後に根拠のある前の値は終わり、後で今の値になった値に対して `Contested` に残る。
+/// 繰り返しは上限の内で収まる。
+///
+/// verifies: AC-FR-317-1, AC-FR-318-3, 04 §7.4 (end を足すとき: 位置・止め方), 04 §5.3 (同じ単位の言い直し)
+#[tokio::test(flavor = "multi_thread")]
+async fn fg29_a_restated_previous_value_stays_contested() {
+    run_case("forget.toml", "FG29").await;
+}
+
 /// 伏せ字にしない忘れる: 本文は残り、台帳・単位・鍵・プロファイル・添える往復に値が出ず、次の区切りで同じ値が出ても
 /// 覚えない。`unblock` の後に言った値だけを覚える。
 ///
@@ -4977,6 +5031,30 @@ async fn gv05_revert_then_a_newer_value() {
 #[tokio::test(flavor = "multi_thread")]
 async fn gv06_deleting_keeps_the_successor_private() {
     run_case("governance.toml", "GV06").await;
+}
+
+/// 戻した値を忘れると、退けた値は戻すの指示の位置で `end` で終わり `Live` にならない。
+///
+/// verifies: AC-FR-317-1, AC-FR-318-3, 04 §7.4 (end を足すとき: 採る・戻すの指示の位置), 04 §7.5 (revert)
+#[tokio::test(flavor = "multi_thread")]
+async fn gv07_forgetting_a_reverted_value() {
+    run_case("governance.toml", "GV07").await;
+}
+
+/// 戻した値のセッションを消すと、退けた値は戻すの指示の位置で `end` (origin = delete) で終わる。削除は断られない。
+///
+/// verifies: AC-FR-309-4, AC-FR-317-1, 04 §7.1 (セッションの削除), 04 §7.4 (end を足すとき: 採る・戻すの指示の位置)
+#[tokio::test(flavor = "multi_thread")]
+async fn gv08_deleting_a_reverted_value() {
+    run_case("governance.toml", "GV08").await;
+}
+
+/// 採った値を忘れると、前の値は採るの指示の位置で終わり、採らなかった `Contested` の値は `Contested` のまま。
+///
+/// verifies: AC-FR-317-1, AC-FR-318-3, 04 §7.4 (end を足すとき: 採る・戻すの指示の位置), 04 §7.5 (accept)
+#[tokio::test(flavor = "multi_thread")]
+async fn gv09_forgetting_an_accepted_value_keeps_the_others_contested() {
+    run_case("governance.toml", "GV09").await;
 }
 
 /// 辞書の版を上げる前まで: 自由記述の属性の private が当たり、伏せ字にしない忘れるの値が単位から消える (辞書の版を

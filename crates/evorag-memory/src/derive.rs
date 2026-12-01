@@ -244,6 +244,16 @@ pub struct DerivedUnit {
     pub private_by: Option<(Id, PrivateHit)>,
 }
 
+/// 採る・戻すの指示が、畳みで今の値にした単位 1 つ (04 §7.4 の「`end` を足すとき」: 今の結果では当たり、導き直すと
+/// 当たらなくなる採る・戻すの指示の ID を、終える位置に含める)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Adopted {
+    /// 採る・戻すの指示の ID。
+    pub directive: Id,
+    /// 今の値にした単位の ID。
+    pub unit: Id,
+}
+
 /// 導出の結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Derived {
@@ -251,6 +261,9 @@ pub struct Derived {
     pub units: Vec<DerivedUnit>,
     pub counts: Counts,
     pub cache: CacheStats,
+    /// 採る・戻すの指示が当たった単位 (指示の ID の順)。メモリの上の結果だけに持ち、単位の本体と導出の指紋には
+    /// 入れない (記録の形を変えない)。
+    pub adopted: Vec<Adopted>,
 }
 
 impl Derived {
@@ -566,7 +579,7 @@ pub fn derive(inputs: &Inputs<'_>, cache: &mut GateCache) -> Derived {
     }
     cache.map = used;
 
-    let folded = fold::Folder::new(
+    let (folded, mut adopted) = fold::Folder::new(
         &cands,
         &corrections,
         &texts,
@@ -580,10 +593,12 @@ pub fn derive(inputs: &Inputs<'_>, cache: &mut GateCache) -> Derived {
         .map(|u| finish(inputs.directives, u))
         .collect();
     units.sort_by_key(|u| u.id);
+    adopted.sort_unstable();
     Derived {
         units,
         counts,
         cache: stats,
+        adopted,
     }
 }
 
