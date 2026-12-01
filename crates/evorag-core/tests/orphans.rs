@@ -6,10 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use evorag_core::rebind::DataRootModels;
-use evorag_core::{Core, CoreConfig, PromptLanguage};
+use evorag_core::{Core, CoreConfig, PromptLanguage, RootFormat};
 use evorag_llm::Generation;
 use evorag_llm::replay::ReplayClient;
-use evorag_memory::{KIND_NOTE, ModelProbeBody, NoteBody, SEGMENT_QUIET_MS};
+use evorag_memory::{
+    KIND_PROPOSAL, KIND_SEGMENT, LedgerBody, ModelProbeBody, SEGMENT_QUIET_MS, SegmentBody,
+};
 use evorag_store::Read;
 use evorag_store::testutil::TempDir;
 use evorag_types::api::{Command, Event, TurnView};
@@ -52,10 +54,15 @@ fn chat_key() -> String {
 
 /// 起動の前に、応答のモデルの点検の結果を書いておく (型縛りを使えるか)。
 fn prepare(root: &Path, structured_ok: bool) {
+    prepare_as(root, structured_ok, RootFormat::V05);
+}
+
+/// 形式 `format` の根に、応答のモデルの点検の結果を書いておく。
+fn prepare_as(root: &Path, structured_ok: bool, format: RootFormat) {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_640_000_000)));
     let m = DataRootModels::open(
         root,
-        evorag_core::RootFormat::V04Bench,
+        format,
         "0.0.6",
         clock.clone(),
         Arc::new(UuidV7Gen::with_seed(clock, 3)),
@@ -67,14 +74,20 @@ fn prepare(root: &Path, structured_ok: bool) {
         build_info: "b1-test".into(),
         structured_ok: Some(structured_ok),
         thinking_off: Some(true),
+        // v0.5 の根の chat の点検は、B2 の型の点検も含む (06 §3.3)。
+        b2_ok: Some(structured_ok),
         ..ModelProbeBody::default()
     })
     .unwrap();
 }
 
 fn config(root: &Path, clock: Arc<ManualClock>) -> CoreConfig {
+    config_as(root, clock, RootFormat::V05)
+}
+
+fn config_as(root: &Path, clock: Arc<ManualClock>, format: RootFormat) -> CoreConfig {
     CoreConfig {
-        root_format: evorag_core::RootFormat::V04Bench,
+        root_format: format,
         data_root: root.to_path_buf(),
         config_file: None,
         evorag_version: "0.0.6".into(),
@@ -130,30 +143,6 @@ async fn say(core: &Core, rx: &mut UnboundedReceiver<Event>, text: &str) -> Turn
     turn.clone()
 }
 
-#[allow(dead_code)]
-fn notes(root: &Path) -> Vec<NoteBody> {
-    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
-    let (store, _) = evorag_store::Store::open(evorag_store::OpenOptions {
-        data_root: root.to_path_buf(),
-        evorag_version: "0.0.6".into(),
-        kinds: evorag_memory::kinds(),
-        clock: clock.clone(),
-        ids: Arc::new(UuidV7Gen::with_seed(clock, 1)),
-        config_file: None,
-    })
-    .unwrap();
-    let rtx = store.read().unwrap();
-    let mut out = Vec::new();
-    rtx.for_each(KIND_NOTE, |r| {
-        if let Read::Ok(e) = r {
-            out.push(e.body_as().unwrap());
-        }
-        true
-    })
-    .unwrap();
-    out
-}
-
 fn embedder() -> ReplayClient {
     ReplayClient::from_json(
         r#"{
@@ -167,14 +156,34 @@ fn embedder() -> ReplayClient {
 }
 
 fn open(root: &Path, clock: Arc<ManualClock>, seed: u64) -> evorag_store::Store {
-    evorag_store::Store::open(evorag_store::OpenOptions {
-        data_root: root.to_path_buf(),
-        evorag_version: "0.0.6".into(),
-        kinds: evorag_memory::kinds(),
-        clock: clock.clone(),
-        ids: Arc::new(UuidV7Gen::with_seed(clock, seed)),
-        config_file: None,
-    })
+    open_as(root, clock, seed, RootFormat::V05)
+}
+
+/// 形式 `format` の根を開く。
+fn open_as(
+    root: &Path,
+    clock: Arc<ManualClock>,
+    seed: u64,
+    format: RootFormat,
+) -> evorag_store::Store {
+    let (kinds, plan) = match format {
+        RootFormat::V05 => evorag_memory::v05_root(),
+        RootFormat::V04Bench => (
+            evorag_memory::kinds(),
+            evorag_store::migrate::FormatPlan::current(),
+        ),
+    };
+    evorag_store::Store::open_with(
+        evorag_store::OpenOptions {
+            data_root: root.to_path_buf(),
+            evorag_version: "0.0.6".into(),
+            kinds,
+            clock: clock.clone(),
+            ids: Arc::new(UuidV7Gen::with_seed(clock, seed)),
+            config_file: None,
+        },
+        plan,
+    )
     .unwrap()
     .0
 }
@@ -187,23 +196,44 @@ fn file_contains(file: &Path, text: &str) -> bool {
 
 const T0: i64 = 1_762_650_000_000;
 const DAY: i64 = 86_400_000;
-/// 消すセッションのノートの鍵 (退避に残っていないことを、この文字で確かめる)。
+/// 消すセッションの区切りの台帳の鍵 (退避に残っていないことを、この文字で確かめる)。
 const MARK: &str = "孤立した鍵の印";
 
+/// 区切りの呼び出し (B2) の答え: 鍵 `key` だけで、単位と訂正の無い台帳。
+fn b2_keys(key: &str) -> String {
+    reply(&format!(
+        r#"{{"keys": [{}], "units": [], "corrections": []}}"#,
+        serde_json::to_string(key).unwrap()
+    ))
+}
+
+/// 区切りの呼び出し (B2) の要求か (応答の型の名前で見分ける)。
+fn is_b2(r: &evorag_llm::ChatRequest) -> bool {
+    r.extra
+        .get("response_format")
+        .and_then(|f| f.pointer("/json_schema/name"))
+        .and_then(|n| n.as_str())
+        == Some("b2_segment")
+}
+
+/// v0.5 の根では、古い版の知らない派生の記録を、ノートと訂正の記録 (旧エンジン) の代わりに、区切りと区切りの
+/// 台帳 (04 §5.2.1) で確かめる。
+///
 /// verifies: AC-NFR-307-2 (v0.1.2 でセッションを消した後に v0.2 で開くと、出典の無くなった派生の記録と想起への
 /// 操作が DB と退避から消え、索引から除かれる。v0.1.2 で足した会話はチャンクと埋め込みが作られる)
 #[tokio::test(flavor = "multi_thread")]
 async fn records_left_by_an_older_version_are_cleaned_up() {
     let dir = TempDir::new("orphans");
     prepare(dir.path(), true);
-    // 1. v0.2 で 2 つのセッションに会話し、ノートと埋め込みを作る (ノートは新しいセッションから作る)。
+    // 1. 2 つのセッションに会話し、区切りの台帳と埋め込みを作る (区切りの呼び出しは古いセッションから)。
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(T0)));
-    let keys_b = reply(r#"{"keys": ["車の手入れ"]}"#);
-    let keys_a = reply(&format!(r#"{{"keys": ["{MARK}"]}}"#));
-    // 事実の抽出 (04 §5.2.1) は、ノートの後に 2 つの発話を 1 つの束で送る (候補なし)。
-    let no_facts = reply(r#"{"c": []}"#);
     let llm = chat(
-        &[reply(REPLY), reply(REPLY), keys_b, keys_a, no_facts],
+        &[
+            reply(REPLY),
+            reply(REPLY),
+            b2_keys(MARK),
+            b2_keys("車の手入れ"),
+        ],
         false,
     );
     let mut cfg = config(dir.path(), clock.clone());
@@ -225,8 +255,19 @@ async fn records_left_by_an_older_version_are_cleaned_up() {
     clock.advance(SEGMENT_QUIET_MS);
     core.hold(false);
     core.settle_background().await;
+    let ledgers = core.ledger_bodies();
     core.shutdown().await;
-    assert_eq!(llm.remaining(), 0, "both notes were made");
+    assert_eq!(llm.remaining(), 0, "both segments were called");
+    let b2: Vec<_> = llm.requests().into_iter().filter(is_b2).collect();
+    assert_eq!(b2.len(), 2);
+    assert!(
+        b2[0]
+            .messages
+            .iter()
+            .any(|m| m.content.contains("モンステラの水やり")),
+        "the older session is called first"
+    );
+    assert_eq!(ledgers.len(), 2, "both ledgers were written");
 
     // 2. 古い版をまねる: 想起への操作を足し、その日の退避を作ってから、セッション A のターンとセッションだけを
     //    消し、セッション B に発話を足す (チャンクは作らない)。
@@ -251,37 +292,6 @@ async fn records_left_by_an_older_version_are_cleaned_up() {
             .unwrap();
         h.submit_wait(evorag_store::WriteRequest::conversation(ops))
             .unwrap();
-        // 訂正の記録 (04 §6、v0.3) も古い版は知らない。消すセッションの発話の候補と、残るセッションの検証済みの
-        // 候補を置く。
-        let pattern = evorag_memory::PatternMatch {
-            pattern: "{old}じゃなくて{new}".into(),
-            dir_old: Some("見本".into()),
-            dir_new: MARK.into(),
-        };
-        let kept_pattern = evorag_memory::PatternMatch {
-            dir_new: "残る値".into(),
-            ..pattern.clone()
-        };
-        let kept =
-            evorag_memory::CorrectionBody::candidate(b.reply_to.unwrap(), 0, None, &kept_pattern)
-                .checked(&evorag_memory::Verdict::Rejected(
-                    evorag_memory::Rejection::Direction,
-                ));
-        for body in [
-            evorag_memory::CorrectionBody::candidate(a.reply_to.unwrap(), 0, None, &pattern),
-            kept,
-        ] {
-            let ops = evorag_memory::candidate_ops(
-                &store.read().unwrap(),
-                &**store.ids(),
-                Timestamp::from_millis(T0 + DAY),
-                &body,
-            )
-            .unwrap()
-            .expect("the turn is there");
-            h.submit_wait(evorag_store::WriteRequest::background(ops))
-                .unwrap();
-        }
         store
             .daily_backup(None)
             .unwrap()
@@ -338,16 +348,38 @@ async fn records_left_by_an_older_version_are_cleaned_up() {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(T0 + DAY + 2_000)));
     let store = open(dir.path(), clock, 51);
     let r = store.read().unwrap();
-    let mut notes = Vec::new();
-    r.for_each(KIND_NOTE, |x| {
+    let mut segments = Vec::new();
+    r.for_each(KIND_SEGMENT, |x| {
         if let Read::Ok(e) = x {
-            notes.push((e.id, e.body_as::<NoteBody>().unwrap()));
+            segments.push(e.body_as::<SegmentBody>().unwrap());
         }
         true
     })
     .unwrap();
-    assert_eq!(notes.len(), 1, "only the note of the kept session");
-    assert_eq!(notes[0].1.session, b.session);
+    // 残るのは、残したセッションの区切り (古い版で足した発話の区切りを含む) だけ。
+    assert!(!segments.is_empty());
+    assert!(
+        segments.iter().all(|x| x.session == b.session),
+        "only the segments of the kept session"
+    );
+    let mut ledgers = Vec::new();
+    r.for_each(KIND_PROPOSAL, |x| {
+        if let Read::Ok(e) = x {
+            ledgers.push((e.id, e.body_as::<LedgerBody>().unwrap()));
+        }
+        true
+    })
+    .unwrap();
+    assert_eq!(ledgers.len(), 1, "only the ledger of the kept session");
+    assert!(
+        ledgers[0]
+            .1
+            .sentences
+            .iter()
+            .all(|x| Some(x.turn) == b.reply_to || x.turn == b.id),
+        "{:?}",
+        ledgers[0].1.sentences
+    );
     let mut feedback = 0;
     r.for_each(evorag_memory::KIND_RECALL_FEEDBACK, |_| {
         feedback += 1;
@@ -355,21 +387,8 @@ async fn records_left_by_an_older_version_are_cleaned_up() {
     })
     .unwrap();
     assert_eq!(feedback, 0, "the feedback on the deleted session is gone");
-    let mut corrections = Vec::new();
-    r.for_each(evorag_memory::KIND_CORRECTION, |x| {
-        if let Read::Ok(e) = x {
-            corrections.push(e.body_as::<evorag_memory::CorrectionBody>().unwrap());
-        }
-        true
-    })
-    .unwrap();
-    assert_eq!(
-        corrections.len(),
-        1,
-        "the correction on the deleted session is gone; one whose source turn remains is kept"
-    );
-    assert_eq!(Some(corrections[0].turn), b.reply_to);
-    let mut targets: std::collections::HashSet<_> = notes.iter().map(|(id, _)| *id).collect();
+    // 埋め込みの対象は、チャンクと、区切りの鍵を持つ台帳 (04 §5.5)。
+    let mut targets: std::collections::HashSet<_> = ledgers.iter().map(|(id, _)| *id).collect();
     let mut added_chunks = Vec::new();
     r.for_each(evorag_memory::KIND_CHUNK, |x| {
         if let Read::Ok(e) = x {
@@ -390,7 +409,7 @@ async fn records_left_by_an_older_version_are_cleaned_up() {
     let embeddings = evorag_memory::embedding_bodies(&r).unwrap();
     assert!(
         embeddings.iter().all(|(_, b)| targets.contains(&b.target)),
-        "no embedding without its chunk or note"
+        "no embedding without its chunk or ledger"
     );
     assert!(
         embeddings
@@ -398,15 +417,9 @@ async fn records_left_by_an_older_version_are_cleaned_up() {
             .any(|(_, b)| added_chunks.contains(&b.target)),
         "the added turn is embedded"
     );
-    // 残るのは事実の抽出の進み具合 (04 §5.2.1) だけ。
     let mut jobs = 0;
-    r.for_each(evorag_memory::KIND_JOB, |x| {
-        if let Read::Ok(e) = x
-            && e.body_as::<evorag_memory::JobBody>().unwrap().task
-                != evorag_memory::JOB_EXTRACT_FACTS
-        {
-            jobs += 1;
-        }
+    r.for_each(evorag_memory::KIND_JOB, |_| {
+        jobs += 1;
         true
     })
     .unwrap();
@@ -423,21 +436,15 @@ async fn records_left_by_an_older_version_are_cleaned_up() {
 }
 
 /// 削除の行をジャーナルに書いた後、DB に確定する前に落ちた状態 (DB のファイルを削除の前の写しに戻して作る) から
-/// 開くと、ジャーナルの取り込みがターンとセッションを消し、起動時の突き合わせが残った派生の記録を消す。
+/// 開くと、ジャーナルの取り込みがターンとセッションを消し、起動時の突き合わせが残った派生の記録 (チャンク・
+/// 埋め込み・区切り・区切りの台帳) を消す。
 /// verifies: AC-NFR-506-2
 #[tokio::test(flavor = "multi_thread")]
 async fn derived_records_go_when_a_deletion_is_replayed_from_the_journal() {
     let dir = TempDir::new("orphans-journal");
     prepare(dir.path(), true);
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(T0)));
-    let llm = chat(
-        &[
-            reply(REPLY),
-            reply(&format!(r#"{{"keys": ["{MARK}"]}}"#)),
-            reply(r#"{"c": []}"#),
-        ],
-        false,
-    );
+    let llm = chat(&[reply(REPLY), b2_keys(MARK)], false);
     let mut cfg = config(dir.path(), clock.clone());
     cfg.embed = Some(Arc::new(embedder()));
     let (core, mut rx, _) = Core::start(cfg, Arc::new(llm.clone())).await.unwrap();
@@ -451,8 +458,9 @@ async fn derived_records_go_when_a_deletion_is_replayed_from_the_journal() {
     clock.advance(SEGMENT_QUIET_MS);
     core.hold(false);
     core.settle_background().await;
+    assert_eq!(core.ledger_bodies().len(), 1, "the ledger was written");
     core.shutdown().await;
-    assert_eq!(llm.remaining(), 0, "the note was made");
+    assert_eq!(llm.remaining(), 0, "the segment was called");
 
     // 削除の前の DB を写しておき、v0.2 で消してから、DB だけを写しに戻す (ジャーナルには削除の行が残る)。
     let db = dir.path().join("evorag.redb");
@@ -491,7 +499,8 @@ async fn derived_records_go_when_a_deletion_is_replayed_from_the_journal() {
     for kind in [
         evorag_memory::KIND_TURN,
         evorag_memory::KIND_CHUNK,
-        evorag_memory::KIND_NOTE,
+        KIND_SEGMENT,
+        KIND_PROPOSAL,
         evorag_memory::KIND_EMBEDDING,
     ] {
         r.for_each(kind, |_| {
@@ -531,11 +540,12 @@ async fn say_and_extract(
 
 /// 古い版 (事実を知らない版) でセッションを消した後に開くと、出典のターンの一部が無い事実はその出典を外し、
 /// すべて無い事実は消して、退避と索引からも除く (04 §5.3 の「出典の無い事実の掃除」、03 §4.2 の規則 12)。
+/// 旧エンジンの事実を確かめるので、v0.4 の形式の根 (比較の台) で動かす (M5.5 で旧エンジンと一緒に外す)。
 /// verifies: AC-FR-309-3 (古い版で消したセッションの分を、規則 12 の経路で)
 #[tokio::test(flavor = "multi_thread")]
 async fn facts_left_by_an_older_version_lose_the_deleted_sources() {
     let dir = TempDir::new("orphans-facts");
-    prepare(dir.path(), true);
+    prepare_as(dir.path(), true, RootFormat::V04Bench);
     // 1. 2 つのセッションで事実を作る。猫の事実は両方のセッションに出典を持つ。
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(T0)));
     let two_facts = reply(
@@ -548,9 +558,12 @@ async fn facts_left_by_an_older_version_lose_the_deleted_sources() {
         "e": "猫を飼っています", "m": "fact", "tn": "current", "old": ""}]}"#,
     );
     let llm = chat(&[reply(REPLY), two_facts, reply(REPLY), pet], false);
-    let (core, mut rx, _) = Core::start(config(dir.path(), clock.clone()), Arc::new(llm.clone()))
-        .await
-        .unwrap();
+    let (core, mut rx, _) = Core::start(
+        config_as(dir.path(), clock.clone(), RootFormat::V04Bench),
+        Arc::new(llm.clone()),
+    )
+    .await
+    .unwrap();
     core.settle().await;
     let a = open_new_session(&core, &mut rx).await;
     say_and_extract(&core, &mut rx, "私は大阪に住んでいて、猫を飼っています").await;
@@ -563,7 +576,7 @@ async fn facts_left_by_an_older_version_lose_the_deleted_sources() {
     // 2. 古い版をまねる: 事実を含む退避を作り、セッション A のターンとセッションだけを消す (事実は残る)。
     let backup;
     {
-        let store = Arc::new(open(dir.path(), clock.clone(), 31));
+        let store = Arc::new(open_as(dir.path(), clock.clone(), 31, RootFormat::V04Bench));
         backup = store
             .pre_op_backup("test", &[])
             .unwrap()
@@ -601,7 +614,7 @@ async fn facts_left_by_an_older_version_lose_the_deleted_sources() {
     }
 
     // 3. 開き直す (起動時の突き合わせと、退避の整理を待つ)。
-    let mut cfg = config(dir.path(), clock.clone());
+    let mut cfg = config_as(dir.path(), clock.clone(), RootFormat::V04Bench);
     cfg.ids = Arc::new(UuidV7Gen::with_seed(clock.clone(), 41));
     let (core, _rx, _) = Core::start(cfg, Arc::new(chat(&[], false))).await.unwrap();
     core.settle().await;
@@ -609,7 +622,7 @@ async fn facts_left_by_an_older_version_lose_the_deleted_sources() {
     assert_eq!(core.indexed_fact_keys(), 1);
     core.shutdown().await;
 
-    let store = open(dir.path(), clock, 51);
+    let store = open_as(dir.path(), clock, 51, RootFormat::V04Bench);
     let r = store.read().unwrap();
     let facts = evorag_memory::load_facts(&r).unwrap().set.facts;
     assert_eq!(facts.len(), 1, "{facts:?}");

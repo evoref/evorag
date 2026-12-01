@@ -77,12 +77,18 @@ fn chat_key() -> String {
     evorag_llm::model_key("/m/chat.gguf", &meta, "test")
 }
 
-/// 起動の前に、応答のモデルの点検の結果 (型縛りを使える) を書いておく。
+/// 起動の前に、応答のモデルの点検の結果 (型縛りを使える) を書いておく。忘れるの試験は、旧エンジンの事実の
+/// 忘れる (事実の抽出に依る) を確かめるので、v0.4 の形式の根 (比較の台) で動かす (M5.5 で旧エンジンと一緒に外す)。
 fn prepare(root: &Path) {
+    prepare_as(root, evorag_core::RootFormat::V04Bench);
+}
+
+/// 形式 `format` の根に、応答のモデルの点検の結果 (型縛りを使える) を書いておく。
+fn prepare_as(root: &Path, format: evorag_core::RootFormat) {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(T0 - 10_000_000)));
     let m = DataRootModels::open(
         root,
-        evorag_core::RootFormat::V04Bench,
+        format,
         "0.0.6",
         clock.clone(),
         Arc::new(UuidV7Gen::with_seed(clock, 3)),
@@ -1431,9 +1437,13 @@ async fn sending_during_a_pending_forget_is_refused() {
 async fn deleting_a_session_asks_to_erase_the_slot_caches() {
     let dir = TempDir::new("delete-erase");
     let root = dir.path();
-    prepare(root);
+    prepare_as(root, evorag_core::RootFormat::V05);
     let llm = chat(&[]);
-    let (core, mut rx, _) = start(root, &llm, 7, clock_at(T0)).await;
+    let mut cfg = config(root, 7, clock_at(T0));
+    cfg.root_format = evorag_core::RootFormat::V05;
+    let (core, mut rx, _) = Core::start(cfg, Arc::new(llm.clone())).await.unwrap();
+    core.settle().await;
+    settle(&core).await;
     new_session(&core, &mut rx).await;
     core.command(Command::DeleteSession);
     until(&mut rx, |e| matches!(e, Event::SessionDeleted { .. })).await;
@@ -1449,7 +1459,7 @@ async fn deleting_a_session_asks_to_erase_the_slot_caches() {
 async fn deleting_a_session_also_erases_the_memory_role_slots() {
     let dir = TempDir::new("delete-erase-memory");
     let root = dir.path();
-    prepare(root);
+    prepare_as(root, evorag_core::RootFormat::V05);
     let llm = chat(&[]);
     let memory = ReplayClient::from_json(
         r#"{
@@ -1460,6 +1470,7 @@ async fn deleting_a_session_also_erases_the_memory_role_slots() {
     )
     .unwrap();
     let mut cfg = config(root, 7, clock_at(T0));
+    cfg.root_format = evorag_core::RootFormat::V05;
     cfg.memory.client = Some(Arc::new(memory.clone()));
     let (core, mut rx, _) = Core::start(cfg, Arc::new(llm.clone())).await.unwrap();
     core.settle().await;

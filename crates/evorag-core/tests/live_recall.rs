@@ -101,7 +101,7 @@ fn chat(replies: usize) -> ReplayClient {
 fn config(root: &Path, embed: &str, rerank: &str) -> CoreConfig {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     CoreConfig {
-        root_format: evorag_core::RootFormat::V04Bench,
+        root_format: evorag_core::RootFormat::V05,
         data_root: root.to_path_buf(),
         config_file: None,
         evorag_version: env!("CARGO_PKG_VERSION").into(),
@@ -134,14 +134,17 @@ fn write_sessions(
     sessions: &[SessionCase],
 ) -> (HashMap<Id, String>, HashMap<String, Id>) {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let (store, _) = Store::open(OpenOptions {
-        data_root: root.to_path_buf(),
-        evorag_version: env!("CARGO_PKG_VERSION").into(),
-        kinds: evorag_memory::kinds(),
-        clock: clock.clone(),
-        ids: Arc::new(UuidV7Gen::new(clock.clone())),
-        config_file: None,
-    })
+    let (store, _) = Store::open_with(
+        OpenOptions {
+            data_root: root.to_path_buf(),
+            evorag_version: env!("CARGO_PKG_VERSION").into(),
+            kinds: evorag_memory::kinds_v05(),
+            clock: clock.clone(),
+            ids: Arc::new(UuidV7Gen::new(clock.clone())),
+            config_file: None,
+        },
+        evorag_store::migrate::FormatPlan::v05(),
+    )
     .unwrap();
     let store = Arc::new(store);
     let (w, h) = Writer::new(store.clone()).unwrap();
@@ -215,7 +218,7 @@ async fn calibrate(root: &Path, rerank: &str) {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     DataRootModels::open(
         root,
-        evorag_core::RootFormat::V04Bench,
+        evorag_core::RootFormat::V05,
         env!("CARGO_PKG_VERSION"),
         clock.clone(),
         Arc::new(UuidV7Gen::new(clock)),

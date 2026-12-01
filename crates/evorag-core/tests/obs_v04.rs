@@ -31,7 +31,7 @@ fn cassette() -> ReplayClient {
 
 fn config(root: &Path, clock: Arc<ManualClock>) -> CoreConfig {
     CoreConfig {
-        root_format: evorag_core::RootFormat::V04Bench,
+        root_format: evorag_core::RootFormat::V05,
         data_root: root.to_path_buf(),
         config_file: None,
         evorag_version: "0.4.0".into(),
@@ -77,14 +77,17 @@ fn one(r: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
 
 fn turns(root: &Path) -> Vec<TurnBody> {
     let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_millis(START)));
-    let (store, _) = Store::open(OpenOptions {
-        data_root: root.to_path_buf(),
-        evorag_version: "0.4.0".into(),
-        kinds: evorag_memory::kinds(),
-        clock: clock.clone(),
-        ids: Arc::new(UuidV7Gen::new(clock)),
-        config_file: None,
-    })
+    let (store, _) = Store::open_with(
+        OpenOptions {
+            data_root: root.to_path_buf(),
+            evorag_version: "0.4.0".into(),
+            kinds: evorag_memory::kinds_v05(),
+            clock: clock.clone(),
+            ids: Arc::new(UuidV7Gen::new(clock)),
+            config_file: None,
+        },
+        evorag_store::migrate::FormatPlan::v05(),
+    )
     .unwrap();
     let r = store.read().unwrap();
     evorag_memory::list_sessions(&r, usize::MAX)
