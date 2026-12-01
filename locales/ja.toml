@@ -434,7 +434,7 @@ llama-server が見つかりませんでした (探した接続先: {tried})。�
 1. llama.cpp の配布物 (https://github.com/ggml-org/llama.cpp/releases) から、お使いの PC に合う llama-server を入手します。
 2. GGUF 形式のモデルを用意します。
 3. 自分の PC の中だけで受け付けるように、API キーを付けて起動します。例:
-     llama-server -m <モデル>.gguf --host 127.0.0.1 --port 8080 -c 8192 --jinja --api-key <長いランダムな文字列>
+     llama-server -m <モデル>.gguf --host 127.0.0.1 --port 8080 -c 11264 -np 2 --jinja --api-key <長いランダムな文字列>
 4. 同じ文字列を環境変数 (例: EVORAG_API_KEY) に入れてから、次を実行します:
      evorag setup --api-key-env EVORAG_API_KEY
    別のポートで起動したときは --url http://127.0.0.1:<ポート> を付けます。"""
