@@ -169,6 +169,20 @@ pub struct DirectiveRedaction {
     pub hash: String,
 }
 
+/// 記録が忘れるの指示か (`repair` が `forget.recheck` を立てるかを決める、03 §3.1.1・§10)。v0.5 の `directive` と、
+/// v0.4 の `fact_directive` (旧エンジンの根) の両方を見る。本体の `op` だけを読む (新しい版の指示も、`op` が読めれば
+/// 含める。印を立てすぎても当て直しが job を作り直すだけで、害が無いため)。v0.4 の `fact_directive` だけを見て
+/// いたので、v0.5 の根の `repair` が印を立てず、失った退避の写し直しの job が作り直されなかった (2026-12-01)。
+#[must_use]
+pub fn is_forget_record(e: &Envelope) -> bool {
+    #[derive(Deserialize)]
+    struct OpField {
+        op: String,
+    }
+    (e.kind == KIND_DIRECTIVE || e.kind == crate::import_v04::KIND_FACT_DIRECTIVE)
+        && e.body_as::<OpField>().is_ok_and(|b| b.op == "forget")
+}
+
 /// `directive` の本体 (v1、04 §7.5 の「本体の形」)。使わない項目は null か空の並び。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectiveBody {

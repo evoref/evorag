@@ -897,13 +897,11 @@ async fn repair_restores_a_lost_turn_and_directive_and_replays_the_forget() {
 /// v0.5 の根の `repair` が忘れるの指示のある根を直したら、`forget.recheck` を立て (03 §3.1.1・§7.3)、次の起動で
 /// すべての忘れるの指示の退避の写し直しを作り直して、失った job の分の退避からも値を除き、印を消す。
 ///
-/// 既知の穴 (M5.5 の旧エンジンを外す (b) で見つけた): `evorag_core::repair::run` が印を立てる判定に
-/// `evorag_memory::is_forget_directive` (v0.4 の `fact_directive` だけを見る) を渡すため、v0.5 の `directive` の
-/// 根では印が立たず、退避に値が残る。本体を直すまで `#[ignore]` にする。
+/// M5.5 の旧エンジンを外す (b) で見つけた不具合 (v0.4 の `fact_directive` だけを見ていたので、v0.5 の根では印が
+/// 立たず、退避に値が残った) を直した後の確かめ。
 ///
 /// verifies: 03 §10 (`repair`), 03 §7.3 (`forget.recheck` で写し直しの job を作り直す)
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "known gap: repair on a v0.5 root does not set forget.recheck (is_forget_directive reads fact_directive only)"]
 async fn repair_sets_the_recheck_flag_and_the_next_start_scrubs_the_backups() {
     let dir = TempDir::new("unit-repair-recheck");
     let root = dir.path().to_path_buf();

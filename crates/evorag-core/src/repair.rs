@@ -137,7 +137,7 @@ pub fn run(o: RepairOptions) -> Result<RepairReport, RepairError> {
         .pre_op_backup("repair", &extra)
         .map_err(|e| RepairError::Backup(e.to_string()))?;
     let repaired = store
-        .repair(evorag_memory::is_forget_directive)
+        .repair(evorag_memory::is_forget_record)
         .map_err(|e| RepairError::Repair(e.to_string()))?;
     // ここから先の失敗は、ストアの層でしたことと退避の場所を添えて返す。
     let after = |e: RepairError| RepairError::AfterStore {
