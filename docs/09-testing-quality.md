@@ -71,7 +71,7 @@
 
 #### 3.5.1 v0.5 の書き込みの経路の試験
 
-区切り・台帳・関門・導出 (04) は、B2 の呼び出しを記録と再生 (§3.3) にすれば LLM を使わないので、記録の状態を完全に比べる試験にする。事例は `tests/memory-cases/v0.5/` に (v0.4 の事例は旧エンジンとの比較の台で使うので、旧エンジンを外すまで `tests/memory-cases/` に残す)、v0.3 の事例 (`gates.toml`・`consolidation.toml`・`corrections.toml`・`prefilter.toml`) を単位と台帳に読み替えて足す (書式は `tests/memory-cases/v0.5/README.md`)。
+区切り・台帳・関門・導出 (04) は、B2 の呼び出しを記録と再生 (§3.3) にすれば LLM を使わないので、記録の状態を完全に比べる試験にする。事例は `tests/memory-cases/v0.5/` に置き (書式は `tests/memory-cases/v0.5/README.md`)、v0.3 の事例を単位と台帳に読み替えて足す。新しい側が読む `consolidation.toml`・`corrections.toml` は `tests/memory-cases/` に残す。旧エンジンだけが読んだ `prefilter.toml`・`gates.toml`・`forget.toml` は、M5.5 で旧エンジンと一緒に消した。中身は、前のふるいの試験 (`prefilter.rs` の `v03_prefilter_cases_carry_over`)・関門の試験 (`b3/text.rs` と `b3/tests.rs` の `v03_*_carry_over`)・`v0.5/forget.toml` の FG56〜FG60 に移した (2026-12-01)。
 - **旧エンジンだけが読む事例のファイル** (M5.5 の前に決めた、2026-12-01、[OQ-57](10-decisions.md#oq-57-v05-の-m55-の前に決めた仕様の残り) の 8): `tests/memory-cases/` の `forget.toml`・`gates.toml`・`prefilter.toml` は、旧エンジン (と比較の台) だけが読むので、旧エンジンを外す PR で一緒に消す (git の履歴に残る)。`consolidation.toml` (AC-FR-315-3 の読み替えの走らせる側が読む) と `corrections.toml` (訂正の字句の型の試験が読む) は残す。消す前に、消す事例の中身 (関門の理由・前のふるいの理由・忘れるの筋書き) が `tests/memory-cases/v0.5/` の事例か v0.5 の関門・前のふるいの単体の試験にあることを事例ごとに突き合わせ、無いものは同じ PR で v0.5 の事例か単体の試験に移す (回帰の事例を減らさないため)。`tests/memory-cases/README.md` と事例の形の検査 (`crates/evorag-memory/tests/memory_cases.rs`) も、残す 2 つのファイルに合わせて直す。
 
 | 試験 | 確かめること | AC |
@@ -88,10 +88,7 @@
 | プロファイル | 辞書の属性の `world` の Live で private でない単位だけ。並びが中身で決まる。予算の内。`memory.forget_key` が使えないときは置かれない | AC-FR-316-1 |
 | 台帳の読み手 | 書くときの型と読むときの型が分かれている。`s`・`a`・`v` を欠く要素と知らない列挙の値の要素だけが捨てられて数えられ、ほかの項目は既定値で読まれる。知らない項目が残る。`call` が `segment` 以外の台帳は読み飛ばされて残る | AC-NFR-304-3 |
 
-- **旧エンジンとの比較の台** (開発中だけ、判定には使わない、08 §2.6。旧エンジンを外す PR で、`cargo xtask memory-compare` と `crates/evorag-core/tests/memory_compare.rs` も外す。2026-12-01): 同じ事例 (`tests/memory-cases/` と事実の想起の事例 `tests/facts/`) を、v0.4 のエンジン (抽出・統合) と新しい導出 (B2 を同じモデルで実際に呼んだ台帳から) に通し、辞書の属性の Live の集合 (`<主語>/<属性>=<値>`) の差を、事例ごとに一覧にする (`cargo xtask memory-compare`、M5.3 で足す)。差のうち新しい導出の誤りを回帰ケースに足す。旧エンジンのコードを外す (M5.5) までの道具。
-  - 使い方: `cargo xtask memory-compare [--server URL] [--model NAME] [--cases PATH...] [--only IDS] [--record DIR | --replay DIR] [--out REPORT.md]`。流すのは `crates/evorag-core/tests/memory_compare.rs` (`#[ignore]`)。事例ごとに、会話を v0.4 の形式の根 (`V04Bench`) と v0.5 の根に書き、どちらもコアを開いて裏の処理が済むまで待つ。旧エンジンは事実の一覧の Live の組、新しい導出は台帳を区切りごとに選んで (`select_ledger`) 全件の導出に通した単位のうち、辞書の属性の `world` の Live の組を比べる。報告 (Markdown。既定は `target/memory-compare/REPORT.md`、隣に結果の JSON) には、事例ごとの旧だけ・新だけ・両方の数と中身、B2 の単位の候補、関門で捨てた数 (旧エンジンは抽出の記録の `gate`)、型縛りの名前ごとの呼び出しの数とトークンを書く。
-  - 会話にするのは、事例の会話の部分だけ: 事実の想起の事例の `sessions`、段の事例の `turn`、1 つの発話の事例の `earlier`・`previous`・`text`。操作 (`op`)・細工・前もって置く値 (`live`・`forgotten`) は当てずに報告に書く (新しい導出の統治は M5.4)。チャットでないモードの事例は流さない。同じセッションで応答の続かない発話 (セッションの最後の発話を含む) の直後には、内容の無い相槌の応答を挟む (応答の無い発話は往復にならないため)。
-  - 記録と再生 (§3.3): `--record DIR` は LLM の呼び出し (点検・ノート・抽出・訂正の検証・B2) を `DIR/llm.json` に、要求の中身 (メッセージ・生成の設定・スロット・付け足しの JSON) のハッシュを鍵にして記録し (前の記録があれば足し、同じ要求の答えは置き換える。一部の事例だけを記録し直せる)、`--replay DIR` は llama-server に繋がずに記録を返す (鍵で引くので、裏の処理の順に依らない)。時計と ID の生成器を固定するので、同じ記録からは同じ報告になる。実際のモデルの出力を含む記録はリポジトリの外に置く。
+- **旧エンジンとの比較の台** (開発中だけ、判定には使わない): 同じ事例を v0.4 のエンジン (抽出・統合) と新しい導出に通し、辞書の属性の Live の集合の差を事例ごとに一覧にした `cargo xtask memory-compare` (M5.3〜M5.4)。M5.5 で旧エンジンと一緒に外した (2026-12-01)。
 
 #### 3.5.2 忘れるの網羅の試験 (v0.5)
 
