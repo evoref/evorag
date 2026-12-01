@@ -12,7 +12,7 @@ use std::hash::Hash;
 use evorag_types::Id;
 
 use super::correct::{CorrectionReason, OLD_MAX_CHARS, Prepared};
-use super::{Cand, Counts, FoldNote, GroupKey};
+use super::{Adopted, Cand, Counts, FoldNote, GroupKey};
 use crate::apply::{
     AdoptHit, Adoption, DirectiveSet, End, Probe, ProbeAspect, ResolvedEntity, Slot, Timed,
     UnitProbe, ValueKeys,
@@ -345,6 +345,8 @@ pub(super) struct Folder<'f> {
     /// 根拠のターン → 単位。
     by_turn: HashMap<Id, Vec<usize>>,
     authorized: HashMap<usize, Authorized>,
+    /// 採る・戻すの指示が今の値にした単位 (04 §7.4 の終える位置。単位の本体には入れない)。
+    adopted: Vec<Adopted>,
     cands: &'f [Cand],
     corrections: &'f [Prepared],
     /// 訂正の関門 4 で古い値を探す本文 (ターン → 本文)。
@@ -371,6 +373,7 @@ impl<'f> Folder<'f> {
             by_key: HashMap::new(),
             by_turn: HashMap::new(),
             authorized: HashMap::new(),
+            adopted: Vec::new(),
             cands,
             corrections,
             context,
@@ -380,8 +383,8 @@ impl<'f> Folder<'f> {
         }
     }
 
-    /// 入力の順に並べて畳む。結果の単位 (並びは作った順)。
-    pub(super) fn run(mut self) -> Vec<FoldUnit> {
+    /// 入力の順に並べて畳む。結果の単位 (並びは作った順) と、採る・戻すの指示が今の値にした単位 (当てた順)。
+    pub(super) fn run(mut self) -> (Vec<FoldUnit>, Vec<Adopted>) {
         let directives = self.directives;
         let timeline = directives.timeline();
         let mut events: Vec<(Order, Event<'_>)> =
@@ -454,7 +457,7 @@ impl<'f> Folder<'f> {
                 .entry(CorrectionReason::NoEffect)
                 .or_default() += unused;
         }
-        self.units
+        (self.units, self.adopted)
     }
 
     fn note(&mut self, n: FoldNote) {
@@ -1159,6 +1162,10 @@ impl<'f> Folder<'f> {
         } else {
             self.mark_live(t);
         }
+        self.adopted.push(Adopted {
+            directive: a.id(),
+            unit: self.units[t].id,
+        });
         self.note(FoldNote::Adopted);
     }
 

@@ -34,8 +34,9 @@ use crate::b3::{Dictionary, Rules};
 use crate::corrections::{CORRECTION_V1, find_holes};
 use crate::directive::{DirectiveBody, DirectiveOp, DirectiveOrigin, PrivateScope, TurnSpan};
 use crate::govern::{
-    ForgetOptions, ForgetWorld, Planned, TurnView, adopt_body, affected_units, plan_ends,
-    plan_forget, plan_lost_privates, private_body, privates_on, release_body,
+    ForgetOptions, ForgetWorld, Planned, PlannedEnd, PlannedPrivate, Settle, Settled, TurnView,
+    Unsettled, adopt_body, affected_units, plan_forget, private_body, privates_on, release_body,
+    settle_ends,
 };
 use crate::import_v04::{EndedValue, V04Ended};
 use crate::ledger::{ByteRange, CALL_SEGMENT, CorrInput, LedgerBody, LedgerOutput, SentenceSpan};
@@ -599,26 +600,47 @@ impl Run {
             .retain(|_, pairs| !pairs.iter().any(|t| gone.contains(t)));
         self.ledgers
             .retain(|(_, b, _)| b.segment.is_none_or(|t| !gone.contains(&t)));
-        for _ in 0..8 {
-            self.derive(None);
-            let Some(after) = self.last.clone() else {
-                return;
-            };
-            let ends = plan_ends(&before, &after, &KEY, DirectiveOrigin::Delete);
-            let privates = plan_lost_privates(&before, &after, &KEY, DirectiveOrigin::Delete);
-            if ends.is_empty() && privates.is_empty() {
-                return;
+        let existing = self.directives.clone();
+        let settled = settle_ends(
+            Settle {
+                before: &before,
+                key: &KEY,
+                origin: DirectiveOrigin::Delete,
+                privates: true,
+                directives: &existing,
+            },
+            |ends, privates| {
+                for b in ends
+                    .iter()
+                    .map(PlannedEnd::body)
+                    .chain(privates.iter().map(PlannedPrivate::body))
+                {
+                    let id = self.next_id();
+                    self.directives.push((id, b));
+                }
+                self.derive(None);
+                self.last.clone().unwrap_or_else(|| before.clone())
+            },
+        );
+        self.settled(settled, "delete");
+    }
+
+    /// 繰り返しの結果を確かめる: 受け皿は想定の外なので、事例では使わない (04 §7.4)。
+    fn settled(&mut self, s: Result<Settled, Unsettled>, op: &str) -> Option<Settled> {
+        match s {
+            Ok(s) if s.fallback == 0 => Some(s),
+            Ok(s) => {
+                self.fail(format!(
+                    "the {op} ends used the fallback {} times",
+                    s.fallback
+                ));
+                Some(s)
             }
-            for b in ends
-                .iter()
-                .map(|e| e.body())
-                .chain(privates.iter().map(|p| p.body()))
-            {
-                let id = self.next_id();
-                self.directives.push((id, b));
+            Err(_) => {
+                self.fail(format!("the {op} ends do not settle"));
+                None
             }
         }
-        self.fail("the delete ends do not settle".to_owned());
     }
 
     /// `forget` の段 (04 §7.1): 今の入力で導いた結果から行の単位を選び、計画を作って当て (伏せ字・指示・台帳の掃除)、
@@ -727,27 +749,32 @@ impl Run {
                 x.1 = l.body.clone();
             }
         }
-        for _ in 0..8 {
-            self.derive(None);
-            let Some(after) = self.last.clone() else {
-                return;
-            };
-            let ends = plan_ends(&before, &after, &KEY, DirectiveOrigin::User);
-            if ends.is_empty() {
-                self.affected = affected_units(&before, &after, &plan.forgotten)
-                    .into_iter()
-                    .map(|u| format!("{}/{}", u.body.entity, u.body.aspect))
-                    .collect();
-                return;
-            }
-            for e in ends {
-                let mut b = e.body();
-                b.cause = Some(id);
-                let eid = self.next_id();
-                self.directives.push((eid, b));
-            }
+        let existing = self.directives.clone();
+        let settled = settle_ends(
+            Settle {
+                before: &before,
+                key: &KEY,
+                origin: DirectiveOrigin::User,
+                privates: false,
+                directives: &existing,
+            },
+            |ends, _| {
+                for e in ends {
+                    let mut b = e.body();
+                    b.cause = Some(id);
+                    let eid = self.next_id();
+                    self.directives.push((eid, b));
+                }
+                self.derive(None);
+                self.last.clone().unwrap_or_else(|| before.clone())
+            },
+        );
+        if let Some(s) = self.settled(settled, "forget") {
+            self.affected = affected_units(&before, &s.after, &plan.forgotten)
+                .into_iter()
+                .map(|u| format!("{}/{}", u.body.entity, u.body.aspect))
+                .collect();
         }
-        self.fail("the forget ends do not settle".to_owned());
     }
 
     /// `dict` の段 (04 §5.1): 今の辞書の版を `version` に上げ、別名を足して、全件を導き直す。
@@ -1310,7 +1337,12 @@ impl Run {
                 let at_name = if b.turn.is_none() {
                     "(self)".to_owned()
                 } else {
-                    self.name_of(at)
+                    // 採る・戻すの指示の ID が位置のとき (04 §7.4) は `"(accept)"`・`"(revert)"`。
+                    match self.directives.iter().find(|(d, _)| *d == at) {
+                        Some((_, d)) if d.op() == DirectiveOp::Accept => "(accept)".to_owned(),
+                        Some((_, d)) if d.op() == DirectiveOp::Revert => "(revert)".to_owned(),
+                        _ => self.name_of(at),
+                    }
                 };
                 (if free {
                     b.aspect_mac.as_deref() == Some(mac.as_str())
@@ -1547,6 +1579,11 @@ const CASES_M5_4: &[(&str, &str)] = &[
     ("forget.toml", "FG22"),
     ("forget.toml", "FG23"),
     ("forget.toml", "FG24"),
+    ("forget.toml", "FG25"),
+    ("forget.toml", "FG26"),
+    ("forget.toml", "FG27"),
+    ("forget.toml", "FG28"),
+    ("forget.toml", "FG29"),
     ("forget.toml", "FG53"),
     ("forget.toml", "FG54"),
     ("forget.toml", "FG55"),
@@ -1557,6 +1594,9 @@ const CASES_M5_4: &[(&str, &str)] = &[
     ("governance.toml", "GV04"),
     ("governance.toml", "GV05"),
     ("governance.toml", "GV06"),
+    ("governance.toml", "GV07"),
+    ("governance.toml", "GV08"),
+    ("governance.toml", "GV09"),
     ("derive.toml", "DR01"),
     ("derive.toml", "DR02"),
     ("derive.toml", "DR04"),

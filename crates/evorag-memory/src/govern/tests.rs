@@ -54,6 +54,7 @@ fn derived(mut units: Vec<DerivedUnit>) -> Derived {
         units,
         counts: Counts::default(),
         cache: CacheStats::default(),
+        adopted: Vec::new(),
     }
 }
 
@@ -156,6 +157,264 @@ fn values_that_lose_their_private_mark_get_a_value_only_private() {
     assert_eq!(body.op(), DirectiveOp::Private);
     assert_eq!(body.scope.as_deref(), Some("value_only"));
     assert_eq!(body.origin(), DirectiveOrigin::Delete);
+}
+
+/// 根拠がすべて位置より後の値 (除いた値より後に言った値) には `end` を足さず、位置の前後にまたがる値には足す。
+///
+/// verifies: AC-FR-317-1, 04 §7.4 (「`end` を足すとき」: 根拠がすべて位置より後の値)
+#[test]
+fn values_said_only_after_the_position_are_not_ended() {
+    let before = derived(vec![
+        unit(1, "residence", "港南台", UnitState::Superseded, &[10]),
+        unit(2, "residence", "汐見坂", UnitState::Live, &[20]),
+        unit(3, "residence", "霧笛町", UnitState::Contested, &[30]),
+        unit(4, "hobby", "将棋", UnitState::Superseded, &[10, 40]),
+        unit(5, "hobby", "囲碁", UnitState::Live, &[20]),
+    ]);
+    let after = derived(vec![
+        unit(1, "residence", "港南台", UnitState::Live, &[10]),
+        unit(3, "residence", "霧笛町", UnitState::Live, &[30]),
+        unit(4, "hobby", "将棋", UnitState::Live, &[10, 40]),
+    ]);
+    let ends = plan_ends(&before, &after, &KEY, DirectiveOrigin::User);
+    let ended: Vec<(&PlannedAspect, &[String], Option<Id>)> = ends
+        .iter()
+        .map(|e| (&e.aspect, e.vks.as_slice(), e.turn))
+        .collect();
+    let residence = PlannedAspect::Dict("residence".into());
+    let hobby = PlannedAspect::Dict("hobby".into());
+    let kounandai = ValueKeys::of(&KEY, "港南台").to_hex();
+    let shogi = ValueKeys::of(&KEY, "将棋").to_hex();
+    assert_eq!(
+        ended,
+        [
+            (&hobby, shogi.as_slice(), Some(id(20))),
+            (&residence, kounandai.as_slice(), Some(id(20))),
+        ],
+        "霧笛町 (said only at 30, after the position 20) is not ended: {ends:?}"
+    );
+}
+
+/// 今の結果では当たり、導き直すと当たらなくなる採る・戻すの指示があれば、その ID と除いた候補の根拠のターンの新しい
+/// 方を位置にする。導き直しても当たる指示と、ほかの組の指示は位置に入れない。
+///
+/// verifies: AC-FR-317-1, 04 §7.4 (「`end` を足すとき」: 採る・戻すの指示の ID)
+#[test]
+fn an_adoption_that_stops_hitting_sets_the_position() {
+    let before_units = vec![
+        unit(1, "residence", "港南台", UnitState::Superseded, &[10]),
+        unit(2, "residence", "汐見坂", UnitState::Live, &[20]),
+        unit(3, "residence", "霧笛町", UnitState::Contested, &[30]),
+    ];
+    let after_units = vec![
+        unit(1, "residence", "港南台", UnitState::Live, &[10]),
+        unit(3, "residence", "霧笛町", UnitState::Contested, &[30]),
+    ];
+    let adopted = |directive: u64, unit: u64| crate::derive::Adopted {
+        directive: id(directive),
+        unit: id(unit),
+    };
+    let position = |before_adopted: Vec<crate::derive::Adopted>,
+                    after_adopted: Vec<crate::derive::Adopted>| {
+        let mut before = derived(before_units.clone());
+        before.adopted = before_adopted;
+        let mut after = derived(after_units.clone());
+        after.adopted = after_adopted;
+        let ends = plan_ends(&before, &after, &KEY, DirectiveOrigin::User);
+        assert_eq!(ends.len(), 1, "{ends:?}");
+        assert_eq!(ends[0].vks, ValueKeys::of(&KEY, "港南台").to_hex());
+        ends[0].turn
+    };
+    // 採るの指示 (35、霧笛町 (30) より新しい) が汐見坂を今の値にしていた: その ID で終える。
+    assert_eq!(position(vec![adopted(35, 2)], Vec::new()), Some(id(35)));
+    // 2 つあれば最も新しいもの。
+    assert_eq!(
+        position(vec![adopted(33, 2), adopted(36, 2)], Vec::new()),
+        Some(id(36))
+    );
+    // 除いた根拠のターン (20) より古い指示は、ターンが新しい方。
+    assert_eq!(position(vec![adopted(15, 2)], Vec::new()), Some(id(20)));
+    // 導き直しても当たる指示は入れない。
+    assert_eq!(
+        position(vec![adopted(35, 2)], vec![adopted(35, 3)]),
+        Some(id(20))
+    );
+    // ほかの組の単位を今の値にした指示は入れない。
+    let mut other = derived(before_units.clone());
+    other
+        .units
+        .push(unit(9, "hobby", "将棋", UnitState::Live, &[5]));
+    other.units.sort_by_key(|u| u.id);
+    other.adopted = vec![adopted(50, 9)];
+    let mut after = derived(after_units.clone());
+    after
+        .units
+        .push(unit(9, "hobby", "将棋", UnitState::Live, &[5]));
+    after.units.sort_by_key(|u| u.id);
+    let ends = plan_ends(&other, &after, &KEY, DirectiveOrigin::User);
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0].turn, Some(id(20)));
+}
+
+/// 繰り返しの入力 (港南台 (10) を汐見坂 (20) が置き換えていた組から汐見坂を除く)。
+fn settle_before() -> Derived {
+    derived(vec![
+        unit(1, "residence", "港南台", UnitState::Superseded, &[10]),
+        unit(2, "residence", "汐見坂", UnitState::Live, &[20]),
+    ])
+}
+
+fn settle_input<'a>(before: &'a Derived, directives: &'a [(Id, DirectiveBody)]) -> Settle<'a> {
+    Settle {
+        before,
+        key: &KEY,
+        origin: DirectiveOrigin::User,
+        privates: false,
+        directives,
+    }
+}
+
+/// `end` を足して導き直し、返るものが無くなれば止める。位置は最初の比べで決めたもの。
+///
+/// verifies: AC-FR-317-1, 04 §7.4 (「`end` を足すとき」: 繰り返し)
+#[test]
+fn ends_are_added_until_nothing_comes_back() {
+    let before = settle_before();
+    let mut calls = 0;
+    let settled = settle_ends(settle_input(&before, &[]), |ends, _| {
+        calls += 1;
+        if ends.is_empty() {
+            derived(vec![unit(1, "residence", "港南台", UnitState::Live, &[10])])
+        } else {
+            derived(vec![unit(
+                1,
+                "residence",
+                "港南台",
+                UnitState::Superseded,
+                &[10],
+            )])
+        }
+    })
+    .expect("settles");
+    assert_eq!(calls, 2);
+    assert_eq!(settled.fallback, 0);
+    assert_eq!(settled.ends.len(), 1, "{:?}", settled.ends);
+    assert_eq!(settled.ends[0].turn, Some(id(20)));
+    assert_eq!(
+        settled.after.units[0].body.state,
+        Some(UnitState::Superseded)
+    );
+}
+
+/// 同じ組・同じ値・同じ位置の `end` が指示の集合 (この操作で足したものを含む) にあれば足し直さない (`end` の後で
+/// 言い直されて `Live` に戻った値)。受け皿も使わない。
+///
+/// verifies: AC-FR-317-1, 04 §7.4 (「`end` を足すとき」: 同じ `end` を足し直さない)
+#[test]
+fn the_same_end_is_not_added_again() {
+    let before = settle_before();
+    // `end` の後 (30) で言い直されて Live に戻る: 足した `end` は 1 つで止まる。
+    let again = || {
+        derived(vec![unit(
+            1,
+            "residence",
+            "港南台",
+            UnitState::Live,
+            &[10, 30],
+        )])
+    };
+    let mut calls = 0;
+    let settled = settle_ends(settle_input(&before, &[]), |_, _| {
+        calls += 1;
+        again()
+    })
+    .expect("settles");
+    assert_eq!(calls, 2);
+    assert_eq!(settled.ends.len(), 1, "{:?}", settled.ends);
+    assert_eq!(settled.fallback, 0);
+    // 前の操作で同じ `end` を書いていれば、1 つも足さない。
+    let existing = vec![(id(90), settled.ends[0].body())];
+    let settled = settle_ends(settle_input(&before, &existing), |_, _| again()).expect("settles");
+    assert!(settled.ends.is_empty(), "{:?}", settled.ends);
+    // 位置の違う `end` は別の `end` (足す)。
+    let mut elsewhere = existing[0].1.clone();
+    elsewhere.turn = Some(id(15));
+    let settled = settle_ends(settle_input(&before, &[(id(90), elsewhere)]), |_, _| {
+        again()
+    })
+    .expect("settles");
+    assert_eq!(settled.ends.len(), 1, "{:?}", settled.ends);
+}
+
+/// 導き直すたびに別の値が `Live` になる (`end` を効かせない) 偽の導出: 上限 (`world` の単位の数 + 1 回) で止まらず、
+/// 残った値を位置なしで終える受け皿に回す。受け皿の `end` が効けば収まり、受け皿でも収まらなければ誤り。
+///
+/// verifies: AC-FR-317-1, 04 §7.4 (「`end` を足すとき」: 上限・受け皿・断る)
+#[test]
+fn an_unsettled_derivation_falls_back_and_then_fails() {
+    let before = settle_before();
+    // n 回目の導き直しの結果: 値 `v<n>` が Live (`end` を無視し、毎回違う値が戻る)。
+    let nth = |n: u64| {
+        derived(vec![unit(
+            100 + n,
+            "residence",
+            &format!("v{n}"),
+            UnitState::Live,
+            &[10],
+        )])
+    };
+    // 受け皿の `end` (位置なし) が効く導出。
+    let mut n = 0;
+    let settled = settle_ends(settle_input(&before, &[]), |ends, _| {
+        if ends.iter().any(|e| e.turn.is_none()) {
+            return derived(Vec::new());
+        }
+        n += 1;
+        nth(n)
+    })
+    .expect("the fallback settles it");
+    // 1 回目の導き直しの `world` の単位は 1 つなので、上限は 2 回。
+    assert_eq!(n, 3, "the first derivation and two rounds");
+    assert_eq!(settled.fallback, 1);
+    let last = settled.ends.last().expect("the fallback end");
+    assert_eq!(last.turn, None, "the fallback has no position");
+    assert_eq!(last.vks, ValueKeys::of(&KEY, "v3").to_hex());
+    assert_eq!(settled.ends.len(), 3, "{:?}", settled.ends);
+    // 受け皿でも収まらない導出は誤り (呼び手は何も書かずに断る)。
+    let mut n = 0;
+    let failed = settle_ends(settle_input(&before, &[]), |_, _| {
+        n += 1;
+        nth(n)
+    });
+    assert_eq!(failed.err(), Some(Unsettled));
+}
+
+/// 削除では「この値だけ」の private も同じ繰り返しで足す。
+///
+/// verifies: AC-FR-309-4, 04 §7.1 (セッションの削除), 04 §7.5
+#[test]
+fn deletes_settle_privates_in_the_same_rounds() {
+    let mut kept = unit(1, "dietary", "落花生", UnitState::Live, &[10, 20]);
+    kept.body.private = true;
+    let before = derived(vec![kept.clone()]);
+    let mut lost = kept;
+    lost.body.private = false;
+    lost.body.anchors.truncate(1);
+    let settled = settle_ends(
+        Settle {
+            privates: true,
+            origin: DirectiveOrigin::Delete,
+            ..settle_input(&before, &[])
+        },
+        |_, privates| {
+            let mut u = lost.clone();
+            u.body.private = !privates.is_empty();
+            derived(vec![u])
+        },
+    );
+    let settled = settled.expect("settles");
+    assert!(settled.ends.is_empty());
+    assert_eq!(settled.privates.len(), 1, "{:?}", settled.privates);
 }
 
 fn plan_with(range: std::ops::Range<usize>) -> ForgetPlan {

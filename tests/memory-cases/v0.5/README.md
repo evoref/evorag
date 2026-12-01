@@ -121,7 +121,7 @@ v0.5 の書き込みの経路 (区切り・台帳・関門・導出、04) と統
 | `chat_request` | 直前の `send` の要求の本文 `{ present = [...], absent = [...], profile_same_as }`。`profile_same_as` は、前の `expect` の名前 (`label`) を指し、その時点の要求とプロファイルの部分がバイト列まで同じ |
 | `b2_request` | 直前の区切りの呼び出しの要求の本文 `{ seg, present = [...], absent = [...] }` |
 | `requests` | 前の期待の後に出た LLM の要求の数 (B2・chat・埋め込みを合わせる。埋め込みを分けるときは `embed_requests`) |
-| `ends` | その時点のすべての `end` の指示 (完全に比べる)。各々 `{ entity, aspect, free, value, turn, origin }`。`value` は終える値 (走らせる側が値の鍵と照合の鍵で `vks` と比べる)、`turn` は終えた位置のターンの ID (指示の ID が位置のときは `"(self)"`)、`origin` は `user`・`delete`・`import` (省くと `user`)。`end` の `origin` は、忘れるで足したものを `user` とする |
+| `ends` | その時点のすべての `end` の指示 (完全に比べる)。各々 `{ entity, aspect, free, value, turn, origin }`。`value` は終える値 (走らせる側が値の鍵と照合の鍵で `vks` と比べる)、`turn` は終えた位置のターンの ID (指示の ID が位置のときは `"(self)"`。採る・戻すの指示の ID が位置のとき (04 §7.4 の「`end` を足すとき」) は `"(accept)"`・`"(revert)"`)、`origin` は `user`・`delete`・`import` (省くと `user`)。`end` の `origin` は、忘れるで足したものを `user` とする |
 | `directives` | 足された指示 (`end` を除く) の部分の期待の並び `{ op, entity, aspect, value, scope, origin }` |
 | `hits` | 指示ごとの当たる単位の集合 `{ directive, units = ["<entity>/<aspect>=<value>"…] }` (完全に比べる。`directive` は `op` の `name`)。当たる単位は、その指示を除いて導いた単位のうち、その指示の当て方 (04 §7.5) で当たるもの |
 | `prefetch_used` | 直前の `send` が先読みの結果を使ったか |

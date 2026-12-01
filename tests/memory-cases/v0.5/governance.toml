@@ -125,9 +125,10 @@ expect = { units = [
 [[case]]
 id = "GV04"
 title = "採る (accept) は指示の時点で Contested を今の値にし、導き直しても同じ。採った値を忘れると前の値は end で終わる"
-spec = "04 §7.4 の /memory accept、§7.5 の accept・revert の当て方、当てる時点"
+spec = "04 §7.4 の /memory accept と「end を足すとき」の位置、§7.5 の accept・revert の当て方、当てる時点"
 ac = ["AC-FR-317-1"]
 stage = "M5.4"
+note = "end の位置は、除いた候補の根拠 (b1) と、導き直すと当たらなくなる accept の指示の ID の新しい方 (accept の指示。04 §7.4、2026-12-01 に b1 から改めた)"
 [[case.step]]
 turn = { id = "a1", session = "A", at = "2026-10-04T10:00:00Z", text = "私は港南台に住んでいます。" } # 1
 [[case.step]]
@@ -163,7 +164,7 @@ op = { kind = "forget", target = { aspect = "residence", value = "汐見坂" } }
 [[case.step]]
 expect = { units = [
   { aspect = "residence", value = "港南台", state = "Superseded", by = "(none)", anchors = ["a1"] },
-], ends = [{ aspect = "residence", value = "港南台", turn = "b1" }], not_live = ["self/residence=港南台"], profile = [] }
+], ends = [{ aspect = "residence", value = "港南台", turn = "(accept)" }], not_live = ["self/residence=港南台"], profile = [] }
 
 [[case]]
 id = "GV05"
@@ -244,6 +245,156 @@ expect = { units = [
   { aspect = "dietary", value = "くるみ", state = "Live", private = true, anchors = ["a1"] },
   { aspect = "dietary", value = "落花生", state = "Live", private = true, anchors = ["a1"] },
 ], directives = [{ op = "private", aspect = "dietary", value = "落花生", scope = "value_only", origin = "delete" }], ends = [], profile = [] }
+
+# ---- 採る・戻すで今の値にした値を忘れる・消す (04 §7.4 の「end を足すとき」の位置。2026-12-01) ----
+
+[[case]]
+id = "GV07"
+title = "戻す (revert) で今の値にした値を忘れると、退けた値は戻すの指示の位置で end で終わり Live にならない"
+spec = "04 §7.4 の「end を足すとき」(位置: 導き直すと当たらなくなる採る・戻すの指示の ID)、§7.5 の revert"
+ac = ["AC-FR-317-1", "AC-FR-318-3"]
+stage = "M5.4"
+modes = ["redact", "keep"]
+note = "GV05 の前半 (港南台 → 汐見坂、港南台を戻す) の後に港南台を忘れる。除いた候補の根拠は a1 だが、戻すの指示が導き直すと当たらなくなるので、位置はその ID (a1 より新しい)。汐見坂の根拠 b1 は位置より前なので end を足す"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-10-07T10:00:00Z", text = "私は港南台に住んでいます。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "港南台" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-10-14T10:00:00Z", text = "先月、汐見坂に引っ越しました。" } # 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["引っ越し"], units = [{ sentence = 1, aspect = "residence", value = "汐見坂" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+op = { kind = "revert", target = { aspect = "residence", value = "港南台" } }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "港南台", state = "Live", anchors = ["a1"] },
+  { aspect = "residence", value = "汐見坂", state = "Superseded", by = "港南台", anchors = ["b1"] },
+], profile = ["self/residence=港南台"] }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "港南台" } }
+[[case.step]]
+expect = { label = "after_forget", units = [
+  { aspect = "residence", value = "汐見坂", state = "Superseded", by = "(none)", anchors = ["b1"] },
+], not_live = ["self/residence=汐見坂"], ends = [
+  { aspect = "residence", value = "汐見坂", turn = "(revert)" },
+], profile = [] }
+[[case.step]]
+op = { kind = "derive", order = "shuffle", seed = 7 }
+[[case.step]]
+expect = { same_as = "after_forget" }
+[[case.step]]
+op = { kind = "restart" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "汐見坂", state = "Superseded", by = "(none)", anchors = ["b1"] },
+], not_live = ["self/residence=汐見坂"], ends = [
+  { aspect = "residence", value = "汐見坂", turn = "(revert)" },
+], profile = [] }
+
+[[case]]
+id = "GV08"
+title = "GV07 をセッションの削除で: 戻した値のセッションを消すと、退けた値は戻すの指示の位置で end (origin = delete) で終わり Live にならない"
+spec = "04 §7.1 のセッションの削除、§7.4 の「end を足すとき」(位置)、§7.5 の revert"
+ac = ["AC-FR-309-4", "AC-FR-317-1"]
+stage = "M5.4"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-10-08T10:00:00Z", text = "私は港南台に住んでいます。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "港南台" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-10-15T10:00:00Z", text = "先月、汐見坂に引っ越しました。" } # 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["引っ越し"], units = [{ sentence = 1, aspect = "residence", value = "汐見坂" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+op = { kind = "revert", target = { aspect = "residence", value = "港南台" } }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "港南台", state = "Live", anchors = ["a1"] },
+  { aspect = "residence", value = "汐見坂", state = "Superseded", by = "港南台", anchors = ["b1"] },
+] }
+[[case.step]]
+op = { kind = "delete_session", session = "A" }
+[[case.step]]
+expect = { label = "after_delete", units = [
+  { aspect = "residence", value = "汐見坂", state = "Superseded", by = "(none)", anchors = ["b1"] },
+], not_live = ["self/residence=汐見坂"], ends = [
+  { aspect = "residence", value = "汐見坂", turn = "(revert)", origin = "delete" },
+], ledgers = [{ name = "L1", present = false }], profile = [] }
+[[case.step]]
+op = { kind = "restart" }
+[[case.step]]
+op = { kind = "derive", order = "shuffle", seed = 8 }
+[[case.step]]
+expect = { same_as = "after_delete" }
+
+[[case]]
+id = "GV09"
+title = "採った (accept) 値を忘れると、前の値は採るの指示の位置で end で終わり、採らなかった Contested の値は Contested のまま (今の値なし)"
+spec = "04 §7.4 の「end を足すとき」(位置: 導き直すと当たらなくなる採る・戻すの指示の ID)・「end の前にしか根拠の無い Contested」、§7.5 の accept"
+ac = ["AC-FR-317-1", "AC-FR-318-3"]
+stage = "M5.4"
+modes = ["redact", "keep"]
+note = "港南台 (a1) が今の値、汐見坂 (b1) と霧笛町 (c1) は Contested。汐見坂を採ってから忘れる。位置は b1 ではなく採るの指示 (c1 より新しい) なので、霧笛町は end の後に根拠が無く Contested のまま (b1 で終えると霧笛町が Live になり、利用者が採らなかった値が今の値になる)"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-10-09T10:00:00Z", text = "私は港南台に住んでいます。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "港南台" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-10-16T10:00:00Z", text = "汐見坂に住んでるよ。" } # 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "汐見坂" }] }
+[[case.step]]
+turn = { id = "c1", session = "C", at = "2026-10-23T10:00:00Z", text = "霧笛町に住んでるよ。" } # 1
+[[case.step]]
+segment = { name = "S3", pairs = ["c1"] }
+[[case.step]]
+ledger = { name = "L3", seg = "S3", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "霧笛町" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "港南台", state = "Live", anchors = ["a1"] },
+  { aspect = "residence", value = "汐見坂", state = "Contested", against = "港南台", anchors = ["b1"] },
+  { aspect = "residence", value = "霧笛町", state = "Contested", against = "港南台", anchors = ["c1"] },
+] }
+[[case.step]]
+op = { kind = "accept", target = { aspect = "residence", value = "汐見坂" } }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "港南台", state = "Superseded", by = "汐見坂", anchors = ["a1"] },
+  { aspect = "residence", value = "汐見坂", state = "Live", anchors = ["b1"] },
+  { aspect = "residence", value = "霧笛町", state = "Contested", against = "汐見坂", anchors = ["c1"] },
+], profile = ["self/residence=汐見坂"] }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "汐見坂" } }
+[[case.step]]
+expect = { label = "after_forget", units = [
+  { aspect = "residence", value = "港南台", state = "Superseded", by = "(none)", anchors = ["a1"] },
+  { aspect = "residence", value = "霧笛町", state = "Contested", against = "港南台", anchors = ["c1"] },
+], not_live = ["self/residence=港南台", "self/residence=霧笛町"], ends = [
+  { aspect = "residence", value = "港南台", turn = "(accept)" },
+], profile = [] }
+[[case.step]]
+op = { kind = "derive", order = "shuffle", seed = 9 }
+[[case.step]]
+expect = { same_as = "after_forget" }
 
 # ---- import-v04 の end (AC-FR-219-4、03 §12.4、04 §7.4) ----
 

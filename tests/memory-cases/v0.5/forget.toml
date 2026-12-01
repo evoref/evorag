@@ -802,6 +802,243 @@ expect = { units = [
   { aspect = "通っているジム", free = true, value = "北口ジム", state = "Superseded", by = "(none)", anchors = ["a1"] },
 ], ends = [{ aspect = "通っているジム", free = true, value = "北口ジム", turn = "b1", origin = "delete" }], not_live = ["self/通っているジム=北口ジム"] }
 
+# ---- 今の値より後に言った Contested の値がある組 (04 §7.4 の「end を足すとき」、OQ-49。2026-12-01) ----
+
+[[case]]
+id = "FG25"
+title = "今の値を忘れると、前の値は end で終わり、今の値より後に言った Contested の値は Live になる (その値には end を足さず、忘れるは断られない)"
+spec = "04 §7.4 の「end を足すとき」(根拠がすべて位置より後の値には足さない・止め方)、OQ-49 (消えた値より新しい Contested を Live に)"
+ac = ["AC-FR-317-1", "AC-FR-318-3"]
+stage = "M5.4"
+modes = ["redact", "keep"]
+note = "港南台 (a1) を汐見坂 (b1、引っ越し) が置き換え、霧笛町 (c1、手がかりなし) は Contested。汐見坂を忘れると、導き直しで港南台が Live に戻るので b1 で終える。霧笛町は end の後で今の値が無いので Live になるが、根拠 (c1) がすべて位置 (b1) より後なので end を足さない"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-01-18T10:00:00Z", text = "私は港南台に住んでいます。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "港南台" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-02-18T10:00:00Z", text = "先月、汐見坂に引っ越しました。" } # 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["引っ越し"], units = [{ sentence = 1, aspect = "residence", value = "汐見坂" }] }
+[[case.step]]
+turn = { id = "c1", session = "C", at = "2026-03-18T10:00:00Z", text = "霧笛町に住んでるよ。" } # 1
+[[case.step]]
+segment = { name = "S3", pairs = ["c1"] }
+[[case.step]]
+ledger = { name = "L3", seg = "S3", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "霧笛町" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "港南台", state = "Superseded", by = "汐見坂", anchors = ["a1"] },
+  { aspect = "residence", value = "汐見坂", state = "Live", anchors = ["b1"] },
+  { aspect = "residence", value = "霧笛町", state = "Contested", against = "汐見坂", anchors = ["c1"] },
+], profile = ["self/residence=汐見坂"] }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "汐見坂" } }
+[[case.step]]
+expect = { label = "after_forget", units = [
+  { aspect = "residence", value = "港南台", state = "Superseded", by = "(none)", anchors = ["a1"] },
+  { aspect = "residence", value = "霧笛町", state = "Live", anchors = ["c1"] },
+], not_live = ["self/residence=港南台"], ends = [
+  { aspect = "residence", value = "港南台", turn = "b1" },
+], profile = ["self/residence=霧笛町"] }
+[[case.step]]
+op = { kind = "derive", order = "shuffle", seed = 25 }
+[[case.step]]
+expect = { same_as = "after_forget" }
+[[case.step]]
+op = { kind = "restart" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "港南台", state = "Superseded", by = "(none)", anchors = ["a1"] },
+  { aspect = "residence", value = "霧笛町", state = "Live", anchors = ["c1"] },
+], not_live = ["self/residence=港南台"], ends = [
+  { aspect = "residence", value = "港南台", turn = "b1" },
+], profile = ["self/residence=霧笛町"] }
+
+[[case]]
+id = "FG26"
+title = "今の値と、それより後に言った Contested の値だけの組で今の値を忘れると、Contested の値が Live になり end は足さない"
+spec = "04 §7.4 の「end を足すとき」(根拠がすべて位置より後の値には足さない)、OQ-49 (消えた値より新しい Contested を Live に)。v0.3 の C34"
+ac = ["AC-FR-317-1", "AC-FR-318-3"]
+stage = "M5.4"
+modes = ["redact", "keep"]
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-01-19T10:00:00Z", text = "私は港南台に住んでいます。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "港南台" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-02-19T10:00:00Z", text = "霧笛町に住んでるよ。" } # 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "霧笛町" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "港南台", state = "Live", anchors = ["a1"] },
+  { aspect = "residence", value = "霧笛町", state = "Contested", against = "港南台", anchors = ["b1"] },
+] }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "港南台" } }
+[[case.step]]
+expect = { label = "after_forget", units = [
+  { aspect = "residence", value = "霧笛町", state = "Live", anchors = ["b1"] },
+], ends = [], profile = ["self/residence=霧笛町"] }
+[[case.step]]
+op = { kind = "derive", order = "shuffle", seed = 26 }
+[[case.step]]
+expect = { same_as = "after_forget" }
+[[case.step]]
+op = { kind = "restart" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧笛町", state = "Live", anchors = ["b1"] },
+], ends = [], profile = ["self/residence=霧笛町"] }
+
+[[case]]
+id = "FG27"
+title = "FG25 をセッションの削除で: 今の値のセッションを消すと、前の値は end (origin = delete) で終わり、後に言った Contested の値が Live になる。削除は断られない"
+spec = "04 §7.1 のセッションの削除、§7.4 の「end を足すとき」、OQ-49"
+ac = ["AC-FR-309-4", "AC-FR-317-1", "AC-FR-318-3"]
+stage = "M5.4"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-01-20T10:00:00Z", text = "私は港南台に住んでいます。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "港南台" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-02-20T10:00:00Z", text = "先月、汐見坂に引っ越しました。" } # 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["引っ越し"], units = [{ sentence = 1, aspect = "residence", value = "汐見坂" }] }
+[[case.step]]
+turn = { id = "c1", session = "C", at = "2026-03-20T10:00:00Z", text = "霧笛町に住んでるよ。" } # 1
+[[case.step]]
+segment = { name = "S3", pairs = ["c1"] }
+[[case.step]]
+ledger = { name = "L3", seg = "S3", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "霧笛町" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "港南台", state = "Superseded", by = "汐見坂", anchors = ["a1"] },
+  { aspect = "residence", value = "汐見坂", state = "Live", anchors = ["b1"] },
+  { aspect = "residence", value = "霧笛町", state = "Contested", against = "汐見坂", anchors = ["c1"] },
+] }
+[[case.step]]
+op = { kind = "delete_session", session = "B" }
+[[case.step]]
+expect = { label = "after_delete", units = [
+  { aspect = "residence", value = "港南台", state = "Superseded", by = "(none)", anchors = ["a1"] },
+  { aspect = "residence", value = "霧笛町", state = "Live", anchors = ["c1"] },
+], not_live = ["self/residence=港南台"], ends = [
+  { aspect = "residence", value = "港南台", turn = "b1", origin = "delete" },
+], ledgers = [{ name = "L2", present = false }], profile = ["self/residence=霧笛町"] }
+[[case.step]]
+op = { kind = "restart" }
+[[case.step]]
+op = { kind = "derive", order = "shuffle", seed = 27 }
+[[case.step]]
+expect = { same_as = "after_delete" }
+
+[[case]]
+id = "FG28"
+title = "FG26 をセッションの削除で: 今の値のセッションを消すと、後に言った Contested の値が Live になり end は足さない。削除は断られない"
+spec = "04 §7.1 のセッションの削除、§7.4 の「end を足すとき」、OQ-49。v0.3 の C21"
+ac = ["AC-FR-309-4", "AC-FR-317-1", "AC-FR-318-3"]
+stage = "M5.4"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-01-21T10:00:00Z", text = "私は港南台に住んでいます。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "港南台" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-02-21T10:00:00Z", text = "霧笛町に住んでるよ。" } # 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "霧笛町" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+op = { kind = "delete_session", session = "A" }
+[[case.step]]
+expect = { label = "after_delete", units = [
+  { aspect = "residence", value = "霧笛町", state = "Live", anchors = ["b1"] },
+], ends = [], ledgers = [{ name = "L1", present = false }], profile = ["self/residence=霧笛町"] }
+[[case.step]]
+op = { kind = "restart" }
+[[case.step]]
+op = { kind = "derive", order = "shuffle", seed = 28 }
+[[case.step]]
+expect = { same_as = "after_delete" }
+
+[[case]]
+id = "FG29"
+title = "置き換えた値を忘れると、前の値は end で終わる。end の前後に根拠のある前の値は、後で今の値になった値に対して Contested に残り、繰り返しは上限の内で収まる"
+spec = "04 §7.4 の「end を足すとき」(位置・根拠がすべて位置より後の値・止め方)、§5.3 の同じ単位の言い直し、OQ-49"
+ac = ["AC-FR-317-1", "AC-FR-318-3"]
+stage = "M5.4"
+modes = ["redact", "keep"]
+note = "港南台 (a1) を汐見坂 (b1、引っ越し) が置き換え、霧笛町 (c1) は Contested、港南台を d1 で言い直す (手がかりなし、Contested)。汐見坂を忘れると、導き直しで港南台が Live になるので b1 で終える (根拠 a1 が b1 より前)。霧笛町は end の後で今の値が無いので Live になり、根拠 (c1) がすべて b1 より後なので end を足さない。港南台の d1 の言い直しは、今の値 (霧笛町) があり置き換えの条件を満たさないので Contested (04 §5.3 の同じ単位の言い直し)。2 回目の比べで足すものが無くなる"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-01-22T10:00:00Z", text = "私は港南台に住んでいます。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "港南台" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-02-22T10:00:00Z", text = "先月、汐見坂に引っ越しました。" } # 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["引っ越し"], units = [{ sentence = 1, aspect = "residence", value = "汐見坂" }] }
+[[case.step]]
+turn = { id = "c1", session = "C", at = "2026-03-22T10:00:00Z", text = "霧笛町に住んでるよ。" } # 1
+[[case.step]]
+segment = { name = "S3", pairs = ["c1"] }
+[[case.step]]
+ledger = { name = "L3", seg = "S3", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "霧笛町" }] }
+[[case.step]]
+turn = { id = "d1", session = "D", at = "2026-04-22T10:00:00Z", text = "港南台に住んでるよ。" } # 1
+[[case.step]]
+segment = { name = "S4", pairs = ["d1"] }
+[[case.step]]
+ledger = { name = "L4", seg = "S4", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "港南台" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "港南台", state = "Contested", against = "汐見坂", anchors = ["a1", "d1"] },
+  { aspect = "residence", value = "汐見坂", state = "Live", anchors = ["b1"] },
+  { aspect = "residence", value = "霧笛町", state = "Contested", against = "汐見坂", anchors = ["c1"] },
+], profile = ["self/residence=汐見坂"] }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "汐見坂" } }
+[[case.step]]
+expect = { label = "after_forget", units = [
+  { aspect = "residence", value = "港南台", state = "Contested", against = "霧笛町", anchors = ["a1", "d1"] },
+  { aspect = "residence", value = "霧笛町", state = "Live", anchors = ["c1"] },
+], not_live = ["self/residence=港南台"], ends = [
+  { aspect = "residence", value = "港南台", turn = "b1" },
+], profile = ["self/residence=霧笛町"] }
+[[case.step]]
+op = { kind = "derive", order = "shuffle", seed = 29 }
+[[case.step]]
+expect = { same_as = "after_forget" }
+
 # ---- 5 つの事例の (2): 伏せ字にしない忘れる (AC-FR-318-3 (b)) ----
 
 [[case]]
