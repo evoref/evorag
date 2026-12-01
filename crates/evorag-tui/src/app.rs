@@ -3534,6 +3534,7 @@ mod tests {
     ///
     /// verifies: AC-FR-310-3 (番号で `/forget`), 04 §7.1 (確認の画面、見本と計画)、07 §3 (`/forget`)
     /// verifies: AC-NFR-506-3 (確認の約束しない範囲に、llama-server のキャッシュが再起動まで残りうることを書く)
+    /// verifies: 04 §7.1 (v0.5 は `others` の選択を出さない、OQ-57 の 6)
     #[test]
     fn forget_confirms_with_a_preview_and_sends_the_plan_hash() {
         let mut a = app();
@@ -3591,6 +3592,10 @@ mod tests {
 
         // 選択を開き、「伏せ字にする」を外すと、見本を求め直す。古い選択の見本は使わない。
         a.on_key(Key::Tab);
+        // 「ほかのターンの値も伏せる」は v0.6 で入れるので、選択に出さない (04 §7.1、OQ-57 の 6)。
+        let text = a.forget_text(confirm(&a));
+        assert!(text.contains("伏せ字にする"), "{text}");
+        assert!(!text.contains("ほかのターンの値も伏せる"), "{text}");
         let kept = ForgetOptions {
             redact: false,
             ..defaults

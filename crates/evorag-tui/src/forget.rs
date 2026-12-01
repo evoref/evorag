@@ -17,29 +17,23 @@ use evorag_types::api::{
 use crate::app::{Action, App, Key, Mode, unit_rows};
 use crate::old_root::{OldRootAsk, OldRootThen};
 
-/// 確認の画面の選択の行 (表示の順)。
+/// 確認の画面の選択の行 (表示の順)。「ほかのターンの値も伏せる」(`others`) は v0.6 で入れるので、v0.5 では出さない
+/// (04 §7.1、OQ-57 の 6。コアはまだ断るので、選べると断られる。文言のキーは v0.6 のために残す)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     Redact,
     History,
     Echo,
-    Others,
 }
 
 impl Choice {
-    pub const ALL: [Choice; 4] = [
-        Choice::Redact,
-        Choice::History,
-        Choice::Echo,
-        Choice::Others,
-    ];
+    pub const ALL: [Choice; 3] = [Choice::Redact, Choice::History, Choice::Echo];
 
     pub fn label(self) -> MessageKey {
         match self {
             Choice::Redact => MessageKey::UiForgetChoiceRedact,
             Choice::History => MessageKey::UiForgetChoiceHistory,
             Choice::Echo => MessageKey::UiForgetChoiceEcho,
-            Choice::Others => MessageKey::UiForgetChoiceOthers,
         }
     }
 
@@ -48,7 +42,6 @@ impl Choice {
             Choice::Redact => o.redact,
             Choice::History => o.history,
             Choice::Echo => o.echo,
-            Choice::Others => o.others,
         }
     }
 
@@ -57,7 +50,6 @@ impl Choice {
             Choice::Redact => &mut o.redact,
             Choice::History => &mut o.history,
             Choice::Echo => &mut o.echo,
-            Choice::Others => &mut o.others,
         };
         *v = !*v;
     }
