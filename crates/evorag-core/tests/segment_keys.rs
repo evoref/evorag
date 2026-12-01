@@ -656,6 +656,7 @@ async fn forgotten_and_scrubbed_keys_lose_their_items_and_embeddings() {
 /// セッションを消すと、その区切りの鍵の項目 (語彙とベクトル) と、台帳の区切りの鍵の埋め込みが消える。
 ///
 /// verifies: 04 §7.1 (セッションの削除: 区切りの鍵と埋め込みを消す), AC-FR-309-1 (消した会話が索引に残らない)
+/// AC-FR-309-2 (v0.5 の根での読み替え、01 §5.8: 「ノート」をそのセッションの区切りの鍵と読む)
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_a_session_removes_its_segment_keys_and_embeddings() {
     let dir = TempDir::new("segkeys-delete");

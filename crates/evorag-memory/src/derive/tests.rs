@@ -791,6 +791,10 @@ fn an_end_written_for_a_free_aspect_still_hits_after_the_aspect_is_mapped() {
 
 // ---- 訂正 ----
 
+/// 判定が `accept` の訂正は今の値を置き換え、`accept` でない訂正は置き換えの条件にならない (新しい値は
+/// `Contested` のまま)。
+///
+/// verifies: AC-FR-306-1 (v0.5 の根での読み替え、01 §5.8: 判定が `accept` でない訂正は単位の状態を変えない)
 #[test]
 fn an_accepted_correction_replaces_the_current_value() {
     let run = |verdict: &str| {
@@ -1061,6 +1065,8 @@ fn the_candidate_whose_old_value_is_current_goes_first() {
 }
 
 /// 訂正の関門 4 の材料が欠けた入力 (前のターンの鎖が途切れる) では、訂正を当てない。
+///
+/// verifies: AC-FR-306-1 (v0.5 の根での読み替え、01 §5.8: 訂正の関門に通らない訂正は単位の状態を変えない)
 #[test]
 fn a_correction_without_its_session_context_is_not_applied() {
     let mut w = World::default();

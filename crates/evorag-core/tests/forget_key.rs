@@ -57,6 +57,10 @@ async fn start(root: &Path) -> (Core, StartReport) {
 }
 
 fn key_in(root: &Path) -> Option<String> {
+    meta_in(root, meta::FORGET_KEY)
+}
+
+fn meta_in(root: &Path, key: &str) -> Option<String> {
     let (store, _) = evorag_store::Store::open_with(
         evorag_store::OpenOptions {
             data_root: root.to_path_buf(),
@@ -72,7 +76,27 @@ fn key_in(root: &Path) -> Option<String> {
         evorag_store::migrate::FormatPlan::v05(),
     )
     .unwrap();
-    store.meta(meta::FORGET_KEY).unwrap()
+    store.meta(key).unwrap()
+}
+
+/// 書き出しを試す (`evorag export` と同じ確かめ)。
+fn try_export(root: &Path) -> Result<(), evorag_store::export::ExportError> {
+    let checks = evorag_core::export_checks::ExportFilter::new();
+    let out = root.with_extension("export");
+    let _ = std::fs::remove_dir_all(&out);
+    let r = evorag_store::export::export(
+        root,
+        &out,
+        &evorag_store::export::ExportOptions {
+            evorag_version: "0.5.0",
+            now_ms: 1_762_650_000_000,
+            exclude: evorag_core::export_checks::EXPORT_EXCLUDED_KINDS,
+            checks: &checks,
+        },
+    )
+    .map(|_| ());
+    let _ = std::fs::remove_dir_all(&out);
+    r
 }
 
 /// 新しいデータ根では作り、次の起動では作り直さない。
@@ -114,4 +138,43 @@ async fn a_disagreeing_key_disables_facts_instead_of_making_a_new_one() {
     assert!(!core.facts_enabled());
     core.shutdown().await;
     assert_eq!(key_in(dir.path()), Some(other));
+}
+
+/// `memory.forget_key` が使えない起動では、忘れるの当て直しを鍵で済ませられないので、`forget.recheck` を消さず、
+/// 書き出しを断り続ける。鍵が使えるようになった起動で当て直しを済ませ、印を消す。
+///
+/// verifies: 03 §3.1.1 (`forget.recheck`・フェイルクローズ), 03 §11 (private と忘れる: 印の間は書き出しを断る)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_recheck_flag_stays_while_the_forget_key_is_unusable() {
+    let dir = TempDir::new("forget-key-recheck");
+    let (core, _) = start(dir.path()).await;
+    core.shutdown().await;
+    let key = key_in(dir.path()).expect("a key");
+    // DB の鍵をジャーナルの鍵と食い違わせ (鍵が使えない)、印を立てる (restore・repair の後をまねる)。
+    raw_set_meta(dir.path(), meta::FORGET_KEY, &"0".repeat(64));
+    raw_set_meta(dir.path(), meta::FORGET_RECHECK, meta::FORGET_RECHECK_SET);
+
+    let (core, report) = start(dir.path()).await;
+    assert_eq!(report.facts_disabled, Some(FactsKeyProblem::Conflict));
+    core.settle_background().await;
+    core.shutdown().await;
+    assert_eq!(
+        meta_in(dir.path(), meta::FORGET_RECHECK).as_deref(),
+        Some(meta::FORGET_RECHECK_SET),
+        "the flag is kept"
+    );
+    let err = try_export(dir.path()).expect_err("refused");
+    assert!(
+        matches!(err, evorag_store::export::ExportError::PendingForget),
+        "{err:?}"
+    );
+
+    // 鍵が合うように戻すと、次の起動で印が消え、書き出せる。
+    raw_set_meta(dir.path(), meta::FORGET_KEY, &key);
+    let (core, report) = start(dir.path()).await;
+    assert_eq!(report.facts_disabled, None);
+    core.settle_background().await;
+    core.shutdown().await;
+    assert_eq!(meta_in(dir.path(), meta::FORGET_RECHECK), None);
+    try_export(dir.path()).expect("exported");
 }

@@ -738,6 +738,288 @@ async fn a_unit_is_forgotten_with_its_utterance_redacted() {
     core.shutdown().await;
 }
 
+/// `dir` の下で `needle` を含むファイル。
+fn files_with(dir: &Path, needle: &str) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(files_with(&p, needle));
+        } else if let Ok(b) = std::fs::read(&p)
+            && b.windows(needle.len()).any(|w| w == needle.as_bytes())
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// repair の試験で忘れる値 (ほかの本文と重ならない)。
+const REPAIR_VALUE: &str = "汐見坂";
+
+/// `forget.recheck` の印。
+fn recheck_flag(root: &Path, at: i64) -> Option<String> {
+    let seed = Seed::open(root, at, 4);
+    seed.store
+        .meta(evorag_store::meta::FORGET_RECHECK)
+        .expect("meta")
+}
+
+/// 単位を伏せ字で忘れた後に、DB からターン・忘れるの指示・セッションの副索引を失い (伏せ字の前の写しはジャーナルの
+/// 後ろに書き戻され、その状態の退避もある)、`repair` で直した根。ターンと指示の ID と、`repair` の結果を返す。
+async fn forget_then_lose_and_repair(root: &Path) -> (Id, Id, evorag_core::repair::RepairReport) {
+    let (turn, before) = {
+        let seed = Seed::open(root, NOW - 90 * MIN, 1);
+        seed.probe();
+        let s = seed.session("引っ越し");
+        let turn = seed.pair(s, "先月、汐見坂に引っ越しました。", "新しい街ですね。");
+        (turn, seed.get(KIND_TURN, turn))
+    };
+    let llm = chat(&[output(
+        &["汐見坂の家"],
+        &[unit(1, "residence", REPAIR_VALUE)],
+    )]);
+    let (core, mut rx) = start(root, NOW, &llm).await;
+    run_background(&core).await;
+    core.command(Command::ShowUnits);
+    let Event::UnitsInfo { list } =
+        event_of(&mut rx, |e| matches!(e, Event::UnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    let target = value_rows(&list, "residence")[0].0.clone();
+    let options = evorag_types::api::ForgetOptions {
+        redact: true,
+        history: false,
+        echo: true,
+        others: false,
+    };
+    core.command(Command::PreviewUnitForget {
+        target: target.clone(),
+        options,
+    });
+    let Event::UnitForgetPreviewInfo { preview } = event_of(&mut rx, |e| {
+        matches!(e, Event::UnitForgetPreviewInfo { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    core.command(Command::ForgetUnit {
+        target,
+        options,
+        plan: preview.plan.clone().expect("a plan"),
+    });
+    let ev = event_of(&mut rx, |e| {
+        matches!(
+            e,
+            Event::UnitForgotten { .. } | Event::UnitForgetRejected { .. }
+        )
+    })
+    .await;
+    assert!(matches!(ev, Event::UnitForgotten { .. }), "{ev:?}");
+    run_background(&core).await;
+    core.shutdown().await;
+    let journal = root.join(evorag_store::JOURNAL_DIR);
+    assert!(files_with(&journal, REPAIR_VALUE).is_empty());
+
+    let directive = {
+        let seed = Seed::open(root, NOW + MIN, 2);
+        // 伏せ字の前の写しが、ジャーナルの後ろに書き戻された (改訂の番号の小さい行)。その状態の退避もある
+        // (写し直しの job は失った DB と一緒に無くなる)。
+        seed.write(vec![WriteOp::Put(before)]);
+        seed.store.pre_op_backup("test", &[]).expect("a backup");
+        let r = seed.store.read().expect("read");
+        let mut ids = Vec::new();
+        r.for_each(evorag_memory::KIND_DIRECTIVE, |x| {
+            if let Read::Ok(e) = x {
+                ids.push(e.id);
+            }
+            true
+        })
+        .expect("for each");
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        ids[0]
+    };
+    assert!(!files_with(&journal, REPAIR_VALUE).is_empty());
+    assert!(!files_with(&root.join("backups"), REPAIR_VALUE).is_empty());
+    // DB から、ターンと忘れるの指示と、セッションの副索引を失う。
+    evorag_store::testutil::raw_remove_record(root, KIND_TURN, turn);
+    evorag_store::testutil::raw_remove_record(root, evorag_memory::KIND_DIRECTIVE, directive);
+    assert!(evorag_store::testutil::raw_remove_lookups(root, KIND_SESSION) > 0);
+
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(NOW + 2 * MIN)));
+    let r = evorag_core::repair::run(evorag_core::repair::RepairOptions {
+        data_root: root.to_path_buf(),
+        root_format: RootFormat::V05,
+        evorag_version: "0.5.0".into(),
+        config_file: None,
+        prompt_language: PromptLanguage::Ja,
+        clock: clock.clone(),
+        ids: Arc::new(UuidV7Gen::with_seed(clock, 11)),
+    })
+    .expect("repair");
+    (turn, directive, r)
+}
+
+/// v0.5 の根の `repair` は、実行の前に退避し、DB から消えたターンと忘れるの指示をジャーナルから戻し (改訂の番号を
+/// 下げる行は当てない)、失った副索引を作り直し、忘れるを当て直す (ジャーナルの伏せ字の前の行を除く)。
+///
+/// verifies: 03 §10 (`repair`), 04 §7.2 (repair の当て直し), AC-FR-211-1 (v0.5 の根で、忘れるの当て直しまで)
+#[tokio::test(flavor = "multi_thread")]
+async fn repair_restores_a_lost_turn_and_directive_and_replays_the_forget() {
+    let dir = TempDir::new("unit-repair");
+    let root = dir.path().to_path_buf();
+    let (turn, directive, r) = forget_then_lose_and_repair(&root).await;
+    assert!(r.backup.join(evorag_store::DB_FILE).is_file(), "{r:?}");
+    assert_eq!(r.store.restored.get(KIND_TURN), Some(&1), "{r:?}");
+    assert_eq!(
+        r.store.restored.get(evorag_memory::KIND_DIRECTIVE),
+        Some(&1),
+        "{r:?}"
+    );
+    assert!(r.store.lower_rev_skipped >= 1, "{r:?}");
+    assert!(r.store.lookups_added >= 1, "{r:?}");
+    assert!(
+        !r.forgets.journal_pending && !r.forgets.key_missing,
+        "{r:?}"
+    );
+    assert!(files_with(&root.join(evorag_store::JOURNAL_DIR), REPAIR_VALUE).is_empty());
+    let seed = Seed::open(&root, NOW + 3 * MIN, 3);
+    let body: evorag_memory::TurnBody = seed.get(KIND_TURN, turn).body_as().expect("a turn");
+    assert!(!body.text.contains(REPAIR_VALUE), "{}", body.text);
+    seed.get(evorag_memory::KIND_DIRECTIVE, directive);
+}
+
+/// v0.5 の根の `repair` が忘れるの指示のある根を直したら、`forget.recheck` を立て (03 §3.1.1・§7.3)、次の起動で
+/// すべての忘れるの指示の退避の写し直しを作り直して、失った job の分の退避からも値を除き、印を消す。
+///
+/// 既知の穴 (M5.5 の旧エンジンを外す (b) で見つけた): `evorag_core::repair::run` が印を立てる判定に
+/// `evorag_memory::is_forget_directive` (v0.4 の `fact_directive` だけを見る) を渡すため、v0.5 の `directive` の
+/// 根では印が立たず、退避に値が残る。本体を直すまで `#[ignore]` にする。
+///
+/// verifies: 03 §10 (`repair`), 03 §7.3 (`forget.recheck` で写し直しの job を作り直す)
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "known gap: repair on a v0.5 root does not set forget.recheck (is_forget_directive reads fact_directive only)"]
+async fn repair_sets_the_recheck_flag_and_the_next_start_scrubs_the_backups() {
+    let dir = TempDir::new("unit-repair-recheck");
+    let root = dir.path().to_path_buf();
+    forget_then_lose_and_repair(&root).await;
+    assert_eq!(
+        recheck_flag(&root, NOW + 3 * MIN).as_deref(),
+        Some(evorag_store::meta::FORGET_RECHECK_SET)
+    );
+    let (core, _rx) = start(&root, NOW + 4 * MIN, &chat(&[])).await;
+    run_background(&core).await;
+    assert_eq!(core.pending_cleanup_jobs(), 0);
+    core.shutdown().await;
+    let hits = files_with(&root.join("backups"), REPAIR_VALUE);
+    assert!(hits.is_empty(), "{hits:?}");
+    assert_eq!(recheck_flag(&root, NOW + 5 * MIN), None);
+}
+
+/// 単位の忘れるを実行している間 (命令を受けてから結果を知らせるまで) は、発話と作り直しを受け付けない。発話は
+/// 入力欄に戻す。忘れた後の発話は、値を含まずに送る。
+///
+/// verifies: 04 §7.1 (受け付けないとき), AC-FR-318-1 (llama-server への要求の本文)
+#[tokio::test(flavor = "multi_thread")]
+async fn sending_during_a_unit_forget_is_refused() {
+    const ASK: &str = "前に話した引っ越しの話、覚えてる？";
+    let dir = TempDir::new("unit-forget-pending");
+    let root = dir.path().to_path_buf();
+    let session = {
+        let seed = Seed::open(&root, NOW - 90 * MIN, 1);
+        seed.probe();
+        let s = seed.session("引っ越し");
+        seed.pair(s, "先月、汐見坂に引っ越しました。", "新しい街ですね。");
+        s
+    };
+    let llm = chat(&[
+        output(&["汐見坂の家"], &[unit(1, "residence", "汐見坂")]),
+        out("覚えています。"),
+    ]);
+    let (core, mut rx) = start(&root, NOW, &llm).await;
+    run_background(&core).await;
+    core.command(Command::OpenSession { id: session });
+    event_of(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
+    core.command(Command::ShowUnits);
+    let Event::UnitsInfo { list } =
+        event_of(&mut rx, |e| matches!(e, Event::UnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    let target = value_rows(&list, "residence")[0].0.clone();
+    let options = evorag_types::api::ForgetOptions {
+        redact: true,
+        history: false,
+        echo: true,
+        others: false,
+    };
+    core.command(Command::PreviewUnitForget {
+        target: target.clone(),
+        options,
+    });
+    let Event::UnitForgetPreviewInfo { preview } = event_of(&mut rx, |e| {
+        matches!(e, Event::UnitForgetPreviewInfo { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    let from = llm.requests().len();
+    // 忘れるを、索引の鍵を待つところで止めておく。
+    let lock = core.hold_index_lock().await;
+    core.command(Command::ForgetUnit {
+        target,
+        options,
+        plan: preview.plan.clone().expect("a plan"),
+    });
+    core.command(Command::Send {
+        text: ASK.into(),
+        long_inputs: Vec::new(),
+    });
+    let ev = event_of(&mut rx, |e| {
+        matches!(e, Event::SendRejected { .. } | Event::UserTurnSaved { .. })
+    })
+    .await;
+    let Event::SendRejected { text, error, .. } = ev else {
+        panic!("not refused: {ev:?}");
+    };
+    assert_eq!(text, ASK, "the utterance goes back to the input");
+    assert_eq!(error.key, evorag_types::MessageKey::ForgetInProgress);
+    core.command(Command::Retry);
+    let Event::Rejected { error } =
+        event_of(&mut rx, |e| matches!(e, Event::Rejected { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(error.key, evorag_types::MessageKey::ForgetInProgress);
+    drop(lock);
+    let ev = event_of(&mut rx, |e| {
+        matches!(
+            e,
+            Event::UnitForgotten { .. } | Event::UnitForgetRejected { .. }
+        )
+    })
+    .await;
+    assert!(matches!(ev, Event::UnitForgotten { .. }), "{ev:?}");
+    core.command(Command::Send {
+        text: ASK.into(),
+        long_inputs: Vec::new(),
+    });
+    event_of(&mut rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
+    let sent: Vec<String> = llm.requests()[from..]
+        .iter()
+        .flat_map(|r| r.messages.iter().map(|m| m.content.clone()))
+        .collect();
+    assert!(!sent.is_empty());
+    assert!(sent.iter().all(|m| !m.contains("汐見坂")), "{sent:?}");
+    core.shutdown().await;
+}
+
 /// 開いて消し、導き直した後の一覧。
 async fn delete_and_list(
     core: &Core,

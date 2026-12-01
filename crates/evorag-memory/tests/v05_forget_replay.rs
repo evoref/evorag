@@ -113,6 +113,7 @@ impl Drop for Env {
 /// 指示から求める。
 ///
 /// verifies: 04 §7.2 (DB の層の当て直し・ジャーナルの層の見つけ方), 03 §6 (忘れるの書き直し)
+/// AC-FR-307-4 (v0.5 の根の忘れるの当て直しを 2 回当てた結果が 1 回と同じ)
 #[test]
 fn a_v05_forget_directive_is_replayed_and_cuts_the_journal() {
     let dir = TempDir::new("v05-forget-replay");
@@ -210,6 +211,7 @@ fn ledger(turn: Id, text: &str, aspect: &str, value: &str, key: &str) -> LedgerB
 /// `after_journal_group`・`before_txn_commit`)。
 ///
 /// verifies: 04 §7.2 (当て直しの一覧の 2・4、記録を変えたとき)
+/// AC-FR-307-4 (台帳の掃除を含む当て直しを 2 回当てた結果が 1 回と同じ)
 #[test]
 fn the_replay_scrubs_v05_ledgers_after_the_journal_group_was_imported() {
     let dir = TempDir::new("v05-forget-replay-ledgers");

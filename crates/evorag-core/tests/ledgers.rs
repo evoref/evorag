@@ -604,6 +604,7 @@ async fn wait_ledgers(
 /// 次の機会に呼び直して `complete` の台帳で置き換える。
 ///
 /// verifies: AC-NFR-105-1 (区切りの呼び出しが 1 秒以内に止まる), AC-FR-313-3 (次の機会に止めずに通したときと同じ台帳)
+/// AC-FR-301-1 (v0.5 の根での読み替え、01 §5.8: 抽出の裏の要求を区切りの呼び出し (B2) と読む)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_call_keeps_the_closed_elements_as_a_partial_ledger() {
     let dir = TempDir::new("b2-stop");
@@ -677,6 +678,8 @@ async fn a_stopped_call_keeps_the_closed_elements_as_a_partial_ledger() {
 /// 型が合わなければ 1 回だけやり直し、それでも合わなければ `failed` の台帳を書く。同じ呼ぶ先では呼び直さない。
 ///
 /// verifies: 04 §5.2.1 (型が合わないとき), 06 §6 (1 回だけやり直す)
+/// AC-FR-505-1 (v0.5 の根での読み替え、01 §5.8: 1 回だけやり直し、単位の候補の無い `failed` の台帳を書く。
+/// 前から使っていた台帳を消さないことは a_partial_keeps_the_segment_in_the_redo_job_and_a_failed_takes_it_off)
 #[tokio::test(flavor = "multi_thread")]
 async fn an_invalid_output_is_retried_once_then_a_failed_ledger_is_written() {
     let dir = TempDir::new("b2-invalid");
@@ -699,6 +702,9 @@ async fn an_invalid_output_is_retried_once_then_a_failed_ledger_is_written() {
         Some("missing"),
         "{invalid:?}"
     );
+    // 出力の無い台帳で、その区切りから単位の候補を作らない (AC-FR-505-1、04 §5.2.1)。
+    assert!(l.output.units().items.is_empty(), "{:?}", l.output);
+    assert!(l.output.keys().items.is_empty(), "{:?}", l.output);
     assert_eq!(l.sentences.len(), 1, "the inputs of the sent call");
 
     let llm = chat(&[]);
@@ -708,6 +714,67 @@ async fn an_invalid_output_is_retried_once_then_a_failed_ledger_is_written() {
         "not called again with the same model"
     );
     assert_eq!(again.len(), 1);
+}
+
+/// 設定に思考を切る指定が無くても、点検が足した指定 (`aux_thinking_off`) が区切りの呼び出しの要求に入る。設定に
+/// 指定があれば、それを変えない。
+///
+/// verifies: AC-FR-422-1 (v0.5 の根での読み替え、01 §5.8: 自動で足した思考を切る指定が区切りの呼び出し (B2) の
+/// 要求に入る。点検が足して記録することは probe.rs の the_chat_probe_adds_the_thinking_off_setting_when_it_helps)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_thinking_off_setting_added_by_the_probe_goes_into_segment_calls() {
+    let kwargs = "chat_template_kwargs";
+    let off = serde_json::json!({"enable_thinking": false});
+    let on = serde_json::json!({"enable_thinking": true});
+    for (own, want) in [(None, &off), (Some(&on), &on)] {
+        let dir = TempDir::new("b2-thinking-off");
+        let root = dir.path().to_path_buf();
+        {
+            let seed = Seed::open(&root, NOW - 30 * MIN, 1);
+            // 点検が思考を切る指定を足して通った (`aux_thinking_off`) 結果。
+            let ops = seed
+                .writes()
+                .save_probe(
+                    None,
+                    &ModelProbeBody {
+                        role: "chat".into(),
+                        model_key: chat_key(),
+                        build_info: "b1-test".into(),
+                        structured_ok: Some(true),
+                        thinking_off: Some(true),
+                        aux_thinking_off: Some(true),
+                        b2_ok: Some(true),
+                        ..ModelProbeBody::default()
+                    },
+                )
+                .expect("a probe");
+            seed.write(ops);
+            let s = seed.session("話");
+            seed.pair(s, "私は大阪に住んでいます。", None);
+        }
+        let mut cfg = config(
+            &root,
+            NOW,
+            MemoryConfig::default(),
+            evorag_core::SleepConfig::immediate(),
+        );
+        cfg.aux_request_extra = evorag_llm::RequestExtra::new();
+        if let Some(v) = own {
+            cfg.aux_request_extra.insert(kwargs.into(), v.clone());
+        }
+        let llm = chat(&[out(&ok_output())]);
+        let (core, _rx, _) = Core::start(cfg, Arc::new(llm.clone()))
+            .await
+            .expect("start");
+        core.settle().await;
+        core.settle_background().await;
+        assert_eq!(core.ledger_bodies().len(), 1);
+        core.shutdown().await;
+        let reqs = llm.requests();
+        let b2: Vec<&ChatRequest> = reqs.iter().filter(|r| is_b2(r)).collect();
+        assert_eq!(b2.len(), 1, "{reqs:?}");
+        assert_eq!(b2[0].extra.get(kwargs), Some(want), "{own:?}");
+    }
 }
 
 /// 出力が上限で切れたら、区切りを往復の境で半分に分けて送り直し、1 つの台帳にまとめる。
@@ -1120,6 +1187,7 @@ async fn until(
 /// 残らない。
 ///
 /// verifies: 04 §5.2.1 (セッションを消すとき。AC-FR-309-4 のうち区切りと台帳の分)
+/// AC-FR-309-2 (v0.5 の根での読み替え、01 §5.8: 「ノート」をそのセッションの区切りと台帳と読む)
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_a_session_removes_its_segments_and_ledgers() {
     let dir = TempDir::new("b2-delete");
@@ -1996,6 +2064,7 @@ async fn a_redo_job_calls_every_segment_again_after_the_new_ones() {
 /// `failed` で済んだとする。前の `complete` の台帳は残る)。
 ///
 /// verifies: 04 §5.2.1 (呼び直しの job の外す時機: `complete` か `failed`・`partial` では外さない)
+/// AC-FR-505-1 (v0.5 の根での読み替え、01 §5.8: 型が合わずに `failed` を書いても、前から使っていた台帳を消さない)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_partial_keeps_the_segment_in_the_redo_job_and_a_failed_takes_it_off() {
     let dir = TempDir::new("b2-redo-partial");
