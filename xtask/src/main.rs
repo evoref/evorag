@@ -303,6 +303,10 @@ fn live_llm(root: &Path, args: &[String]) -> bool {
             test,
             "--run-ignored",
             "only",
+            // 実際の llama-server のスロットを取り合わないよう、試験を 1 つずつ流す (bench と同じ。v0.4.0 の判定で
+            // 並べて流して締切切れが出た、08 §6)。
+            "--test-threads",
+            "1",
             "--no-capture",
         ]);
         if let Some(dir) = &out {
