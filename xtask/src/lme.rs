@@ -72,7 +72,7 @@ fn binom_cdf_half(n: u64, k: u64) -> f64 {
 }
 
 /// McNemar の正確検定。`b` は起点だけ正しい数、`c` は新しい版だけ正しい数。(両側の p, 改善の片側の p)。
-fn mcnemar(b: u64, c: u64) -> (f64, f64) {
+pub(crate) fn mcnemar(b: u64, c: u64) -> (f64, f64) {
     let n = b + c;
     if n == 0 {
         return (1.0, 1.0);
@@ -244,7 +244,7 @@ pub fn compare(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn write(path: &Path, v: &serde_json::Value) -> Result<(), String> {
+pub(crate) fn write(path: &Path, v: &serde_json::Value) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
