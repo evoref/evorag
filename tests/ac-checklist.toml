@@ -1339,7 +1339,7 @@ note = "v0.5 の AC (M5.0 で足した)。M5.1 の種類の封筒と副索引の
 id = "AC-NFR-108-1"
 requirement = "NFR-108"
 level = "Must"
-status = "manual"
-tests = []
-manual = "リリースのゲートで docs/perf/<X.Y.Z>/BM-108.json と docs/perf/0.5.0/baseline/ があり、生成トークンが起点 (v0.4) の 1/2 以下・止められて捨てた呼び出しの率が 10% 以下であることを確かめる (09 §5.1 の BM-108)"
-note = "実際の llama-server が要るので CI では流さない (09 §5.1)。計測の道具は M5.5 で書く。書いたら AC-NFR-107-1 と同じく status = \"review\" と tests に替える。"
+status = "review"
+tests = ["crates/evorag-core/tests/live_background.rs::bm_108_background_cost"]
+manual = "リリースのゲートで docs/perf/<X.Y.Z>/BM-108.json と docs/perf/0.5.0/baseline/ (BM-108.json) があり、判定を満たす (生成トークンが起点 (v0.4) の 1/2 以下・止められて捨てた呼び出しの率が 10% 以下。BM-108.json の judgement) ことを確かめる (cargo xtask live-llm --out docs/perf/<X.Y.Z>、09 §5.1 の BM-108)"
+note = "実際の llama-server が要るので CI では流さない (09 §5.1)。起点は 03ad9ac の作業ツリーに試験のコード (live_background.rs・bm108/mod.rs と、bm108/engine.rs に写した bm108/engine_03ad9ac.rs) を載せて流す (08 §2.6 の「M5.5 の PR の単位と順」の 4)。数え方と記録の形は偽のサーバの試験 (live_background.rs の bm_108_*) で確かめる。"

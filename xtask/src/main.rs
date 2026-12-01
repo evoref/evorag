@@ -28,9 +28,10 @@ commands:
       [--manifest-only]    only rewrite SHA256SUMS and release.json for the archives in --out
   bench [--out DIR]        benchmarks BM-101..104, 106, 109, 201 in release (09 §5.1); results to docs/perf/<X.Y.Z>
   verify-tag TAG           check a release tag before building (09 §9.2 step 4)
-  live-llm [--out DIR]     tests against real llama-servers (09 §3.4): chat and the fact recall eval
-                           (09 §5.2) at EVORAG_LIVE_LLM_URL, recall at EVORAG_LIVE_EMBED_URL and
-                           EVORAG_LIVE_RERANK_URL; eval results (EVAL-*.json) to --out
+  live-llm [--out DIR]     tests against real llama-servers (09 §3.4): chat, the fact recall eval
+                           (09 §5.2) and BM-108 (09 §5.1; a memory role at EVORAG_LIVE_MEMORY_URL)
+                           at EVORAG_LIVE_LLM_URL, recall and BM-107 at EVORAG_LIVE_EMBED_URL and
+                           EVORAG_LIVE_RERANK_URL; results (EVAL-*.json, BM-107/108.json) to --out
   longmemeval --data FILE  LongMemEval at EVORAG_LIVE_LLM_URL (09 §5.2); results to docs/perf/<X.Y.Z>
       [--out DIR]          (default), with the evidence turn coverage (EVAL-coverage*.json, 09 §5.3)
       [--set S]            dev (default, the tuning subset), holdout:<slice> or s (judging only)
@@ -262,7 +263,8 @@ fn absolute(path: &str) -> Option<PathBuf> {
 }
 
 /// 実際の llama-server を使う試験 (09 §3.4)。接続先は EVORAG_LIVE_LLM_URL。応答の llama-server があれば、
-/// 事実の想起の評価 (09 §5.2、`live_facts`) も流す。`--out` は評価の結果 (`EVAL-*.json`) の置き場所。
+/// 事実の想起の評価 (09 §5.2、`live_facts`) と BM-108 (09 §5.1、`live_background`) も流す。`--out` は評価と
+/// 計測の結果 (`EVAL-*.json`・`BM-107.json`・`BM-108.json`) の置き場所。
 fn live_llm(root: &Path, args: &[String]) -> bool {
     let out = match args {
         [] => None,
@@ -292,6 +294,9 @@ fn live_llm(root: &Path, args: &[String]) -> bool {
         (recall, "live_recall"),
         // BM-107 (TTFT、09 §5.1): 応答・埋め込み・リランカーのすべてが要る。
         (chat && recall, "live_ttft"),
+        // BM-108 (裏の処理、09 §5.1): 応答の llama-server が要る (EVORAG_LIVE_MEMORY_URL を置けば memory の役割の
+        // 構成も、埋め込みとリランカーを置けば埋め込みも流す)。
+        (chat, "live_background"),
     ] {
         if !on {
             continue;
