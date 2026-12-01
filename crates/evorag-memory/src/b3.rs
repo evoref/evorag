@@ -51,9 +51,8 @@ use place::{
     in_question_clause, sentences_at, to_sent,
 };
 pub use rules::{
-    B3Rules, DictAttribute, Dictionary, DictionaryDecl, DictionaryError, GATES_VERSION,
-    LanguageExtra, PREFILTER_VERSION, RuleVersions, Rules, SENSITIVE_CATEGORIES, Sensitive,
-    SubjectRules, b3_rules,
+    DictAttribute, Dictionary, DictionaryDecl, DictionaryError, GATES_VERSION, PREFILTER_VERSION,
+    RuleVersions, Rules, SENSITIVE_CATEGORIES, Sensitive, SubjectRules,
 };
 use sensitive::is_sensitive;
 #[cfg(test)]
@@ -878,12 +877,11 @@ fn screen_with(
     // (`negated`) は、否定を終える語が値の文にあるときだけ通す (LLM の誤り 1 つで、食べられないものの記録を終え
     // ないため)。値の位置が訂正の型の `{new}` の穴の中なら、節を穴との重なりにする (型の否定の語は `{old}` の側に
     // 付くので)。
-    let extras = rules.extras();
     if dict.is_some_and(DictAttribute::negative) {
         if mood == Mood::Negated
             && !sentences
                 .iter()
-                .any(|s| has_negative_end(&Forms::new(&sent[s.clone()]), &extras))
+                .any(|s| has_negative_end(&Forms::new(&sent[s.clone()]), languages))
         {
             return Err(Reason::Mood);
         }
@@ -893,12 +891,12 @@ fn screen_with(
             .as_ref()
             .filter(|h| h.start <= place.start && place.end <= h.end);
         let negation = sentences.iter().any(|s| {
-            let mut clause = clause_at(sent, s, place, &extras);
+            let mut clause = clause_at(sent, s, place, languages);
             if let Some(h) = contrast {
                 let start = clause.start.max(h.start);
                 clause = start..clause.end.min(h.end).max(start);
             }
-            has_negation(sent, &clause, place, &extras)
+            has_negation(sent, &clause, place, languages)
         });
         if negation != (mood == Mood::Negated) {
             return Err(Reason::Polarity);
@@ -938,7 +936,7 @@ fn screen_with(
     // 関門 6 の値の位置の節: 値の位置が掛かる節 (関門 3b の節) に、役割の詐称・応答の仕方の指定・ほかの指示への
     // 言及があれば捨てる (B2 が指示の文の一部を値にしても、値だけの検査を抜けないため)。
     for s in &sentences {
-        check_clause(rules, &sent[clause_at(sent, s, place, &extras)])?;
+        check_clause(rules, &sent[clause_at(sent, s, place, languages)])?;
     }
     // 関門 6a: 機微な情報 (値・`old`・自由記述の属性)。
     let free_text = match &aspect {

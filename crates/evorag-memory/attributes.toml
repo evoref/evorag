@@ -18,8 +18,21 @@
 #                  値は発話の中の続いた語句をそのまま写す (関門 2、04 §5.2) ので、例も発話の写しの形で書く。
 #   cue            true なら、値を言った文に、rules/<言語>.toml の [reading] の `<属性>_cue` の語のどれかが無い
 #                  候補を捨てる (04 §5.2 の関門 3a の `no_cue`)。省くと false。
+#
+# [dictionary] は、辞書の属性の v0.5 の宣言 (04 §5.1 の「辞書」)。M5.5 で旧エンジンを外したときに `rules/b3.toml` から
+# 移した (04 §5.2 の「規則のファイルの移し」)。宣言を変えたら `version` (辞書の版) を上げる。
 
 version = 2
+
+[dictionary]
+# 属性の名前で書く。
+# 層 (`layer`): v0.5 の辞書の属性はすべて world (書かない属性は world)。
+# 別名 (`aliases`): 初版は空 (自由記述の属性を辞書の属性に写す語)。
+# 値の意味が否定を含む属性 (`negative`): 関門 3b (極性) の否定の印を見ない。「えびは食べられません」を fact とする
+# 属性 (describe のとおり)。negated は、rules/<言語>.toml の [polarity] の negative_end の語がある文だけ通す。
+negative = ["dietary"]
+
+[dictionary.aliases]
 
 [[attribute]]
 name = "name"

@@ -209,6 +209,24 @@ fn each_rule_version_is_checked() {
     }
 }
 
+/// 台帳の有効性に使う規則の版 (前のふるい・文の分け方・訂正の字句の型) は、規則のファイルの置き場所に依らない
+/// (M5.5 の規則のファイルの移しの前と同じ値、04 §5.2 の「規則のファイルの移し」の (1))。変わると、すべての台帳が
+/// 有効でなくなり、LLM の呼び直しになる。版を上げるときは、この試験も直す。
+#[test]
+fn the_rule_versions_of_ledger_validity_are_pinned() {
+    assert_eq!(
+        RuleVersions::current(crate::corrections::CORRECTION_V1),
+        RuleVersions {
+            prefilter: 2,
+            splitter: 1,
+            correction: 1,
+        }
+    );
+    // 関門の結果の覚えの鍵が持つ前のふるいと文の分け方の版も同じ。
+    let gates = crate::b3::Rules::bundled().versions();
+    assert_eq!((gates.prefilter, gates.splitter), (2, 1));
+}
+
 #[test]
 fn a_ledger_without_versions_is_not_valid() {
     // 項目を欠く台帳は版 0 で読む (有効でない側に倒す、04 §5.2.1 の「台帳の読み方」)。

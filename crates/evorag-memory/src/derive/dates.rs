@@ -1,7 +1,7 @@
 //! 日付の表現を決定論に解く (04 §5.1 の「日付」)。
 //!
 //! 単位の候補の `when` (根拠の文の中の日付の表現の部分文字列、§5.2 の「記録する文字列」) を、同梱の規則
-//! (`rules/dates.toml`) とコードの型で `{from, to, basis}` に直す。相対の表現は、発話のターンに記録した UTC からの
+//! (`rules/<言語>.toml` の `[dates]`) とコードの型で `{from, to, basis}` に直す。相対の表現は、発話のターンに記録した UTC からの
 //! ずれで、そのターンの時刻を利用者の暦の日に直してから解く。導出の時点のタイムゾーンは使わない (作り直しても
 //! 同じ結果にするため)。
 
@@ -12,13 +12,13 @@ use evorag_types::Timestamp;
 use serde::Deserialize;
 
 use crate::lexical::find_all;
-use crate::rules::fold;
+use crate::rules::{fold, language_rules};
 use crate::unit::{UnitWhen, WhenBasis};
 
 /// 1 日のミリ秒。
 const DAY_MS: i64 = 86_400_000;
 
-/// `rules/dates.toml` の言語ごとの部分。語は NFKC と casefold で変わらない形で書く。
+/// `rules/<言語>.toml` の `[dates]`。語は NFKC と casefold で変わらない形で書く。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LanguageDates {
@@ -34,12 +34,31 @@ pub struct LanguageDates {
     pub month_names: Vec<String>,
 }
 
-/// `rules/dates.toml` の全体。
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl LanguageDates {
+    /// 規則の検査 (`rules/<言語>.toml` の検査の一部)。問題を `out` に足す。`at` は問題の文に場所を付ける。
+    pub(crate) fn problems(&self, out: &mut Vec<String>, at: &dyn Fn(&str) -> String) {
+        let words = self
+            .day
+            .keys()
+            .chain(self.week.keys())
+            .chain(self.month.keys())
+            .chain(self.year.keys())
+            .chain(self.month_names.iter());
+        for w in words {
+            if w.is_empty() || fold(w) != *w {
+                out.push(at(&format!("dates: `{w}` is not in the folded form")));
+            }
+        }
+        if !(self.month_names.is_empty() || self.month_names.len() == 12) {
+            out.push(at("dates.month_names must list 12 names"));
+        }
+    }
+}
+
+/// 日付の規則 (同梱のすべての言語の `[dates]`。合わせて当て、どれかで読めれば解く)。規則の版は、言語ごとの規則の版
+/// (`rules/<言語>.toml` の `version`) が持つ。読み方のコードの版は、畳みの規則の版 ([`super::DERIVE_VERSION`]) が持つ。
+#[derive(Debug, Clone)]
 pub struct DateRules {
-    /// 規則と読み方の版 (導出の指紋の成分、04 §5.3)。
-    pub version: u32,
     pub ja: LanguageDates,
     pub en: LanguageDates,
 }
@@ -49,43 +68,27 @@ impl DateRules {
     fn languages(&self) -> [(&LanguageDates, bool); 2] {
         [(&self.ja, false), (&self.en, true)]
     }
-
-    /// 規則の検査。問題の一覧を返す (空なら問題なし)。
-    #[must_use]
-    pub fn problems(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for (lang, _) in self.languages() {
-            let words = lang
-                .day
-                .keys()
-                .chain(lang.week.keys())
-                .chain(lang.month.keys())
-                .chain(lang.year.keys())
-                .chain(lang.month_names.iter());
-            for w in words {
-                if w.is_empty() || fold(w) != *w {
-                    out.push(format!("`{w}` is not in the folded form"));
-                }
-            }
-            if !(lang.month_names.is_empty() || lang.month_names.len() == 12) {
-                out.push("month_names must list 12 names".to_owned());
-            }
-        }
-        out
-    }
 }
 
-/// 同梱の日付の規則。
+/// 同梱の日付の規則 (`rules/ja.toml`・`rules/en.toml` の `[dates]`)。
 ///
 /// # Panics
 ///
-/// 同梱の `rules/dates.toml` が読めないとき (試験 `bundled_date_rules_are_valid` で防ぐ)。
+/// 同梱の言語ごとの規則が無いとき (`ja`・`en` は同梱する)。
 #[must_use]
 pub fn date_rules() -> &'static DateRules {
     static CELL: OnceLock<DateRules> = OnceLock::new();
     CELL.get_or_init(|| {
-        toml::from_str(include_str!("../../rules/dates.toml"))
-            .unwrap_or_else(|e| panic!("the bundled rules/dates.toml parses: {e}"))
+        let dates = |lang: &str| {
+            language_rules(lang)
+                .unwrap_or_else(|| panic!("the rules of `{lang}` are bundled"))
+                .dates
+                .clone()
+        };
+        DateRules {
+            ja: dates("ja"),
+            en: dates("en"),
+        }
     })
 }
 
@@ -532,8 +535,25 @@ mod tests {
 
     #[test]
     fn bundled_date_rules_are_valid() {
-        assert_eq!(date_rules().problems(), Vec::<String>::new());
-        assert_eq!(date_rules().version, 1);
+        let mut out = Vec::new();
+        for (lang, _) in date_rules().languages() {
+            lang.problems(&mut out, &|w| w.to_owned());
+        }
+        assert_eq!(out, Vec::<String>::new());
+        assert_eq!(date_rules().ja.day.get("今日"), Some(&0));
+        assert_eq!(date_rules().en.month_names.len(), 12);
+        let mut bad = date_rules().en.clone();
+        bad.month_names.pop();
+        bad.day.insert("Today".to_owned(), 0);
+        let mut out = Vec::new();
+        bad.problems(&mut out, &|w| format!("rules/en.toml: {w}"));
+        assert_eq!(
+            out,
+            vec![
+                "rules/en.toml: dates: `Today` is not in the folded form".to_owned(),
+                "rules/en.toml: dates.month_names must list 12 names".to_owned(),
+            ]
+        );
     }
 
     #[test]

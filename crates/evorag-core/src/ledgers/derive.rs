@@ -183,7 +183,6 @@ fn versions(rules: &Rules<'_>) -> Versions {
     Versions::new(
         Dictionary::bundled(),
         rules,
-        derive::dates::date_rules(),
         evorag_memory::profile::PROFILE_VERSION,
     )
 }

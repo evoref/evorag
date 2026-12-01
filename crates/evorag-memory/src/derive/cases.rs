@@ -899,24 +899,19 @@ impl Run {
 
     /// 指紋に入る版。`rules` の段で上げた規則の版を足す (同梱の規則そのものは変えない)。
     fn versions(&self, rules: &Rules<'_>) -> Versions {
-        let mut v = Versions::new(
-            self.dictionary(),
-            rules,
-            dates::date_rules(),
-            profile::PROFILE_VERSION,
-        );
+        let mut v = Versions::new(self.dictionary(), rules, profile::PROFILE_VERSION);
         for (name, n) in &self.bumped {
             let r = &mut v.rules;
             match name.as_str() {
                 "prefilter" => r.prefilter += n,
                 "split" => r.splitter += n,
                 "gates" => r.gates += n,
-                // 読み取りの規則の版は `rules/<言語>.toml` の版 (fingerprint.rs の `Versions`)。
-                "reading" => r.languages.iter_mut().for_each(|(_, x)| *x += n),
+                // 読み取り・日付・機微の規則の版は `rules/<言語>.toml` の版 (fingerprint.rs の `Versions`。
+                // M5.5 で `rules/dates.toml`・`rules/b3.toml` から移した)。
+                "reading" | "dates" | "sensitive" => {
+                    r.languages.iter_mut().for_each(|(_, x)| *x += n);
+                }
                 "correction" => v.correction += n,
-                "dates" => v.dates += n,
-                // 機微の規則の版は `rules/b3.toml` の版。
-                "sensitive" => r.b3 += n,
                 "derive" => v.derive += n,
                 "profile" => v.profile += n,
                 k => unreachable!("`rules` checks the name `{k}`"),

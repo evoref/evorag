@@ -384,7 +384,7 @@ impl World {
                 }
             })
             .collect();
-        let versions = Versions::new(Dictionary::bundled(), rules, dates::date_rules(), 1);
+        let versions = Versions::new(Dictionary::bundled(), rules, 1);
         derive::fingerprint(&Components {
             ledgers: &digests,
             directives: DirectiveStamp {

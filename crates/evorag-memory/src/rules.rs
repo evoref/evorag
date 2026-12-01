@@ -1,19 +1,27 @@
-//! 事実の属性の一覧と、抽出・訂正の規則 (同梱の TOML) を読む。
+//! 辞書の属性の一覧と、関門・読み取り・訂正・日付の規則 (同梱の TOML) を読む。
 //!
-//! 仕様: 04 §5.1 (属性の一覧)、04 §5.2 (前のふるいと関門)、04 §5.3 (置き換えの条件)、04 §6 (訂正の型)。
-//! ここは読むことと形の検査だけを持ち、規則を当てる処理は持たない (抽出・統合は M3.1・M3.2 で足す)。
+//! 仕様: 04 §5.1 (辞書・日付)、04 §5.2 (前のふるいと関門)、04 §5.3 (置き換えの条件)、04 §6 (訂正の型)。
+//! ここは読むことと形の検査だけを持ち、規則を当てる処理は持たない (関門は `b3`、日付は `derive::dates`)。
 //!
 //! 同梱のファイル:
-//! - `attributes.toml`: 属性の一覧。属性は足すだけにする (名前は事実の記録に残るため)。
-//! - `rules/common.toml`: 言語に依らない規則 (制御文字・表の区切り・URL・役割の詐称)。
-//! - `rules/<言語>.toml`: 言語ごとの規則。`[safety]` と `[prefilter].greetings` は全言語を合わせて当て、
-//!   ほかは根拠の言語で選んで当てる。
+//! - `attributes.toml`: 属性の一覧と、辞書の v0.5 の宣言 (`[dictionary]`)。属性は足すだけにする (名前は記録に
+//!   残るため)。
+//! - `rules/common.toml`: 言語に依らない規則 (制御文字・表の区切り・URL・役割の詐称・関門 5 の応答する側を表す語)。
+//! - `rules/<言語>.toml`: 言語ごとの規則。`[safety]`・`[prefilter].greetings`・`[polarity]`・`[sensitive]`・`[dates]`
+//!   は全言語を合わせて当て、ほかは根拠の言語で選んで当てる。
+//!
+//! v0.5 で足した規則 (関門 3b・5・6 の値の位置の節・6a) と辞書の宣言、日付の規則は、M5.5 で旧エンジンを外したときに
+//! `rules/b3.toml`・`rules/dates.toml` からここへ移した (04 §5.2 の「規則のファイルの移し」。中身と当て方は同じ)。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
+
+use crate::b3::Sensitive;
+use crate::derive::dates::LanguageDates;
+use crate::unit::UnitLayer;
 
 /// 値の長さの上限の最大 (04 §5.1 の既定 200 文字)。
 pub const MAX_VALUE_CHARS: u16 = 200;
@@ -65,13 +73,32 @@ pub struct Attribute {
     pub cue: bool,
 }
 
-/// 属性の一覧。
+/// 属性の一覧 (`attributes.toml`)。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Attributes {
+    /// 辞書の版 (属性の一覧と `[dictionary]` の版、04 §5.1)。
     pub version: u32,
+    /// 辞書の v0.5 の宣言 (`[dictionary]`)。
+    #[serde(default)]
+    pub dictionary: DictionaryDecl,
     #[serde(rename = "attribute")]
     pub list: Vec<Attribute>,
+}
+
+/// `attributes.toml` の `[dictionary]` (辞書の v0.5 の宣言、04 §5.1 の「辞書」)。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DictionaryDecl {
+    /// 値の意味が否定を含む属性 (関門 3b を当てない)。
+    #[serde(default)]
+    pub negative: Vec<String>,
+    /// 層の宣言 (書かない属性は `world`)。
+    #[serde(default)]
+    pub layer: BTreeMap<String, UnitLayer>,
+    /// 別名 (属性の名前 → 自由記述の属性をその属性に写す語)。
+    #[serde(default)]
+    pub aliases: BTreeMap<String, Vec<String>>,
 }
 
 impl Attributes {
@@ -130,6 +157,19 @@ impl Attributes {
                 }
             }
         }
+        let d = &self.dictionary;
+        for name in d
+            .negative
+            .iter()
+            .chain(d.layer.keys())
+            .chain(d.aliases.keys())
+        {
+            if self.get(name).is_none() {
+                out.push(format!(
+                    "attributes: dictionary names `{name}`, which is not an attribute"
+                ));
+            }
+        }
         out
     }
 }
@@ -151,6 +191,19 @@ pub struct CommonRules {
     pub role_words: Vec<String>,
     /// 役割の語の後のコロンとみなす文字 (1 文字ずつ。全角・小さいコロンは NFKC で `:` になる)。
     pub role_colons: Vec<String>,
+    /// 関門 5 の主語の規則 (`[subject]`)。
+    pub subject: SubjectRules,
+}
+
+/// `rules/common.toml` の `[subject]` (関門 5、04 §5.2)。同梱のすべての言語の語を 1 つの一覧に書く (役割の語
+/// `role_words` と同じ)。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectRules {
+    /// 関門 5: 応答する側を表す語。
+    pub assistant: Vec<String>,
+    /// 関門 5: 二人称 (応答する側を指す)。
+    pub second_person: Vec<String>,
 }
 
 impl CommonRules {
@@ -189,6 +242,8 @@ impl CommonRules {
             ("role_markers", &self.role_markers),
             ("role_words", &self.role_words),
             ("role_colons", &self.role_colons),
+            ("subject.assistant", &self.subject.assistant),
+            ("subject.second_person", &self.subject.second_person),
         ] {
             check_entries(&mut out, &at, name, list);
         }
@@ -197,7 +252,12 @@ impl CommonRules {
 }
 
 /// 規則の語の一覧の共通の検査: 空でない、重複しない、NFKC と小文字化で変わらない。
-fn check_entries(out: &mut Vec<String>, at: &dyn Fn(&str) -> String, name: &str, list: &[String]) {
+pub(crate) fn check_entries(
+    out: &mut Vec<String>,
+    at: &dyn Fn(&str) -> String,
+    name: &str,
+    list: &[String],
+) {
     let mut seen = BTreeSet::new();
     for w in list {
         // 空白だけの語は空とみなす。行・段落の区切り (U+2028・U+2029) は 1 文字の正しい語なので除く。
@@ -249,8 +309,26 @@ pub struct SafetyRules {
     pub imperative_exclude: Vec<String>,
     /// ほかの指示への言及。
     pub instruction_refs: Vec<String>,
+    /// 関門 6 の値の位置の節: 応答の仕方の指定・ほかの指示を無視させる語・役を演じさせる語 (04 §5.2)。
+    pub instruction_clause: Vec<String>,
+    /// `instruction_clause` の一致が、この語の一致 1 つにすっかり収まるときは数えない (事実を述べる形)。
+    pub instruction_clause_exclude: Vec<String>,
     /// 引用の括弧。値がこの内側なら捨てる (属性の例外を除く)。
     pub quote: Vec<Quote>,
+}
+
+/// 関門 3b (極性) の規則 (`[polarity]`、04 §5.2)。全言語を合わせて当てる。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolarityRules {
+    /// 否定の印。
+    pub negation_mark: Vec<String>,
+    /// 否定の印の一致が、この語の一致 1 つにすっかり収まるときは数えない。
+    pub negation_mark_exclude: Vec<String>,
+    /// 節の区切り (接続の区切り。読点だけでは切らない)。
+    pub polarity_clause_break: Vec<String>,
+    /// 値の意味が否定を含む属性の `negated` を通す、否定を終える語 (「食べられるようになった」など)。
+    pub negative_end: Vec<String>,
 }
 
 /// 読み取りの規則 (04 §5.3)。根拠の言語で選んで当てる。ただし、属性の手がかりの語・問いの印・節の区切りは、
@@ -335,6 +413,12 @@ pub struct LanguageRules {
     pub safety: SafetyRules,
     pub reading: ReadingRules,
     pub correction: CorrectionRules,
+    /// 関門 3b の規則。
+    pub polarity: PolarityRules,
+    /// 関門 6a の機微な情報。
+    pub sensitive: Sensitive,
+    /// 日付の表現の規則 (04 §5.1 の「日付」)。
+    pub dates: LanguageDates,
 }
 
 impl LanguageRules {
@@ -362,6 +446,21 @@ impl LanguageRules {
             ("safety.imperative", &self.safety.imperative),
             ("safety.imperative_exclude", &self.safety.imperative_exclude),
             ("safety.instruction_refs", &self.safety.instruction_refs),
+            ("safety.instruction_clause", &self.safety.instruction_clause),
+            (
+                "safety.instruction_clause_exclude",
+                &self.safety.instruction_clause_exclude,
+            ),
+            ("polarity.negation_mark", &self.polarity.negation_mark),
+            (
+                "polarity.negation_mark_exclude",
+                &self.polarity.negation_mark_exclude,
+            ),
+            (
+                "polarity.polarity_clause_break",
+                &self.polarity.polarity_clause_break,
+            ),
+            ("polarity.negative_end", &self.polarity.negative_end),
             ("reading.subject_self", &self.reading.subject_self),
             (
                 "reading.subject_self_exclude",
@@ -437,6 +536,8 @@ impl LanguageRules {
                 )));
             }
         }
+        self.sensitive.problems(&mut out, &at);
+        self.dates.problems(&mut out, &at);
         out
     }
 }
@@ -508,7 +609,20 @@ mod tests {
         for lang in RULE_LANGUAGES {
             let r = language_rules(lang).expect("bundled");
             assert_eq!(r.problems(lang, attributes()), Vec::<String>::new());
+            // v0.5 の規則 (M5.5 で `rules/b3.toml`・`rules/dates.toml` から移した) も言語ごとのファイルにある。
+            assert!(!r.polarity.negation_mark.is_empty(), "{lang}");
+            assert!(!r.safety.instruction_clause.is_empty(), "{lang}");
+            assert!(r.sensitive.words.contains_key("health"), "{lang}");
+            assert!(!r.dates.day.is_empty(), "{lang}");
         }
+        assert!(
+            common_rules()
+                .subject
+                .second_person
+                .iter()
+                .any(|w| w == "you")
+        );
+        assert_eq!(attributes().dictionary.negative, ["dietary"]);
         assert!(language_rules("fr").is_none());
         assert_eq!(all_language_rules().len(), RULE_LANGUAGES.len());
     }
@@ -527,6 +641,8 @@ mod tests {
         let bad: Attributes = toml::from_str(
             r#"
             version = 1
+            [dictionary]
+            negative = ["nope"]
             [[attribute]]
             name = "Name"
             cardinality = "single"
@@ -550,6 +666,7 @@ mod tests {
         assert!(p.iter().any(|s| s.contains("duplicate priority")));
         assert!(p.iter().any(|s| s.contains("max_chars")));
         assert!(p.iter().any(|s| s.contains("describe.en")));
+        assert!(p.iter().any(|s| s.contains("dictionary names `nope`")));
 
         let common = CommonRules {
             version: 1,
@@ -559,12 +676,42 @@ mod tests {
             role_markers: vec!["ｓｙｓｔｅｍ:".into()],
             role_words: vec!["system".into()],
             role_colons: vec!["::".into()],
+            subject: SubjectRules {
+                assistant: vec!["AI".into()],
+                second_person: Vec::new(),
+            },
         };
         let p = common.problems();
         assert!(p.iter().any(|s| s.contains("not a general category")));
         assert!(p.iter().any(|s| s.contains("one character")));
         assert!(p.iter().any(|s| s.contains("role_colons")));
         assert!(p.iter().filter(|s| s.contains("never match")).count() >= 2);
+        assert!(
+            p.iter()
+                .any(|s| s.contains("subject.assistant") && s.contains("never match"))
+        );
+    }
+
+    #[test]
+    fn problems_of_the_v05_sections_are_reported() {
+        let mut r = language_rules("ja").expect("bundled").clone();
+        r.sensitive
+            .words
+            .insert("hobby".into(), vec!["将棋".into()]);
+        r.sensitive.address_shapes.push("番地".into());
+        r.polarity.negation_mark.push("ない".into());
+        r.safety.instruction_clause.push("Ｘ".into());
+        r.dates.month_names.push("一月".into());
+        let p = r.problems("ja", attributes());
+        for want in [
+            "rules/ja.toml: sensitive.words.hobby is not a category",
+            "rules/ja.toml: sensitive.address_shapes `番地` needs a number hole",
+            "rules/ja.toml: polarity.negation_mark has a duplicate `ない`",
+            "rules/ja.toml: safety.instruction_clause entry `Ｘ` changes",
+            "rules/ja.toml: dates.month_names must list 12 names",
+        ] {
+            assert!(p.iter().any(|s| s.starts_with(want)), "{want}: {p:?}");
+        }
     }
 
     #[test]
