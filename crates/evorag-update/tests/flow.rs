@@ -11,9 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::{TestKey, comment_for, key, keyring, zip_archive};
-use evorag_store::testutil::TempDir;
+use evorag_store::meta;
+use evorag_store::testutil::{TempDir, raw_set_meta};
 use evorag_update::flow::{
-    self, ApplyOutcome, CheckOutcome, Context, DataVerdict, FlowError, Notice,
+    self, ApplyOutcome, CheckOutcome, Context, DataVerdict, FlowError, ImportedOldRoot, Notice,
+    RollbackOutcome,
 };
 use evorag_update::net::{Fetcher, NetError, Resource, policy};
 use evorag_update::swap::{self, Build, EXE_NAME, Env, ProbeError, Startup, VersionProbe};
@@ -45,7 +47,15 @@ fn exe(version: &str) -> Vec<u8> {
         .into_bytes()
 }
 
-/// `--version` の偽物。中身の版を答える。`crash_on` の版を動かすと panic する (強制終了の模擬)。
+/// 版と DB の形式の版を書いた、試験の実行ファイルの中身 (`--version` が `db format:` の行を出す版)。
+fn exe_with_format(version: &str, db_format: &str) -> Vec<u8> {
+    format!("evorag-fixture {version} db-format {db_format}\n")
+        .repeat(40)
+        .into_bytes()
+}
+
+/// `--version` の偽物。中身の版 (と、あれば DB の形式の版) を答える。`crash_on` の版を動かすと panic する
+/// (強制終了の模擬)。
 #[derive(Default)]
 struct Probe {
     crash_on: Option<&'static str>,
@@ -58,16 +68,21 @@ impl VersionProbe for Probe {
         assert!(exe.is_absolute(), "{}", exe.display());
         let bytes = std::fs::read(exe).map_err(ProbeError::Spawn)?;
         let text = String::from_utf8_lossy(&bytes);
-        let version = text
+        let mut words = text
             .strip_prefix("evorag-fixture ")
-            .and_then(|s| s.split_whitespace().next())
-            .unwrap_or("?")
-            .to_owned();
+            .unwrap_or_default()
+            .split_whitespace();
+        let version = words.next().unwrap_or("?").to_owned();
+        let db_format = (words.next() == Some("db-format"))
+            .then(|| words.next())
+            .flatten()
+            .map(|f| format!("db format: {f}\n"))
+            .unwrap_or_default();
         assert!(
             self.crash_on != Some(version.as_str()),
             "the machine stopped while checking {version}"
         );
-        Ok(format!("evorag {version}\ncommit: test\n"))
+        Ok(format!("evorag {version}\ncommit: test\n{db_format}"))
     }
 }
 
@@ -222,11 +237,16 @@ impl Fx {
 
     /// 動いている版 ([`CURRENT`]) が書く DB の形式の版を `db_format` にする。
     fn with_db_format(db_format: &str) -> Self {
+        Self::running(CURRENT, db_format)
+    }
+
+    /// 動いている版を `version` (書く DB の形式の版は `db_format`) にする。
+    fn running(version: &str, db_format: &str) -> Self {
         let root = TempDir::new("update-flow");
         let install = root.path().join("install");
         // umask に頼らず、所有者だけが書けるフォルダにする (インストール先の確かめに通るように)。
         evorag_store::fsutil::create_private_dir(&install).expect("mkdir");
-        put(&install.join(EXE_NAME), &exe(CURRENT));
+        put(&install.join(EXE_NAME), &exe(version));
         let config_dir = root.path().join("config");
         std::fs::create_dir_all(&config_dir).expect("mkdir");
         Self {
@@ -235,7 +255,7 @@ impl Fx {
             state: root.path().join("state"),
             data: root.path().join("data"),
             config: config_dir.join("config.toml"),
-            build: Build::new(v(CURRENT), Some(db_format.to_owned())),
+            build: Build::new(v(version), Some(db_format.to_owned())),
             keys: keyring(&[&key()]),
             _root: root,
         }
@@ -271,10 +291,39 @@ impl Fx {
 
     /// 試験のデータ根を、`format.min_read`・`format.min_write` を決めて作る。
     fn make_data_root(&self, min_read: &str, min_write: &str) {
-        let clock = Arc::new(evorag_types::SystemClock);
         let mut plan = evorag_store::migrate::FormatPlan::current();
         plan.min_read = min_read.to_owned();
         plan.min_write = min_write.to_owned();
+        self.open_data_root(plan);
+    }
+
+    /// v0.5 の形式 (`format.min_read`・`format.min_write` が `0.5`) のデータ根を作る。`import` があれば、
+    /// `import-v04` で作った根として、`import.source` (記録する古い根のパスは `recorded`)・`import.report` と、
+    /// 値があれば `import.old_root` を書く (03 §3.1.1)。
+    fn make_v05_root(&self, import: Option<(&Path, Option<&str>)>) {
+        self.open_data_root(evorag_store::migrate::FormatPlan::v05());
+        let Some((recorded, old_root)) = import else {
+            return;
+        };
+        let source = serde_json::json!({
+            "v": 1,
+            "data_root_id": "01900000-0000-7000-8000-000000000001",
+            "path": recorded.to_str().expect("a test path"),
+            "imported_at": 1_796_083_200_000_i64,
+            "evorag": "0.5.0",
+            "journal_last_seq": 3,
+            "files": 2,
+            "files_sha256": "0".repeat(64),
+        });
+        raw_set_meta(&self.data, meta::IMPORT_SOURCE, &source.to_string());
+        raw_set_meta(&self.data, meta::IMPORT_REPORT, "{\"v\":1}");
+        if let Some(value) = old_root {
+            raw_set_meta(&self.data, meta::IMPORT_OLD_ROOT, value);
+        }
+    }
+
+    fn open_data_root(&self, plan: evorag_store::migrate::FormatPlan) {
+        let clock = Arc::new(evorag_types::SystemClock);
         let (store, _) = evorag_store::Store::open_with(
             evorag_store::OpenOptions {
                 data_root: self.data.clone(),
@@ -604,6 +653,126 @@ fn rollback_tells_how_to_restore_when_the_old_version_cannot_write() {
             Some(fx.config.with_file_name("config.toml.bak-v0"))
         );
     }
+}
+
+/// 取り込みの前の古い根の名前 (`<名前>-v0.4-<UTC の日時>`、03 §12.4 の「入れ替え」)。
+const OLD_ROOT_NAME: &str = "data-v0.4-20261201T000000Z";
+
+/// v0.5.0 から v0.4.2 (DB の形式 `0.3`) へ `rollback` する。`setup` がデータ根 (と古い根) を作った後に、移行の
+/// 前の退避を 1 つと `config.toml.bak-v1` (設定の版は 2) を置き、データ根と古い根の中身が変わらないことを
+/// 確かめる。
+fn rollback_from_v05(setup: impl FnOnce(&Fx)) -> (Fx, RollbackOutcome) {
+    let fx = Fx::running("0.5.0", "0.5");
+    put(
+        &fx.install.join("evorag.prev"),
+        &exe_with_format("0.4.2", "0.3"),
+    );
+    setup(&fx);
+    let pre_op = fx
+        .data
+        .join("backups")
+        .join("pre-op")
+        .join("20261201-000000");
+    std::fs::create_dir_all(&pre_op).expect("mkdir");
+    std::fs::copy(fx.data.join("evorag.redb"), pre_op.join("evorag.redb")).expect("copy");
+    let bak = fx.config.with_file_name("config.toml.bak-v1");
+    std::fs::write(&bak, "x").expect("bak");
+    let old_root = fx.data.with_file_name(OLD_ROOT_NAME);
+    let (data_before, old_before) = (snapshot(&fx.data), snapshot(&old_root));
+    let server = Server::default();
+    let probe = Probe::default();
+    let mut ctx = fx.ctx(&server, &probe, "zip");
+    ctx.config_version = Some(2);
+    let back = flow::rollback(&ctx, &mut |_| {}).expect("rollback");
+    assert!(server.requested().is_empty(), "rollback does not connect");
+    assert_eq!((back.from, back.to), (v("0.5.0"), v("0.4.2")));
+    assert_eq!(
+        fx.digest(EXE_NAME),
+        Some(Sha256Digest::of(&exe_with_format("0.4.2", "0.3")))
+    );
+    assert_eq!(snapshot(&fx.data), data_before, "the data root changed");
+    assert_eq!(snapshot(&old_root), old_before, "the old root changed");
+    // 設定の写しは、DB の案内に関わらず示す。
+    assert_eq!(back.guidance.config_backup, Some(bak));
+    (fx, back)
+}
+
+/// verifies: 12 §7.2 (rollback の 3 の「v0.5 の根から v0.4 へ戻すとき」: `import-v04` で作った根では、移行の前の
+/// 退避の代わりに、`import.old_root` が `kept` なら古い根のパスを、`disposed` なら古い根が無いことを示す。取り込みで
+/// 作った根でなければ `min_read` 未満の案内。`config.toml.bak-v1` も示す)、AC-FR-805-1 (データ根の中身が変わらず、
+/// 案内を示して 0)
+#[test]
+fn rollback_from_a_v05_root_points_at_the_old_root_from_before_the_import() {
+    // 記録したパスは表示の手がかりで、古い根の今の場所は、今の根の親のフォルダと記録した名前から求める。
+    let recorded = PathBuf::from("moved").join("elsewhere").join(OLD_ROOT_NAME);
+    let unopenable = || ("0.3".to_owned(), "0.5".to_owned());
+
+    // 古い根が残っている (`kept`)。
+    let (fx, back) = rollback_from_v05(|fx| {
+        fx.make_v05_root(Some((&recorded, Some(meta::IMPORT_OLD_ROOT_KEPT))));
+        let old = fx.data.with_file_name(OLD_ROOT_NAME);
+        std::fs::create_dir_all(&old).expect("mkdir");
+        std::fs::write(old.join("evorag.redb"), b"a v0.4 root").expect("write");
+    });
+    let (format, min_read) = unopenable();
+    assert_eq!(
+        back.guidance.verdict,
+        DataVerdict::Imported {
+            format,
+            min_read,
+            old_root: ImportedOldRoot::Kept {
+                path: fx.data.with_file_name(OLD_ROOT_NAME)
+            },
+        }
+    );
+    // 在り場所で移行していないので、移行の前の退避は示さない (v0.4 では戻せない)。
+    assert!(!back.guidance.needs_restore());
+    assert!(back.guidance.pre_op_backups.is_empty());
+
+    // 処分した (`disposed`)。
+    let (_fx, back) = rollback_from_v05(|fx| {
+        fx.make_v05_root(Some((&recorded, Some("disposed:1796083300000"))));
+    });
+    let (format, min_read) = unopenable();
+    assert_eq!(
+        back.guidance.verdict,
+        DataVerdict::Imported {
+            format,
+            min_read,
+            old_root: ImportedOldRoot::Disposed,
+        }
+    );
+    assert!(back.guidance.pre_op_backups.is_empty());
+
+    // `import.old_root` が無い (知らない値も同じ): 残っているかは分からない。
+    let (fx, back) = rollback_from_v05(|fx| fx.make_v05_root(Some((&recorded, None))));
+    let (format, min_read) = unopenable();
+    assert_eq!(
+        back.guidance.verdict,
+        DataVerdict::Imported {
+            format,
+            min_read,
+            old_root: ImportedOldRoot::Unknown {
+                path: fx.data.with_file_name(OLD_ROOT_NAME)
+            },
+        }
+    );
+    assert!(back.guidance.pre_op_backups.is_empty());
+
+    // 取り込んでいない v0.5 の根: `min_read` 未満の案内 (移行の前の退避を探して示す)。
+    let (_fx, back) = rollback_from_v05(|fx| fx.make_v05_root(None));
+    let (format, min_read) = unopenable();
+    assert_eq!(
+        back.guidance.verdict,
+        DataVerdict::Unopenable { format, min_read }
+    );
+    assert!(back.guidance.needs_restore());
+    assert_eq!(back.guidance.pre_op_backups.len(), 1);
+
+    // v0.4 の根 (取り込む前): 戻した版でそのまま使える。古い根の案内は無い。
+    let (_fx, back) = rollback_from_v05(|fx| fx.make_data_root("0.3", "0.3"));
+    assert_eq!(back.guidance.verdict, DataVerdict::Usable);
+    assert!(back.guidance.pre_op_backups.is_empty());
 }
 
 /// 署名の合わない (中身を書き換えた・鍵の違う・prehash でない) `release.json` を、5 で断る。

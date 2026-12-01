@@ -1,9 +1,11 @@
 //! `rollback` のデータの案内 (12 §7.2 の rollback の 3): 戻す版が、データ根の DB を書けるか・読めるか。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use evorag_store::inspect::{self, DbState};
 use evorag_store::lock::DataRootLock;
+use evorag_store::reset::ImportSource;
 use evorag_store::restore::{self, BackupKind};
 use evorag_store::version::Version as FormatVersion;
 use evorag_store::{meta, migrate};
@@ -34,9 +36,39 @@ pub enum DataVerdict {
         /// DB の `format.min_read`。
         min_read: String,
     },
+    /// v0.5 の `import-v04` で作った根 (`meta` の `import.source` を読める根) で、戻した版では開けない
+    /// (`min_read` 未満。12 §7.2 の rollback の 3 の「v0.5 の根から v0.4 へ戻すとき」)。在り場所で移行して
+    /// いないので移行の前の退避は無く、代わりに取り込みの前の古い根を案内する。
+    Imported {
+        /// 戻す版の DB の形式の版。
+        format: String,
+        /// DB の `format.min_read`。
+        min_read: String,
+        /// 取り込みの前の古い根の様子 (`meta` の `import.old_root`)。
+        old_root: ImportedOldRoot,
+    },
     /// 戻す版の形式の版、または DB の形式の版が分からない (DB が読めない、DB が無いのに移行や compact の
     /// 跡がある、を含む)。一般の案内を示す。
     Unknown,
+}
+
+/// `import-v04` の取り込みの前の古い根 (`<名前>-v0.4-<日時>`) の様子 (03 §3.1.1 の `import.old_root`)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ImportedOldRoot {
+    /// 残っている (`kept`)。v0.4 で `--data-root` を指せば開ける。`path` は古い根の今の場所
+    /// ([`ImportSource::old_root`]。今の根の親のフォルダと、記録した名前から求める)。
+    Kept {
+        /// 古い根の場所。
+        path: PathBuf,
+    },
+    /// 処分した (`disposed:<時刻>`)。v0.4 では会話を開けない。
+    Disposed,
+    /// 値が無い・知らない値で、残っているかが分からない。`path` は [`ImportedOldRoot::Kept`] と同じく求めた場所。
+    Unknown {
+        /// 古い根があるはずの場所。
+        path: PathBuf,
+    },
 }
 
 /// `rollback` のデータの案内。入れ替えの前に求め、入れ替えの後に示す。
@@ -69,7 +101,8 @@ impl DataGuidance {
         }
     }
 
-    /// 戻した後に、移行の前の退避から戻す必要がある (か、ありうる) か。
+    /// 戻した後に、移行の前の退避から戻す必要がある (か、ありうる) か。取り込みで作った根
+    /// ([`DataVerdict::Imported`]) は、移行の前の退避が無いので当たらない (古い根を案内する)。
     #[must_use]
     pub const fn needs_restore(&self) -> bool {
         matches!(
@@ -101,10 +134,14 @@ pub(crate) fn guidance(
             // DB が無くても、移行や compact の跡があれば、元の記録が跡の側にありうる (03 §12.1)。
             DbState::Missing if migrate::leftover(data_root).is_some() => DataVerdict::Unknown,
             DbState::Missing => DataVerdict::NoData,
-            DbState::Opened => compare(
-                prev_format,
-                meta.get(meta::FORMAT_MIN_READ).map(String::as_str),
-                meta.get(meta::FORMAT_MIN_WRITE).map(String::as_str),
+            DbState::Opened => imported(
+                compare(
+                    prev_format,
+                    meta.get(meta::FORMAT_MIN_READ).map(String::as_str),
+                    meta.get(meta::FORMAT_MIN_WRITE).map(String::as_str),
+                ),
+                &meta,
+                data_root,
             ),
             DbState::NeedsRepair(_) | DbState::Unreadable(_) => DataVerdict::Unknown,
         }
@@ -123,6 +160,33 @@ pub(crate) fn guidance(
             .collect();
     }
     out
+}
+
+/// v0.5 の根から v0.4 へ戻すとき (12 §7.2 の rollback の 3): 戻した版で開けない根が `import-v04` で作った根
+/// (`import.source` を読める根) なら、移行の前の退避の案内の代わりに、`import.old_root` で古い根を案内する。
+/// 取り込みで作った根でなければ、`min_read` 未満の案内 (`verdict`) のまま。データ根には何も書かない (`meta` は
+/// 読むだけで開いて読んだもの。古い根の場所を求めるのにファイルの有無を見るだけ)。
+fn imported(verdict: DataVerdict, m: &BTreeMap<String, String>, data_root: &Path) -> DataVerdict {
+    let DataVerdict::Unopenable { format, min_read } = verdict else {
+        return verdict;
+    };
+    let Some(source) = m
+        .get(meta::IMPORT_SOURCE)
+        .and_then(|s| ImportSource::parse(s))
+    else {
+        return DataVerdict::Unopenable { format, min_read };
+    };
+    let path = source.old_root(data_root);
+    let old_root = match m.get(meta::IMPORT_OLD_ROOT).map(String::as_str) {
+        Some(meta::IMPORT_OLD_ROOT_KEPT) => ImportedOldRoot::Kept { path },
+        Some(v) if v.starts_with(meta::IMPORT_OLD_ROOT_DISPOSED) => ImportedOldRoot::Disposed,
+        _ => ImportedOldRoot::Unknown { path },
+    };
+    DataVerdict::Imported {
+        format,
+        min_read,
+        old_root,
+    }
 }
 
 /// 形式の版を比べる (03 §4 の規則 6)。どれかが無い・読めなければ [`DataVerdict::Unknown`]。
@@ -243,6 +307,61 @@ mod tests {
         assert_eq!(config_backup(&config, 0), None);
         let empty = evorag_store::testutil::TempDir::new("update-config-bak-none");
         assert_eq!(config_backup(&empty.path().join("config.toml"), 1), None);
+    }
+
+    /// 古い根を案内するのは、戻した版で開けない (`min_read` 未満)、`import.source` を読める根だけ。
+    /// `import.old_root` の知らない値は「分からない」(`kept` とも `disposed` ともしない)。
+    #[test]
+    fn only_an_unopenable_imported_root_points_at_the_old_root() {
+        let root = Path::new("parent").join("data");
+        let source = serde_json::json!({
+            "v": 1, "data_root_id": "x", "path": "data-v0.4-20261201T000000Z",
+            "imported_at": 0, "evorag": "0.5.0", "journal_last_seq": 0, "files": 0,
+            "files_sha256": "",
+        })
+        .to_string();
+        let m = |source: &str, old_root: &str| {
+            BTreeMap::from([
+                (meta::IMPORT_SOURCE.to_owned(), source.to_owned()),
+                (meta::IMPORT_OLD_ROOT.to_owned(), old_root.to_owned()),
+            ])
+        };
+        let unopenable = || DataVerdict::Unopenable {
+            format: "0.3".into(),
+            min_read: "0.5".into(),
+        };
+        let old = std::path::absolute(&root)
+            .expect("absolute")
+            .with_file_name("data-v0.4-20261201T000000Z");
+        for (value, expected) in [
+            ("kept", ImportedOldRoot::Kept { path: old.clone() }),
+            ("disposed:1", ImportedOldRoot::Disposed),
+            ("other", ImportedOldRoot::Unknown { path: old.clone() }),
+        ] {
+            assert_eq!(
+                imported(unopenable(), &m(&source, value), &root),
+                DataVerdict::Imported {
+                    format: "0.3".into(),
+                    min_read: "0.5".into(),
+                    old_root: expected,
+                },
+                "{value}"
+            );
+        }
+        // `import.source` が無い・読めない根は、`min_read` 未満の案内のまま。
+        assert_eq!(
+            imported(unopenable(), &BTreeMap::new(), &root),
+            unopenable()
+        );
+        assert_eq!(
+            imported(unopenable(), &m("{}", "kept"), &root),
+            unopenable()
+        );
+        // 戻した版で開ける根には、古い根を案内しない。
+        assert_eq!(
+            imported(DataVerdict::Usable, &m(&source, "kept"), &root),
+            DataVerdict::Usable
+        );
     }
 
     /// DB が無くても、移行の跡があれば「分からない」と案内する (「データが無い」とは言わない)。
