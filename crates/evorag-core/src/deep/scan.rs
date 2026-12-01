@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use evorag_memory::{
-    ChunkBody, DirectiveBody, DirectiveOp, DirectiveSet, FactDirectiveBody, ForgetKey, KIND_CHUNK,
-    KIND_DIRECTIVE, KIND_PROPOSAL, KIND_SEGMENT, KIND_TURN, KIND_UNIT, OP_FORGET, TURN_REV_FIELD,
-    TurnForgets, UNIT_V, UnitBody, turn_rev_checked,
+    ChunkBody, DirectiveBody, DirectiveOp, DirectiveSet, FactBody, FactDirectiveBody, ForgetKey,
+    KIND_CHUNK, KIND_DIRECTIVE, KIND_FACT, KIND_PROPOSAL, KIND_SEGMENT, KIND_TURN, KIND_UNIT,
+    OP_FORGET, TURN_REV_FIELD, TurnForgets, UNIT_V, UnitBody, ValueKey, turn_rev_checked,
 };
 use evorag_store::export::ExportView;
 use evorag_store::{DB_FILE, KIND_QUARANTINE, Read, ReadTxn, meta};
@@ -55,13 +55,22 @@ pub struct BackupLeftovers {
     pub ledgers: Leftovers,
     /// (6) `quarantine`。
     pub quarantine: Leftovers,
+    /// v0.4 の退避の事実 (`fact`): 共有の退避の置き場所 (`storage.backup_dir`) に残った、この根の取り込み元の古い根の
+    /// 退避と、ID の分からない退避の事実のうち、忘れるの指示の `vks` に当たるもの (退避の写し直しと同じ判定、03 §7.3)。
+    /// 古い根の処分が途中で止まったときに残りうる。写し直しが除くのは古い根 (とこの根) の退避の分だけで、ID の分からない
+    /// 退避の分は、どの根のものか分からないので除かずに残す (`backups purge` で消す)。
+    pub facts: Leftovers,
 }
 
 impl BackupLeftovers {
     /// 残りか、確かめられないものがあるか。
     #[must_use]
     pub fn any(&self) -> bool {
-        self.unopened > 0 || self.turns.any() || self.ledgers.any() || self.quarantine.any()
+        self.unopened > 0
+            || self.turns.any()
+            || self.ledgers.any()
+            || self.quarantine.any()
+            || self.facts.any()
     }
 }
 
@@ -161,6 +170,10 @@ struct Scope {
     latest: Option<Id>,
     /// 台帳の掃除の材料 (写しのすべての指示とターンの今の本文)。`memory.forget_key` が使えなければ `None`。
     scrub: Option<BackupScrub>,
+    /// 忘れるの鍵 (v0.4 の退避の事実の照合の鍵を求める)。使えなければ `None`。
+    key: Option<ForgetKey>,
+    /// すべての忘れるの指示 (印を解いたものを含む) の `vks` (v0.4 の退避の事実と比べる)。
+    vks: BTreeSet<ValueKey>,
 }
 
 /// 忘れた値の残りの走査 (03 §10.1 の表の「忘れた値の残りの走査」)。`copy` はデータ根の写し ([`RootCopy`])、
@@ -210,6 +223,11 @@ pub fn forget_scan(
         redacted,
         latest: facts.iter().map(|(id, _)| *id).max(),
         scrub: key.clone().and_then(|k| BackupScrub::load(&r, lang, k)),
+        key: key.clone(),
+        vks: facts
+            .iter()
+            .flat_map(|(_, b)| b.vks.iter().filter_map(|h| ValueKey::from_hex(h)))
+            .collect(),
     };
     if key.is_some() && scope.scrub.is_none() {
         return Err(ScanError::Read("the ledgers could not be read".into()));
@@ -229,9 +247,20 @@ pub fn forget_scan(
     out.index = index(copy, &r, &stale).map_err(fail)?;
     // (6) `quarantine`。
     out.quarantine = quarantine(&r, &scope).map_err(fail)?;
-    // (7) 退避。
+    // (7) 退避。取り込みで作った根なら、取り込み元の古い根の ID の退避の v0.4 の事実も見る。
     let root_id = r.meta(meta::DATA_ROOT_ID).map_err(read_error)?;
-    out.backups = backups(copy, backup_dir, root_id.as_deref(), &scope);
+    let old_root_id = r
+        .meta(meta::IMPORT_SOURCE)
+        .map_err(read_error)?
+        .and_then(|s| evorag_store::reset::ImportSource::parse(&s))
+        .map(|s| s.data_root_id);
+    out.backups = backups(
+        copy,
+        backup_dir,
+        root_id.as_deref(),
+        old_root_id.as_deref(),
+        &scope,
+    );
     // (8) 古い根。
     if r.meta(meta::IMPORT_OLD_ROOT)
         .map_err(read_error)?
@@ -515,11 +544,14 @@ fn quarantine(db: &dyn Records, s: &Scope) -> Result<Leftovers, String> {
 /// (7) 退避: 保持している退避の DB を、1 つずつ写しの一時のフォルダに写してから読むだけで開き (退避の一覧
 /// [`evorag_store::restore::list_backups`] は退避の DB を書き込みで開いて `meta` を読み、ファイルを書き換えるので使わず、
 /// DB を開かない一覧 [`evorag_store::restore::backup_dirs`] を使う)、この根の退避 (`data_root.id` がほかの根のものは飛ばす) の (1)・(3)・(6)
-/// を写しの指示と本文で確かめる (退避は単位を持たない、03 §7.3)。写せない・開けない・読めない退避は数える。
+/// を写しの指示と本文で確かめる (退避は単位を持たない、03 §7.3)。v0.4 の事実 (`fact`) は、この根の退避と、取り込み元の
+/// 古い根 (`old_root_id`、`import.source` の ID) の退避で確かめる (共有の退避の置き場所に残った古い根の退避は、退避の
+/// 写し直しが事実を除く相手なので。古い根の退避では (1)・(3)・(6) を見ない)。写せない・開けない・読めない退避は数える。
 fn backups(
     copy: &RootCopy,
     backup_dir: Option<&Path>,
     root_id: Option<&str>,
+    old_root_id: Option<&str>,
     s: &Scope,
 ) -> BackupLeftovers {
     let mut out = BackupLeftovers::default();
@@ -533,23 +565,54 @@ fn backups(
         let seen = copied.ok().and_then(|_| {
             evorag_store::inspect::with_db_view(&file, |v| {
                 let id = v.meta(meta::DATA_ROOT_ID).ok().flatten();
-                if id.is_some() && id.as_deref() != root_id {
+                let ours = id.is_none() || id.as_deref() == root_id;
+                if !ours && id.as_deref() != old_root_id {
                     return None;
                 }
-                Some((turns(v, s), ledgers(v, s), quarantine(v, s)))
+                let none = || Ok(Leftovers::default());
+                let (t, l, q) = if ours {
+                    (turns(v, s), ledgers(v, s), quarantine(v, s))
+                } else {
+                    (none(), none(), none())
+                };
+                Some((t, l, q, backup_facts(v, s)))
             })
         });
         let _ = std::fs::remove_file(&file);
         match seen {
             Some(None) => {}
-            Some(Some((Ok(t), Ok(l), Ok(q)))) => {
+            Some(Some((Ok(t), Ok(l), Ok(q), Ok(f)))) => {
                 out.checked += 1;
                 out.turns.add(t);
                 out.ledgers.add(l);
                 out.quarantine.add(q);
+                out.facts.add(f);
             }
             _ => out.unopened += 1,
         }
     }
     out
+}
+
+/// (7) 退避の v0.4 の事実: 退避の写し直しと同じ判定 ([`crate::forgets::fact_forgotten`]) で、忘れるの指示の `vks` に
+/// 当たる事実を残りに数える。鍵が使えず照合の鍵で当たるかを確かめられない事実と、読めない事実は、確かめられないに
+/// 数える (v0.5 の根の退避には事実が無いので、何も数えない)。ID の分からない退避は、(1)・(3)・(6) と同じくこの根の
+/// 退避として数える (写し直しは、ほかの根のものかもしれないので、その事実を除かない)。
+fn backup_facts(db: &dyn Records, s: &Scope) -> Result<Leftovers, String> {
+    let mut out = Leftovers::default();
+    db.each(KIND_FACT, &mut |x| {
+        match &x {
+            Read::Ok(e) => match e.body_as::<FactBody>() {
+                Ok(b) => match crate::forgets::fact_forgotten(&b, s.key.as_ref(), &s.vks) {
+                    Some(true) => out.left += 1,
+                    Some(false) => {}
+                    None => out.unknown += 1,
+                },
+                Err(_) => out.unknown += 1,
+            },
+            _ => out.unknown += 1,
+        }
+        true
+    })?;
+    Ok(out)
 }

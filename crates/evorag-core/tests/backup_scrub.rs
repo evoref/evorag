@@ -4,19 +4,20 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use evorag_core::deep::{ForgetScan, Leftovers, RootCopy, forget_scan};
 use evorag_core::{Core, CoreConfig, MemoryConfig, PromptLanguage, RootFormat};
 use evorag_llm::Generation;
 use evorag_llm::replay::ReplayClient;
 use evorag_memory::{
-    AssistantTurn, DirectiveBody, DirectiveOp, KIND_PROPOSAL, KIND_SESSION, KIND_TURN, LedgerBody,
-    ModelProbeBody, TurnState, Writes,
+    AssistantTurn, DirectiveBody, DirectiveOp, FactBody, KIND_CORRECTION, KIND_FACT, KIND_NOTE,
+    KIND_PROPOSAL, KIND_SESSION, KIND_TURN, LedgerBody, ModelProbeBody, TurnState, Writes,
 };
-use evorag_store::testutil::TempDir;
+use evorag_store::testutil::{TempDir, raw_remove_meta, raw_set_meta};
 use evorag_store::{
-    Envelope, OpenOptions, Read, Store, WriteOp, WriteRequest, Writer, WriterHandle,
+    Envelope, OpenOptions, Read, Store, WriteOp, WriteRequest, Writer, WriterHandle, meta,
 };
 use evorag_types::api::Event;
-use evorag_types::{Id, ManualClock, Timestamp, UuidV7Gen};
+use evorag_types::{Clock, Id, IdGen, ManualClock, Timestamp, UuidV7Gen};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 const NOW: i64 = 1_795_000_000_000;
@@ -355,4 +356,342 @@ async fn forget_backup_jobs_scrub_the_ledgers_in_backups() {
         after[0].1.output
     );
     assert!(ledger_has(&after[0].1, "将棋"), "the other value stays");
+}
+
+/// v0.4 の事実 1 件 (値と状態。値の鍵は `vk` で求めた 16 進)。出典は持たせない (写し直しの判定は値の鍵だけを見る)。
+fn v04_fact(attribute: &str, value: Option<&str>, vk: String, state: &str) -> FactBody {
+    FactBody {
+        subject: "self".into(),
+        attribute: attribute.into(),
+        value: value.map(str::to_owned),
+        vk: Some(vk),
+        norm: evorag_memory::NORM_V1,
+        tense: "current".into(),
+        valid_from: None,
+        valid_to: None,
+        state: state.into(),
+        against: None,
+        by: None,
+        state_at: None,
+        recorded_at: NOW - 600 * MIN,
+        private: false,
+        sources: Vec::new(),
+    }
+}
+
+/// v0.4 の根 (v0.4.0 が書いた根) を `old` に作り、記録 `records` (種類と本体) を書いて、日次の退避を共有の置き場所
+/// `shared` に作る (v0.4 が閉じるときに作る退避)。根の ID (`data_root.id`) を返す。
+fn v04_backup(
+    old: &Path,
+    shared: &Path,
+    seed: u64,
+    records: &[(&str, serde_json::Value)],
+) -> String {
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(NOW - 600 * MIN)));
+    let ids = Arc::new(UuidV7Gen::with_seed(clock.clone(), seed));
+    let (store, _) = Store::open(OpenOptions {
+        data_root: old.to_path_buf(),
+        evorag_version: "0.4.0".into(),
+        kinds: evorag_memory::kinds_v04(),
+        clock: clock.clone(),
+        ids: ids.clone(),
+        config_file: None,
+    })
+    .expect("open the v0.4 root");
+    let store = Arc::new(store);
+    let (writer, handle) = Writer::new(store.clone()).expect("a writer");
+    let thread = std::thread::spawn(move || writer.run());
+    let ops = records
+        .iter()
+        .map(|(kind, body)| {
+            let mut e = Envelope::new(ids.next_id(), kind, 1, clock.now(), "0.4.0");
+            e.set_body(body).expect("a body");
+            WriteOp::Put(e)
+        })
+        .collect();
+    handle
+        .submit_wait(WriteRequest::conversation(ops))
+        .expect("write the v0.4 records");
+    store
+        .daily_backup(Some(shared))
+        .expect("a v0.4 backup")
+        .expect("the daily backup is made");
+    let id = store
+        .meta(meta::DATA_ROOT_ID)
+        .expect("meta")
+        .expect("a data root id");
+    handle.shutdown();
+    let _ = thread.join();
+    id
+}
+
+/// v0.4 の根の記録: 事実 4 件 (汐見坂・「7 月 22 日」・将棋・値を持たない `Retracted`)、汐見坂を新しい値とする訂正、
+/// 往復 `exchange` のノート。値の鍵は `vk` で求める (根の忘れるの鍵が違えば、ほかの値の鍵になる)。
+fn v04_records(
+    vk: &dyn Fn(&str) -> String,
+    session: Id,
+    exchange: Id,
+) -> Vec<(&'static str, serde_json::Value)> {
+    let fact = |b: FactBody| (KIND_FACT, serde_json::to_value(b).expect("a fact"));
+    vec![
+        fact(v04_fact("residence", Some("汐見坂"), vk("汐見坂"), "live")),
+        fact(v04_fact(
+            "birthday",
+            Some("7 月 22 日"),
+            vk("7 月 22 日"),
+            "live",
+        )),
+        fact(v04_fact("hobby", Some("将棋"), vk("将棋"), "live")),
+        fact(v04_fact("residence", None, vk("汐見坂"), "retracted")),
+        (
+            KIND_CORRECTION,
+            serde_json::json!({
+                "stage": "verified", "turn": exchange, "rev": 0, "previous": null, "pattern": "move",
+                "dir_old": null, "checked": true, "new": "汐見坂", "new_vk": vk("汐見坂"), "norm": 1,
+            }),
+        ),
+        (
+            KIND_NOTE,
+            serde_json::json!({
+                "session": session, "exchanges": [exchange], "keys": ["住まい"], "model_key": "m",
+                "rules": 1, "src_revs": [], "forgets_seen": null,
+            }),
+        ),
+    ]
+}
+
+/// 共有の置き場所の退避のうち、`data_root.id` が `root_id` (`None` は読めない) の退避ごとの v0.4 の記録の見出し
+/// (`fact <値> <状態>`・`correction`・`note`)。退避は写しを読む (退避を変えない)。
+fn v04_records_in(shared: &Path, root: &Path, root_id: Option<&str>) -> Vec<Vec<String>> {
+    let mut all = Vec::new();
+    for b in evorag_store::restore::list_backups(root, Some(shared)) {
+        if b.data_root_id.as_deref() != root_id {
+            continue;
+        }
+        let tmp = TempDir::new("backup-scrub-v04-copy");
+        let file = tmp.path().join(evorag_store::DB_FILE);
+        let mut out = Vec::new();
+        std::fs::copy(b.dir.join(evorag_store::DB_FILE), &file).expect("copy the backup");
+        evorag_store::inspect::with_db_view(&file, |v| {
+            for kind in [KIND_FACT, KIND_CORRECTION, KIND_NOTE] {
+                v.for_each(kind, |x| {
+                    if let Read::Ok(e) = x {
+                        out.push(if kind == KIND_FACT {
+                            let f = e.body_as::<FactBody>().expect("a v0.4 fact");
+                            format!("fact {} {}", f.value.as_deref().unwrap_or("-"), f.state)
+                        } else {
+                            kind.to_owned()
+                        });
+                    }
+                    true
+                })
+                .expect("for each");
+            }
+        })
+        .expect("the backup opens");
+        out.sort();
+        all.push(out);
+    }
+    all
+}
+
+/// 取り込みで作った根の `meta` (`import.source`・`import.report`・`import.old_root`) を、古い根 `old_root_id` を処分した
+/// 後の形で書く (`doctor --deep` が、取り込み元の古い根の退避を見分けるため)。`false` なら消す (コアを起動する前。
+/// 処分の手順は試験の外)。
+fn imported_from(root: &Path, old_root_id: &str, on: bool) {
+    let keys = [
+        meta::IMPORT_SOURCE,
+        meta::IMPORT_REPORT,
+        meta::IMPORT_OLD_ROOT,
+    ];
+    if !on {
+        for k in keys {
+            raw_remove_meta(root, k);
+        }
+        return;
+    }
+    let source = serde_json::json!({
+        "data_root_id": old_root_id,
+        "path": root.with_file_name("evorag-v0.4-20261101T000000Z").display().to_string(),
+        "journal_last_seq": 0,
+        "files": 0,
+        "files_sha256": "",
+    });
+    raw_set_meta(root, meta::IMPORT_SOURCE, &source.to_string());
+    raw_set_meta(root, meta::IMPORT_REPORT, "{}");
+    raw_set_meta(root, meta::IMPORT_OLD_ROOT, "disposed:2026-11-02T00:00:00Z");
+}
+
+/// 写しを作って、共有の退避の置き場所も含めて忘れた値の残りを走査する (写しは落とすと消える)。
+fn deep_scan(root: &Path, shared: &Path) -> ForgetScan {
+    let copy = RootCopy::open(root).expect("a copy");
+    forget_scan(&copy, Some(shared), PromptLanguage::Ja).expect("scanned")
+}
+
+/// 共有の退避の置き場所 (`storage.backup_dir`) に残った v0.4 の根の退避 (古い根の処分が途中で止まったときに残りうる)
+/// の事実のうち、値の鍵か、値から求めた照合の鍵が v0.5 の根の忘れるの指示の `vks` に当たるものは、忘れるの退避の
+/// 写し直しで除く (印は見ない)。ほかの値の事実と、値を持たない `Retracted` の事実は残る。v0.4 の記録 (事実・訂正・
+/// ノート) を除くのは、この根の退避と、取り込み元の古い根の退避だけで、同じ置き場所の無関係の v0.4 の根の退避と、
+/// `data_root.id` を読めない退避の記録は、同じ値でも消さない (P1)。`doctor --deep` の退避の走査は、取り込み元の古い根
+/// の退避と ID の分からない退避の事実を残りとして数え (無関係の根の退避は数えない)、写し直しの後は古い根の分が消える。
+///
+/// verifies: AC-FR-318-1, AC-FR-207-2, 03 §7.1 (退避と根の ID), 03 §7.3 (写し方), 03 §10.1 の (7) (退避の走査)
+#[tokio::test(flavor = "multi_thread")]
+async fn forget_backup_jobs_drop_forgotten_v04_facts_in_a_shared_backup_dir() {
+    let dir = TempDir::new("backup-scrub-v04");
+    let base = dir.path();
+    let root = base.join("evorag");
+    let shared = base.join("backups");
+    std::fs::create_dir_all(&shared).expect("the shared backup dir");
+
+    // v0.5 の根: 値を含む往復と、忘れるの指示 2 つ (伏せ字にしないで忘れた汐見坂 (その往復を `[非表示]` にする)・
+    // 7月22日) と、退避の写し直しの job。
+    let (vks, session, exchange) = {
+        let seed = Seed::open(&root, NOW - 30 * MIN, 1);
+        seed.probe();
+        let s = seed.session("住まい");
+        let t = seed.pair(s, "私は汐見坂に住んでいます。", "いい所ですね。");
+        let start = u32::try_from("私は".len()).expect("short");
+        let end = start + u32::try_from("汐見坂".len()).expect("short");
+        for (aspect, value) in [("residence", "汐見坂"), ("birthday", "7月22日")] {
+            let mut d = DirectiveBody::new(DirectiveOp::Forget);
+            d.entity = Some("self".into());
+            d.aspect = Some(aspect.into());
+            d.vks = vec![seed.vk(value)];
+            d.norm = Some(1);
+            d.redact = false;
+            if aspect == "residence" {
+                d.turns = vec![t];
+                d.hidden = vec![evorag_memory::TurnSpan {
+                    turn: t,
+                    rev: 0,
+                    start,
+                    end,
+                }];
+            }
+            let (forget, ops) = seed.writes().directive(&d).expect("a directive");
+            seed.write(ops);
+            let job = evorag_memory::forget_backups_job(
+                &*seed.ids,
+                Timestamp::from_millis(NOW - 29 * MIN),
+                forget,
+                Vec::new(),
+            )
+            .expect("a job");
+            seed.write(vec![job]);
+        }
+        // 空白だけが違う書き方の値は、値の鍵が違い、照合の鍵で当たる。
+        assert_ne!(seed.vk("7 月 22 日"), seed.vk("7月22日"));
+        let vks: std::collections::BTreeMap<String, String> = ["汐見坂", "7 月 22 日", "将棋"]
+            .into_iter()
+            .map(|v| (v.to_owned(), seed.vk(v)))
+            .collect();
+        (vks, s, t)
+    };
+    // 取り込み元の古い根 (v0.4) の退避が、共有の置き場所に残っている (取り込みは鍵を写すので、同じ鍵の値の鍵を持つ)。
+    let ours = |v: &str| vks[v].clone();
+    let old_id = v04_backup(
+        &base.join("evorag-v0.4"),
+        &shared,
+        41,
+        &v04_records(&ours, session, exchange),
+    );
+    // 同じ置き場所を使う、無関係の v0.4 の根 (別の鍵なので値の鍵は違うが、同じ値を持つ) の退避と、その退避の
+    // `data_root.id` を読めなくした写し (どの根の退避か分からない)。
+    let theirs = |_: &str| "ab".repeat(32);
+    let other_id = v04_backup(
+        &base.join("other-v0.4"),
+        &shared,
+        42,
+        &v04_records(&theirs, session, exchange),
+    );
+    assert_ne!(other_id, old_id);
+    let other_backup = evorag_store::restore::list_backups(&root, Some(&shared))
+        .into_iter()
+        .find(|b| b.data_root_id.as_deref() == Some(other_id.as_str()))
+        .expect("the other root's backup");
+    let unknown = shared.join("daily").join("unknown-root");
+    std::fs::create_dir_all(&unknown).expect("a folder");
+    std::fs::copy(
+        other_backup.dir.join(evorag_store::DB_FILE),
+        unknown.join(evorag_store::DB_FILE),
+    )
+    .expect("copy the backup");
+    raw_remove_meta(&unknown, meta::DATA_ROOT_ID);
+
+    let full: Vec<String> = [
+        "correction",
+        "fact - retracted",
+        "fact 7 月 22 日 live",
+        "fact 将棋 live",
+        "fact 汐見坂 live",
+        "note",
+    ]
+    .map(str::to_owned)
+    .into();
+    // v0.4 が作った日次の退避 (週の最初の日次なので週次にも残す)。
+    let olds = v04_records_in(&shared, &root, Some(&old_id));
+    let copies = olds.len();
+    assert!(copies >= 1, "{olds:?}");
+    assert!(olds.iter().all(|r| *r == full), "{olds:?}");
+    let others = v04_records_in(&shared, &root, Some(&other_id));
+    assert!(
+        !others.is_empty() && others.iter().all(|r| *r == full),
+        "{others:?}"
+    );
+    assert_eq!(v04_records_in(&shared, &root, None), vec![full.clone()]);
+
+    // doctor --deep: 取り込み元の古い根の退避と ID の分からない退避の事実を数える。取り込んだ根でなければ、古い根の
+    // 退避はほかの根の退避なので数えない。無関係の根の退避は数えない。
+    let not_imported = deep_scan(&root, &shared);
+    assert_eq!(
+        not_imported.backups.facts,
+        Leftovers {
+            left: 2,
+            unknown: 0
+        },
+        "{not_imported:?}"
+    );
+    imported_from(&root, &old_id, true);
+    let before = deep_scan(&root, &shared);
+    assert_eq!(
+        before.backups.facts,
+        Leftovers {
+            left: 2 * copies + 2,
+            unknown: 0
+        },
+        "{before:?}"
+    );
+    assert!(before.backups.any() && before.found(), "{before:?}");
+
+    // 写し直し: 取り込み元の古い根の退避からだけ、忘れた値の事実・訂正と、`[非表示]` の往復のノートを除く。
+    let mut cfg = config(&root, NOW);
+    cfg.backup_dir = Some(shared.clone());
+    let (core, _rx, _) = Core::start(cfg, Arc::new(chat(&[output(&["住まい"], &[])])))
+        .await
+        .expect("start");
+    run_background(&core).await;
+    let pending = core.pending_cleanup_jobs();
+    core.shutdown().await;
+    assert_eq!(pending, 0, "the forget backup jobs are done");
+    let kept: Vec<String> = ["fact - retracted", "fact 将棋 live"]
+        .map(str::to_owned)
+        .into();
+    assert_eq!(
+        v04_records_in(&shared, &root, Some(&old_id)),
+        vec![kept; copies]
+    );
+    // 無関係の根の退避と、ID の分からない退避の記録は消さない。
+    assert_eq!(v04_records_in(&shared, &root, Some(&other_id)), others);
+    assert_eq!(v04_records_in(&shared, &root, None), vec![full]);
+
+    let after = deep_scan(&root, &shared);
+    assert_eq!(
+        after.backups.facts,
+        Leftovers {
+            left: 2,
+            unknown: 0
+        },
+        "only the backup of an unknown root is left: {after:?}"
+    );
 }

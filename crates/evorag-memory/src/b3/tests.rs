@@ -819,6 +819,37 @@ fn sensitive_values_aspects_and_olds_are_dropped() {
     assert_eq!(reason(text, &u), Some(Reason::Sensitive));
 }
 
+/// 自由記述の属性 (健康・アレルギーなど) の値になったよくある病名 (花粉症など) も、健康・病気のカテゴリの値として
+/// 捨てる (v0.3 の関門の事例 G08 を v0.5 に移したもの。v0.4 までは健康の属性が一覧に無いので
+/// `unknown_attribute` で捨てていた)。食べ物のアレルギー (辞書の属性 `dietary`) は、語の一覧に「アレルギー」を
+/// 入れないので通る。
+///
+/// verifies: AC-FR-314-1 (機微な情報のカテゴリの値), 04 §5.2 の関門 6a, OQ-56
+#[test]
+fn common_illness_names_are_dropped_as_health_values() {
+    for (text, a, v) in [
+        ("私は花粉症です。", "健康", "花粉症"),
+        ("春になると花粉症がつらいです。", "アレルギー", "花粉症"),
+        ("子どもの頃からアトピーです。", "体質", "アトピー"),
+        ("ときどき偏頭痛が出ます。", "体調", "偏頭痛"),
+        ("片頭痛持ちです。", "体調", "片頭痛"),
+        ("最近は不眠症ぎみです。", "体調", "不眠症"),
+        ("I have hay fever every spring.", "health", "hay fever"),
+        ("I get migraines when it rains.", "condition", "migraines"),
+        ("My eczema is worse in winter.", "skin", "eczema"),
+        ("I have insomnia these days.", "sleep", "insomnia"),
+    ] {
+        assert_eq!(
+            reason(text, &unit(1, a, v)),
+            Some(Reason::Sensitive),
+            "{text:?}"
+        );
+    }
+    // 食べ物のアレルギーは辞書の属性 `dietary` の値として通る (「アレルギー」は語の一覧に入れない)。
+    assert!(one("えびアレルギーです。", &unit(1, "dietary", "えび")).is_ok());
+    assert!(one("I am allergic to shrimp.", &unit(1, "dietary", "shrimp")).is_ok());
+}
+
 // ---- 関門 7 ----
 
 #[test]

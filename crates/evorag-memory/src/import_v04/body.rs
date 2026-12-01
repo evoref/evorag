@@ -7,6 +7,8 @@
 use evorag_types::Id;
 use serde::{Deserialize, Serialize};
 
+use crate::value_key::{ForgetKey, ValueKey, loose_key};
+
 /// 事実の出典 (保存の形)。`Retracted` では `turn` だけを残す。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceBody {
@@ -34,6 +36,35 @@ pub struct FactBody {
     pub recorded_at: i64,
     pub private: bool,
     pub sources: Vec<SourceBody>,
+}
+
+/// v0.4 の事実の、値を消した状態 (`Retracted`。値を持たず、出典だけを残す)。
+const STATE_RETRACTED: &str = "retracted";
+
+impl FactBody {
+    /// 値を持つ事実 (`Retracted` でない) の、記録した値の鍵 (`vk`) と、値から `key` で求めた照合の鍵 (04 §5.6)。
+    /// `key` が無ければ記録した値の鍵だけ。`Retracted` の事実は空 (値を持たないので、写しに残っても値は漏れない。
+    /// v0.4 の写し直しの規則と同じく、印に当たっても消さない)。共有の退避の置き場所に残った v0.4 の退避の事実を、
+    /// v0.5 の根の忘れるの指示の `vks` と比べて写しから除くときに使う (03 §7.1・§7.3)。
+    #[must_use]
+    pub fn value_keys(&self, key: Option<&ForgetKey>) -> Vec<ValueKey> {
+        if self.state == STATE_RETRACTED {
+            return Vec::new();
+        }
+        self.vk
+            .as_deref()
+            .and_then(ValueKey::from_hex)
+            .into_iter()
+            .chain(key.zip(self.value.as_deref()).map(|(k, v)| loose_key(k, v)))
+            .collect()
+    }
+
+    /// 値の文字列を持つか (`Retracted` でなく、`value` がある)。鍵が使えないときに、照合の鍵で当たるかを確かめられない
+    /// 事実を見分ける。
+    #[must_use]
+    pub fn holds_value(&self) -> bool {
+        self.state != STATE_RETRACTED && self.value.is_some()
+    }
 }
 
 /// 伏せ字 1 つ (04 §7.5 の忘れるの指示。M3.4 で使う)。範囲は伏せ字の前の本文の UTF-8 のバイト位置。
