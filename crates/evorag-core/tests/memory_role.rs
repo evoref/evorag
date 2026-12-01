@@ -377,6 +377,9 @@ async fn a_memory_model_that_fails_the_probe_falls_back_and_stops_when_chat_fail
 }
 
 /// memory を設定しないときも、chat が点検に通らなければ区切りの呼び出しを止める。
+///
+/// verifies: AC-FR-514-1 (v0.5 の根での読み替え、01 §5.8: 型縛りの補助の呼び出しを区切りの呼び出し (B2) と読み、
+/// 点検に通らない chat では止めて状態を知らせる)
 #[tokio::test(flavor = "multi_thread")]
 async fn without_llm_memory_a_chat_model_that_fails_the_probe_stops_segment_calls() {
     let dir = TempDir::new("memory-default-stop");

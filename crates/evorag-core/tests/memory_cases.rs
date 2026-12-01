@@ -5007,6 +5007,7 @@ async fn fg54_forgetting_with_the_history() {
 /// 伏せ字にする範囲の本文が忘れる値と合わなければ、操作の全体を中止し、本文・指示・台帳を変えない。
 ///
 /// verifies: AC-FR-318-1, 04 §7.1 (中止), 04 §7.3 (値の鍵の検査)
+/// AC-FR-307-5 (v0.5 の根の事例 FG55 でも判定する、01 §5.8)
 #[tokio::test(flavor = "multi_thread")]
 async fn fg55_a_mismatched_span_aborts_the_forget() {
     run_case("forget.toml", "FG55").await;
