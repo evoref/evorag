@@ -673,6 +673,176 @@ async fn the_forget_scan_finds_leftovers_without_writing() {
     assert!(leftover_copies().is_empty(), "{:?}", leftover_copies());
 }
 
+/// ジャーナルのファイルごとの行 (改行を含む)。
+fn journal_lines(root: &Path) -> BTreeMap<PathBuf, Vec<Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    for e in std::fs::read_dir(root.join("journal")).expect("the journal folder") {
+        let p = e.expect("an entry").path();
+        let bytes = std::fs::read(&p).expect("a journal file");
+        out.insert(
+            p,
+            bytes
+                .split_inclusive(|&b| b == b'\n')
+                .map(<[u8]>::to_vec)
+                .collect(),
+        );
+    }
+    out
+}
+
+/// コアで単位を伏せ字ありで忘れた根に、忘れる前の台帳 (忘れた値の要素を持つ) を書き戻すと (3) に、忘れるの書き直しで
+/// ジャーナルから除いた伏せ字の前の行を書き戻すと (2) に、それぞれ件数を数え、ほかの置き場所は 0 のまま。データ根の
+/// ファイルは中身も更新時刻も変わらない。
+///
+/// verifies: AC-FR-207-2 (台帳に忘れた値の要素を残した根・伏せ字の前のジャーナルの行を残した根で残りを置き場所ごとの
+/// 件数で示す、書き込みをしない), 03 §10.1 (忘れた値の残りの走査の (2)・(3))
+#[tokio::test(flavor = "multi_thread")]
+async fn the_forget_scan_counts_a_ledger_element_and_a_journal_line_left_behind() {
+    let _serial = SERIAL.lock().await;
+    let dir = TempDir::new("doctor-deep-forget-planted");
+    let root = dir.path().to_path_buf();
+    let later = {
+        let seed = Seed::open(&root, NOW - 90 * MIN, 1);
+        seed.probe();
+        let a = seed.session("住まい");
+        seed.pair(a, "私は京都に住んでいます。", "いい街ですね。");
+        seed.clock.advance(20 * MIN);
+        let b = seed.session("引っ越し");
+        seed.pair(b, "先月、汐見坂に引っ越しました。", "新しい街ですね。")
+    };
+    let llm = chat(&[
+        output(&["京都"], &[unit(1, "residence", "京都")]),
+        output(&["汐見坂の家"], &[unit(1, "residence", "汐見坂")]),
+    ]);
+    let (core, mut rx, _) = Core::start(config(&root, NOW), Arc::new(llm))
+        .await
+        .expect("start");
+    core.hold(false);
+    core.settle().await;
+    core.settle_background().await;
+    core.hold(true);
+    // 忘れる前の台帳とジャーナル。
+    let ledgers_before = ledger_envelopes_of(&core);
+    let journal_before = journal_lines(&root);
+    core.command(Command::ShowUnits);
+    let Event::UnitsInfo { list } =
+        event_of(&mut rx, |e| matches!(e, Event::UnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    let target = value_rows(&list, "residence")
+        .into_iter()
+        .find(|(_, v)| v == "汐見坂")
+        .expect("the later value")
+        .0;
+    let options = evorag_types::api::ForgetOptions {
+        redact: true,
+        history: false,
+        echo: true,
+        others: false,
+    };
+    core.command(Command::PreviewUnitForget {
+        target: target.clone(),
+        options,
+    });
+    let Event::UnitForgetPreviewInfo { preview } = event_of(&mut rx, |e| {
+        matches!(e, Event::UnitForgetPreviewInfo { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    core.command(Command::ForgetUnit {
+        target,
+        options,
+        plan: preview.plan.expect("a plan"),
+    });
+    let ev = event_of(&mut rx, |e| {
+        matches!(
+            e,
+            Event::UnitForgotten { .. } | Event::UnitForgetRejected { .. }
+        )
+    })
+    .await;
+    assert!(matches!(ev, Event::UnitForgotten { .. }), "{ev:?}");
+    core.hold(false);
+    core.settle().await;
+    core.settle_background().await;
+    core.shutdown().await;
+    let clean = scan(&root);
+    assert!(!clean.found(), "{clean:?}");
+
+    // (3) 忘れる前の台帳 (汐見坂の要素を持つ) を、同じ ID で書き戻す。
+    let scrubbed = ledger_envelopes(&root);
+    let old = ledgers_before
+        .iter()
+        .find(|e| {
+            scrubbed
+                .iter()
+                .any(|s| s.id == e.id && s.body_cbor() != e.body_cbor())
+        })
+        .expect("the scrubbed ledger")
+        .clone();
+    raw_put_envelope(&root, &old);
+    let before = files(&root);
+    let planted = scan(&root);
+    assert_same(&root, &before);
+    assert_eq!(
+        planted.ledgers,
+        Leftovers {
+            left: 1,
+            unknown: 0
+        },
+        "{planted:?}"
+    );
+    assert_eq!(planted.turns, Leftovers::default(), "{planted:?}");
+    assert_eq!(planted.journal, Leftovers::default(), "{planted:?}");
+
+    // (2) 忘れるの書き直しでジャーナルから除いた行 (伏せ字の前の発話の `put`) を、ジャーナルの末尾に書き戻す。
+    let journal_after = journal_lines(&root);
+    let removed: Vec<Vec<u8>> = journal_before
+        .values()
+        .flatten()
+        .filter(|l| !journal_after.values().flatten().any(|x| x == *l))
+        .cloned()
+        .collect();
+    assert!(!removed.is_empty(), "the forget rewrote the journal");
+    let id = later.to_string();
+    assert!(
+        removed
+            .iter()
+            .all(|l| String::from_utf8_lossy(l).contains(&id)),
+        "only lines of the redacted turn are removed"
+    );
+    let last = journal_after.keys().max().expect("a journal file").clone();
+    let mut bytes = std::fs::read(&last).expect("the journal");
+    for l in &removed {
+        bytes.extend_from_slice(l);
+    }
+    std::fs::write(&last, bytes).expect("write the journal");
+    let before = files(&root);
+    let planted = scan(&root);
+    assert_same(&root, &before);
+    assert_eq!(
+        planted.journal,
+        Leftovers {
+            left: removed.len(),
+            unknown: 0
+        },
+        "{planted:?}"
+    );
+    assert_eq!(planted.ledgers.left, 1, "{planted:?}");
+    assert!(planted.in_root());
+    assert!(leftover_copies().is_empty(), "{:?}", leftover_copies());
+}
+
+/// 動いているコアの台帳 (ID の順)。
+fn ledger_envelopes_of(core: &Core) -> Vec<Envelope> {
+    let mut found = core.records(evorag_memory::KIND_PROPOSAL);
+    found.sort_by_key(|e| e.id);
+    found
+}
+
 /// 写しを作って、記録の整合を調べる (写しは落とすと消える)。
 fn integrity(root: &Path) -> IntegrityCheck {
     let copy = RootCopy::open(root).expect("a copy");

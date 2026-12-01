@@ -35,6 +35,8 @@ mod import;
 #[cfg(test)]
 mod cases;
 #[cfg(test)]
+mod consolidation_cases;
+#[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

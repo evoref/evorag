@@ -205,6 +205,42 @@ impl Seed {
         id
     }
 
+    /// 自分の属性 `aspect` の値 `value` の忘れるの指示 (伏せ字にしない。印だけ)。
+    fn forget(&self, aspect: &str, value: &str) -> Id {
+        let mut d = DirectiveBody::new(DirectiveOp::Forget);
+        d.entity = Some("self".into());
+        d.aspect = Some(aspect.into());
+        d.vks = vec![self.vk(value)];
+        d.norm = Some(1);
+        let (id, ops) = self.writes().directive(&d).expect("a directive");
+        self.write(ops);
+        id
+    }
+
+    /// 指示 `target` を解く指示 (`private_off`・`unblock`)。
+    fn release(&self, op: DirectiveOp, target: Id) -> Id {
+        let mut d = DirectiveBody::new(op);
+        d.target = Some(target);
+        let (id, ops) = self.writes().directive(&d).expect("a directive");
+        self.write(ops);
+        id
+    }
+
+    /// 記録した指示 (ID の順の (ID, 本体のバイト列, 封筒のバイト列))。
+    fn directives(&self) -> Vec<(Id, Vec<u8>, Vec<u8>)> {
+        let r = self.store.read().expect("read");
+        let mut out = Vec::new();
+        r.for_each(evorag_memory::KIND_DIRECTIVE, |x| {
+            if let Read::Ok(e) = x {
+                out.push((e.id, e.body_cbor(), e.encode(b"")));
+            }
+            true
+        })
+        .expect("for each");
+        out.sort_by_key(|(id, _, _)| *id);
+        out
+    }
+
     /// 記録した単位 (ID の順)。
     fn units(&self) -> Vec<(Id, UnitBody)> {
         let r = self.store.read().expect("read");
@@ -436,7 +472,8 @@ async fn units_are_derived_after_ledgers_and_not_again_on_restart() {
 /// 指示が増えたら (記録した成分の指示の件数と最大の ID が合わない)、起動の後に導き直し、private の印を付ける。
 /// 台帳が増えたら、同じ短い待機の中で導き直す。
 ///
-/// verifies: 04 §4 (起動時の軽い検査の成分), 04 §5.3 (入力を変える操作で指紋が変わる), 04 §7.5 (private の印)
+/// verifies: AC-FR-315-2 (指示を足した・台帳を足した), 04 §4 (起動時の軽い検査の成分), 04 §5.3 (入力を変える操作で
+/// 指紋が変わる), 04 §7.5 (private の印)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_directive_or_ledger_derives_again() {
     let dir = TempDir::new("derive-again");
@@ -541,10 +578,11 @@ async fn deleting_a_session_derives_again() {
 }
 
 /// 単位を書く途中で止まった (指紋を消した最初の依頼の後・指紋の無いまま単位の一部だけ) ときと、指紋が今の入力と
-/// 合わないときは、次の起動で導き直して同じ単位に戻る (導出は台帳と正本だけの関数)。
+/// 合わないとき (別の版が書いた・壊れた・辞書の版が上がった) は、次の起動で導き直して同じ単位と指紋に戻る (導出は
+/// 台帳と正本だけの関数)。
 ///
-/// verifies: 04 §4 (要る作り直しは状態から求める), 04 §5.3 (全件の導出を定義にする), 03 §3.4 (単位は `None` で
-/// 書く)
+/// verifies: AC-FR-315-2 (単位を消した・辞書の版を上げた), 04 §4 (要る作り直しは状態から求める), 04 §5.3 (全件の
+/// 導出を定義にする), 03 §3.4 (単位は `None` で書く)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_crash_while_writing_units_is_derived_again() {
     let dir = TempDir::new("derive-crash");
@@ -583,6 +621,196 @@ async fn a_crash_while_writing_units_is_derived_again() {
     let seed = Seed::open(&root, NOW + 7 * MIN, 13);
     assert_eq!(seed.units(), units);
     assert_eq!(seed.fingerprint().expect("a fingerprint"), fp);
+    drop(seed);
+
+    // 前の版の辞書で導いた根 (記録した成分の辞書の版が今より古い) は、起動で全件を導き直し、今の版の指紋になる。
+    {
+        let seed = Seed::open(&root, NOW + 8 * MIN, 14);
+        let mut old = fp.clone();
+        let now = evorag_memory::b3::Dictionary::bundled().version();
+        let hex = |v: u32| {
+            v.to_string()
+                .bytes()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(
+            old["stamp"]["components"]["version.dictionary"],
+            serde_json::json!(hex(now)),
+            "{fp}"
+        );
+        old["stamp"]["components"]["version.dictionary"] = serde_json::json!(hex(now - 1));
+        old["fingerprint"] = serde_json::json!("1".repeat(64));
+        seed.write(vec![WriteOp::SetDeriveFingerprint(Some(old.to_string()))]);
+    }
+    let seen = run_core(&root, NOW + 9 * MIN, &chat(&[])).await;
+    assert_eq!(seen.stats.derive_runs, 1, "{seen:?}");
+    let seed = Seed::open(&root, NOW + 10 * MIN, 15);
+    assert_eq!(seed.units(), units);
+    assert_eq!(seed.fingerprint().expect("a fingerprint"), fp);
+}
+
+/// フォルダを丸ごと写す。
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("create the copy");
+    for e in std::fs::read_dir(from).expect("read the folder") {
+        let e = e.expect("an entry");
+        let target = to.join(e.file_name());
+        if e.file_type().expect("a file type").is_dir() {
+            copy_dir(&e.path(), &target);
+        } else {
+            std::fs::copy(e.path(), &target).expect("copy a file");
+        }
+    }
+}
+
+/// 仕事の区切り (2 つ目のセッション) と、その B2 の答え。
+fn seed_work(root: &Path) -> ReplayClient {
+    let seed = Seed::open(root, NOW + 4 * MIN, 11);
+    let s = seed.session("仕事");
+    seed.pair(s, "私の仕事は看護師です。", "大切なお仕事ですね。");
+    chat(&[output(&["仕事"], &[unit(1, "occupation", "看護師")])])
+}
+
+/// 台帳を足したのに導いていない根 (台帳を書いた後、導出の前に止まった) は、起動で全件を導き直し、同じ会話と答えを
+/// 止まらずに通した根と、単位の集合・本体・導出の指紋がバイト列まで同じになる (AC-FR-315-1 と同じ結果)。
+///
+/// verifies: AC-FR-315-2 (台帳を足した状態で起動), 04 §4 (起動時の軽い検査), 04 §5.3
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ledger_added_without_a_derivation_is_derived_at_startup() {
+    // 1 つ目の区切りを導いた根を写して、2 つの根を同じ状態 (忘れるの鍵を含む) から始める。
+    let dir = TempDir::new("derive-ledger-added");
+    let root = dir.path().to_path_buf();
+    seed_basic(&root);
+    run_core(&root, NOW, &chat(&[basic_output()])).await;
+    let whole = TempDir::new("derive-ledger-whole");
+    copy_dir(&root, whole.path());
+
+    // 止まらずに通した根。
+    let work = seed_work(whole.path());
+    let seen = run_core(whole.path(), NOW + 40 * MIN, &work).await;
+    assert_eq!(seen.stats.derive_runs, 1, "{seen:?}");
+    let (units, fp) = {
+        let seed = Seed::open(whole.path(), NOW + 50 * MIN, 30);
+        (seed.units(), seed.fingerprint().expect("a fingerprint"))
+    };
+    assert_eq!(units.len(), 3, "{units:?}");
+
+    // 台帳を書いた後、導出が通らずに止まった根。
+    let work = seed_work(&root);
+    let failing = Inject {
+        failures: 1_000,
+        ..Inject::default()
+    };
+    let (seen, _) = run_injected(&root, NOW + 40 * MIN, &work, None, failing).await;
+    assert_eq!(seen.stats.derive_runs, 0, "{seen:?}");
+    {
+        let seed = Seed::open(&root, NOW + 41 * MIN, 31);
+        assert_eq!(seed.units().len(), 2, "not derived yet");
+        assert_ne!(seed.fingerprint().expect("the old fingerprint"), fp);
+    }
+    let seen = run_core(&root, NOW + 42 * MIN, &chat(&[])).await;
+    assert_eq!(seen.stats.derive_runs, 1, "{seen:?}");
+    let seed = Seed::open(&root, NOW + 50 * MIN, 32);
+    assert_eq!(seed.units(), units);
+    assert_eq!(seed.fingerprint().expect("a fingerprint"), fp);
+}
+
+/// 退避の後に足す指示: private・忘れる (伏せ字にしない)・private の解除・もう一度の private。
+fn add_directives(root: &Path, at: i64) {
+    let seed = Seed::open(root, at, 40);
+    let first = seed.private("residence", "京都");
+    seed.forget("hobby", "将棋");
+    seed.release(DirectiveOp::PrivateOff, first);
+    seed.private("residence", "京都");
+}
+
+/// 根の指示・単位・導出の指紋。
+type State = (
+    Vec<(Id, Vec<u8>, Vec<u8>)>,
+    Vec<(Id, UnitBody)>,
+    serde_json::Value,
+);
+
+fn state_of(root: &Path, at: i64, seed: u64) -> State {
+    let seed = Seed::open(root, at, seed);
+    (
+        seed.directives(),
+        seed.units(),
+        seed.fingerprint().expect("a fingerprint"),
+    )
+}
+
+/// 退避から戻して (`restore`) ジャーナルを当て直すと、退避の後に足した指示を含めて、指示が (ID, 本体のバイト列)
+/// まで元の順に戻り、単位と導出の指紋が戻す前と同じになる (台帳は退避で守る)。
+///
+/// verifies: AC-FR-317-4 (restore とジャーナルの当て直しで導出が同じ), 03 §10 (restore), 03 §6 (ジャーナルの取り込み)
+#[tokio::test(flavor = "multi_thread")]
+async fn restoring_a_backup_derives_the_same_units() {
+    let dir = TempDir::new("derive-restore");
+    let root = dir.path().to_path_buf();
+    seed_basic(&root);
+    run_core(&root, NOW, &chat(&[basic_output()])).await;
+    let backup = {
+        let seed = Seed::open(&root, NOW + MIN, 9);
+        assert!(seed.directives().is_empty());
+        seed.store.pre_op_backup("test", &[]).expect("a backup")
+    };
+    add_directives(&root, NOW + 2 * MIN);
+    let seen = run_core(&root, NOW + 3 * MIN, &chat(&[])).await;
+    assert_eq!(seen.stats.derive_runs, 1, "{seen:?}");
+    let before = state_of(&root, NOW + 4 * MIN, 41);
+    assert_eq!(before.0.len(), 4, "{:?}", before.0);
+    assert!(value_of(&before.1, "residence").private);
+    assert!(
+        before.1.iter().all(|(_, u)| u.aspect != "hobby"),
+        "{:?}",
+        before.1
+    );
+
+    evorag_store::restore::restore(
+        &root,
+        &backup,
+        NOW + 5 * MIN,
+        None,
+        &evorag_memory::carried_on_restore,
+    )
+    .expect("restore");
+    let seen = run_core(&root, NOW + 6 * MIN, &chat(&[])).await;
+    assert_eq!(seen.stats.derive_runs, 1, "{seen:?}");
+    let after = state_of(&root, NOW + 7 * MIN, 42);
+    assert_eq!(after.0, before.0, "the directives come back in order");
+    assert_eq!(after.1, before.1, "the same units");
+    assert_eq!(after.2, before.2, "the same fingerprint");
+}
+
+/// 台帳を残して DB の指示だけを失った根 (指示を書く前の DB のファイルに戻した根) は、開くときにジャーナルから指示を
+/// 取り込み直し、指示・単位・導出の指紋が失う前と同じになる。
+///
+/// verifies: AC-FR-317-4 (DB の指示を失ってジャーナルから取り込み直しても導出が同じ), 03 §6 (ジャーナルの取り込み)
+#[tokio::test(flavor = "multi_thread")]
+async fn directives_lost_from_the_database_are_imported_from_the_journal() {
+    let dir = TempDir::new("derive-journal-directives");
+    let root = dir.path().to_path_buf();
+    seed_basic(&root);
+    run_core(&root, NOW, &chat(&[basic_output()])).await;
+    let db = root.join(evorag_store::DB_FILE);
+    let without = std::fs::read(&db).expect("the database");
+    add_directives(&root, NOW + 2 * MIN);
+    let seen = run_core(&root, NOW + 3 * MIN, &chat(&[])).await;
+    assert_eq!(seen.stats.derive_runs, 1, "{seen:?}");
+    let before = state_of(&root, NOW + 4 * MIN, 41);
+    assert_eq!(before.0.len(), 4, "{:?}", before.0);
+
+    // 台帳と単位はあるが、指示の無い DB に戻す (ジャーナルには指示の行が残る)。
+    std::fs::write(&db, &without).expect("put the old database back");
+    let seen = run_core(&root, NOW + 6 * MIN, &chat(&[])).await;
+    assert_eq!(seen.stats.derive_runs, 1, "{seen:?}");
+    assert_eq!(seen.stats.derived_units, Some(1), "{seen:?}");
+    let after = state_of(&root, NOW + 7 * MIN, 42);
+    assert_eq!(after.0, before.0, "the directives come back in order");
+    assert_eq!(after.1, before.1, "the same units");
+    assert_eq!(after.2, before.2, "the same fingerprint");
 }
 
 /// v0.4 の形式の根 (比較の台) では導かず、単位も指紋も書かない。

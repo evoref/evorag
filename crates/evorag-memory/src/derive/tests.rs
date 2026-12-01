@@ -450,11 +450,15 @@ fn a_multi_valued_attribute_replaces_only_the_named_old_value() {
     assert_eq!(go.body.state, Some(UnitState::Live));
 }
 
+/// 自由記述の属性の `world` の単位は置き換えず、多値として並ぶ (`past` だけが `Superseded`)。並ぶ値は、それぞれ `when`
+/// と根拠のターンの日付を持つ。
+///
+/// verifies: AC-FR-315-3 (自由記述の属性の単位は置き換えず、日付つきで並ぶ), 04 §5.3 (自由記述の属性)
 #[test]
 fn free_aspects_are_never_replaced() {
     let mut w = World::default();
-    let a = w.say("よく行く店は喫茶ミモザです。");
-    w.ledger(&[a], &[u(1, "よく行く店", "喫茶ミモザ")]);
+    let first = w.say("よく行く店は喫茶ミモザです。");
+    w.ledger(&[first], &[u(1, "よく行く店", "喫茶ミモザ")]);
     let b = w.say("よく行く店は書店アカシアです。");
     w.ledger(&[b], &[u(1, "よく行く店", "書店アカシア")]);
     let c = w.say("前の住まいは霧ヶ丘でした。");
@@ -471,6 +475,41 @@ fn free_aspects_are_never_replaced() {
     assert_eq!(
         (past.body.state, past.body.by),
         (Some(UnitState::Superseded), None)
+    );
+
+    // 日付つきで並ぶ: 同じ自由記述の属性の値は、置き換えずに並び、それぞれが `when` (表現を解いた日付) と根拠の
+    // ターン (根拠の日付) を持つ。表現の無い値の `when` は無い (出来事と違い、発話の日で埋めない)。
+    let e = w.say("先月からよく行く店は珈琲館ルリです。");
+    w.ledger(
+        &[e],
+        &[with(u(1, "よく行く店", "珈琲館ルリ"), "when", "先月")],
+    );
+    let d = w.derive();
+    let rows: Vec<&DerivedUnit> = d
+        .units
+        .iter()
+        .filter(|u| u.body.aspect == "よく行く店")
+        .collect();
+    assert_eq!(rows.len(), 3, "{:#?}", summary(&d));
+    assert!(
+        rows.iter()
+            .all(|u| u.body.free && u.body.state == Some(UnitState::Live)),
+        "{:#?}",
+        summary(&d)
+    );
+    let dated = find(&d, "よく行く店", "珈琲館ルリ");
+    let when = dated.body.when.as_ref().expect("when");
+    assert_eq!(
+        (when.from.as_deref(), when.basis),
+        (Some("2026-03"), WhenBasis::Relative)
+    );
+    assert_eq!(dated.body.anchors[0].turn, e);
+    let plain = find(&d, "よく行く店", "喫茶ミモザ");
+    assert_eq!(plain.body.when, None);
+    assert_eq!(plain.body.anchors[0].turn, first);
+    assert!(
+        first.timestamp() < e.timestamp(),
+        "the anchors carry the dates"
     );
 }
 
