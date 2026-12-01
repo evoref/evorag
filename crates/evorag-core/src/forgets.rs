@@ -19,10 +19,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use evorag_memory::{
-    ChunkBody, CorrectionBody, EmbeddingBody, FactDirectiveBody, ForgetEnv, JOB_FORGET_BACKUPS,
-    JobBody, KIND_CHUNK, KIND_CORRECTION, KIND_EMBEDDING, KIND_JOB, KIND_NOTE, KIND_TURN, NoteBody,
-    OP_FORGET, TurnBody, TurnForgets, TurnRole, ValueKey, journal_cuts, redaction_marker,
-    replay_forgets, turn_rev_checked,
+    ChunkBody, CorrectionBody, EmbeddingBody, FactBody, FactDirectiveBody, ForgetEnv, ForgetKey,
+    JOB_FORGET_BACKUPS, JobBody, KIND_CHUNK, KIND_CORRECTION, KIND_EMBEDDING, KIND_FACT, KIND_JOB,
+    KIND_NOTE, KIND_TURN, NoteBody, OP_FORGET, TurnBody, TurnForgets, TurnRole, ValueKey,
+    journal_cuts, redaction_marker, replay_forgets, turn_rev_checked,
 };
 use evorag_store::forget::{Redaction, TurnOutcome, apply_to_turn};
 use evorag_store::recopy::{ForgetRecopy, RecopyView, TurnInCopy};
@@ -661,6 +661,25 @@ fn recopy_backups(inner: &Inner) -> Result<Recopied, String> {
     })
 }
 
+/// v0.4 の事実 `b` (共有の退避の置き場所に残った v0.4 の退避の写しの中のもの) が、忘れるの指示の `vks` に当たるか
+/// (03 §7.3)。記録した値の鍵 (`vk`) か、値から `key` で求めた照合の鍵が `vks` にあれば当たる (印は見ない。v0.5 の
+/// 指示は v0.4 の印を持たないため)。`Retracted` の事実 (値を持たない) は当たらない。鍵が無く、記録した値の鍵が当たらず、
+/// 値の文字列を持つ事実は、照合の鍵で当たるかを確かめられないので `None`。退避の写し直し ([`RecopyRules::drops`]) と
+/// `doctor --deep` の退避の走査が同じ判定を使う。
+pub(crate) fn fact_forgotten(
+    b: &FactBody,
+    key: Option<&ForgetKey>,
+    vks: &BTreeSet<ValueKey>,
+) -> Option<bool> {
+    if b.value_keys(key).iter().any(|v| vks.contains(v)) {
+        return Some(true);
+    }
+    if key.is_none() && b.holds_value() {
+        return None;
+    }
+    Some(false)
+}
+
 /// 伏せ字にしないで忘れた指示 1 つの、写しで除くノートと訂正の材料。
 #[derive(Debug)]
 struct Unredacted {
@@ -695,6 +714,9 @@ struct RecopyRules {
     /// 伏せ字にするターンのセッション (出典の改訂の番号を持たない古いノートを除く)。
     sessions: BTreeSet<Id>,
     unredacted: Vec<Unredacted>,
+    /// v0.4 の記録 (事実・訂正・ノート) を除いてよい退避の根の ID: この根の `data_root.id` と、`import.source` の
+    /// 取り込み元の古い根の ID (読めたものだけ)。
+    v04_owners: BTreeSet<String>,
 }
 
 impl RecopyRules {
@@ -707,6 +729,18 @@ impl RecopyRules {
         // v0.4 の根の `fact_directive` と、v0.5 の根の `directive` の忘れるの指示 (04 §7.2、03 §7.3)。v0.5 の根では、
         // 退避の写しの中の台帳も、生きている DB のすべての忘れるの指示で掃除する (`ledgers/backup.rs`)。
         let v05 = r.is_v05_root();
+        // 共有の退避の置き場所には、ほかの根の退避もある (03 §7.1)。v0.4 の記録を除くのは、この根と取り込み元の
+        // 古い根の退避だけにする (無関係の根の同じ値の記録を消さない、P1)。
+        let v04_owners: BTreeSet<String> = [
+            r.meta(meta::DATA_ROOT_ID).map_err(|e| e.to_string())?,
+            r.meta(meta::IMPORT_SOURCE)
+                .map_err(|e| e.to_string())?
+                .and_then(|s| evorag_store::reset::ImportSource::parse(&s))
+                .map(|s| s.data_root_id),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         let ledger_scrub = if v05 {
             key.clone()
                 .and_then(|k| crate::ledgers::backup::BackupScrub::load(r, lang, k))
@@ -754,11 +788,11 @@ impl RecopyRules {
                 }
             }
         }
-        // 訂正とノートは副索引で引けないので、job の指示より後の記録を持つ退避は飛ばさない。
+        // 訂正・ノート・v0.4 の退避の事実は副索引で引けないので、job の指示より後の記録を持つ退避は飛ばさない。
         let scan_from = directives.iter().copied().min();
-        // 訂正は照合の鍵 (04 §5.6) でも忘れた値に当たる (「7月22日」を忘れたときの「7 月 22 日」)。照合の鍵は副索引
-        // では引けないので、値を忘れた指示の job があれば、記録のある退避は飛ばさずにすべて調べる (安全の側。変える
-        // ものが無ければ書き直さない)。
+        // 訂正と v0.4 の退避の事実は照合の鍵 (04 §5.6) でも忘れた値に当たる (「7月22日」を忘れたときの「7 月 22 日」)。
+        // 照合の鍵は副索引では引けないので、値を忘れた指示の job があれば、記録のある退避は飛ばさずにすべて調べる
+        // (安全の側。変えるものが無ければ書き直さない)。
         let forgets_values = bodies
             .iter()
             .any(|(id, b)| directives.contains(id) && !b.vks.is_empty());
@@ -816,6 +850,7 @@ impl RecopyRules {
             vks,
             sessions,
             unredacted,
+            v04_owners,
         })
     }
 
@@ -827,6 +862,21 @@ impl RecopyRules {
             None => false,
         };
         match e.kind.as_str() {
+            // v0.4 の記録は、この根か取り込み元の古い根の退避でだけ除く。ほかの根の退避と、`data_root.id` を読めない
+            // 退避 (どの根のものか分からない) の記録は、同じ値・同じ ID でも消さない (P1。v0.5 の記録の除き方は変えない、
+            // 03 §7.3)。
+            KIND_FACT | KIND_CORRECTION | KIND_NOTE
+                if !view
+                    .root_id()
+                    .is_some_and(|id| self.v04_owners.contains(id)) =>
+            {
+                false
+            }
+            // 忘れた値の事実 (共有の退避の置き場所に残った v0.4 の退避のもの、03 §7.1・§7.3)。値の鍵か、値から求めた
+            // 照合の鍵が `vks` に当たれば、印を見ずに除く (鍵が無ければ記録した値の鍵だけで比べ、job を残す)。
+            KIND_FACT => e
+                .body_as::<FactBody>()
+                .is_ok_and(|b| fact_forgotten(&b, self.key.as_ref(), &self.vks) == Some(true)),
             // 伏せ字にしたターンの訂正、忘れた値の訂正、伏せ字にしないで忘れた指示より前の対象のターンの訂正。
             KIND_CORRECTION => e.body_as::<CorrectionBody>().is_ok_and(|b| {
                 self.turns.contains_key(&b.turn)

@@ -23,7 +23,7 @@ use crate::forget::{self, Redaction, TurnOutcome};
 use crate::fsutil;
 use crate::key::{self, KeyBuf, OwnedPart};
 use crate::restore::{list_backups, mentions};
-use crate::store::{DB_FILE, KIND_QUARANTINE, LOOKUP, RECORDS, Store, StoreError, db};
+use crate::store::{DB_FILE, KIND_QUARANTINE, LOOKUP, META, RECORDS, Store, StoreError, db};
 
 /// 副索引の 1 つの値 (種類, 項目, 値) の前方一致。[`ForgetRecopy::drop`] が除きうる記録の在りかを示す。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +61,7 @@ pub enum TurnInCopy {
 pub struct RecopyView<'a> {
     turns: &'a BTreeMap<Id, TurnInCopy>,
     dropped: &'a BTreeSet<Id>,
+    root_id: Option<&'a str>,
 }
 
 impl RecopyView<'_> {
@@ -75,6 +76,14 @@ impl RecopyView<'_> {
     #[must_use]
     pub fn is_dropped(&self, id: Id) -> bool {
         self.dropped.contains(&id)
+    }
+
+    /// この写しの `meta` の `data_root.id` (どの根の退避か、03 §7.1 の「退避と根の ID」)。読めなければ `None`
+    /// (ID の分からない退避)。置き場所はほかの根と共有されうるので、呼び手は、ほかの根の記録を除かないように、
+    /// 根に属する記録 (v0.4 の事実・訂正・ノートなど) を除く前にこれを確かめる。
+    #[must_use]
+    pub fn root_id(&self) -> Option<&str> {
+        self.root_id
     }
 }
 
@@ -374,6 +383,13 @@ fn quarantined_id(k: &[u8], v: &[u8]) -> Option<Id> {
         .and_then(|s| s.parse().ok())
 }
 
+/// 写しの `meta` の `data_root.id`。`meta` の表か値を読めなければ `None`。
+fn copy_root_id(rtx: &redb::ReadTransaction) -> Option<String> {
+    let t = rtx.open_table(META).ok()?;
+    let v = t.get(crate::meta::DATA_ROOT_ID.as_bytes()).ok()??;
+    String::from_utf8(v.value().to_vec()).ok()
+}
+
 /// 1 つの退避の写しで変えるもの。
 #[derive(Debug, Default)]
 struct Changes {
@@ -391,6 +407,7 @@ impl Changes {
     fn scan(src: &Database, plan: &ForgetRecopy<'_>) -> Result<Self, StoreError> {
         let rtx = src.begin_read().map_err(db)?;
         let records = rtx.open_table(RECORDS).map_err(db)?;
+        let root_id = copy_root_id(&rtx);
         let needles = id_strings(plan.id_targets().iter());
         let mut out = Self::default();
         let mut turns: BTreeMap<Id, TurnInCopy> = BTreeMap::new();
@@ -439,6 +456,7 @@ impl Changes {
             let view = RecopyView {
                 turns: &turns,
                 dropped: &out.drop,
+                root_id: root_id.as_deref(),
             };
             for item in records.iter().map_err(db)? {
                 let (k, v) = item.map_err(db)?;
@@ -469,6 +487,7 @@ impl Changes {
             let view = RecopyView {
                 turns: &turns,
                 dropped: &out.drop,
+                root_id: root_id.as_deref(),
             };
             let mut changed: Vec<(Id, Vec<u8>)> = Vec::new();
             for item in records.iter().map_err(db)? {

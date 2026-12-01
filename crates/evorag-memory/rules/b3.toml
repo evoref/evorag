@@ -13,7 +13,7 @@
 # - *_exclude・exclude の語の一致 1 つにすっかり収まる一致は数えない (照合の前に伏せる)。
 # - [sensitive] の語の一覧は初版。v0.5 のリリースの準備で利用者が見直す (OQ-56)。
 
-version = 2
+version = 3
 
 [dictionary]
 # 辞書の属性の v0.5 の宣言 (04 §5.1 の「辞書」)。attributes.toml の属性の名前で書く。
@@ -96,6 +96,9 @@ health = [
   "胃がん", "肺がん", "乳がん", "大腸がん", "肝臓がん", "末期がん", "白血病", "腫瘍", "喘息", "ぜんそく", "うつ病",
   "鬱", "精神科", "心療内科", "統合失調症", "双極性", "パニック障害", "発達障害", "適応障害", "認知症", "通院",
   "入院", "服薬", "投薬", "と診断", "治療中", "闘病", "エイズ", "妊娠", "不妊",
+  # 自由記述の属性 (健康・アレルギーなど) の値になりやすい、よくある病名 (v0.3 の関門の事例 G08、規則の版 3)。
+  # 「アレルギー」は入れない (食べ物のアレルギーは辞書の属性 dietary の値にするため)。
+  "花粉症", "アトピー", "偏頭痛", "片頭痛", "不眠症",
 ]
 religion = [
   "宗教", "信仰", "信者", "宗派", "教会", "礼拝", "洗礼", "仏教", "キリスト教", "クリスチャン", "カトリック",
@@ -164,6 +167,8 @@ health = [
   "diabet*", "cancer", "tumor*", "chemo*", "hypertension", "high blood pressure", "asthma", "depress*",
   "anxiety disorder", "bipolar", "schizophren*", "adhd", "autis*", "dementia", "illness*", "disease*",
   "disorder*", "diagnos*", "chronic", "medication*", "therap*", "hiv", "pregnan*", "infertil*",
+  # よくある病名 (ja の「花粉症」などと同じ考え、規則の版 3)。"allerg*" は入れない (dietary の値にするため)。
+  "hay fever", "eczema", "migraine*", "insomnia",
 ]
 religion = [
   "religion*", "religious", "church service", "churchgoer", "mosque", "synagogue", "christian*", "catholic*",
