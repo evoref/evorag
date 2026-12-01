@@ -434,7 +434,7 @@ Prepare llama-server as follows, then run evorag setup again.
 1. Get a llama-server build for your PC from the llama.cpp releases (https://github.com/ggml-org/llama.cpp/releases).
 2. Prepare a model in GGUF format.
 3. Start it with an API key so that it accepts connections only from your PC. For example:
-     llama-server -m <model>.gguf --host 127.0.0.1 --port 8080 -c 8192 --jinja --api-key <a long random string>
+     llama-server -m <model>.gguf --host 127.0.0.1 --port 8080 -c 11264 -np 2 --jinja --api-key <a long random string>
 4. Put the same string in an environment variable (for example EVORAG_API_KEY), then run:
      evorag setup --api-key-env EVORAG_API_KEY
    If you started it on another port, add --url http://127.0.0.1:<port>."""
