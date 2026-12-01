@@ -644,6 +644,14 @@ message_keys! {
     CliUpdateDataBackup => "cli.update.data_backup",
     CliUpdateDataJournal => "cli.update.data_journal",
     CliUpdateDataNoBackup => "cli.update.data_no_backup",
+    /// v0.5 の取り込みで作った根を、戻した版が開けない (12 §7.2 の rollback の 3)。引数: `format`・`min_read`。
+    CliUpdateDataImported => "cli.update.data_imported",
+    /// 取り込みの前の古い根が残っている (`import.old_root` が `kept`)。引数: `path`。
+    CliUpdateDataImportedKept => "cli.update.data_imported_kept",
+    /// 取り込みの前の古い根を処分した (`disposed`)。
+    CliUpdateDataImportedDisposed => "cli.update.data_imported_disposed",
+    /// 取り込みの前の古い根が残っているかが分からない。引数: `path`。
+    CliUpdateDataImportedUnknown => "cli.update.data_imported_unknown",
     /// 引数: `path`。
     CliUpdateConfigBackup => "cli.update.config_backup",
     /// 引数: `channel`。

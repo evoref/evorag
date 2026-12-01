@@ -11,8 +11,8 @@ use evorag_store::lock::DataRootLock;
 use evorag_tui::catalog::Catalog;
 use evorag_types::MessageKey;
 use evorag_update::flow::{
-    self, ApplyOutcome, CheckOutcome, Context, DataGuidance, DataVerdict, FlowError, Notice,
-    ReleaseInfo, RollbackOutcome,
+    self, ApplyOutcome, CheckOutcome, Context, DataGuidance, DataVerdict, FlowError,
+    ImportedOldRoot, Notice, ReleaseInfo, RollbackOutcome,
 };
 use evorag_update::net::{HttpFetcher, NetError, ProxyProblem, policy};
 use evorag_update::swap::{
@@ -333,6 +333,31 @@ fn guidance_lines(catalog: &Catalog, g: &DataGuidance) -> Vec<String> {
             &[("format", format), ("min_read", min_read)],
         )),
         DataVerdict::Unknown => out.push(catalog.key(MessageKey::CliUpdateDataUnknown)),
+        // v0.5 の根から v0.4 へ戻すとき: 移行の前の退避の代わりに、取り込みの前の古い根を案内する。
+        DataVerdict::Imported {
+            format,
+            min_read,
+            old_root,
+        } => {
+            out.push(catalog.with(
+                MessageKey::CliUpdateDataImported,
+                &[("format", format), ("min_read", min_read)],
+            ));
+            match old_root {
+                ImportedOldRoot::Kept { path } => out.push(catalog.with(
+                    MessageKey::CliUpdateDataImportedKept,
+                    &[("path", &shown(path))],
+                )),
+                ImportedOldRoot::Disposed => {
+                    out.push(catalog.key(MessageKey::CliUpdateDataImportedDisposed));
+                }
+                ImportedOldRoot::Unknown { path } => out.push(catalog.with(
+                    MessageKey::CliUpdateDataImportedUnknown,
+                    &[("path", &shown(path))],
+                )),
+                _ => {}
+            }
+        }
         _ => {}
     }
     if g.needs_restore() {
@@ -1404,6 +1429,96 @@ mod tests {
                 "{verdict:?}"
             );
         }
+    }
+
+    /// verifies: 12 §7.2 (rollback の 3 の「v0.5 の根から v0.4 へ戻すとき」: 古い根が残っていればそのパスと
+    /// `--data-root` での開き方と、取り込みの後の会話と操作が古い根に入っていないことを、処分した後なら古い根が無く
+    /// v0.4 では会話を開けないことを示す。移行の前の退避と `evorag restore` は示さず、設定の写しは示す。取り込みで
+    /// 作った根でなければ `min_read` 未満の案内)、AC-FR-805-1 (案内を示して 0 で終わる)
+    #[test]
+    fn rollback_from_an_imported_root_shows_the_old_root_instead_of_a_backup() {
+        let c = catalog();
+        let old = PathBuf::from("parent").join("data-v0.4-20261201T000000Z");
+        let bak = PathBuf::from("config").join("config.toml.bak-v1");
+        let render = |old_root: ImportedOldRoot| {
+            let verdict = DataVerdict::Imported {
+                format: "0.3".into(),
+                min_read: "0.5".into(),
+                old_root,
+            };
+            let outcome = RollbackOutcome::for_test(
+                v("0.4.2"),
+                v("0.5.0"),
+                DataGuidance::for_test(verdict, Vec::new(), Some(bak.clone())),
+            );
+            let (lines, code) = conclude(
+                &c,
+                Ok(rollback_lines(&c, &outcome)),
+                &build(),
+                Path::new("state.json"),
+            );
+            assert_eq!(code, 0);
+            lines.join("\n")
+        };
+        let shown_old = old.display().to_string();
+        let path = [("path", shown_old.as_str())];
+        let head = c.with(
+            MessageKey::CliUpdateDataImported,
+            &[("format", "0.3"), ("min_read", "0.5")],
+        );
+        let open = format!("evorag --data-root \"{}\"", old.display());
+
+        let kept = render(ImportedOldRoot::Kept { path: old.clone() });
+        assert!(
+            kept.contains(&c.with(MessageKey::CliUpdateDataImportedKept, &path)),
+            "{kept}"
+        );
+        assert!(kept.contains(&open), "{kept}");
+        let disposed = render(ImportedOldRoot::Disposed);
+        assert!(
+            disposed.contains(&c.key(MessageKey::CliUpdateDataImportedDisposed)),
+            "{disposed}"
+        );
+        assert!(!disposed.contains("--data-root"), "{disposed}");
+        let unknown = render(ImportedOldRoot::Unknown { path: old.clone() });
+        assert!(
+            unknown.contains(&c.with(MessageKey::CliUpdateDataImportedUnknown, &path)),
+            "{unknown}"
+        );
+        assert!(unknown.contains(&open), "{unknown}");
+        for text in [&kept, &disposed, &unknown] {
+            assert!(text.contains(&head), "{text}");
+            assert!(text.contains(&bak.display().to_string()), "{text}");
+            // 移行の前の退避は無い (在り場所で移行していない) ので、退避と restore を案内しない。
+            assert!(!text.contains("evorag restore"), "{text}");
+            assert!(
+                !text.contains(&c.key(MessageKey::CliUpdateDataNoBackup)),
+                "{text}"
+            );
+            assert!(
+                !text.contains(&c.key(MessageKey::CliUpdateDataJournal)),
+                "{text}"
+            );
+        }
+
+        // 取り込みで作った根でなければ、`min_read` 未満の案内 (古い根は示さない)。
+        let g = DataGuidance::for_test(
+            DataVerdict::Unopenable {
+                format: "0.3".into(),
+                min_read: "0.5".into(),
+            },
+            Vec::new(),
+            None,
+        );
+        let text = guidance_lines(&c, &g).join("\n");
+        assert!(
+            text.contains(&c.key(MessageKey::CliUpdateDataNoBackup)),
+            "{text}"
+        );
+        assert!(
+            !text.contains("--data-root") && !text.contains(&head),
+            "{text}"
+        );
     }
 
     /// 入れ方が zip でない evorag の check は、`apply` ではなく、その入れ方で入れ直す案内を示す。

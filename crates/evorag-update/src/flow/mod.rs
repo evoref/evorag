@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use evorag_store::lock::{DataRootLock, LockError};
 
 use self::data::ConfigFile;
-pub use self::data::{DataGuidance, DataVerdict};
+pub use self::data::{DataGuidance, DataVerdict, ImportedOldRoot};
 pub use self::releases::{ListUnreadable, latest_version};
 use crate::net::{Fetcher, NetError, Resource, policy};
 use crate::swap::{
