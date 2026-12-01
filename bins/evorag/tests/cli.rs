@@ -505,21 +505,28 @@ fn export_writes_records_and_the_config_without_api_keys() {
         h.submit_wait(WriteRequest::conversation(ops)).unwrap();
         // 派生の記録: ノートは書き出し、チャンクと job は書き出さない (03 §11)。出典の往復が DB にあるノート
         // だけを書き出す (出典の無い派生の記録は書き出さない、03 §4.2 の規則 12)。
-        let (_, ops) = writes
-            .note(
-                &[],
-                &[],
-                &evorag_memory::NoteBody {
-                    session,
-                    exchanges: vec![turn],
-                    keys: vec!["鍵".into()],
-                    model_key: "k".into(),
-                    rules: 1,
-                    src_revs: Vec::new(),
-                    forgets_seen: None,
-                },
-            )
-            .unwrap();
+        // v0.4 の根のノート (旧エンジンが書いていた形。書き出しは v0.4 の根を読むだけで扱う、03 §8)。
+        let note = store.ids().next_id();
+        let mut e = evorag_store::Envelope::new(note, evorag_memory::KIND_NOTE, 1, clock.now(), "");
+        e.set_body(&evorag_memory::NoteBody {
+            session,
+            exchanges: vec![turn],
+            keys: vec!["鍵".into()],
+            model_key: "k".into(),
+            rules: 1,
+            src_revs: Vec::new(),
+            forgets_seen: None,
+        })
+        .unwrap();
+        let ops = vec![
+            evorag_store::WriteOp::Put(e),
+            evorag_store::WriteOp::PutLink {
+                from: note,
+                rel: evorag_memory::REL_NOTE_OF.into(),
+                to: turn,
+                attrs: Vec::new(),
+            },
+        ];
         h.submit_wait(WriteRequest::background(ops)).unwrap();
         let (_, ops) = writes
             .chunks(

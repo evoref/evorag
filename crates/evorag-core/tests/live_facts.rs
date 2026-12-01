@@ -643,7 +643,7 @@ fn the_fact_cases_are_well_formed() {
         if c.kind == Kind::Correction {
             assert!(
                 said.iter()
-                    .any(|t| evorag_memory::find_correction("chat", t).is_some()),
+                    .any(|t| evorag_memory::corrections::find_holes("chat", t).is_some()),
                 "{}: no utterance matches a correction pattern",
                 c.id
             );

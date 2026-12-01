@@ -2,11 +2,11 @@
 //! 記録から材料を読む口。
 //!
 //! 伏せる範囲は、往復 (利用者の発話と、それへの応答) ごとに決める。
-//! - private の事実: 出典 (改訂の番号が今のターンと合うもの) がその往復にあれば、往復のすべてのターンで、
-//!   値の鍵の正規化 v1 (04 §5.6) の後に値と一致する範囲と、照合の形でそれと重ならずに一致する範囲 (英数字は
-//!   語の境界で)。出典の根拠の範囲の中に一致が
-//!   見つからないときは、根拠の範囲の全体を伏せる (安全の側に倒す)。
-//! - 伏せ字にしないで忘れた事実: 忘れるの指示の `hidden` の範囲。指示は書き換えないので、その指示より後の忘れるの
+//! - private の単位 ([`PrivateUnit`]): 根拠 (改訂の番号が今のターンと合うもの) がその往復にあれば、往復のすべての
+//!   ターンで、値の鍵の正規化 v1 (04 §5.6) の後に値と一致する範囲と、照合の形でそれと重ならずに一致する範囲
+//!   (英数字は語の境界で)。根拠の文の中に一致が見つからないときは、根拠の文の全体を伏せる (安全の側に倒す)。
+//! - 解かれていない `private` の指示: 値の鍵に当たる部分文字列と、根拠の位置 ([`DirectivePrivates`])。
+//! - 伏せ字にしないで忘れた値: 忘れるの指示の `hidden` の範囲。指示は書き換えないので、その指示より後の忘れるの
 //!   伏せ字で今の本文の位置に写す (04 §7.3 の「位置の写し直し」、[`TurnForgets`])。
 //!
 //! 本文は保存したまま変えない。置き換えは、添える・帯に出す・検証のプロンプトに入れる直前に当てる。
@@ -21,8 +21,6 @@ use crate::apply::{DirectiveSet, TurnRedactions, locate_keys};
 use crate::directive::{DirectiveBody, DirectiveOp, KIND_DIRECTIVE, TurnSpan};
 use crate::value_key::{ForgetKey, ValueKey};
 
-use crate::facts::load_facts;
-use crate::fold::{FactSet, FactState, Source};
 use crate::forget::TurnForgets;
 use crate::read::MemoryError;
 use crate::unit::Anchor;
@@ -47,13 +45,6 @@ pub struct TurnText<'a> {
     pub id: Id,
     pub rev: u32,
     pub text: &'a str,
-}
-
-/// private の値 1 つ (正規化 v1 の形と照合の形と、出典)。
-#[derive(Debug, Clone)]
-struct PrivateValue {
-    forms: Needle,
-    sources: Vec<Source>,
 }
 
 /// v0.5 の根の private の単位 1 つ (値と根拠。04 §7.5 の「想起での private」)。どの単位が private かは呼ぶ側が
@@ -149,11 +140,10 @@ impl DirectivePrivates {
     }
 }
 
-/// 伏せる材料 (private の値と、伏せ字にしないで忘れた範囲)。
+/// 伏せる材料 (private の指示と、伏せ字にしないで忘れた範囲)。
 #[derive(Debug, Clone, Default)]
 pub struct Masker {
-    private: Vec<PrivateValue>,
-    /// v0.5 の根の private の指示 (v0.4 の根では `None`)。
+    /// 解かれていない private の指示 (無ければ `None`)。
     directive_privates: Option<DirectivePrivates>,
     forgets: TurnForgets,
     /// 伏せ字の印 (`[非表示]` の範囲を、後の伏せ字で写すのに使う)。
@@ -161,41 +151,24 @@ pub struct Masker {
 }
 
 impl Masker {
-    /// private の事実 (`Retracted` でなく値のあるもの) と、忘れるの指示 (`hidden` の範囲と、それを写す後の伏せ字)
-    /// から作る。`redaction_marker` はデータ根の伏せ字の印 ([`redaction_marker`])。
+    /// 忘れるの指示 (`hidden` の範囲と、それを写す後の伏せ字) から作る。`redaction_marker` はデータ根の伏せ字の印
+    /// ([`redaction_marker`])。
     #[must_use]
-    pub fn new(set: &FactSet, forgets: TurnForgets, redaction_marker: &str) -> Self {
-        let private = set
-            .facts
-            .iter()
-            .filter(|f| f.private && f.state != FactState::Retracted)
-            .filter_map(|f| {
-                let forms = Needle::new(f.value.as_deref()?);
-                (!forms.is_empty()).then(|| PrivateValue {
-                    forms,
-                    sources: f.sources.iter().copied().collect(),
-                })
-            })
-            .collect();
+    pub fn new(forgets: TurnForgets, redaction_marker: &str) -> Self {
         Self {
-            private,
             directive_privates: None,
             forgets,
             redaction_marker: redaction_marker.to_owned(),
         }
     }
 
-    /// 記録から作る (事実と、忘れるの指示)。`redaction_marker` はデータ根の伏せ字の印。
+    /// 記録から作る (忘れるの指示と、解かれていない `private` の指示 (`directive`、[`DirectivePrivates`]))。
+    /// `redaction_marker` はデータ根の伏せ字の印。
     ///
     /// # Errors
     /// 記録を読めないとき。
-    /// v0.5 の根では、解かれていない `private` の指示 (`directive`) も読む ([`DirectivePrivates`])。
     pub fn load(tx: &ReadTxn<'_>, redaction_marker: &str) -> Result<Self, MemoryError> {
-        let mut m = Self::new(
-            &load_facts(tx)?.set,
-            TurnForgets::load(tx)?,
-            redaction_marker,
-        );
+        let mut m = Self::new(TurnForgets::load(tx)?, redaction_marker);
         m.directive_privates = DirectivePrivates::load(tx, redaction_marker)?;
         Ok(m)
     }
@@ -203,7 +176,7 @@ impl Masker {
     /// 伏せるものが無い。
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.private.is_empty() && self.directive_privates.is_none() && self.forgets.is_empty()
+        self.directive_privates.is_none() && self.forgets.is_empty()
     }
 
     /// ターン `t` の、伏せ字にしないで忘れた `[非表示]` の範囲 (今の本文の位置)。忘れるの指示と合わないターン
@@ -265,28 +238,7 @@ impl Masker {
         if let Some(p) = &self.directive_privates {
             out.extend(p.ranges(t));
         }
-        let current = |s: &Source| exchange.iter().any(|x| x.id == s.turn && x.rev == s.rev);
         let hay = Haystack::new(t.text);
-        for pv in &self.private {
-            if !pv.sources.iter().any(current) {
-                continue;
-            }
-            let hits = value_hits(&hay, &pv.forms);
-            for s in pv
-                .sources
-                .iter()
-                .filter(|s| s.turn == t.id && s.rev == t.rev)
-            {
-                let span = widen(t.text, s.start as usize..s.end as usize);
-                if !hits
-                    .iter()
-                    .any(|h| h.start < span.end && span.start < h.end)
-                {
-                    out.push(span);
-                }
-            }
-            out.extend(hits);
-        }
         let redactions = self.directive_privates.as_ref().map(|p| &p.redactions);
         for u in units {
             let current = u
@@ -402,46 +354,27 @@ pub fn apply_ranges(text: &str, ranges: &[Range<usize>], marker: &str) -> String
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
-    use crate::fold::{Fact, Tense};
     use crate::import_v04::HiddenBody;
-    use crate::value_key::{ForgetKey, value_key};
 
     fn id(n: u8) -> Id {
         Id::from_bytes([n; 16])
     }
 
-    fn private_fact(value: &str, turn: Id, rev: u32, span: Range<u32>) -> Fact {
-        Fact {
-            id: id(90),
-            subject: "self".into(),
-            attribute: "pet".into(),
-            value: Some(value.into()),
-            vk: Some(value_key(&ForgetKey::from_bytes([1; 32]), value)),
-            tense: Tense::Current,
-            state: FactState::Live,
-            sources: BTreeSet::from([Source {
-                turn,
-                start: span.start,
-                end: span.end,
-                rev,
-            }]),
-            private: true,
-        }
+    /// 根拠 1 つの private の単位。`sentence` は根拠の文の範囲 (値の位置は値の長さで、文の頭に置く)。
+    fn private_unit(value: &str, turn: Id, rev: u32, sentence: Range<u32>) -> PrivateUnit {
+        let v = u32::try_from(value.len()).unwrap();
+        PrivateUnit::new(value, &[anchor(turn, rev, 0..v, sentence)])
     }
 
-    /// 出典のある往復では、発話と応答の両方で値に一致する範囲を伏せる。往復の外では伏せない (04 §7.5)。
+    /// 根拠のある往復では、発話と応答の両方で値に一致する範囲を伏せる。往復の外では伏せない (04 §7.5)。
     #[test]
     fn a_private_value_is_hidden_in_its_exchange_only() {
         let user = "私は猫を飼っています";
         let answer = "猫ちゃん、かわいいですね。ネコ科ですか";
-        let start = user.find('猫').unwrap() as u32;
-        let set = FactSet {
-            facts: vec![private_fact("猫", id(1), 0, start..start + 3)],
-        };
-        let m = Masker::new(&set, TurnForgets::default(), "[伏せ字]");
+        let unit = private_unit("猫", id(1), 0, 0..u32::try_from(user.len()).unwrap());
+        let units = std::slice::from_ref(&unit);
+        let m = Masker::new(TurnForgets::default(), "[伏せ字]");
         let exchange = [
             TurnText {
                 id: id(1),
@@ -454,64 +387,57 @@ mod tests {
                 text: answer,
             },
         ];
-        let masked = m.mask(&exchange, hidden_marker("ja"));
+        let masked = m.mask_with(&exchange, hidden_marker("ja"), units);
         assert_eq!(masked[0], "私は[非表示]を飼っています");
         // カタカナとひらがな・漢字は統一しない (04 §5.6)。
         assert_eq!(masked[1], "[非表示]ちゃん、かわいいですね。ネコ科ですか");
-        // 出典の無い往復では伏せない。
+        // 根拠の無い往復では伏せない。
         let other = [TurnText {
             id: id(3),
             rev: 0,
             text: "猫の話",
         }];
-        assert_eq!(m.mask(&other, "[hidden]"), ["猫の話"]);
+        assert_eq!(m.mask_with(&other, "[hidden]", units), ["猫の話"]);
     }
 
-    /// 改訂の番号が今と合わない出典 (伏せ字の前の本文から作ったもの) では伏せない。英数字は語の境界で当てる。
+    /// 英数字は語の境界で当てる。
     #[test]
-    fn stale_sources_do_not_mask_and_words_keep_their_boundaries() {
+    fn words_keep_their_boundaries() {
         let text = "Ann and annual Ann";
-        let set = FactSet {
-            facts: vec![private_fact("ann", id(1), 2, 0..3)],
-        };
-        let m = Masker::new(&set, TurnForgets::default(), "[伏せ字]");
-        let stale = [TurnText {
-            id: id(1),
-            rev: 1,
-            text,
-        }];
-        assert_eq!(m.mask(&stale, "[hidden]"), [text]);
+        let unit = private_unit("ann", id(1), 2, 0..u32::try_from(text.len()).unwrap());
+        let m = Masker::new(TurnForgets::default(), "[伏せ字]");
         let current = [TurnText {
             id: id(1),
             rev: 2,
             text,
         }];
         assert_eq!(
-            m.mask(&current, "[hidden]"),
+            m.mask_with(&current, "[hidden]", &[unit]),
             ["[hidden] and annual [hidden]"]
         );
     }
 
-    /// 根拠の範囲に一致が見つからないときは、根拠の範囲を伏せる。忘れたときの `hidden` の範囲も伏せる。
+    /// 根拠の文に一致が見つからないときは、根拠の文を伏せる。忘れたときの `hidden` の範囲も伏せる。
     #[test]
     fn spans_without_a_match_and_forgotten_ranges_are_hidden() {
         let text = "うちのペットはとても元気";
-        let set = FactSet {
-            facts: vec![private_fact("猫", id(1), 0, 0..9)],
-        };
+        let unit = private_unit("猫", id(1), 0, 0..9);
         let hidden = vec![HiddenBody {
             turn: id(1),
             rev: 0,
             start: 21,
             end: 30,
         }];
-        let m = Masker::new(&set, TurnForgets::from_hidden(hidden), "[伏せ字]");
+        let m = Masker::new(TurnForgets::from_hidden(hidden), "[伏せ字]");
         let t = [TurnText {
             id: id(1),
             rev: 0,
             text,
         }];
-        assert_eq!(m.mask(&t, "[非表示]"), ["[非表示]ペットは[非表示]元気"]);
+        assert_eq!(
+            m.mask_with(&t, "[非表示]", &[unit]),
+            ["[非表示]ペットは[非表示]元気"]
+        );
     }
 
     /// 一致の端が文字の展開の途中に来るとき (`㈱` の中の `株`) は、その書記素を伏せる。位置の対応表を作れない
@@ -519,16 +445,17 @@ mod tests {
     #[test]
     fn matches_inside_an_expansion_or_without_a_map_still_hide() {
         let text = "㈱見本の社員です";
-        let set = FactSet {
-            facts: vec![private_fact("株", id(1), 0, 0..3)],
-        };
-        let m = Masker::new(&set, TurnForgets::default(), "[伏せ字]");
+        let unit = private_unit("株", id(1), 0, 0..u32::try_from(text.len()).unwrap());
+        let m = Masker::new(TurnForgets::default(), "[伏せ字]");
         let t = [TurnText {
             id: id(1),
             rev: 0,
             text,
         }];
-        assert_eq!(m.mask(&t, "[非表示]"), ["[非表示]見本の社員です"]);
+        assert_eq!(
+            m.mask_with(&t, "[非表示]", &[unit]),
+            ["[非表示]見本の社員です"]
+        );
         // 照合の形の一致も伏せる (空白を挟んだ写し)。正規化 v1 の一致と重なる一致は足さない。
         let spaced = "誕生日は7 月 22 日、7月22日です";
         let hits = value_hits(&Haystack::new(spaced), &Needle::new("7月22日"));
@@ -564,7 +491,7 @@ mod tests {
     /// verifies: 04 §7.5 (想起での private)
     #[test]
     fn a_private_unit_is_hidden_by_its_anchors() {
-        let m = Masker::new(&FactSet::default(), TurnForgets::default(), "[伏せ字]");
+        let m = Masker::new(TurnForgets::default(), "[伏せ字]");
         let user = "汐見坂に住んでいます。よろしく";
         let answer = "汐見坂はいい所ですね";
         let end = user.find('。').unwrap() as u32 + 3;

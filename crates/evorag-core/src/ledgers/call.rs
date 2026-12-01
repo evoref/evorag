@@ -357,10 +357,7 @@ impl Calling<'_> {
         // 待たせずに数秒後に確かめ直す (04 §4 の「応答のスロットが使用中のとき」、06 §4)。送る文の無い区切りは
         // 要求を出さないので確かめない。
         if !layout.is_empty() {
-            match stop
-                .run(crate::notes::response_slot_busy(&*self.call.client))
-                .await
-            {
+            match stop.run(response_slot_busy(&*self.call.client)).await {
                 None => return Done::Stopped,
                 Some(true) => return Done::Busy,
                 Some(false) => {}
@@ -529,4 +526,11 @@ impl Calling<'_> {
             (Saved::Discarded | Saved::Kept, false) => Done::Skipped,
         }
     }
+}
+
+/// 応答のスロット (0) が処理中か (06 §4)。`/slots` が使えなければ見ない。
+async fn response_slot_busy(llm: &dyn LlmClient) -> bool {
+    llm.slots()
+        .await
+        .is_ok_and(|s| s.iter().any(|x| x.id == 0 && x.is_processing))
 }

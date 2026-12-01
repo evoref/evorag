@@ -4,13 +4,12 @@
 //! v0.4 の旧エンジンの `correction.rs` の照合の部分 (`Side`・`Compiled`・`compile`・`variants`・`compact`・`View`・
 //! `HoleAt`・`Matched`・`Matcher`・`first_match`・`delimits`・`is_line_break`) を写した (旧エンジンは M5.5 で外す、
 //! 08 §2.6)。照合の結果は同じにし、写した元で検証にだけ使っていた項目 (一致の全体・錨の位置・範囲の引き直し) は
-//! 除いた。穴は本文の文字列ではなく、照合した本文 (前のふるいの後の本文) の範囲で返す。
-//!
-//! TODO(M5.5): `delimits`・`is_line_break` は関門 (B3) の `b3/place.rs` にも写してある。旧エンジンを外すときに
-//! 1 か所 (`chars.rs` など) にまとめる。
+//! 除いた。穴は本文の文字列ではなく、照合した本文 (前のふるいの後の本文) の範囲で返す。改行と区切りの文字の判定
+//! (`is_line_break`・`delimits`) は関門 (B3) と共有する (`chars.rs`)。
 
 use std::ops::Range;
 
+use crate::chars::{delimits, is_line_break};
 use crate::value_key::{Mapped, normalize_v1};
 
 use super::MATCH_MAX_CHARS;
@@ -46,25 +45,6 @@ fn canon(c: char) -> char {
     match c {
         '\u{2018}' | '\u{2019}' | '\u{02BC}' => '\'',
         _ => c,
-    }
-}
-
-/// 改行 (04 §5.2 の行の区切り)。
-fn is_line_break(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}')
-}
-
-/// 元の本文の書記素 `cluster` が文の区切りか (04 §6 の「区切りの文字の判定」)。全角の `。．！？` は常に、半角の
-/// `.!?` は後ろが空白・改行・本文の終わりのときだけ区切り (小数・URL・略語で文を切らない)。文番号の文の分け方
-/// v1 (04 §2) には寄せない。
-fn delimits(text: &str, cluster: &Range<usize>) -> bool {
-    match &text[cluster.clone()] {
-        "。" | "．" | "！" | "？" | "｡" => true,
-        "." | "!" | "?" => text[cluster.end..]
-            .chars()
-            .next()
-            .is_none_or(char::is_whitespace),
-        _ => false,
     }
 }
 

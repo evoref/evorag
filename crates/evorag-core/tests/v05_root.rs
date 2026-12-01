@@ -26,10 +26,7 @@ use evorag_memory::{
 use evorag_store::location::Verdict;
 use evorag_store::testutil::TempDir;
 use evorag_store::{OpenError, OpenOptions, Read, Store, meta};
-use evorag_types::api::{
-    Command, Event, FactKey, FactStatus, FactSubject, FactTense, FactsUnavailable, ForgetOptions,
-    PrivateScope,
-};
+use evorag_types::api::{Command, Event, FactStatus, FactSubject, FactTense, ForgetOptions};
 use evorag_types::{Id, ManualClock, MessageKey, Timestamp, UuidV7Gen};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -196,17 +193,6 @@ async fn say(core: &Core, rx: &mut UnboundedReceiver<Event>, text: &str) {
 }
 
 /// 事実への操作の相手 (v0.5 の根には事実が無いので、どの行でもよい)。
-fn some_fact() -> FactKey {
-    FactKey {
-        subject: FactSubject::User,
-        attribute: "hobby".into(),
-        vk: "0".repeat(64),
-        status: FactStatus::Live,
-        tense: FactTense::Current,
-        fact: None,
-    }
-}
-
 /// 新しいデータ根は v0.5 の形式で作る (`format.version`・`min_read`・`min_write` が `0.5`)。忘れるの鍵も作る。
 ///
 /// verifies: AC-FR-219-1 (新しい根の形式の版は `0.5`)
@@ -251,8 +237,8 @@ async fn a_v04_root_is_refused_without_writing_anything() {
     );
 }
 
-/// 取り込んだ後 (TUI の起動の確認で y)、新しい根のロックを渡したまま新しい根で続ける。会話はそのまま見え、事実の一覧は
-/// 開発中の版であることを示して空。取り込んだ伏せ字にしない忘れるの `[非表示]` の範囲は、v0.5 の根でも当たる。
+/// 取り込んだ後 (TUI の起動の確認で y)、新しい根のロックを渡したまま新しい根で続ける。会話はそのまま見え、事実は
+/// 写さない。取り込んだ伏せ字にしない忘れるの `[非表示]` の範囲は、v0.5 の根でも当たる。
 ///
 /// verifies: 03 §12.4 の「きっかけ」(y なら同じ手順を行い、終えたら新しい根で続ける)
 #[tokio::test(flavor = "multi_thread")]
@@ -280,7 +266,7 @@ async fn an_imported_root_is_continued_with_the_lock_handed_over() {
     assert_eq!(root, old);
     assert!(renamed_old_root.is_dir(), "the old root is kept");
 
-    let (core, mut rx, _) = Core::start_locked(
+    let (core, _rx, _) = Core::start_locked(
         config(&root, RootFormat::V05),
         Arc::new(cassette(0)),
         Some(new_root_lock),
@@ -290,14 +276,6 @@ async fn an_imported_root_is_continued_with_the_lock_handed_over() {
     core.settle().await;
     let titles: Vec<String> = core.sessions(50).into_iter().map(|s| s.title).collect();
     assert!(titles.iter().any(|t| t == "暮らしの話"), "{titles:?}");
-    core.command(Command::ShowFacts);
-    match until(&mut rx, |e| matches!(e, Event::FactsInfo { .. })).await {
-        Event::FactsInfo { list } => {
-            assert!(list.groups.is_empty(), "{list:?}");
-            assert_eq!(list.note, Some(FactsUnavailable::DevelopmentBuild));
-        }
-        _ => unreachable!(),
-    }
     core.shutdown().await;
 
     let store = open_v05(&root);
@@ -317,9 +295,8 @@ async fn an_imported_root_is_continued_with_the_lock_handed_over() {
     assert_eq!(values, ["将棋"], "{}", body.text);
 }
 
-/// v0.5 の根では、旧エンジンの裏の処理を動かさない (補助の呼び出しを送らない)。`fact`・`note`・`correction`・
-/// `fact_directive` を書かない (セッションの削除でも)。事実への操作 (private・忘れる) は、開発中の版であることを
-/// 示して断る。会話のチャンク (想起の索引) は作る。
+/// v0.5 の根には、v0.4 だけの種類 (`fact`・`note`・`correction`・`fact_directive`) を書かない (セッションの削除でも)。
+/// ノート・抽出・訂正の検証の補助の呼び出しは送らない。会話のチャンク (想起の索引) は作る。
 #[tokio::test(flavor = "multi_thread")]
 async fn the_old_engine_does_not_run_on_a_v05_root() {
     let dir = TempDir::new("v05-no-old-engine");
@@ -333,27 +310,6 @@ async fn the_old_engine_does_not_run_on_a_v05_root() {
     say(&core, &mut rx, "私は大阪に住んでいて、趣味は将棋です。").await;
     say(&core, &mut rx, "猫を飼っています。").await;
     core.settle_background().await;
-
-    core.command(Command::SetFactPrivate {
-        target: some_fact(),
-        scope: PrivateScope::Successors,
-    });
-    match until(&mut rx, |e| matches!(e, Event::FactOpRejected { .. })).await {
-        Event::FactOpRejected { error, .. } => {
-            assert_eq!(error.key, MessageKey::FactsDevelopmentBuild);
-        }
-        _ => unreachable!(),
-    }
-    core.command(Command::PreviewForget {
-        target: some_fact(),
-        options: ForgetOptions::default(),
-    });
-    match until(&mut rx, |e| matches!(e, Event::ForgetRejected { .. })).await {
-        Event::ForgetRejected { error, .. } => {
-            assert_eq!(error.key, MessageKey::FactsDevelopmentBuild);
-        }
-        _ => unreachable!(),
-    }
 
     new_session(&core, &mut rx, "消す").await;
     say(&core, &mut rx, "これは消すセッションです。").await;

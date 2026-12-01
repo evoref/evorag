@@ -14,7 +14,7 @@
 //! 忘れるの指示は、`[非表示]` の範囲を印に置き換えてから渡し、指示と合わないターンは渡さない。忘れるの指示の
 //! `turns`・`redactions`・`hidden` に入る発話は訂正の候補にしない (04 §6・§7.5)。private の値は伏せずに渡す
 //! (04 §5.2)。台帳は書く前に、単位を書く経路のロックの下で、出典のターンの改訂の番号を確かめ、効いているすべての
-//! 忘れるの指示で掃除する (04 §4)。旧エンジンの根 ([`crate::RootFormat::V04Bench`]) では動かさない。
+//! 忘れるの指示で掃除する (04 §4)。
 //!
 //! - `snapshot`: 記録を読んで区切りを決め、呼ぶ区切りの入力を作る。
 //! - `flow`: 区切り 1 つの呼び出しの進め方 (I/O の無い状態機械)。
@@ -257,7 +257,7 @@ pub(crate) fn call_target_of(
 /// 起動時の突き合わせが済んだときだけ。`memory.forget_key` が使えなくても、区切りを決める (手順 2。LLM を使わない)
 /// ために動き、呼び出し (手順 3) だけを止める (04 §5.2.1 の「止めるとき」)。
 pub(crate) fn needed(inner: &Inner) -> bool {
-    if crate::old_engine(inner) || !inner.startup_done.load(std::sync::atomic::Ordering::SeqCst) {
+    if !inner.startup_done.load(std::sync::atomic::Ordering::SeqCst) {
         return false;
     }
     let st = state(inner);

@@ -273,25 +273,6 @@ impl Mapped {
             .map_or(0..0, |o| self.clusters[o.1].clone())
     }
 
-    /// 元の本文の範囲 `source` (書記素の境界) に当たる、正規化の後の本文の範囲。`source` の両端が、出力に文字を
-    /// 出した書記素の端に来なければ `None` (照合の形の一致の位置を、正規化 v1 の位置に直すのに使う)。
-    pub(crate) fn out_of_source(&self, source: &Range<usize>) -> Option<Range<usize>> {
-        let cluster = |o: &(usize, usize)| &self.clusters[o.1];
-        let i = self
-            .owners
-            .partition_point(|o| cluster(o).start < source.start);
-        let j = self
-            .owners
-            .partition_point(|o| cluster(o).end <= source.end)
-            .checked_sub(1)?;
-        let (first, last) = (self.owners.get(i)?, self.owners.get(j)?);
-        if i > j || cluster(first).start != source.start || cluster(last).end != source.end {
-            return None;
-        }
-        let end = self.owners.get(j + 1).map_or(self.text.len(), |o| o.0);
-        Some(first.0..end)
-    }
-
     /// 出力の範囲 `[start, end)` を元の本文の範囲に戻す。端が書記素の展開の途中なら `None`。
     pub(crate) fn source_of(&self, start: usize, end: usize) -> Option<Range<usize>> {
         let i = self.owners.binary_search_by_key(&start, |o| o.0).ok()?;
@@ -945,22 +926,6 @@ mod tests {
         assert!(loose_sources("東京\nタワー", "東京タワー", Edges::Any).is_empty());
         // 語の境界は照合の形の本文で見る。
         assert!(loose_sources("RTX40701 を", "rtx4070", Edges::Word).is_empty());
-    }
-
-    #[test]
-    fn loose_hits_map_back_to_v1_positions() {
-        let text = "誕生日は 7 月 22 日です";
-        let v1 = Mapped::new(text).expect("v1");
-        let loose = Mapped::loose(text).expect("loose");
-        let hit = loose
-            .find("7月22日", Edges::Word)
-            .pop()
-            .expect("a loose hit");
-        let out = v1.out_of_source(&hit.source).expect("v1 range");
-        assert_eq!(&v1.text()[out], "7 月 22 日");
-        // 文字の途中に来る範囲は直せない。
-        let start = text.find('月').expect("月");
-        assert!(v1.out_of_source(&(start + 1..start + 3)).is_none());
     }
 
     #[test]

@@ -59,7 +59,8 @@ fn step_key(step: SleepStep) -> MessageKey {
         SleepStep::Profile => MessageKey::CliSleepStepProfile,
         SleepStep::Cleanup => MessageKey::CliSleepStepCleanup,
         SleepStep::Backup => MessageKey::CliSleepStepBackup,
-        _ => MessageKey::CliSleepStepLegacy,
+        // 新しい版の手順 (`SleepStep` は足すことがある)。
+        _ => MessageKey::CliSleepStepOther,
     }
 }
 

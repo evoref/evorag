@@ -10,9 +10,8 @@
 //! - 区切りの鍵 (04 §5.5、v0.5 の根) は、区切りのすべての往復を引くためだけに使う。当たったら区切りの往復の原文を
 //!   添える (鍵は添えない、OQ-36 の 7)。項目は区切りの ID で、セッションに結び付けない値で入れ、今のセッションの
 //!   区切りの項目は候補を集める段階で除く ([`CurrentOnly`])。
-//! - 事実から作った検索の鍵 (04 §5.5) は、出典の往復を引くためだけに使う。当たったら、今の事実の状態を
-//!   読み直し (private・`Retracted` になった事実の鍵は、索引に残っていても使わない、05 §3.2)、出典の
-//!   往復の原文を添える (鍵は添えない、OQ-36 の 7)。
+//! - 単位の鍵 (04 §5.5) は、根拠の往復を引くためだけに使う。当たったら、今の単位を読み直し (private になった
+//!   単位の鍵は、索引に残っていても使わない、05 §3.2)、根拠の往復の原文を添える (鍵は添えない、OQ-36 の 7)。
 //! - 出典の番号は、セッションの中の通し番号 (§5.1)。
 
 use std::collections::{HashMap, HashSet};
@@ -22,9 +21,8 @@ use std::sync::Arc;
 use evorag_index::lex::{LexIndex, Opened};
 use evorag_llm::LlmClient;
 use evorag_memory::{
-    ChunkBody, FactKey, KIND_CHUNK, KIND_NOTE, KIND_SEGMENT, KIND_SESSION, KIND_TURN, KIND_UNIT,
-    NoteBody, REL_SEGMENT_SESSION, RecallDecision, RecallRecord, SegmentBody, Turn, TurnBody,
-    TurnRole, TurnState, UnitBody,
+    ChunkBody, KIND_CHUNK, KIND_SEGMENT, KIND_SESSION, KIND_TURN, KIND_UNIT, REL_SEGMENT_SESSION,
+    RecallDecision, RecallRecord, SegmentBody, Turn, TurnBody, TurnRole, TurnState, UnitBody,
 };
 use evorag_retrieval::doc_input;
 use evorag_retrieval::recall::{Decision, RecallConfig, recall};
@@ -159,24 +157,8 @@ pub(crate) fn chunk_doc(id: Id, c: &ChunkBody, text: &str) -> evorag_index::lex:
     doc_input(id, c.session, &evorag_retrieval::chunk::slice(text, span))
 }
 
-/// ノートの鍵を索引の項目にする (鍵ごとに 1 件。ID はノートの ID、04 §2)。
-pub(crate) fn note_docs(id: Id, n: &NoteBody) -> Vec<evorag_index::lex::DocInput> {
-    n.keys.iter().map(|k| doc_input(id, n.session, k)).collect()
-}
-
-/// 事実の検索の鍵の項目のセッション (04 §5.5)。1 つの事実の出典は複数のセッションにまたがるので、鍵は
-/// どのセッションにも属さない値で索引に入れ、今のセッションの往復は当たりをターンに直すときに除く
-/// ([`hit_turns`])。
-const FACT_KEY_SESSION: Id = Id::from_bytes([0; 16]);
-
-/// 事実の検索の鍵を索引の項目にする (ID は事実の ID、04 §5.5)。
-pub(crate) fn fact_doc(k: &FactKey) -> evorag_index::lex::DocInput {
-    doc_input(k.fact, FACT_KEY_SESSION, &k.text)
-}
-
 /// 区切りの鍵の項目のセッション (04 §5.5)。鍵の項目はセッションに結び付けないので、どのセッションにも属さない
-/// 値で語彙とベクトルの索引に入れる。事実の鍵の値とは分ける (事実の鍵の手順が区切りの鍵の項目を除かないため)。
-/// 今のセッションの区切りの項目は、候補を集める段階で除く ([`CurrentOnly`])。
+/// 値で語彙とベクトルの索引に入れる。今のセッションの区切りの項目は、候補を集める段階で除く ([`CurrentOnly`])。
 pub(crate) const SEGMENT_KEY_SESSION: Id =
     Id::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
 
@@ -196,8 +178,8 @@ pub(crate) fn is_segment_key(d: &evorag_index::lex::Doc) -> bool {
 }
 
 /// 単位の鍵の項目のセッション (04 §5.5)。単位の根拠は複数のセッションにまたがるので、鍵はどのセッションにも属さ
-/// ない値で語彙の索引に入れる。事実の鍵と区切りの鍵の値とは分ける (それぞれの手順が、ほかの鍵の項目を除かない
-/// ため)。今のセッションのターンは、当たりをターンに直すときに除く ([`hit_turns`])。
+/// ない値で語彙の索引に入れる。区切りの鍵の値とは分ける (それぞれの手順が、ほかの鍵の項目を除かないため)。
+/// 今のセッションのターンは、当たりをターンに直すときに除く ([`hit_turns`])。
 pub(crate) const UNIT_KEY_SESSION: Id =
     Id::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
 
@@ -211,22 +193,10 @@ pub(crate) fn is_unit_key(d: &evorag_index::lex::Doc) -> bool {
     d.session == UNIT_KEY_SESSION
 }
 
-/// 語彙の索引に今ある事実の鍵の項目 (事実の ID)。
-pub(crate) fn indexed_fact_keys(index: &LexIndex) -> HashSet<Id> {
-    index.snapshot().ids_where(is_fact_key)
-}
-
-/// 索引の項目が事実の鍵か。
-pub(crate) fn is_fact_key(d: &evorag_index::lex::Doc) -> bool {
-    d.session == FACT_KEY_SESSION
-}
-
 /// セッションに結び付けない索引の項目のうち、今のセッション `current` の往復だけを指すもの。想起の候補を集める
 /// 段階で除く (今のセッションのターンを添えないのと同じ、04 §5.5、05 §3.2)。
 struct CurrentOnly {
     session: Id,
-    /// 今のセッションのターンだけを出典とする事実 (の鍵の ID)。
-    facts: HashSet<Id>,
     /// 今のセッションの区切り (の鍵の ID)。
     segments: HashSet<Id>,
 }
@@ -235,16 +205,13 @@ impl CurrentOnly {
     fn of(store: &Store, current: Id) -> Self {
         Self {
             session: current,
-            facts: current_only_facts(store, current),
             segments: current_segments(store, current),
         }
     }
 
     /// 語彙の索引の項目を除くか。
     fn skips(&self, d: &evorag_index::lex::Doc) -> bool {
-        d.session == self.session
-            || (is_fact_key(d) && self.facts.contains(&d.id))
-            || (is_segment_key(d) && self.segments.contains(&d.id))
+        d.session == self.session || (is_segment_key(d) && self.segments.contains(&d.id))
     }
 
     /// ベクトルの索引の行を除くか。
@@ -264,43 +231,9 @@ fn current_segments(store: &Store, current: Id) -> HashSet<Id> {
         .unwrap_or_default()
 }
 
-/// 今のセッション `current` のターンだけを出典とする事実 (残っている出典のターンが、今のセッションの外に
-/// 1 つも無いもの)。その鍵は想起の候補を集める段階で除く (今のセッションのターンを添えないのと同じ、04 §5.5、
-/// 05 §3.2)。事実は数百件の見込みなので、問いごとに読む。
-fn current_only_facts(store: &Store, current: Id) -> HashSet<Id> {
-    let Ok(rtx) = store.read() else {
-        return HashSet::new();
-    };
-    let Ok(loaded) = evorag_memory::load_facts(&rtx) else {
-        return HashSet::new();
-    };
-    let mut sessions: HashMap<Id, Option<Id>> = HashMap::new();
-    let mut session_of = |turn: Id| {
-        *sessions
-            .entry(turn)
-            .or_insert_with(|| match rtx.get(KIND_TURN, turn) {
-                Ok(Some(Read::Ok(e))) => e.body_as::<TurnBody>().ok().map(|b| b.session),
-                _ => None,
-            })
-    };
-    loaded
-        .set
-        .facts
-        .iter()
-        .filter_map(evorag_memory::fact_key)
-        .filter(|k| {
-            !k.turns
-                .iter()
-                .any(|t| session_of(*t).is_some_and(|s| s != current))
-        })
-        .map(|k| k.fact)
-        .collect()
-}
-
-/// 索引の当たり (チャンク・ノート・区切りの鍵・単位の鍵・事実の鍵) が指すターン。ノートは、指す往復の発話のターンの
-/// すべて (04 §2)。区切りの鍵は、区切りのすべての往復の発話のターンのうち読めるもの (今のセッションの区切りは無し、
-/// 04 §5.5)。単位の鍵と事実の鍵は、今の状態で鍵を持つ単位 (事実) の根拠 (出典) のターンのうち、今のセッション
-/// `current` に無いもの (新しい順、04 §5.5、05 §3.2)。
+/// 索引の当たり (チャンク・区切りの鍵・単位の鍵) が指すターン。区切りの鍵は、区切りのすべての往復の発話のターンの
+/// うち読めるもの (今のセッションの区切りは無し、04 §5.5)。単位の鍵は、今の状態で鍵を持つ単位の根拠のターンの
+/// うち、今のセッション `current` に無いもの (新しい順、04 §5.5、05 §3.2)。
 /// 単位の鍵の当たりで、単位が private かを決める材料 (04 §5.5・§7.5)。記録の印だけでなく、今の指示の集合でも
 /// 確かめる (指示を足してから導き直すまでの間に、private にした単位の鍵を使わないため)。
 enum UnitGate {
@@ -334,16 +267,6 @@ fn hit_turns(rtx: &evorag_store::ReadTxn<'_>, id: Id, current: Id, gate: &UnitGa
         return e
             .body_as::<ChunkBody>()
             .map(|c| vec![c.turn])
-            .unwrap_or_default();
-    }
-    if let Ok(Some(Read::Ok(e))) = rtx.get(KIND_NOTE, id) {
-        // 出典が DB に無い・改訂の番号が今と合わないノート (消した・伏せ字にした前の本文から作ったもの) は
-        // 除く (04 §7.7 の 1)。
-        return e
-            .body_as::<NoteBody>()
-            .ok()
-            .filter(|n| evorag_memory::note_is_current(rtx, n))
-            .map(|n| n.exchanges)
             .unwrap_or_default();
     }
     if let Ok(Some(Read::Ok(e))) = rtx.get(KIND_SEGMENT, id) {
@@ -384,20 +307,7 @@ fn hit_turns(rtx: &evorag_store::ReadTxn<'_>, id: Id, current: Id, gate: &UnitGa
             })
             .unwrap_or_default();
     }
-    let Some(key) = evorag_memory::load_fact(rtx, id)
-        .ok()
-        .flatten()
-        .and_then(|f| evorag_memory::fact_key(&f))
-    else {
-        return Vec::new();
-    };
-    key.turns
-        .into_iter()
-        .filter(|t| match rtx.get(KIND_TURN, *t) {
-            Ok(Some(Read::Ok(e))) => e.body_as::<TurnBody>().is_ok_and(|b| b.session != current),
-            _ => false,
-        })
-        .collect()
+    Vec::new()
 }
 
 /// 起動時の突き合わせの計画 (DB を読むだけ)。
@@ -407,7 +317,7 @@ pub(crate) struct SyncPlan {
     pub delete: Vec<Id>,
     /// チャンクの無いターンの、新しいチャンク。
     pub create: Vec<ChunkBody>,
-    /// 残すチャンク・ノートの鍵・事実の鍵の、索引の 1 件。
+    /// 残すチャンクの、索引の 1 件。
     pub keep: Vec<evorag_index::lex::DocInput>,
     /// ターンの本文 (新しいチャンクの索引の 1 件を作るため)。
     pub texts: HashMap<Id, String>,
@@ -440,30 +350,8 @@ pub(crate) fn sync_plan(store: &Store) -> SyncPlan {
         }
         true
     });
-    let mut notes: Vec<(Id, NoteBody)> = Vec::new();
-    let _ = rtx.for_each(KIND_NOTE, |r| {
-        // 出典が今と合うノートだけ (04 §7.7 の 1。合わないノートは、ノートの手順が作り直す)。
-        if let Read::Ok(e) = r
-            && let Ok(b) = e.body_as::<NoteBody>()
-            && evorag_memory::note_is_current(&rtx, &b)
-        {
-            notes.push((e.id, b));
-        }
-        true
-    });
-    // 事実の鍵 (出典のターンの残っているもの。表と同じ判定、04 §5.4・§5.5)。
-    let facts = crate::fact_table::surviving_facts(&rtx)
-        .map(|set| evorag_memory::fact_keys(&set))
-        .unwrap_or_default();
     drop(rtx);
     let mut plan = SyncPlan::default();
-    // ノートの鍵 (出典の往復の残っているもの。出典の無いノートは、ノートの手順が消す)。
-    for (id, n) in &notes {
-        if n.exchanges.iter().any(|t| turns.contains_key(t)) {
-            plan.keep.extend(note_docs(*id, n));
-        }
-    }
-    plan.keep.extend(facts.iter().map(fact_doc));
     let mut covered: HashSet<Id> = HashSet::new();
     for (id, c) in chunks {
         match turns.get(&c.turn) {
@@ -1904,7 +1792,6 @@ mod tests {
         let (mine, theirs) = (id(3), id(4));
         let only = CurrentOnly {
             session: current,
-            facts: HashSet::new(),
             segments: [mine].into_iter().collect(),
         };
         let doc = |id: Id, session: Id| evorag_index::lex::Doc {

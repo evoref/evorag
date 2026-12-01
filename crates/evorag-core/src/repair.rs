@@ -21,9 +21,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use evorag_memory::{
-    ForgetEnv, ForgetKey, attributes, hidden_marker, journal_cuts, redaction_marker, replay_forgets,
-};
+use evorag_memory::{ForgetEnv, ForgetKey, journal_cuts, redaction_marker, replay_forgets};
 use evorag_store::{
     OpenError, OpenOptions, ReadOnlyReason, Repaired, Store, WriteOp, WriteRequest, Writer,
     WriterHandle, meta,
@@ -51,15 +49,13 @@ pub struct RepairOptions {
 pub struct ForgetsReplayed {
     /// 伏せ字にしたターンの数。
     pub patched: usize,
-    /// 取り消した事実の数。
-    pub retracted: usize,
     /// 消した派生の記録の数。
     pub deleted: usize,
     /// 忘れるの指示と合わないターンの数 (本文は変えない。想起・書き出しなどから除く、04 §7.2)。
     pub mismatched: usize,
     /// ジャーナルの伏せ字の前の行を除けなかった (次の起動か sleep-time に試し直す)。
     pub journal_pending: bool,
-    /// `memory.forget_key` が使えないので、忘れた値に当たる事実の取り消しを当てていない (03 §3.1.1)。
+    /// `memory.forget_key` が使えないので、鍵に頼る当て直しを済ませていない (03 §3.1.1)。
     pub key_missing: bool,
 }
 
@@ -193,8 +189,7 @@ fn replay(
 ) -> Result<ForgetsReplayed, RepairError> {
     let lang = language(store, o.prompt_language).as_str();
     let marker = redaction_marker(lang);
-    // 鍵が使えなければ (03 §3.1.1)、鍵に頼る層 (印に当たる事実の取り消し) だけを飛ばす。どの印にも当たらない鍵
-    // (すべて 0) で当て直すと、取り消しだけが起きない。
+    // 鍵が使えなければ (03 §3.1.1)、どの値の鍵にも当たらない置き換えの鍵 (すべて 0) で当て直す。
     let key = crate::forget_key::ensure(store, None)
         .ok()
         .and_then(|k| k.key().cloned());
@@ -211,16 +206,13 @@ fn replay(
         out.key_missing &= has_forgets;
         let env = ForgetEnv {
             key: &key,
-            attributes: attributes(),
             marker,
-            hidden_marker: hidden_marker(lang),
             ids: &*o.ids,
             now: o.clock.now(),
         };
         replay_forgets(&r, &env).map_err(|e| RepairError::Read(e.to_string()))?
     };
     out.patched = replayed.patched.len();
-    out.retracted = replayed.retracted.len();
     out.deleted = replayed.deleted.len();
     out.mismatched = replayed.mismatched.len();
     if replayed.changed() {

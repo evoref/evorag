@@ -52,39 +52,6 @@ pub enum Command {
     /// `/memory` (FR-310、07 §3): 直前の応答に添えたメモリ、候補の帯、リランクの値、縮退の理由と、
     /// このセッションの出典の番号と往復の対応を照会する。
     Memory,
-    /// 事実の一覧を照会する (04 §7.1、07 §3 の `/memory`)。データ根の全体のものなので、セッションを開いて
-    /// いなくてよい。答えは [`Event::FactsInfo`]。
-    ShowFacts,
-    /// (主語, 属性) の置き換えの履歴を照会する (`/memory history`、04 §7.4)。答えは [`Event::FactHistoryInfo`]。
-    ShowFactHistory { group: FactGroupKey },
-    /// 忘れた事実の一覧を照会する (`/memory forgotten`、04 §7.6)。答えは [`Event::ForgottenInfo`]。
-    ShowForgotten,
-    /// 値の行を private にする (`/private`、04 §7.5)。画面が確認した後に送る。
-    SetFactPrivate {
-        target: FactKey,
-        scope: PrivateScope,
-    },
-    /// 行に効いているすべての private の指示を解く (`/private off`、04 §7.5)。画面が確認した後に送る。
-    UnsetFactPrivate { target: FactRowRef },
-    /// `Contested` の値を今の値にする (`/memory accept`、04 §7.4)。
-    AcceptFact { target: FactKey },
-    /// 履歴の値を今の値に戻す (`/memory revert`、04 §7.4)。
-    RevertFact { target: FactKey },
-    /// 再び覚えない印を解く (`/memory unblock`、04 §7.6)。
-    UnblockFact { target: ForgottenRef },
-    /// 忘れるの見本を求める (`/forget` の確認の画面、04 §7.1)。記録は変えない。答えは
-    /// [`Event::ForgetPreviewInfo`]。画面は選択を変えるたびに求め直す。
-    PreviewForget {
-        target: FactKey,
-        options: ForgetOptions,
-    },
-    /// 値の行を忘れる (`/forget`、04 §7.1〜§7.3)。`plan` は見本の計画のハッシュ。コアは書く直前に計画を作り
-    /// 直し、違えば実行せずに新しい見本を返す。答えは [`Event::FactForgotten`] か [`Event::ForgetRejected`]。
-    ForgetFact {
-        target: FactKey,
-        options: ForgetOptions,
-        plan: ForgetPlanHash,
-    },
     /// `broken/` に移した壊れた DB のファイルを消す (忘れるの後に尋ねて、利用者が選んだとき、04 §7.2)。
     DiscardBroken,
     /// 単位の一覧を照会する (v0.5 の根の `/memory`、04 §7.1)。答えは [`Event::UnitsInfo`]。
@@ -162,8 +129,6 @@ pub enum SleepStep {
     Cleanup,
     /// 自動の退避 (03 §7.1)。
     Backup,
-    /// 旧エンジンの根 (v0.4 の比べる台) だけの手順 (ノート・抽出・訂正の検証・事実の表)。
-    Legacy,
 }
 
 /// 前景の実行の終わり方 (07 §5 の終了コードの 0 と 1)。
@@ -270,48 +235,6 @@ impl std::fmt::Debug for ForgetSample {
     }
 }
 
-/// 伏せ字にできない理由 (04 §7.1 の「中止」、§7.3)。見本では警告に示し、伏せ字にしないで忘れることを勧める。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForgetWarning {
-    /// 伏せ字にするターンが読めない (読めない記録・新しい版の記録)。
-    UnreadableTurn,
-    /// 取り消す事実の出典の改訂の番号が、今のターンと合わない。
-    StaleSource,
-    /// 伏せ字にする範囲の本文が、忘れる値と合わない (本文が記録と食い違う)。
-    ValueMismatch,
-    /// 伏せ字にするターンが、前の忘れるの指示と合わない。
-    MismatchedTurn,
-}
-
-/// 忘れるの見本 (04 §7.1 の「見本と計画」)。値は見本の本文の中にだけある。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ForgetPreview {
-    pub target: FactKey,
-    /// 見本を作った選択 (画面は、今の選択と同じ見本だけを使う)。
-    pub options: ForgetOptions,
-    /// 伏せ字 (か `[非表示]`) にするターンの見本 (ターンの順)。
-    pub samples: Vec<ForgetSample>,
-    /// ほかのターンで値の鍵が一致したターンの数と、範囲の数 (選んでいなくても数える)。
-    pub other_turns: usize,
-    pub other_matches: usize,
-    /// まとめて忘れられる履歴の値の数 (選んでいなくても数える)。
-    pub history_values: usize,
-    /// 伏せ字の範囲に span が重なる、ほかの事実の行 (自動では忘れない、04 §7.1 の「影響するほかの事実」)。
-    pub affected: Vec<FactKey>,
-    /// 根拠の範囲に値の一致が無いので伏せ字にしない出典のターンの数。
-    pub unredacted_sources: usize,
-    /// 出典の発話の、根拠の範囲の外で値の鍵が一致した範囲の数 (`echo` と同じ選択で伏せる)。
-    pub source_outside: usize,
-    /// 位置を戻せないので全体を `[非表示]` にするターンの数 (伏せ字にしないとき)。
-    pub whole_turns: usize,
-    /// 前の忘れるの指示と合わないので飛ばしたターンの数 (伏せ字にしないとき)。
-    pub mismatched_turns: usize,
-    /// 探さずに飛ばした読めないターンの数。
-    pub skipped_unreadable: usize,
-    /// 実行できる計画のハッシュ。伏せ字にできなければ、その理由 (計画は無い)。
-    pub plan: Result<ForgetPlanHash, ForgetWarning>,
-}
-
 /// 忘れるの状態 (状態の行、04 §7.2・§7.8)。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ForgetState {
@@ -319,7 +242,7 @@ pub struct ForgetState {
     pub mismatched: usize,
     /// ジャーナルに、伏せ字の前の行が残っている (書き直しの入れ替えに失敗した。sleep-time に試し直す)。
     pub journal_pending: bool,
-    /// `memory.forget_key` が使えないので、忘れた値に当たる事実の取り消しを保留している。
+    /// `memory.forget_key` が使えないので、鍵に頼る忘れるの当て直しを保留している。
     pub key_missing: bool,
 }
 
@@ -348,55 +271,6 @@ pub enum FactStatus {
     Superseded,
 }
 
-/// 値の行の参照 (04 §7.1): 事実への指示と同じ鍵 (主語, 属性, 値の鍵) と、表示したときの状態の種類と時制。
-///
-/// 等しさとハッシュは `fact` を見ない (事実の ID は作り直すと変わるので照合に使わない。参考として持つ)。
-#[derive(Debug, Clone)]
-pub struct FactKey {
-    pub subject: FactSubject,
-    pub attribute: String,
-    /// 値の鍵 (64 桁の小文字の 16 進)。
-    pub vk: String,
-    pub status: FactStatus,
-    pub tense: FactTense,
-    /// 表示したときの事実の ID (参考)。
-    pub fact: Option<Id>,
-}
-
-impl FactKey {
-    fn parts(&self) -> (&FactSubject, &str, &str, FactStatus, FactTense) {
-        (
-            &self.subject,
-            &self.attribute,
-            &self.vk,
-            self.status,
-            self.tense,
-        )
-    }
-
-    /// 行が属する (主語, 属性)。
-    pub fn group(&self) -> FactGroupKey {
-        FactGroupKey {
-            subject: self.subject.clone(),
-            attribute: self.attribute.clone(),
-        }
-    }
-}
-
-impl PartialEq for FactKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.parts() == other.parts()
-    }
-}
-
-impl Eq for FactKey {}
-
-impl std::hash::Hash for FactKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.parts().hash(state);
-    }
-}
-
 /// (主語, 属性) の参照 (今の値が消えた属性・後継まで効く private の指示だけが残る属性の行、履歴の照会)。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FactGroupKey {
@@ -404,26 +278,10 @@ pub struct FactGroupKey {
     pub attribute: String,
 }
 
-/// `/private off` の対象の行。
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum FactRowRef {
-    /// 値の行。
-    Value(FactKey),
-    /// 値が 1 つも無く、後継まで効く private の指示だけが残る属性の行。
-    RuleOnly(FactGroupKey),
-}
-
 /// 忘れた事実の一覧の行の参照 (忘れるの指示の ID)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ForgottenRef {
     pub directive: Id,
-}
-
-/// 属性の名前と、多値か (表示名は画面がカタログの表で引く。知らない属性は名前のまま出す)。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AttrInfo {
-    pub name: String,
-    pub multi: bool,
 }
 
 /// private の効く範囲 (04 §7.5)。
@@ -455,36 +313,6 @@ pub struct PrivateInfo {
     pub directives: Vec<Id>,
 }
 
-/// 事実の一覧の 1 行 (04 §7.1 の「番号を振る行」)。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FactRow {
-    /// 今の値・予定の値・`Contested` の値。
-    Value {
-        key: FactKey,
-        value: String,
-        private: Option<PrivateInfo>,
-    },
-    /// 今の値が消えた属性 (04 §7.4)。履歴に届く。
-    Vacant { group: FactGroupKey },
-    /// 値が 1 つも無く、後継まで効く private の指示だけが残る属性。
-    RuleOnly {
-        group: FactGroupKey,
-        directives: Vec<Id>,
-    },
-}
-
-/// (主語, 属性) ごとの行。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FactGroup {
-    pub group: FactGroupKey,
-    pub attr: AttrInfo,
-    pub rows: Vec<FactRow>,
-    /// 履歴 (`Superseded`) の値の数。
-    pub history: usize,
-    /// 履歴の値のうち private のもの (`/private off` の確認で、一緒に印が外れる履歴の値を示すため、04 §7.5)。
-    pub private_history: Vec<PrivateHistoryValue>,
-}
-
 /// private の履歴の値 1 つと、それに効いている private の指示。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivateHistoryValue {
@@ -492,80 +320,10 @@ pub struct PrivateHistoryValue {
     pub directives: Vec<Id>,
 }
 
-/// 事実を作っていない・止めている理由 (07 §3 の `/memory`)。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FactsUnavailable {
-    /// `memory.sleep_time = false`。
-    SleepTimeOff,
-    /// 点検で型縛りの補助の呼び出しを止めた (06 §3.3)。
-    StoppedByProbe,
-    /// `memory.forget_key` が使えない (03 §3.1.1)。事実への操作もできない。
-    KeyUnavailable,
-    /// v0.5 の根を開いた開発中の版で、新しいエンジンの単位をまだ作らない (08 §2.6 の M5.1〜M5.3。旧エンジンの事実は
-    /// v0.5 の根では作らない)。事実への操作もできない。
-    DevelopmentBuild,
-}
-
-/// 事実の一覧 (`/memory`、04 §7.1)。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FactList {
-    /// 属性の一覧の順 → 主語 (`self` が先) の順。
-    pub groups: Vec<FactGroup>,
-    pub note: Option<FactsUnavailable>,
-}
-
-/// 置き換えの履歴の 1 件 (`/memory history`)。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FactHistoryRow {
-    /// 状態は `Superseded`。
-    pub key: FactKey,
-    pub value: String,
-    /// 置き換えた・終えた出来事の時刻。
-    pub superseded_at: Timestamp,
-    pub private: bool,
-}
-
-/// (主語, 属性) の置き換えの履歴 (新しい順)。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FactHistory {
-    pub group: FactGroupKey,
-    pub attr: AttrInfo,
-    pub items: Vec<FactHistoryRow>,
-}
-
-/// 忘れた事実の一覧の 1 件 (`/memory forgotten`、値は持たない、04 §7.6)。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ForgottenFact {
-    pub target: ForgottenRef,
-    pub subject: FactSubject,
-    pub attr: AttrInfo,
-    /// 忘れた日時。
-    pub at: Timestamp,
-    /// 忘れた値の数 (再び覚えない印の数)。
-    pub values: usize,
-    /// 出典の発話を伏せ字にしたか。
-    pub redacted: bool,
-    /// 出典のセッションの題名 (残っているもの)。
-    pub sessions: Vec<String>,
-    /// 消えた出典のターンの数 (消えたターンからはセッションが分からないので、ターンで数える)。
-    pub deleted_turns: usize,
-}
-
-/// 事実への操作 (結果の知らせを選ぶため)。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FactOp {
-    Private,
-    PrivateOff,
-    Accept,
-    Revert,
-    Unblock,
-}
-
-// ---- v0.5 の根の単位への統治の操作 (04 §7、07 §3。08 §2.6 の M5.4) ----
+// ---- 単位への統治の操作 (04 §7、07 §3。08 §2.6 の M5.4) ----
 //
-// v0.4 の事実の型 (`Fact*`) とは別に並べる (事実の型は v0.4 の比べる台の根の旧エンジンが使い、M5.5 で旧エンジンと
-// 一緒に消す)。画面は v0.5 の根では単位の型だけを使う。値の型 (`FactSubject`・`FactStatus`・`FactTense`・
-// `FactGroupKey`・`PrivateInfo` など) は中身が同じなので使い回し、名前は M5.5 で付け替える。
+// v0.4 の事実の型 (`Fact*`) の一覧・操作の型は、旧エンジンと一緒に外した (M5.5)。値の型 (`FactSubject`・
+// `FactStatus`・`FactTense`・`FactGroupKey`・`PrivateInfo` など) は、単位の型が名前のまま使い回す。
 
 /// 単位の層 (04 §5.1)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1230,46 +988,6 @@ pub enum Event {
         /// モデルの点検の結果で変わった (使えない機能は `ProbeIssues` で知らせ済み。画面は知らせを重ねない)。
         by_probe: bool,
     },
-    /// 事実の一覧 (`ShowFacts` の答え)。
-    FactsInfo { list: FactList },
-    /// 置き換えの履歴 (`ShowFactHistory` の答え)。
-    FactHistoryInfo { history: FactHistory },
-    /// 忘れた事実の一覧 (`ShowForgotten` の答え)。
-    ForgottenInfo { items: Vec<ForgottenFact> },
-    /// 事実への操作をした。`list` は操作の後の一覧 (前の番号は使えなくなる)。`slow_next_turn` は、次の応答の前に
-    /// 事実の表を作り直すので、始まるまで少し長くかかるか (04 §5.4)。
-    FactsUpdated {
-        op: FactOp,
-        list: FactList,
-        slow_next_turn: bool,
-    },
-    /// 事実への操作をしなかった。指した行が変わっていたときは、同じ読み取りで作った新しい一覧を持つ
-    /// (04 §7.1。「一覧が更新されました」)。
-    FactOpRejected {
-        error: Message,
-        list: Option<FactList>,
-    },
-    /// 忘れるの見本 (`PreviewForget` の答え)。
-    ForgetPreviewInfo { preview: ForgetPreview },
-    /// 事実を忘れた (`ForgetFact`)。`list` は操作の後の一覧 (前の番号は使えなくなる。読み直せなければ `None`:
-    /// 忘れるは済んでいる)。`redacted` は伏せ字か `[非表示]` の範囲を足したターンの数。`journal_pending` は、
-    /// ジャーナルの書き直しが済んでいない (sleep-time に試し直す、04 §7.8)。`broken` は `broken/` に残っている
-    /// 壊れた DB の置き場所 (`broken/<日時>/` のフォルダ) の数 (消すかを尋ねる、04 §7.2)。`slow_next_turn` は、
-    /// 次の応答の前に事実の表を作り直すので、始まるまで少し長くかかるか (04 §5.4)。
-    FactForgotten {
-        list: Option<FactList>,
-        redacted: usize,
-        journal_pending: bool,
-        broken: usize,
-        slow_next_turn: bool,
-    },
-    /// 忘れるの見本を作れなかった・実行しなかった。見本の後に計画が変わったときは、新しい見本を持つ (04 §7.1。
-    /// 利用者が見ていない範囲を伏せないため)。指した行が変わっていたときは、新しい一覧を持つ。
-    ForgetRejected {
-        error: Message,
-        preview: Option<ForgetPreview>,
-        list: Option<FactList>,
-    },
     /// 開いているセッションのターンに、伏せ字か `[非表示]` の範囲ができた (04 §7.3)。`turns` は読み直したターン
     /// (印の範囲と帯を持つ。伏せたターンと、帯に伏せたターンを含む応答)。画面は同じ ID のターンを置き換えて
     /// 描き直す。
@@ -1299,7 +1017,11 @@ pub enum Event {
     },
     /// 単位の忘れるの見本 (`PreviewUnitForget` の答え)。
     UnitForgetPreviewInfo { preview: UnitForgetPreview },
-    /// 単位を忘れた (`ForgetUnit`)。項目は [`Event::FactForgotten`] と同じ。
+    /// 単位を忘れた (`ForgetUnit`)。`list` は操作の後の一覧 (前の番号は使えなくなる。読み直せなければ `None`:
+    /// 忘れるは済んでいる)。`redacted` は伏せ字か `[非表示]` の範囲を足したターンの数。`journal_pending` は、
+    /// ジャーナルの書き直しが済んでいない (sleep-time に試し直す、04 §7.8)。`broken` は `broken/` に残っている
+    /// 壊れた DB の置き場所 (`broken/<日時>/` のフォルダ) の数 (消すかを尋ねる、04 §7.2)。`slow_next_turn` は、
+    /// 次の応答の前にプロファイルを作り直すので、始まるまで少し長くかかるか (04 §5.4)。
     UnitForgotten {
         list: Option<UnitList>,
         redacted: usize,

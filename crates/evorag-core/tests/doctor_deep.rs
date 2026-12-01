@@ -436,7 +436,6 @@ async fn the_derive_check_finds_changed_and_missing_units_without_writing() {
         evorag_version: "0.5.0".into(),
         config_file: None,
         index_only: false,
-        facts: None,
         clock: clock.clone(),
         ids: Arc::new(UuidV7Gen::with_seed(clock, 13)),
     })

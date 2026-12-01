@@ -17,8 +17,7 @@
 //! - 記録: `BM-108.json` (`EVORAG_BENCH_OUT`)。起点の記録 (`EVORAG_BM108_BASELINE`、無ければ
 //!   `docs/perf/0.5.0/baseline/BM-108.json`) があり、エンジンが違えば判定 (`judgement`) を書く。起点を取るときは
 //!   `EVORAG_BENCH_OUT` を `docs/perf/0.5.0/baseline` にする。
-//! - そのほかの環境変数: `EVORAG_BM108_ENGINE` (`v0.4-bench` で比較の台の旧エンジン。起点はこれではなく `03ad9ac`
-//!   の作業ツリーで取る)、`EVORAG_BM108_CONFIGS` (流す構成。カンマで区切る。既定は使えるすべて)、
+//! - そのほかの環境変数: `EVORAG_BM108_CONFIGS` (流す構成。カンマで区切る。既定は使えるすべて)、
 //!   `EVORAG_BM108_ENGINE_COMMIT`・`EVORAG_BM108_TOOL_COMMIT` (記録に書くエンジンと道具のコミット)、
 //!   `EVORAG_BM108_SETTLE` (1 回の流しを待つ上限の秒。既定 7200)。
 

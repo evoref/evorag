@@ -103,33 +103,24 @@ pub struct EmbeddingBody {
     pub vk: Option<String>,
 }
 
-/// `note` の本体 (v1、種類 [`KIND_NOTE`](crate::import_v04::KIND_NOTE))。出典の往復の発話のターンの ID を
-/// 本体にも持つ (03 §4.2 の規則 12)。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NoteBody {
-    pub session: Id,
-    /// 区切りの往復 (各往復の利用者の発話のターンの ID、古い順)。
-    pub exchanges: Vec<Id>,
-    /// 検索の鍵 (検査を通ったもの、8 個まで)。空なら索引の項目を作らない。
-    pub keys: Vec<String>,
-    /// 鍵を作った応答のモデルの model_key。
-    pub model_key: String,
-    /// 区切りと鍵の作り方の版 (04 §2)。変われば作り直す。
-    pub rules: u32,
-    /// 鍵を作ったときに読んだ出典のターン (往復の発話と応答) ごとの改訂の番号 (v0.3 の任意の項目、03 §3.3、
-    /// 04 §7.7 の 4)。項目の無い (古い) ノートは空で読み、出典の番号を 0 とみなす。合わなければノートを
-    /// 作り直す。
-    #[serde(default)]
-    pub src_revs: Vec<SrcRev>,
-    /// 鍵を作る入力を読んだときに見えていた、最も新しい忘れるの指示の ID (v0.3 の任意の項目、04 §7.2 の当て直し
-    /// の一覧の 4)。指示が無ければ null。忘れるの当て直しは、伏せ字にしないときの `[非表示]` の範囲を持つ往復の
-    /// ノートのうち、これが無いか指示より前のもの (その範囲を伏せずに作ったもの) を消す。
-    #[serde(default)]
-    pub forgets_seen: Option<Id>,
-}
-
 /// ターンの本体の、改訂の番号の項目の名前 (04 §7.3、03 §3.3 の任意の項目。無ければ 0)。
 pub const TURN_REV_FIELD: &str = "rev";
+
+/// ターンの改訂の番号 (04 §7.3、03 §3.3 の任意の項目)。項目が無ければ 0 (03 §12.1 の「改訂の番号の無いターンは
+/// 0 として読む」)。整数でない・`u32` に収まらない値は読めない (`None`)。書き手の前提
+/// ([`crate::expect_turn`] が作る `WriteOp::Expect`) と同じ読み方 (`Envelope::body_uint`) で読むので、
+/// ここで読めた番号は、書き手でも同じ番号として合う。
+pub fn turn_rev_checked(turn: &Envelope) -> Option<u32> {
+    turn.body_uint(TURN_REV_FIELD)
+        .and_then(|v| u32::try_from(v).ok())
+}
+
+/// ターンの改訂の番号 ([`turn_rev_checked`])。読めない値は 0 として扱う。派生の記録を書く前提
+/// ([`crate::expect_turn`]) には使わず、[`turn_rev_checked`] で読めないターンを飛ばす (書き手の前提が合わずに
+/// 作り直しを繰り返さないため)。
+pub fn turn_rev(turn: &Envelope) -> u32 {
+    turn_rev_checked(turn).unwrap_or(0)
+}
 
 /// 派生の記録の出典のターンと、作ったときのその改訂の番号 (03 §3.3 の `src_revs`、04 §7.7 の 4)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -990,20 +981,18 @@ mod derived_names {
             vk: None,
         };
         out.push(w.embedding(&embedding, &[0.0]).expect("embedding").1);
-        let note = NoteBody {
-            session: session_id,
-            exchanges: vec![user_id, answer],
-            keys: vec!["鍵".into()],
-            model_key: "m".into(),
-            rules: 1,
-            src_revs: Vec::new(),
-            forgets_seen: None,
-        };
-        out.push(w.note(&[], &[], &note).expect("note").1);
-        // 事実・訂正・指示は、本体の項目をすべて埋めた例から `derive` で作る (書き込みの経路も同じ関数
-        // (`fact_entries`・`directive_entries`・`derive_correction`) で作る)。
+        // v0.4 だけの種類 (ノート・事実・訂正・指示) は、本体の項目をすべて埋めた例から `derive` で作る (v0.4 の根を
+        // 取り込みで読むときの種類の宣言と合うか)。
         let vk = "00".repeat(16);
         let examples = [
+            sample(
+                &ids,
+                crate::import_v04::KIND_NOTE,
+                &serde_json::json!({
+                    "session": session_id, "exchanges": [user_id, answer], "keys": ["鍵"],
+                    "model_key": "m", "rules": 1,
+                }),
+            ),
             sample(
                 &ids,
                 crate::import_v04::KIND_FACT,

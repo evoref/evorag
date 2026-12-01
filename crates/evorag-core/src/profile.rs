@@ -18,8 +18,6 @@
 //! - **置く** ([`Pick`]): セッションごとに置いた記録 ([`evorag_memory::profile::Placed`] と本文) を持ち、
 //!   [`evorag_memory::profile::decide`] で次のターンに置くものを決める。メモリを切ったセッション (FR-409) にも
 //!   置かない。差し替えたら先読みの世代の番号を上げる (05 §4.5)。
-//!
-//! 旧エンジンの根 ([`crate::RootFormat::V04Bench`]) では動かさない (事実の表は `fact_table.rs`)。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -101,9 +99,9 @@ pub(crate) fn invalidate(inner: &Inner) {
     drop(inner.pre.bump());
 }
 
-/// sleep-time の手順が要るか (v0.5 の根で、起動の後の突き合わせが済み、作り直していない変化があるとき)。
+/// sleep-time の手順が要るか (起動の後の突き合わせが済み、作り直していない変化があるとき)。
 pub(crate) fn needed(inner: &Inner) -> bool {
-    if crate::old_engine(inner) || !inner.startup_done.load(std::sync::atomic::Ordering::SeqCst) {
+    if !inner.startup_done.load(std::sync::atomic::Ordering::SeqCst) {
         return false;
     }
     let st = state(inner);
@@ -262,7 +260,7 @@ async fn can_count(inner: &Inner) -> bool {
 
 /// 起動の後に作っておく (最初の応答の経路で数えないように)。作れなければ、導き終えた後の手順で作る。
 pub(crate) async fn prepare(inner: &Arc<Inner>) {
-    if crate::old_engine(inner) || state(inner).built.is_some() {
+    if state(inner).built.is_some() {
         return;
     }
     let _ = rebuild(inner).await;

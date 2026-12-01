@@ -190,10 +190,6 @@ message_keys! {
     FactsNotAllowed => "error.facts.not_allowed",
     /// `memory.forget_key` が使えないので、事実への操作ができない。
     FactsDisabled => "error.facts.disabled",
-    /// v0.5 の根を開いた開発中の版なので、事実への操作はまだできない (08 §2.6 の M5.1〜M5.3)。
-    FactsDevelopmentBuild => "error.facts.development_build",
-    /// 戻す値が忘れた値 (再び覚えない印に当たる)。
-    FactsBlocked => "error.facts.blocked",
     /// 引数: `detail`。
     FactsNotSaved => "error.facts.not_saved",
     /// 伏せる値 (private・忘れた値) を確かめられないので、往復の本文を出さなかった (04 §7.5)。
@@ -224,7 +220,6 @@ message_keys! {
     UiFactsNoteSleepOff => "ui.facts.note_sleep_off",
     UiFactsNoteProbe => "ui.facts.note_probe",
     UiFactsNoteKey => "ui.facts.note_key",
-    UiFactsNoteDevelopmentBuild => "ui.facts.note_development_build",
     UiFactsHint => "ui.facts.hint",
     /// 引数: `subject`・`attr`。
     UiFactsHistoryTitle => "ui.facts.history_title",
@@ -234,8 +229,6 @@ message_keys! {
     UiFactsHistoryHint => "ui.facts.history_hint",
     UiFactsMarkPrivate => "ui.facts.mark_private",
     UiFactsForgottenTitle => "ui.facts.forgotten_title",
-    /// 引数: `n`・`subject`・`attr`・`at`・`values`・`how`・`sessions`。
-    UiFactsForgottenRow => "ui.facts.forgotten_row",
     UiFactsForgottenRedacted => "ui.facts.forgotten_redacted",
     UiFactsForgottenKept => "ui.facts.forgotten_kept",
     /// 引数: `n`。
@@ -346,8 +339,6 @@ message_keys! {
     UiForgetContinues => "ui.forget.continues",
     /// 確認の画面の外で忘れるが済み、`broken/` に置き場所が残っている。引数: `n`。
     UiForgetBrokenLater => "ui.forget.broken_later",
-    /// 引数: `detail`。
-    ForgetNotSaved => "error.forget.not_saved",
     UiForgetTitle => "ui.forget.title",
     /// 引数: `label` (主語・属性・値)。
     UiForgetTarget => "ui.forget.target",
@@ -367,19 +358,12 @@ message_keys! {
     UiForgetSkipped => "ui.forget.skipped",
     /// 引数: `n`。
     UiForgetUnredacted => "ui.forget.unredacted",
-    /// 引数: `n`。
-    UiForgetSourceOutside => "ui.forget.source_outside",
-    /// 引数: `n`。
-    UiForgetWhole => "ui.forget.whole",
-    /// 引数: `n`。
-    UiForgetMismatched => "ui.forget.mismatched",
     UiForgetAffected => "ui.forget.affected",
     /// 引数: `reason`。
     UiForgetWarning => "ui.forget.warning",
     UiForgetWarnUnreadable => "ui.forget.warn_unreadable",
     UiForgetWarnStale => "ui.forget.warn_stale",
     UiForgetWarnValue => "ui.forget.warn_value",
-    UiForgetWarnMismatched => "ui.forget.warn_mismatched",
     UiForgetKeptNote => "ui.forget.kept_note",
     /// 引数: `summary`。
     UiForgetChoicesFolded => "ui.forget.choices_folded",
@@ -497,37 +481,6 @@ message_keys! {
     CliRebuiltIndex => "cli.rebuilt_index",
     /// 引数: `detail`。
     CliRebuildFailed => "cli.rebuild_failed",
-    /// `rebuild --facts` で抽出を始める。
-    CliRebuildingFacts => "cli.rebuilding_facts",
-    /// 引数: `backup`・`removed`・`docs`・`utterances`・`facts`・`old`・`skipped`・`filtered`・`too_long`・`mismatch`・
-    /// `corrections`。
-    CliRebuiltFacts => "cli.rebuilt_facts",
-    /// 抽出できずに飛ばした発話がある (作り直しが部分的)。引数: `lost`・`truncated`・`invalid`。
-    CliRebuiltFactsPartial => "cli.rebuilt_facts_partial",
-    /// 引数: `url`・`detail`。
-    CliRebuildFactsUnreachable => "cli.rebuild_facts_unreachable",
-    /// 引数: `recorded`・`connected`。
-    CliRebuildFactsModelMismatch => "cli.rebuild_facts_model_mismatch",
-    CliRebuildFactsNoProbe => "cli.rebuild_facts_no_probe",
-    CliRebuildFactsProbeFailed => "cli.rebuild_facts_probe_failed",
-    /// 引数: `n_ctx`。
-    CliRebuildFactsContextTooSmall => "cli.rebuild_facts_context_too_small",
-    /// 引数: `detail`。
-    CliRebuildFactsKeyUnusable => "cli.rebuild_facts_key_unusable",
-    CliRebuildFactsForgetPending => "cli.rebuild_facts_forget_pending",
-    /// 新しい版の evorag が書いた事実がある。引数: `count`。
-    CliRebuildFactsNewer => "cli.rebuild_facts_newer",
-    /// 抽出の要求を断られた (4xx)。引数: `url`・`detail`。
-    CliRebuildFactsRejected => "cli.rebuild_facts_rejected",
-    /// 締切切れか 5xx が続いた。引数: `url`・`attempts`・`detail`。
-    CliRebuildFactsFailed => "cli.rebuild_facts_failed",
-    /// 事実を入れ替えた後の派生データの作り直しに失敗した。引数: `backup`・`detail`。
-    CliRebuildFailedAfterFacts => "cli.rebuild_failed_after_facts",
-    /// 値の鍵が使えない理由 (`cli.rebuild_facts_key_unusable` の `detail` に入れる)。
-    CliFactsKeyConflict => "cli.facts_key.conflict",
-    CliFactsKeyMissing => "cli.facts_key.missing",
-    CliFactsKeyMalformed => "cli.facts_key.malformed",
-    CliFactsKeyReadOnly => "cli.facts_key.read_only",
     CliRestoredFromJournal => "cli.restored_from_journal",
     /// `repair` の結果。引数: `backup`・`replayed`・`deletes`・`restored`・`lower`・`quarantined`・`metas`・
     /// `bad_lines`・`links_added`・`links_removed`・`lookups_added`・`lookups_removed`。
@@ -1232,7 +1185,7 @@ message_keys! {
     CliSleepStepProfile => "cli.sleep.step.profile",
     CliSleepStepCleanup => "cli.sleep.step.cleanup",
     CliSleepStepBackup => "cli.sleep.step.backup",
-    CliSleepStepLegacy => "cli.sleep.step.legacy",
+    CliSleepStepOther => "cli.sleep.step.other",
     /// `/model` の memory の役割で、`llm.memory` を設定していない (chat と同じモデルを使う、06 §2.1)。
     UiRoleStatusSameAsChat => "ui.role_status.same_as_chat",
     /// 状態の行: memory の役割を使えず、chat で区切りの呼び出しをしている (06 §2.1)。

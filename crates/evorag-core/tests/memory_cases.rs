@@ -5013,6 +5013,46 @@ async fn fg55_a_mismatched_span_aborts_the_forget() {
     run_case("forget.toml", "FG55").await;
 }
 
+/// 同じ往復の応答の中の一致を伏せない選択では、利用者の発話だけを伏せる (v0.3 の F02 から移した)。
+///
+/// verifies: AC-FR-318-1, 04 §7.1 (同じ往復の応答)
+#[tokio::test(flavor = "multi_thread")]
+async fn fg56_forgetting_without_the_echo_keeps_the_answer() {
+    run_case("forget.toml", "FG56").await;
+}
+
+/// 同じターンへの 2 回目の忘れるが、前の伏せ字で動いた位置を正しく扱う (v0.3 の F04 から移した)。
+///
+/// verifies: AC-FR-318-1, 04 §7.3 (位置の写し直し)
+#[tokio::test(flavor = "multi_thread")]
+async fn fg57_a_second_forget_on_the_same_turn() {
+    run_case("forget.toml", "FG57").await;
+}
+
+/// 履歴もまとめて忘れても `Contested` の値は含めない (v0.3 の F14 から移した)。
+///
+/// verifies: AC-FR-317-1, 04 §7.1 (確認の画面の履歴), 04 §7.4
+#[tokio::test(flavor = "multi_thread")]
+async fn fg58_the_history_does_not_take_contested_values() {
+    run_case("forget.toml", "FG58").await;
+}
+
+/// 応答の中の、空白だけが違う写しも照合の形で伏せる (v0.3 の F16・F17 から移した)。
+///
+/// verifies: AC-FR-318-1, 04 §7.3 (照合の形)
+#[tokio::test(flavor = "multi_thread")]
+async fn fg59_loose_copies_in_the_answer_are_hidden() {
+    run_case("forget.toml", "FG59").await;
+}
+
+/// 空白の有無だけが違う書き方の値も、照合の鍵で一緒に忘れる (v0.3 の F18 から移した)。
+///
+/// verifies: AC-FR-318-1, 04 §7.1, 04 §5.6
+#[tokio::test(flavor = "multi_thread")]
+async fn fg60_a_value_spelled_with_spaces_is_forgotten_too() {
+    run_case("forget.toml", "FG60").await;
+}
+
 /// 台帳を作った後に private にした値が、台帳を作り直さずに検索の鍵・プロファイル・添える往復から除かれ、
 /// `/private off` の後の最初の応答の要求で、検索の鍵とプロファイルが前と同じに戻る。private の値を含む区切りの鍵は
 /// 索引に入らない。

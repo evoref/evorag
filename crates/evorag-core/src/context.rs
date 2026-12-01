@@ -87,7 +87,7 @@ const HISTORY_FLOOR: usize = 2000;
 pub(crate) struct FrameBudgets {
     /// 想起の引用 (順 6)。
     pub recall: usize,
-    /// 順 4 (v0.5 の根ではプロファイル、v0.4 の比べる台の根では事実の表)。置かないときは 0 (使わない枠の予算は
+    /// 順 4 (プロファイル)。置かないときは 0 (使わない枠の予算は
     /// 履歴に回す)。
     pub facts: usize,
 }

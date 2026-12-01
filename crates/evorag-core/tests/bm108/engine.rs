@@ -2,10 +2,9 @@
 //! エンジンに依らず、エンジンごとに違うところだけをここに置く: データ根の作り方と見本の書き込み、コアの設定、
 //! 点検の結果の持ち越し、止めた呼び出しの出力を残す台帳の読み方。
 //!
-//! この作業ツリーのエンジンは 2 つ: v0.5 の根 ([`Engine::V05`]、区切りの呼び出しと導出) と、比較の台の v0.4 の
-//! 形式の根 ([`Engine::V04Bench`]、旧エンジンの裏の処理。M5.5 で外すまで)。起点 (v0.4.0 のエンジン) は
-//! コミット `03ad9ac` の作業ツリーで、このファイルを `engine_03ad9ac.rs` の中身で置き換えて流す (同じ名前と形の
-//! 口。08 §2.6 の「M5.5 の PR の単位と順」の 4)。
+//! この作業ツリーのエンジンは v0.5 の根 ([`Engine::V05`]、区切りの呼び出しと導出) だけ (比較の台の v0.4 の形式の
+//! 根は M5.5 で旧エンジンと一緒に外した)。起点 (v0.4.0 のエンジン) はコミット `03ad9ac` の作業ツリーで、このファイルを
+//! `engine_03ad9ac.rs` の中身で置き換えて流す (同じ名前と形の口。08 §2.6 の「M5.5 の PR の単位と順」の 4)。
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -14,7 +13,6 @@ use std::sync::Arc;
 use evorag_core::{Core, CoreConfig, PromptLanguage, RootFormat};
 use evorag_llm::LlmClient;
 use evorag_memory::{AssistantTurn, LedgerStatus, ModelProbeBody, TurnObs, TurnState, Writes};
-use evorag_store::migrate::FormatPlan;
 use evorag_store::{OpenOptions, Read, Store, WriteRequest, Writer};
 use evorag_types::{Clock, ManualClock, Timestamp, UuidV7Gen};
 
@@ -26,29 +24,23 @@ use crate::eval::{self, Checks, Servers};
 pub enum Engine {
     /// v0.5 の根: 区切りの呼び出し (B2) と導出。
     V05,
-    /// 比較の台の v0.4 の形式の根: 旧エンジンのノート・事実の抽出・訂正の検証・事実の表。
-    V04Bench,
 }
 
 impl Engine {
     /// 偽のサーバの試験で流すエンジン。
     pub fn all() -> Vec<Self> {
-        vec![Self::V05, Self::V04Bench]
+        vec![Self::V05]
     }
 
-    /// 本番で流すエンジン: `EVORAG_BM108_ENGINE=v0.4-bench` なら比較の台の旧エンジン、ほかは v0.5。
+    /// 本番で流すエンジン (この作業ツリーでは v0.5 だけ)。
     pub fn from_env() -> Self {
-        match std::env::var("EVORAG_BM108_ENGINE").as_deref() {
-            Ok("v0.4-bench") => Self::V04Bench,
-            _ => Self::V05,
-        }
+        Self::V05
     }
 
     /// 記録に書くエンジンの名前。
     pub fn label(self) -> &'static str {
         match self {
             Self::V05 => "v0.5",
-            Self::V04Bench => "v0.4-bench",
         }
     }
 
@@ -56,23 +48,21 @@ impl Engine {
     pub fn root_format(self) -> &'static str {
         match self {
             Self::V05 => "0.5",
-            Self::V04Bench => "0.3",
         }
     }
 
     fn format(self) -> RootFormat {
         match self {
             Self::V05 => RootFormat::V05,
-            Self::V04Bench => RootFormat::V04Bench,
         }
     }
 
-    /// 止めた呼び出しの出力を `partial` の台帳に残すエンジンか (旧エンジンは止めたら結果を捨てる)。
+    /// 止めた呼び出しの出力を `partial` の台帳に残すエンジンか (起点の旧エンジンは止めたら結果を捨てる)。
     pub fn keeps_partials(self) -> bool {
         self == Self::V05
     }
 
-    /// memory の役割 (06 §2.1) を使うエンジンか。
+    /// memory の役割 (06 §2.1) を使うエンジンか (起点の旧エンジンは使わない)。
     pub fn has_memory_role(self) -> bool {
         self == Self::V05
     }
@@ -101,7 +91,6 @@ impl Engine {
         let dyn_clock: Arc<dyn Clock> = clock.clone();
         let (kinds, plan) = match self {
             Self::V05 => evorag_memory::v05_root(),
-            Self::V04Bench => (evorag_memory::kinds(), FormatPlan::current()),
         };
         let (store, _) = Store::open_with(
             OpenOptions {
@@ -198,8 +187,7 @@ impl Engine {
     }
 
     /// 止めた呼び出しの出力を残しうる記録 (記録の ID): 区切りの台帳のうち `partial` と `complete` のもの (止められても
-    /// 出力の全体が JSON のオブジェクトとして読めれば `complete` で書く、04 §5.2.1 の「状態の決め方」)。旧エンジン
-    /// には無い。
+    /// 出力の全体が JSON のオブジェクトとして読めれば `complete` で書く、04 §5.2.1 の「状態の決め方」)。
     pub fn kept_ledgers(self, core: &Core) -> BTreeSet<String> {
         if !self.keeps_partials() {
             return BTreeSet::new();

@@ -9,8 +9,8 @@ use std::path::Path;
 
 use evorag_memory::{
     ChunkBody, DirectiveBody, DirectiveOp, DirectiveSet, FactDirectiveBody, ForgetKey, KIND_CHUNK,
-    KIND_DIRECTIVE, KIND_FACT, KIND_NOTE, KIND_PROPOSAL, KIND_SEGMENT, KIND_TURN, KIND_UNIT,
-    OP_FORGET, TURN_REV_FIELD, TurnForgets, UNIT_V, UnitBody, turn_rev_checked,
+    KIND_DIRECTIVE, KIND_PROPOSAL, KIND_SEGMENT, KIND_TURN, KIND_UNIT, OP_FORGET, TURN_REV_FIELD,
+    TurnForgets, UNIT_V, UnitBody, turn_rev_checked,
 };
 use evorag_store::export::ExportView;
 use evorag_store::{DB_FILE, KIND_QUARANTINE, Read, ReadTxn, meta};
@@ -407,7 +407,7 @@ fn chunks(r: &ReadTxn<'_>, s: &Scope) -> Result<(Leftovers, BTreeSet<Id>), Strin
     Ok((out, stale))
 }
 
-/// (5) 語彙の索引: データ根の語彙の索引 (チャンク・ノート・事実の鍵・区切りの鍵・単位の鍵の項目を持つ) を写しの
+/// (5) 語彙の索引: データ根の語彙の索引 (チャンク・区切りの鍵・単位の鍵の項目を持つ) を写しの
 /// 一時のフォルダに写して開き、項目が指す記録 (項目のセッションの値で種類を見分ける) が DB に無いものと、合わない
 /// チャンクを指すものを残りに数える。索引が無ければ数えない。写せない・開けない (作り直しが要る) ときは確かめられない
 /// に 1 を数える。
@@ -434,10 +434,9 @@ fn index(copy: &RootCopy, r: &ReadTxn<'_>, stale: &BTreeSet<Id>) -> Result<Lefto
         };
     let snap = idx.snapshot();
     let mut out = Leftovers::default();
-    let kinds: [(&str, HashSet<Id>); 3] = [
+    let kinds: [(&str, HashSet<Id>); 2] = [
         (KIND_SEGMENT, snap.ids_where(crate::recall::is_segment_key)),
         (KIND_UNIT, snap.ids_where(crate::recall::is_unit_key)),
-        (KIND_FACT, snap.ids_where(crate::recall::is_fact_key)),
     ];
     for (kind, ids) in &kinds {
         for id in ids {
@@ -446,13 +445,13 @@ fn index(copy: &RootCopy, r: &ReadTxn<'_>, stale: &BTreeSet<Id>) -> Result<Lefto
             }
         }
     }
-    // セッションに結び付く項目は、チャンクかノート。
+    // セッションに結び付く項目は、チャンク。
     let keyed: HashSet<Id> = kinds
         .iter()
         .flat_map(|(_, ids)| ids.iter().copied())
         .collect();
     for id in snap.ids().difference(&keyed) {
-        let found = r.record(KIND_CHUNK, *id)?.is_some() || r.record(KIND_NOTE, *id)?.is_some();
+        let found = r.record(KIND_CHUNK, *id)?.is_some();
         if !found || stale.contains(id) {
             out.left += 1;
         }
