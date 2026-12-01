@@ -683,9 +683,11 @@ mod tests {
     /// 事例のファイルから `facts_forbid` を読む (リポジトリの事例)。
     #[test]
     fn forbid_pairs_are_read_from_the_case_file() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("the workspace root");
+        // 実行時の値を先に使う (CI の no-network は、試験を別の利用者で写しの中から走らせ、ビルド時の場所を
+        // 読めない)。
+        let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+            .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
+        let root = manifest.parent().expect("the workspace root");
         let f = forbid_from_cases(root, "tests/facts/recall-v0.3.toml").expect("the cases");
         assert_eq!(f["F23"], ["self/residence=名古屋"]);
         assert!(f.values().filter(|v| !v.is_empty()).count() >= 20);
