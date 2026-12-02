@@ -394,6 +394,7 @@ config_newer_hint = "This configuration is for a newer version of evorag. If a r
 config_ignored = "The configuration key {key} is not used by this version yet (ignored)."
 config_migrated = "The configuration file {path} was rewritten in the current format (the original is kept at {backup})."
 config_migrate_failed = "The configuration file could not be rewritten in the current format ({detail}). evorag reads it in the earlier format and continues."
+temp_copies_left = "Could not remove {count} copies of the conversation database left in the OS temporary folder by an earlier forced exit or power loss. evorag will try again at the next start."
 config_memory_extra_unused = "[llm.memory] in the configuration has neither url nor model, so llm.memory.request_extra is not used (segment calls go to the chat server and model, and llm.chat.aux_request_extra applies)."
 prompt_language_fixed = "The prompt language of this data root is fixed to {recorded}. prompt.language in the configuration is not used."
 error = "Error: {detail}"
