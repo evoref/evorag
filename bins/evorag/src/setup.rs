@@ -35,6 +35,23 @@ const AUX_CANDIDATES: &[&str] = &[
     "http://127.0.0.1:8082",
 ];
 
+/// 既定の接続先 (`defaults`) を返す。
+///
+/// 試験だけの口。debug のビルドでは、環境変数 `EVORAG_TEST_SETUP_CANDIDATES` (カンマ区切りの URL。空なら
+/// 既定の探索をしない) で差し替えられる。release では効かない (式ごと外す)。
+fn default_candidates(defaults: &[&str]) -> Vec<String> {
+    #[cfg(debug_assertions)]
+    if let Ok(v) = std::env::var("EVORAG_TEST_SETUP_CANDIDATES") {
+        return v
+            .split(',')
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    defaults.iter().map(|s| (*s).to_owned()).collect()
+}
+
 pub struct SetupArgs {
     pub url: Option<String>,
     pub api_key_env: Option<String>,
@@ -401,12 +418,13 @@ pub fn run(
 
     // 2. chat を探す順: 指定 → 設定 → 既定。
     let mut urls: Vec<String> = Vec::new();
+    let chat_defaults = default_candidates(CANDIDATES);
     for u in args
         .url
         .iter()
         .chain(cfg.llm.chat.url.iter())
+        .chain(chat_defaults.iter())
         .map(String::as_str)
-        .chain(CANDIDATES.iter().copied())
     {
         if !urls.iter().any(|x| x == u) {
             urls.push(u.to_owned());
@@ -510,7 +528,7 @@ pub fn run(
             .and_then(|r| r.api_key.clone())
             .or_else(|| key.clone());
         let mut tried: Vec<String> = configured.iter().map(|r| r.url.clone()).collect();
-        tried.extend(AUX_CANDIDATES.iter().map(|s| (*s).to_owned()));
+        tried.extend(default_candidates(AUX_CANDIDATES));
         tried.dedup();
         for u in tried.iter().filter(|u| **u != url) {
             if aux_found.iter().any(|f| f.url == *u) {
