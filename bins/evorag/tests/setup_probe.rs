@@ -6,9 +6,11 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod common;
 
 use evorag_memory::{KIND_MODEL_PROBE, ModelProbeBody};
 use evorag_store::testutil::TempDir;
@@ -141,9 +143,7 @@ fn fake_server(model_path: &'static str, id: &'static str, rerank: bool) -> (Str
 }
 
 fn setup(dir: &Path, chat: &str) -> Output {
-    let exe = std::env::var_os("NEXTEST_BIN_EXE_evorag")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into());
-    Command::new(exe)
+    common::evorag_command(dir)
         .arg("--config")
         .arg(dir.join("config.toml"))
         .arg("--data-root")

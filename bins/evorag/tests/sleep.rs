@@ -9,6 +9,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+
+mod common;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -190,12 +192,6 @@ fn fake_llama_server(model_path: &str, hang_at: Option<usize>) -> (String, Arc<S
     (url, seen)
 }
 
-fn exe() -> std::ffi::OsString {
-    // 実行時の値を先に見る (no-network の CI は、試験を別の場所に写して走らせる)。
-    std::env::var_os("NEXTEST_BIN_EXE_evorag")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into())
-}
-
 fn write_config(dir: &Path, url: &str) -> PathBuf {
     let cfg = dir.join("config.toml");
     std::fs::write(&cfg, format!("[llm.chat]\nurl = \"{url}\"\n")).unwrap();
@@ -204,7 +200,7 @@ fn write_config(dir: &Path, url: &str) -> PathBuf {
 
 fn sleep_command(dir: &Path, url: &str) -> Command {
     let cfg = write_config(dir, url);
-    let mut c = Command::new(exe());
+    let mut c = common::evorag_command(dir);
     c.arg("--config")
         .arg(&cfg)
         .arg("--data-root")
@@ -545,7 +541,7 @@ fn ctrl_break_stops_within_a_second_and_keeps_the_written_ledger() {
 /// `evorag rebuild --ledgers` を、`stdin` を渡して動かす。
 fn rebuild_ledgers(dir: &Path, url: &str, args: &[&str], stdin: &str) -> Output {
     let cfg = write_config(dir, url);
-    let mut child = Command::new(exe())
+    let mut child = common::evorag_command(dir)
         .arg("--config")
         .arg(&cfg)
         .arg("--data-root")
@@ -708,7 +704,7 @@ fn rebuild_ledgers_speaks_english() {
         format!("[ui]\nlanguage = \"en\"\n[llm.chat]\nurl = \"{url}\"\n"),
     )
     .unwrap();
-    let out = Command::new(exe())
+    let out = common::evorag_command(dir.path())
         .arg("--config")
         .arg(&cfg)
         .arg("--data-root")

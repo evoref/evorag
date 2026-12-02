@@ -4,7 +4,9 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
+
+mod common;
 
 use evorag_store::lock::DataRootLock;
 use evorag_store::meta;
@@ -45,9 +47,7 @@ fn evorag(dir: &Path, args: &[&str], stdin: &str) -> Output {
     if !cfg.exists() {
         std::fs::write(&cfg, "").expect("write the config");
     }
-    let exe = std::env::var_os("NEXTEST_BIN_EXE_evorag")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into());
-    let mut child = Command::new(exe)
+    let mut child = common::evorag_command(dir)
         .arg("--config")
         .arg(&cfg)
         .arg("--data-root")

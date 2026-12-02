@@ -3,7 +3,9 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
+
+mod common;
 use std::sync::Arc;
 
 use evorag_store::testutil::TempDir;
@@ -13,10 +15,7 @@ use evorag_types::{Clock, SystemClock, UuidV7Gen};
 fn evorag(dir: &Path, config: &str) -> Output {
     let cfg = dir.join("config.toml");
     std::fs::write(&cfg, config).unwrap();
-    // 実行時の値を先に見る (no-network の CI は、試験を別の場所に写して走らせる)。
-    let exe = std::env::var_os("NEXTEST_BIN_EXE_evorag")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into());
-    Command::new(exe)
+    common::evorag_command(dir)
         .arg("--config")
         .arg(&cfg)
         .arg("--data-root")
@@ -160,9 +159,7 @@ fn evorag_with_stdin(dir: &Path, config: &str, args: &[&str], stdin: &str) -> Ou
     use std::process::Stdio;
     let cfg = dir.join("config.toml");
     std::fs::write(&cfg, config).unwrap();
-    let exe = std::env::var_os("NEXTEST_BIN_EXE_evorag")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into());
-    let mut child = Command::new(exe)
+    let mut child = common::evorag_command(dir)
         .arg("--config")
         .arg(&cfg)
         .arg("--data-root")
@@ -597,9 +594,7 @@ fn export_writes_records_and_the_config_without_api_keys() {
 
 fn evorag_raw(dir: &Path, args: &[&str], stdin: &str) -> Output {
     use std::process::Stdio;
-    let exe = std::env::var_os("NEXTEST_BIN_EXE_evorag")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into());
-    let mut child = Command::new(exe)
+    let mut child = common::evorag_command(dir)
         .arg("--config")
         .arg(dir.join("config.toml"))
         .arg("--data-root")
@@ -749,19 +744,13 @@ fn rebuild_facts_is_refused_in_v05_without_opening_the_data_root() {
 /// `NO_PROXY` を消す (通信に進んでも、プロキシへの接続で失敗する)。
 fn evorag_update(dir: &Path, config: &str, args: &[&str]) -> Output {
     std::fs::write(dir.join("config.toml"), config).unwrap();
-    let exe = std::env::var_os("NEXTEST_BIN_EXE_evorag")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into());
-    let mut cmd = Command::new(exe);
+    let mut cmd = common::evorag_command(dir);
     cmd.arg("--config")
         .arg(dir.join("config.toml"))
         .arg("--data-root")
         .arg(dir.join("data"))
         .arg("update")
-        .args(args)
-        .env("LOCALAPPDATA", dir.join("local"))
-        .env("XDG_STATE_HOME", dir.join("state"))
-        .env("XDG_CONFIG_HOME", dir.join("config"))
-        .env("XDG_DATA_HOME", dir.join("share"));
+        .args(args);
     for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
         cmd.env(var, "http://127.0.0.1:1");
     }
@@ -780,10 +769,7 @@ fn update_apply_and_rollback_refuse_a_non_zip_build() {
         return;
     }
     let dir = TempDir::new("cli-update-channel");
-    let exe = std::path::PathBuf::from(
-        std::env::var_os("NEXTEST_BIN_EXE_evorag")
-            .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into()),
-    );
+    let exe = std::path::PathBuf::from(common::evorag_exe());
     let install = exe.parent().unwrap();
     let names = |d: &Path| -> Vec<std::ffi::OsString> {
         let mut v: Vec<_> = std::fs::read_dir(d)
@@ -882,8 +868,6 @@ allow_unsafe_location = false
 #[test]
 fn commands_other_than_setup_and_the_tui_never_migrate_the_config() {
     let dir = TempDir::new("cli-no-migrate");
-    let exe = std::env::var_os("NEXTEST_BIN_EXE_evorag")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into());
     let cfg = dir.path().join("config.toml");
     for old in [
         "version = 1\n[storage]\nallow_unsafe_location = false\n",
@@ -898,7 +882,7 @@ fn commands_other_than_setup_and_the_tui_never_migrate_the_config() {
             &["reset"],
         ] {
             std::fs::write(&cfg, old).unwrap();
-            let mut cmd = Command::new(&exe);
+            let mut cmd = common::evorag_command(dir.path());
             cmd.arg("--config")
                 .arg(&cfg)
                 .arg("--data-root")
