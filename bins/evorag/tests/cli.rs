@@ -168,6 +168,8 @@ fn evorag_with_stdin(dir: &Path, config: &str, args: &[&str], stdin: &str) -> Ou
         .arg("--data-root")
         .arg(dir.join("data"))
         .args(args)
+        // setup の既定の探索 (8080〜8082) をしない。手元の llama-server に繋がない。
+        .env("EVORAG_TEST_SETUP_CANDIDATES", "")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

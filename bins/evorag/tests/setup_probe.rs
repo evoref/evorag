@@ -149,6 +149,8 @@ fn setup(dir: &Path, chat: &str) -> Output {
         .arg("--data-root")
         .arg(dir.join("data"))
         .args(["setup", "--url", chat, "--yes"])
+        // 既定の探索 (8080〜8082) をしない。手元の llama-server に繋がない。
+        .env("EVORAG_TEST_SETUP_CANDIDATES", "")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
