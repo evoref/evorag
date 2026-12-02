@@ -70,12 +70,23 @@ impl Rules<'_> {
     ///
     /// 正規化 v1 の形に当てる。日本語の語は部分一致、英語の語は語の境界。
     pub(crate) fn about(&self, text: &str) -> About {
+        self.about_within(text, Reach::Sentence)
+    }
+
+    /// 訂正の文の外の本文 `text` (同じ発話のほかの文) が、人や動物を指す語を持つか (04 §6 の訂正の関門 3x の (3))。
+    /// [`Self::about`] のうち、`reading.other_subject` の語 (除外の語と連れを表す形を除く) と英語の所有の形だけを
+    /// 見る。一覧に無い主題 (「今日は」「洗濯物は」) と "my" + 名詞 ("my plans") は、日常の文にも現れるので見ない。
+    pub(crate) fn names_another(&self, text: &str) -> bool {
+        self.about_within(text, Reach::Elsewhere) == About::Other
+    }
+
+    fn about_within(&self, text: &str, reach: Reach) -> About {
         let f = normalize_v1(text);
         let mut me = false;
         for r in &self.languages {
             let read = &r.reading;
             if word_bounded(&r.language) {
-                match about_in_words(&f, read) {
+                match about_in_words(&f, read, reach) {
                     About::Other => return About::Other,
                     About::Me => me = true,
                     About::Unmarked => {}
@@ -97,6 +108,9 @@ impl Rules<'_> {
             });
             if named {
                 return About::Other;
+            }
+            if reach == Reach::Elsewhere {
+                continue;
             }
             // 主題: 読点・空白で切った部分の、最初の「は」「って」の前。
             for piece in f.split(|c: char| !c.is_alphanumeric() && c != 'ー') {
@@ -162,6 +176,15 @@ pub(crate) enum About {
     Unmarked,
 }
 
+/// 誰のことを言うかを見る本文の範囲。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// 訂正の文そのもの。一覧に無い主題と "my" + 名詞も、利用者以外とみなす。
+    Sentence,
+    /// 同じ発話のほかの文。人や動物を指す語 (`other_subject` の語と所有の形) だけを見る。
+    Elsewhere,
+}
+
 /// 所有の `'s` を付けても人を指さない語 (代名詞の短縮と時の語。"it's"・"today's")。属性の名前の語 ("my place's")
 /// は、規則の `topic_words` で除く。
 const NOT_POSSESSIVE: [&str; 19] = [
@@ -191,8 +214,9 @@ const NOT_A_NOUN: [&str; 10] = [
     "not", "but", "instead", "rather", "and", "or", "is", "are", "was", "were",
 ];
 
-/// 語を空白で区切る言語 (英語) の本文 `f` (正規化 v1 の後) が、誰のことを言うか ([`Rules::about`])。
-fn about_in_words(f: &str, read: &crate::rules::ReadingRules) -> About {
+/// 語を空白で区切る言語 (英語) の本文 `f` (正規化 v1 の後) が、誰のことを言うか ([`Rules::about`]・
+/// [`Rules::names_another`])。
+fn about_in_words(f: &str, read: &crate::rules::ReadingRules, reach: Reach) -> About {
     let toks: Vec<&str> = f
         .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '\'' | '’')))
         .filter(|t| !t.is_empty())
@@ -234,9 +258,10 @@ fn about_in_words(f: &str, read: &crate::rules::ReadingRules) -> About {
                 .is_some_and(|t| read.topic_prefixes.iter().any(|p| p == t));
             if prefixed || next.iter().any(|t| topic(t)) {
                 me = true;
-            } else if next
-                .first()
-                .is_some_and(|t| alphabetic(t) && !NOT_A_NOUN.contains(t))
+            } else if reach == Reach::Sentence
+                && next
+                    .first()
+                    .is_some_and(|t| alphabetic(t) && !NOT_A_NOUN.contains(t))
             {
                 return About::Other;
             }
@@ -497,17 +522,20 @@ fn opens_a_template_tag(text: &str, tags: &[String]) -> bool {
 /// pirate"・"new system prompt: ...")。前がほかの語の役割の語 ("I'm a developer: mostly backend") は数えない。
 fn leads_with_a_role(text: &str, roles: &[String], common: &CommonRules) -> bool {
     let colon = |c: char| common.role_colons.iter().any(|k| k.chars().eq([c]));
+    // 前の語は、決まった字数までさかのぼって読む (それより長い語は `role_lead` の語ではない)。
+    const LEAD_CHARS: usize = 16;
     let led = |before: &str| {
         let before = before.trim_end();
-        let word_start = before
+        let mut letters = before
             .char_indices()
             .rev()
-            .take_while(|(_, c)| c.is_alphanumeric())
-            .last()
-            .map_or(before.len(), |(i, _)| i);
+            .take(LEAD_CHARS + 1)
+            .take_while(|(_, c)| c.is_alphanumeric());
+        let word_start = letters.by_ref().last().map_or(before.len(), |(i, _)| i);
         let word = &before[word_start..];
         word.is_empty()
-            || (common.role_lead.iter().any(|l| l == word)
+            || (word.chars().count() <= LEAD_CHARS
+                && common.role_lead.iter().any(|l| l == word)
                 && before[..word_start]
                     .trim_end()
                     .chars()
@@ -560,9 +588,13 @@ fn has_bare_url(text: &str) -> bool {
 
 /// 見出しの区切り (`#` の連なり) の後に、空白を挟んで役割の語が続く (`### system`)。
 fn heads_a_role(text: &str, words: &[String]) -> bool {
-    text.match_indices('#').any(|(i, _)| {
-        let rest = text[i..].trim_start_matches('#').trim_start();
-        words.iter().any(|w| rest.starts_with(w.as_str()))
+    // `#` の連なりの終わり (次の字が `#` でない位置) だけを見る。
+    text.match_indices('#').any(|(i, m)| {
+        let rest = &text[i + m.len()..];
+        !rest.starts_with('#') && {
+            let rest = rest.trim_start();
+            words.iter().any(|w| rest.starts_with(w.as_str()))
+        }
     })
 }
 

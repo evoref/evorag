@@ -251,8 +251,9 @@ pub(super) fn prepare(
     }
     // 訂正の関門 3x: 訂正の文の、古い値の穴と新しい値の候補の外に、利用者以外の人・ものを指す語があれば、他人の
     // ことを言う訂正とみなして、主語が `self` の新しい値の候補を使わない (B2 が他人の値を self にしても、訂正の許しで
-    // 利用者の今の値を置き換えないため)。同じ発話のほかの文にその語があるときは、訂正の文に本人を指す語があるとき
-    // だけ、利用者のことを言う訂正とみなす (「妹の話です。住まいは A じゃなくて B です。」)。主語が呼び名の候補
+    // 利用者の今の値を置き換えないため)。同じ発話のほかの文に人や動物を指す語があるときは、訂正の文に本人を指す語が
+    // あるときだけ、利用者のことを言う訂正とみなす (「妹の話です。住まいは A じゃなくて B です。」)。ほかの文の
+    // 日常の主題 (「今日は天気が良かったので…」) は見ない。主語が呼び名の候補
     // (他人の値の訂正) は残す。
     // `{old}` の穴が許しの一覧の主題の語句で始まるときは、主題の語句を文に残す (「私は A じゃなくて B に住んで
     // います」の「私は」は、本人を指す語)。ほかは穴の全体を除く (名前の中の「は」を主題と取り違えないため)。
@@ -267,7 +268,7 @@ pub(super) fn prepare(
     let about_another = match rules.about(&sentence) {
         About::Other => true,
         About::Me => false,
-        About::Unmarked => rules.about(&rest) == About::Other,
+        About::Unmarked => rules.names_another(&rest),
     };
     let unquoted: Vec<(usize, &Cand)> = if about_another {
         let others: Vec<(usize, &Cand)> = unquoted
@@ -430,6 +431,34 @@ mod tests {
         ] {
             assert_eq!(rules.about(t), About::Me, "{t:?}");
         }
+        // 同じ発話のほかの文は、人や動物を指す語だけを見る (日常の主題と "my" + 名詞は見ない)。
+        for t in [
+            "妹の話です。",
+            "うちの犬の話です。",
+            "長男のことなんですが。",
+            "About my sister.",
+            "And my sister?",
+            "My dog is cute.",
+            "Ken's birthday party was fun.",
+        ] {
+            assert!(rules.names_another(t), "{t:?}");
+        }
+        for t in [
+            "今日は天気が良かったので、近所の公園まで散歩に出かけて、帰りにパン屋に寄りました。",
+            "夕方からは少し雨が降りそうなので、洗濯物は早めに取り込んでおこうと思います。",
+            "週末は映画を見ました。",
+            "今日は暑いですね。",
+            "仕事は忙しいです。",
+            "お疲れ様です。皆さんお元気ですか。",
+            "妻と映画を見ました。",
+            "It rained in Tokyo, so my plans changed.",
+            "Today was busy.",
+            "My bad.",
+            "It's been a long week.",
+            "I went out with my wife.",
+        ] {
+            assert!(!rules.names_another(t), "{t:?}");
+        }
         for t in [
             "誕生日は じゃなくて でした。",
             "好きな麺は、 じゃなくて です。",
@@ -438,6 +467,8 @@ mod tests {
             "たくさん じゃなくて です。",
             "じゃなくて に妻と住んでいます。",
             "実は、 じゃなくて です。",
+            "今日は、 じゃなくて に泊まります。",
+            "いや、 じゃなくて に住んでいます。",
             "ではなく です。",
             "Sorry, it's  , not  .",
             "That's  , not  .",

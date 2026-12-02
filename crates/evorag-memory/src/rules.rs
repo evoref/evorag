@@ -653,7 +653,39 @@ pub struct ConjugationGrammar {
     pub addressee_topics: Vec<String>,
     /// 動詞の一覧から作った活用形 (初めて使うときに作る。規則のファイルには書かない)。
     #[serde(skip)]
-    pub(crate) conjugated: OnceLock<crate::b3::Conjugated>,
+    pub(crate) conjugated: Derived<crate::b3::Conjugated>,
+}
+
+/// 規則から初めて使うときに作って覚える値。複製は空に戻す (複製した規則の一覧を変えても、元の一覧から作った値を
+/// 使い続けないため)。
+pub(crate) struct Derived<T>(OnceLock<T>);
+
+impl<T> Derived<T> {
+    pub(crate) fn get_or_init(&self, make: impl FnOnce() -> T) -> &T {
+        self.0.get_or_init(make)
+    }
+}
+
+impl<T> Default for Derived<T> {
+    fn default() -> Self {
+        Self(OnceLock::new())
+    }
+}
+
+impl<T> Clone for Derived<T> {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl<T> std::fmt::Debug for Derived<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.get().is_some() {
+            "Derived(made)"
+        } else {
+            "Derived(empty)"
+        })
+    }
 }
 
 impl ConjugationGrammar {

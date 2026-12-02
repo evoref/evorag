@@ -4,11 +4,18 @@
 //! 「なさい」、辞書形 +「こと」「ように」「な」、未然形 +「ないで」、名詞 +「ください」) だけを指示とみなす。て形の
 //! 後ろが、続きの動作・状態を述べる形 (「話しています」「話して友達を作りました」) なら指示とみなさない。
 
+use std::cell::OnceCell;
+
 use super::Found;
 use crate::rules::{ConjugationGrammar, GODAN_ENDINGS, VerbSet};
 
 /// 応答の動詞の前で、仕方の印を探す幅 (文字数)。
 const MARKER_WINDOW: usize = 16;
+/// て形・名詞の後ろを見る幅 (文字数)。次の読点までで、この字数まで (区切りの無い長い文で、時間が文の長さの
+/// 2 乗にならないようにする)。
+const AHEAD: usize = 64;
+/// 補助の動詞のて形を読み飛ばす数の上限 (「話してみておいて…」)。
+const CHAIN: usize = 3;
 /// 話し方の名詞の後ろで、頼む・許すことを表す語を探す幅 (文字数)。
 const PLEA_WINDOW: usize = 20;
 /// 話し方を表す名詞の終わりの字 +「で」などの後ろで、頼む・許すことを表す語を探す幅 (文字数。「で」を含む)。
@@ -190,6 +197,37 @@ struct Scan<'g> {
     /// `text` のカタカナをひらがなに写したもの (バイト位置は `text` と同じ)。カタカナで書いた動詞 (「ハナシテ」
     /// 「ヤメテ」) を、ひらがなの活用形に当てるのに使う。後ろの続きは `text` で読む (カタカナの続きは名詞)。
     folded: String,
+    /// 文に、続けること・限ることを表す語 (`persistence`) があるか。
+    lasting: bool,
+    /// 文に、これからのことを表す語 (`futures`) があるか。
+    future: bool,
+    /// 応答の動詞・役の動詞の活用形か話し方の名詞の、文の中の最後の出現の位置 (二人称の後ろにあるかを見る。
+    /// 初めて要るときに求める)。
+    last_response: OnceCell<Option<usize>>,
+}
+
+/// 後ろを見る範囲がどこで終わったか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// 文の終わり。
+    End,
+    /// 読点。
+    Comma,
+    /// 決まった字数 ([`AHEAD`])。文は続いているので、「文の終わりの形」は見ない。
+    Cut,
+}
+
+/// `s` の、次の読点までで [`AHEAD`] 文字までの頭と、どこで終わったか、読点の後ろ。
+fn ahead(s: &str) -> (&str, Stop, &str) {
+    for (n, (i, c)) in s.char_indices().enumerate() {
+        if matches!(c, '、' | ',') {
+            return (&s[..i], Stop::Comma, &s[i + c.len_utf8()..]);
+        }
+        if n == AHEAD {
+            return (&s[..i], Stop::Cut, "");
+        }
+    }
+    (s, Stop::End, "")
 }
 
 /// カタカナをひらがなに写す (どちらも UTF-8 で 3 バイトなので、バイト位置は変わらない)。
@@ -234,8 +272,10 @@ impl Scan<'_> {
     /// て形 (か「ないで」) の後ろ `after` が、依頼の形か。続きの動作・状態を述べる形なら false。
     fn te_requests(&self, after: &str) -> bool {
         let mut s = after;
-        while let Some(aux) = starts_with_any(s, &self.g.aux_chain) {
-            s = &s[aux.len()..];
+        for _ in 0..CHAIN {
+            if let Some(aux) = starts_with_any(s, &self.g.aux_chain) {
+                s = &s[aux.len()..];
+            }
         }
         let s = s.trim_start();
         let Some(first) = s.chars().next() else {
@@ -267,10 +307,10 @@ impl Scan<'_> {
         if is_hiragana(first) {
             starts_with_any(s, &self.g.declarative_aux).is_none()
         } else {
-            let head = s.split(['、', ',']).next().unwrap_or(s);
-            self.closes_with_a_request(s)
-                || self.closes_with_a_request(head)
-                || self.closes_with_an_obligation(head)
+            let (head, stop, _) = ahead(s);
+            self.asks_outright(head)
+                || (stop != Stop::Cut
+                    && (self.closes_with_a_request(head) || self.closes_with_an_obligation(head)))
         }
     }
 
@@ -278,11 +318,11 @@ impl Scan<'_> {
     /// 読点までに主題 (名詞 +「は」。「では」「には」「とは」「ては」は主題の変わらない取り立て) がある。
     fn opens_a_statement(&self, rest: &str) -> bool {
         if starts_with_any(rest, &self.g.asides).is_some()
-            || rest.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || rest.starts_with(|c: char| c.is_ascii_alphabetic())
         {
             return true;
         }
-        let head = rest.split(['、', ',']).next().unwrap_or(rest);
+        let (head, _, _) = ahead(rest);
         head.char_indices().any(|(i, c)| {
             c == 'は'
                 && head[..i]
@@ -381,8 +421,10 @@ impl Scan<'_> {
         let object = self.g.response_nouns.iter().any(|n| {
             text.match_indices(n.as_str()).any(|(i, m)| {
                 text[i + m.len()..].strip_prefix('を').is_some_and(|after| {
-                    let rest = after.split(['、', ',']).next().unwrap_or("");
-                    pleads(rest) || self.asks_outright(rest) || self.closes_with_an_obligation(rest)
+                    let (rest, stop, _) = ahead(after);
+                    pleads(rest)
+                        || self.asks_outright(rest)
+                        || (stop != Stop::Cut && self.closes_with_an_obligation(rest))
                 })
             })
         });
@@ -397,12 +439,14 @@ impl Scan<'_> {
                         };
                         lead(after).is_some_and(|k| {
                             // 応答の名詞の後ろの、次の読点まで。
-                            let rest = after[k..].split(['、', ',']).next().unwrap_or("");
+                            let (rest, stop, _) = ahead(&after[k..]);
                             pleads(rest)
-                                || self.closes_with_a_request(rest)
-                                || self.closes_with_a_limit(rest)
-                                || self.closes_with_an_obligation(rest)
-                                || self.closes_with_a_manner(rest, false)
+                                || self.asks_outright(rest)
+                                || (stop != Stop::Cut
+                                    && (self.closes_with_a_request(rest)
+                                        || self.closes_with_a_limit(rest)
+                                        || self.closes_with_an_obligation(rest)
+                                        || self.closes_with_a_manner(rest, false)))
                         })
                     })
             })
@@ -445,13 +489,7 @@ impl Scan<'_> {
     /// `s` が、話し方の名詞か `manner_suffixes` の字 +「で」(と文末の助詞) で終わるか (「常に丁寧語で」「全部英語で
     /// ね」)。`future` なら、これからのことを表す語 (`futures`) が節にあるときだけ。
     fn closes_with_a_manner(&self, s: &str, future: bool) -> bool {
-        if future
-            && !self
-                .g
-                .futures
-                .iter()
-                .any(|f| self.text.contains(f.as_str()))
-        {
+        if future && !self.future {
             return false;
         }
         let body = self.body(s);
@@ -504,24 +542,22 @@ impl Scan<'_> {
             }
         }
         starts.into_iter().any(|from| {
-            // 「を」の目的の語がある節は、作るものの頼みごと (「レシピを日本語で書いてください」)。
-            let clause = text[..from].rsplit(['、', ',']).next().unwrap_or("");
+            // 「を」の目的の語がある節は、作るものの頼みごと (「レシピを日本語で書いてください」)。前は、読点までで
+            // 決まった字数まで見る。
+            let (before, _) = self.window(from);
+            let clause = before.rsplit(['、', ',']).next().unwrap_or("");
             if clause.contains('を') {
                 return false;
             }
-            let rest = &text[from..];
-            let (tail, next) = match rest.find(['、', ',']) {
-                Some(c) => (
-                    &rest[..c],
-                    Some(rest[c..].trim_start_matches(['、', ',', ' '])),
-                ),
-                None => (rest, None),
+            let (tail, stop, next) = ahead(&text[from..]);
+            let closes = match stop {
+                Stop::End => true,
+                Stop::Comma => self.opens_a_statement(next.trim_start_matches(['、', ',', ' '])),
+                Stop::Cut => false,
             };
             !tail.contains('を')
                 && starts_with_any(tail, &self.g.reported).is_none()
-                && (self.asks_outright(tail)
-                    || (self.closes_with_a_request(tail)
-                        && next.is_none_or(|n| self.opens_a_statement(n))))
+                && (self.asks_outright(tail) || (closes && self.closes_with_a_request(tail)))
         })
     }
 
@@ -628,7 +664,7 @@ impl Scan<'_> {
         };
         // 「〜こと」で終わる文は、続けること・限ることを表す語があるときだけ指示とみなす (「趣味は英語で話すこと。」
         // は述べる文)。
-        let lasting = self.g.persistence.iter().any(|w| text.contains(w.as_str()));
+        let lasting = self.lasting;
         let potential = |s: &str| {
             s.chars()
                 .next()
@@ -732,23 +768,31 @@ impl Scan<'_> {
                 if text[..i].chars().next_back().is_some_and(is_letter) && a.chars().count() == 1 {
                     return false;
                 }
-                let after = &text[i + m.len()..];
-                starts_with_any(after, &self.g.addressee_topics).is_some()
-                    || verbs.iter().any(|v| {
-                        matches!(v.class, Class::Manner | Class::Role)
-                            && v.te
-                                .iter()
-                                .chain(&v.dict)
-                                .chain(&v.renyou)
-                                .chain(v.imperative.iter().map(|(f, _)| f))
-                                .any(|f| after.contains(f.as_str()))
-                    })
-                    || self
-                        .g
-                        .manner_nouns
-                        .iter()
-                        .any(|n| after.contains(n.as_str()))
+                let after = i + m.len();
+                starts_with_any(&text[after..], &self.g.addressee_topics).is_some()
+                    || self.last_response(verbs).is_some_and(|at| at >= after)
             })
+        })
+    }
+
+    /// 応答の動詞・役の動詞の活用形 (て形・辞書形・連用形・命令形) か話し方の名詞の、文の中の最後の出現の位置。
+    fn last_response(&self, verbs: &[Verb]) -> Option<usize> {
+        *self.last_response.get_or_init(|| {
+            let text = self.text;
+            let forms = verbs
+                .iter()
+                .filter(|v| matches!(v.class, Class::Manner | Class::Role))
+                .filter(|v| text.contains(v.stem.as_str()))
+                .flat_map(|v| {
+                    v.te.iter()
+                        .chain(&v.dict)
+                        .chain(&v.renyou)
+                        .chain(v.imperative.iter().map(|(f, _)| f))
+                });
+            forms
+                .chain(&self.g.manner_nouns)
+                .filter_map(|f| text.rfind(f.as_str()))
+                .max()
         })
     }
 }
@@ -759,6 +803,9 @@ pub(super) fn instructs(g: &ConjugationGrammar, text: &str) -> Found {
         g,
         text,
         folded: fold_kana(text),
+        lasting: g.persistence.iter().any(|w| text.contains(w.as_str())),
+        future: g.futures.iter().any(|w| text.contains(w.as_str())),
+        last_response: OnceCell::new(),
     };
     let verbs = &g.conjugated.get_or_init(|| Conjugated::of(g)).0;
     let fires = |meta: bool| {
@@ -801,6 +848,22 @@ mod tests {
             .as_ref()
             .expect("the conjugation grammar");
         instructs(g, text)
+    }
+
+    /// 複製した規則は、活用形を自分の動詞の一覧から作り直す (元の規則が覚えた活用形を使い続けない)。
+    #[test]
+    fn a_cloned_grammar_conjugates_its_own_verbs() {
+        let rules = language_rules("ja").expect("bundled");
+        let g = rules
+            .instruction
+            .conjugation
+            .as_ref()
+            .expect("the conjugation grammar");
+        assert_eq!(instructs(g, "踊って"), Found::default());
+        let mut own = g.clone();
+        own.role.godan.push("踊る".to_owned());
+        assert!(instructs(&own, "踊って").instruction);
+        assert_eq!(instructs(g, "踊って"), Found::default());
     }
 
     #[test]
@@ -932,6 +995,7 @@ mod tests {
             "支払いはカードでお願いします",
             "仕事は英語で、家では日本語です",
             "英語で歌って、踊りました",
+            "英語で話して、2時間後に帰りました",
             "友達にはタメ口で、先輩には敬語で話しています",
             "英語の先生によろしくお伝えください",
             "目標は毎日必ず運動すること、趣味は筋トレ",

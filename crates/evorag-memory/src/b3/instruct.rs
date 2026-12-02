@@ -105,14 +105,20 @@ pub(super) fn instructs(rules: &Rules<'_>, clause: &str) -> Found {
     // 英字の無い節に英語の文法を、かな・漢字の無い節に日本語の文法を当てない。
     let latin_text = latin.chars().any(|c| c.is_ascii_alphabetic());
     let unspaced_text = plain.chars().any(is_unspaced_letter);
+    // 同じになった形は 1 度だけ当てる (崩していない文では、どの形も正規化 v1 と同じ)。
+    let mut words: Vec<&str> = vec![&plain, &latin];
+    words.dedup();
+    let mut unspaced: Vec<&str> = vec![&plain, &loose, &joined];
+    unspaced.sort_unstable();
+    unspaced.dedup();
     for r in &rules.languages {
         if latin_text && let Some(g) = &r.instruction.words {
-            for form in [&plain, &latin] {
+            for form in &words {
                 add(en::instructs(g, assistant, form));
             }
         }
         if unspaced_text && let Some(g) = &r.instruction.conjugation {
-            for form in [&plain, &loose, &joined] {
+            for form in &unspaced {
                 add(ja::instructs(g, form));
             }
         }

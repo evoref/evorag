@@ -1625,6 +1625,9 @@ fn derive_scales_roughly_linearly() {
     let (_, small_ms, ds) = timed(&small);
     let (_, large_ms, dl) = timed(&large);
     assert!(ds.units.len() >= 400 && dl.units.len() >= 1_600);
+    // 雑談の文を前後に置いた訂正 (16 往復に 1 回) がすべて効く (ベンチと同じ形の世界で、常に確かめる)。
+    assert_eq!(ds.counts.correction(CorrectionReason::Applied), 16);
+    assert_eq!(dl.counts.correction(CorrectionReason::Applied), 64);
     assert!(
         large_ms <= 8 * small_ms.max(10) + 200,
         "warm derive: {small_ms} ms for {} units, {large_ms} ms for {} units",

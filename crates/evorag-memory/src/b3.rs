@@ -599,6 +599,27 @@ pub(crate) fn correction_context(
     (sentence, rest)
 }
 
+/// 関門 6 の値の位置の文の検査で、値の位置の前と後ろに見る文字数の上限 (04 §5.2 の「長い文」。暫定)。区切りの
+/// 文字の無い長い入力で、検査の時間と、値から遠い指示で値を捨てることを抑える (訂正の型の照合の 4,000 文字の
+/// 上限と同じ考え方)。
+pub const CLAUSE_WINDOW_CHARS: usize = 2_000;
+
+/// 文 `sentence` のうち、値の位置 `place` の前後 [`CLAUSE_WINDOW_CHARS`] 文字までの範囲 (文字の境界)。
+fn clause_window(text: &str, sentence: &Range<usize>, place: &Range<usize>) -> Range<usize> {
+    let from = place.start.clamp(sentence.start, sentence.end);
+    let to = place.end.clamp(from, sentence.end);
+    let start = text[sentence.start..from]
+        .char_indices()
+        .rev()
+        .nth(CLAUSE_WINDOW_CHARS - 1)
+        .map_or(sentence.start, |(i, _)| sentence.start + i);
+    let end = text[to..sentence.end]
+        .char_indices()
+        .nth(CLAUSE_WINDOW_CHARS)
+        .map_or(sentence.end, |(i, _)| to + i);
+    start..end
+}
+
 /// 属性の決め方と関門 1〜8 を順に当てる (04 §5.2)。
 ///
 /// # Errors
@@ -983,8 +1004,9 @@ fn screen_with(
     }
     // 関門 6 の値の位置の文: 値の位置が掛かる文 (関門 3b と同じ文) に、役割の詐称・応答する側に向けた指示・ほかの
     // 指示への言及があれば捨てる (B2 が指示の文の一部を値にしても、値だけの検査を抜けないため)。文は節に切らない。
+    // 長い文は、値の位置の前後の決まった字数までを見る。
     for s in &sentences {
-        check_clause(rules, &sent[s.clone()])?;
+        check_clause(rules, &sent[clause_window(sent, s, place)])?;
     }
     // 関門 6a: 機微な情報 (値・`old`・自由記述の属性)。
     let free_text = match &aspect {

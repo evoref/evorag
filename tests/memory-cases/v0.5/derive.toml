@@ -1012,3 +1012,41 @@ expect = { units = [
   { aspect = "residence", value = "霧島台", state = "Live", anchors = ["a1"] },
   { aspect = "residence", value = "港北台", state = "Contested", against = "霧島台", anchors = ["a2"] },
 ], counts = { applied = 0, other_subject = 0 }, profile = ["self/residence=霧島台", "母/residence=港北台"] }
+
+[[case]]
+id = "DR27"
+title = "雑談の文を前後に置いた訂正は効く: 同じ発話のほかの文の日常の主題 (「今日は」「洗濯物は」\"my plans\"・\"My bad.\") は、他人のことを言う文とみなさない"
+spec = "04 §6 の訂正の関門 3x (other_subject) の (3)"
+stage = "M5.3"
+note = "訂正の関門 3x を同じ発話のほかの文まで広げたとき、ほかの文の一覧に無い主題と \"my\" + 名詞まで利用者以外とみなし、雑談を前後に置いた訂正がすべて落ちていた (BM-109 の訂正が 0 件)。ほかの文で見るのは、人や動物を指す語だけ"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-10T10:00:00Z", text = "私は霧島台に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-10T10:01:00Z", text = "今日は天気が良かったので、近所の公園まで散歩に出かけました。いや、霧島台じゃなくて港北台に住んでいます。夕方からは雨が降りそうなので、洗濯物は早めに取り込みます。" } # 2, 3, 4。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "霧島台" },
+  { sentence = 3, aspect = "residence", value = "港北台", old = "霧島台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-08-11T10:00:00Z", text = "I live in Osaka." } # 1
+[[case.step]]
+turn = { id = "b3", session = "B", at = "2026-08-11T10:01:00Z", text = "It rained all day, so my plans changed. Sorry, it's Kyoto, not Osaka. My bad." } # 2, 3, 4。訂正の候補 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1", "b3"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["home"], units = [
+  { sentence = 1, aspect = "residence", value = "Osaka" },
+  { sentence = 3, aspect = "residence", value = "Kyoto", old = "Osaka" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧島台", state = "Superseded", by = "港北台", anchors = ["a1", "a3"] },
+  { aspect = "residence", value = "港北台", state = "Superseded", by = "Osaka", anchors = ["a3"] },
+  { aspect = "residence", value = "Osaka", state = "Superseded", by = "Kyoto", anchors = ["b1", "b3"] },
+  { aspect = "residence", value = "Kyoto", state = "Live", anchors = ["b3"] },
+], counts = { applied = 2, other_subject = 0 } }
