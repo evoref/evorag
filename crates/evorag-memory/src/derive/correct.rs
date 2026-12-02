@@ -11,7 +11,7 @@ use evorag_types::Id;
 
 use super::{Cand, Inputs, Speaker};
 use crate::apply::ValueKeys;
-use crate::b3::{Passed, Recorded, SELF, correction_context, quoted};
+use crate::b3::{About, Passed, Recorded, SELF, correction_context, quoted};
 use crate::chars::is_separator;
 use crate::corrections::fixed_regions;
 use crate::ledger::{ByteRange, CorrInput, LedgerVerdict};
@@ -30,7 +30,8 @@ pub enum CorrectionReason {
     NewNotInUtterance,
     /// 関門 3: 新しい値の位置か型の固定の部分が、括弧・引用符の内側にある。
     Quoted,
-    /// 関門 3a: 訂正の文の、新しい値と古い値の穴の外に、利用者以外の人を指す語がある (他人のことを言う訂正)。
+    /// 訂正の関門 3x: 訂正の文の、新しい値と古い値の穴の外に、利用者以外の人・ものを指す語がある (他人のことを
+    /// 言う訂正)。同じ発話のほかの文にその語があり、訂正の文に本人を指す語が無いときも。
     OtherSubject,
     /// 関門 5: 古い値と新しい値の値の鍵が同じか、照合の形で同じ。
     Direction,
@@ -174,7 +175,7 @@ fn to_range(r: ByteRange) -> Range<usize> {
     usize::try_from(r.start).unwrap_or(usize::MAX)..usize::try_from(r.end).unwrap_or(usize::MAX)
 }
 
-/// 畳みの前の関門 (1・2・3・3a・5 と `forgotten`) を当てる (04 §6)。`corr` は判定の `id` で引いた候補、`cands` は
+/// 畳みの前の関門 (1・2・3・3x・5 と `forgotten`) を当てる (04 §6)。`corr` は判定の `id` で引いた候補、`cands` は
 /// 同じ台帳の、関門を通った単位の候補 (畳みの候補の番号と組。入力の順)、`dropped` は同じ台帳の、関門 1〜7 を通った
 /// (手がかりを待つ候補を含む) が関門 8 で捨てた候補。通れば `Ok(Some)`、古い値の穴の無い型は `Ok(None)` (単位を
 /// 変えない訂正)、外れれば最初に外れた理由。新しい値の候補が関門 8 で捨てた候補にしか無ければ `forgotten`。
@@ -248,25 +249,38 @@ pub(super) fn prepare(
     if unquoted.is_empty() {
         return Err(CorrectionReason::Quoted);
     }
-    // 関門 3a: 訂正の文の、古い値の穴と新しい値の候補の外に、利用者以外の人を指す語があれば、他人のことを言う訂正と
-    // みなして、主語が `self` の新しい値の候補を使わない (B2 が他人の値を self にしても、訂正の許しで利用者の今の値を
-    // 置き換えないため)。主語が呼び名の候補 (他人の値の訂正) は残す。
-    let mut mask: Vec<Range<usize>> = vec![old_range.clone()];
+    // 訂正の関門 3x: 訂正の文の、古い値の穴と新しい値の候補の外に、利用者以外の人・ものを指す語があれば、他人の
+    // ことを言う訂正とみなして、主語が `self` の新しい値の候補を使わない (B2 が他人の値を self にしても、訂正の許しで
+    // 利用者の今の値を置き換えないため)。同じ発話のほかの文にその語があるときは、訂正の文に本人を指す語があるとき
+    // だけ、利用者のことを言う訂正とみなす (「妹の話です。住まいは A じゃなくて B です。」)。主語が呼び名の候補
+    // (他人の値の訂正) は残す。
+    // `{old}` の穴が許しの一覧の主題の語句で始まるときは、主題の語句を文に残す (「私は A じゃなくて B に住んで
+    // います」の「私は」は、本人を指す語)。ほかは穴の全体を除く (名前の中の「は」を主題と取り違えないため)。
+    let allowed_tail = trim_old(text, &old_range)
+        .and_then(|at| topic_tail(text, &at))
+        .filter(|(_, topic)| rules.topic_allowed(topic))
+        .map(|(tail, _)| tail);
+    let mut mask: Vec<Range<usize>> = vec![allowed_tail.unwrap_or_else(|| old_range.clone())];
     mask.extend(unquoted.iter().map(|(_, c)| to_range(c.passed.value.range)));
     let around = hole.start.min(old_range.start)..hole.end.max(old_range.end);
-    let unquoted: Vec<(usize, &Cand)> =
-        if rules.names_another_person(&correction_context(text, &around, &mask)) {
-            let others: Vec<(usize, &Cand)> = unquoted
-                .into_iter()
-                .filter(|(_, c)| c.passed.entity != SELF)
-                .collect();
-            if others.is_empty() {
-                return Err(CorrectionReason::OtherSubject);
-            }
-            others
-        } else {
-            unquoted
-        };
+    let (sentence, rest) = correction_context(text, &around, &mask);
+    let about_another = match rules.about(&sentence) {
+        About::Other => true,
+        About::Me => false,
+        About::Unmarked => rules.about(&rest) == About::Other,
+    };
+    let unquoted: Vec<(usize, &Cand)> = if about_another {
+        let others: Vec<(usize, &Cand)> = unquoted
+            .into_iter()
+            .filter(|(_, c)| c.passed.entity != SELF)
+            .collect();
+        if others.is_empty() {
+            return Err(CorrectionReason::OtherSubject);
+        }
+        others
+    } else {
+        unquoted
+    };
     // 古い値: `{old}` の穴の全体 (前後の読点・空白を除く) の保存した本文と、主題の語句の後ろ。
     let recorded = |at: &Range<usize>| -> Result<Recorded, CorrectionReason> {
         let t = text.get(at.clone()).ok_or(CorrectionReason::OldNotFound)?;
@@ -390,23 +404,46 @@ mod tests {
             "妻の誕生日は、 じゃなくて です。",
             "母は じゃなくて に住んでいます。",
             "田中さんは じゃなくて です。",
+            "長男は、 じゃなくて が誕生日です。",
+            "うちの犬は、 じゃなくて が誕生日です。",
+            "妻とは じゃなくて で出会いました。",
             "My wife's birthday is  , not  .",
             "Mom's not in  , she lives in  .",
             "Ken's birthday is  , not  .",
             "my brother lives in  , not  .",
+            "My sis lives in  , not  .",
+            "My bestie lives in  , not  .",
+            "my old landlord lives in  , not  .",
+            "I think my wife's birthday is  , not  .",
         ] {
-            assert!(rules.names_another_person(t), "{t:?}");
+            assert_eq!(rules.about(t), About::Other, "{t:?}");
+        }
+        for t in [
+            "私は じゃなくて に住んでいます。",
+            "私の誕生日は、 じゃなくて です。",
+            "私は じゃなくて に妻と住んでいます。",
+            "I live in  , not  .",
+            "Sorry, my place's in  , not  , I live there.",
+            "My name's  , not  .",
+            "My favorite food is  , not  .",
+            "I live with my wife in  , not  .",
+        ] {
+            assert_eq!(rules.about(t), About::Me, "{t:?}");
         }
         for t in [
             "誕生日は じゃなくて でした。",
+            "好きな麺は、 じゃなくて です。",
             "母国語は じゃなくて です。",
             "大丈夫、 じゃなくて です。",
             "たくさん じゃなくて です。",
+            "じゃなくて に妻と住んでいます。",
+            "実は、 じゃなくて です。",
+            "ではなく です。",
             "Sorry, it's  , not  .",
-            "I live in  , not  .",
             "That's  , not  .",
+            "The birthday is  , not  .",
         ] {
-            assert!(!rules.names_another_person(t), "{t:?}");
+            assert_eq!(rules.about(t), About::Unmarked, "{t:?}");
         }
     }
 

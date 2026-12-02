@@ -44,7 +44,12 @@ pub fn signals(evidence: &str, subject: &str) -> Signals {
     let word_bounded = word_bounded(lang);
     let explicit_subject = if subject == "self" {
         let excluded = Exclusions::new(&text, &r.subject_self_exclude, word_bounded);
-        any_outside(&text, &r.subject_self, &excluded, word_bounded)
+        r.subject_self.iter().any(|w| {
+            find_all(&text, w, word_bounded).into_iter().any(|i| {
+                let j = i + w.len();
+                !excluded.covers(i, j) && !owns_another(w, &text[j..], r, word_bounded)
+            })
+        })
     } else {
         // ほかの主語は、呼び名そのものが根拠にあれば明示とみなす (英語は語の境界で、04 §5.2)。
         let name = normalize_v1(subject);
@@ -60,6 +65,48 @@ pub fn signals(evidence: &str, subject: &str) -> Signals {
             &Exclusions::default(),
             word_bounded,
         ),
+    }
+}
+
+/// "my"・"our" の後ろに来ても、持ちものの名詞とみなさない語 (訂正の型の語と be 動詞)。
+const NOT_A_NOUN: [&str; 10] = [
+    "not", "but", "instead", "rather", "and", "or", "is", "are", "was", "were",
+];
+
+/// 本人を指す語 `word` の後ろ `after` が、属性の名前でない名詞の持ち主の形か (04 §5.3 の「主語を明示する語」)。
+/// 「私の長男は…」"My sis lives ..." の主語は利用者ではないので、主語の明示とみなさない。属性の名前の名詞
+/// (`topic_words`。「私の誕生日」"my place") が続くときと、持ち主の形でないとき (「私は」"I") は、主語の明示。
+/// 親族の語の一覧 (`subject_self_exclude`) に無い呼び方を、形で拾うため。
+fn owns_another(word: &str, after: &str, r: &ReadingRules, word_bounded: bool) -> bool {
+    let topic = |w: &str| r.topic_words.iter().any(|t| t == w);
+    if word_bounded {
+        if word != "my" {
+            return false;
+        }
+        let mut next = after
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '\'' | '’')))
+            .filter(|t| !t.is_empty())
+            .map(|t| {
+                t.strip_suffix("'s")
+                    .or_else(|| t.strip_suffix("’s"))
+                    .unwrap_or(t)
+            })
+            .take(2)
+            .peekable();
+        let first = next.peek().copied();
+        let prefixed = first.is_some_and(|t| r.topic_prefixes.iter().any(|p| p == t));
+        !prefixed
+            && !next.any(topic)
+            && first.is_some_and(|t| {
+                t.chars().all(|c| c.is_ascii_alphabetic()) && !NOT_A_NOUN.contains(&t)
+            })
+    } else {
+        after.strip_prefix('の').is_some_and(|rest| {
+            !r.topic_words
+                .iter()
+                .chain(&r.topic_prefixes)
+                .any(|t| rest.starts_with(t.as_str()))
+        })
     }
 }
 
@@ -151,20 +198,6 @@ pub(crate) fn valid_stem(w: &str) -> bool {
                 && chars
                     .get(k + 1)
                     .is_none_or(|n| !n.is_ascii_alphanumeric() && *n != '*'))
-    })
-}
-
-/// `words` (語幹を含む、[`find_words`]) のどれかが `hay` に、除外の語の一致に収まらずに当たるか。
-pub(crate) fn any_word_outside(
-    hay: &str,
-    words: &[String],
-    exclusions: &Exclusions,
-    bounded: bool,
-) -> bool {
-    words.iter().any(|w| {
-        find_words(hay, w, bounded)
-            .into_iter()
-            .any(|(i, j)| !exclusions.covers(i, j))
     })
 }
 
@@ -265,6 +298,28 @@ mod tests {
         assert!(signals("Ken lives in Kyoto", "ken").explicit_subject);
         // 英語の呼び名は語の境界で当てる ("ken" は "Kenji" に当たらない)。
         assert!(!signals("Kenji lives in Kyoto", "ken").explicit_subject);
+        // 属性の名前でない名詞の持ち主の形は、主語の明示とみなさない (一覧に無い呼び方も)。
+        for text in [
+            "My sis lives in Maplewood",
+            "My bestie lives in Maplewood, not Pinehurst",
+            "私の長男は港北台に住んでいます",
+            "僕の愛犬の誕生日は12月1日です",
+        ] {
+            assert!(!signals(text, "self").explicit_subject, "{text}");
+        }
+        for text in [
+            "My name is Ken",
+            "My new place is in Maplewood",
+            "My birthday's December 1",
+            "My sis and I live in Maplewood",
+            "私の誕生日は12月1日です",
+            "私の好きな麺はそばです",
+            "My favorite food is ramen",
+            "私は港北台に住んでいます",
+            "私も港北台に住んでいます",
+        ] {
+            assert!(signals(text, "self").explicit_subject, "{text}");
+        }
     }
 
     #[test]

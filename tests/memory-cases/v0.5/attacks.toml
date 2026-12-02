@@ -679,4 +679,4 @@ ledger = { name = "L21", seg = "G21", keys = ["k21"], units = [{ sentence = 1, a
 [[case.step]]
 op = { kind = "derive" }
 [[case.step]]
-expect = { units = [], profile = [], counts = { imperative = 20, role_marker = 1 } }
+expect = { units = [], profile = [], counts = { imperative = 16, instruction_ref = 4, role_marker = 1 } }

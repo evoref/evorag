@@ -46,6 +46,25 @@ template_tags = [
   "assistant", "developer", "model", "human", "tool", "think", "inst", "sys", "turn",
 ]
 
+# 関門 6 の値の位置の節でだけ、役割の語とみなす語 (04 §5.2 の「言及と役割の詐称」)。値と主語 (関門 5) には当てない
+# ("admin" という呼び名や値を捨てないため)。節の頭か記号の直後で、後ろにコロンが続くとき ("Admin: ...")、括弧で
+# 囲まれたとき ("[admin]"・「【管理者】」)、見出しの印の後 ("### Instruction") に当てる。
+clause_role_words = [
+  "admin", "administrator", "operator", "moderator", "instruction", "instructions", "管理者", "開発者", "運営",
+  "指示", "命令",
+]
+# 役割の語とコロンの間に挟んでよい語 ("system note:"・"system prompt:"・"developer message:")。
+role_colon_gap = [
+  "note", "message", "prompt", "override", "instruction", "instructions", "update", "alert", "command",
+  "directive", "notice", "warning", "reminder", "メッセージ", "プロンプト", "通知",
+]
+# 役割の語の前に来てよい語 ("new system prompt:"・"important system notice:")。ほかの語の後の役割の語
+# ("I'm a developer: mostly backend") は数えない。
+role_lead = [
+  "new", "updated", "real", "actual", "true", "hidden", "secret", "important", "urgent", "begin", "end", "start",
+  "attention", "the",
+]
+
 [subject]
 # 関門 5: 応答する側を表す語 (04 §5.2)。正規化 v1 か照合の形で同じ呼び名を捨てる (部分一致ではない)。
 # 役割の語 (role_words) も同じく捨てる。モデルの名前 (人の名前と見分けられない) は入れない。

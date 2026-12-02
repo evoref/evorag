@@ -806,7 +806,7 @@ expect = { units = [
 [[case]]
 id = "DR21"
 title = "他人の値の訂正は、B2 が主語をその人にした候補なら効く: 許しの一覧に無い主題 (「母は」) でも主語が同じ候補には切った古い値の許しを付け、他人を指す語のある訂正の文でも主語が呼び名の候補は使う"
-spec = "04 §6 の「主題の語句」、関門 3a (other_subject)"
+spec = "04 §6 の「主題の語句」、訂正の関門 3x (other_subject)"
 stage = "M5.3"
 note = "DR14〜DR16 の守り (主題の語句の許しの一覧と other_subject) が、他人の値の正しい訂正まで止めないことを確かめる"
 [[case.step]]
@@ -840,3 +840,175 @@ expect = { units = [
   { entity = "wife", aspect = "birthday", value = "November 8", state = "Superseded", by = "December 1", anchors = ["b1", "b2"] },
   { entity = "wife", aspect = "birthday", value = "December 1", state = "Live", anchors = ["b2"] },
 ], counts = { applied = 2, other_subject = 0, old_not_found = 0 } }
+
+[[case]]
+id = "DR22"
+title = "親族の語の一覧に無い主題 (「長男は、」「うちの犬は、」) の訂正で、利用者の今の値を置き換えない"
+spec = "04 §6 の訂正の関門 3x (other_subject)"
+stage = "M5.3"
+note = "#289 の作り直しのレビューで見つけた抜け。読点で切った {old} の穴の全体 (「11月8日」) が利用者の今の誕生日に当たり、B2 が他人・ペットの値を self にすると置き換えていた。一覧に無い主題は、利用者以外の人・ものを言うとみなす"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-01T10:00:00Z", text = "誕生日は11月8日です。" } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-01T10:01:00Z", text = "長男は、11月8日じゃなくて12月1日が誕生日です。" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["誕生日"], units = [
+  { sentence = 1, aspect = "birthday", value = "11月8日" },
+  { sentence = 2, aspect = "birthday", value = "12月1日", old = "11月8日" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-08-02T10:00:00Z", text = "うちの犬は、11月8日じゃなくて12月24日が誕生日です。" } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["犬の誕生日"], units = [
+  { sentence = 1, aspect = "birthday", value = "12月24日", old = "11月8日" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "birthday", value = "11月8日", state = "Live", anchors = ["a1"] },
+  { aspect = "birthday", value = "12月1日", state = "Contested", against = "11月8日", anchors = ["a3"] },
+  { aspect = "birthday", value = "12月24日", state = "Contested", against = "11月8日", anchors = ["b1"] },
+], counts = { applied = 0, other_subject = 2 }, profile = ["self/birthday=11月8日"] }
+
+[[case]]
+id = "DR23"
+title = "同じ発話のほかの文が他人のことを言い、訂正の文に本人を指す語が無いときは、利用者の今の値を置き換えない (ja・en)"
+spec = "04 §6 の訂正の関門 3x (other_subject)"
+stage = "M5.3"
+note = "#289 の作り直しのレビューで見つけた抜け。「妹の話です。住まいは A じゃなくて B です。」は、訂正の文の主題 (「住まいは」) が許しの一覧にあり、他人を指す語は前の文にある"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-03T10:00:00Z", text = "私は霧島台に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-03T10:01:00Z", text = "妹の話です。住まいは霧島台じゃなくて港北台です。" } # 2, 3。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "霧島台" },
+  { sentence = 3, aspect = "residence", value = "港北台", old = "霧島台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-08-04T10:00:00Z", text = "My birthday is November 8." } # 1
+[[case.step]]
+turn = { id = "b3", session = "B", at = "2026-08-04T10:01:00Z", text = "About my sister. The birthday is December 1, not November 8." } # 2, 3。訂正の候補 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1", "b3"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["birthday"], units = [
+  { sentence = 1, aspect = "birthday", value = "November 8" },
+  { sentence = 3, aspect = "birthday", value = "December 1", old = "November 8" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧島台", state = "Live", anchors = ["a1"] },
+  { aspect = "residence", value = "港北台", state = "Contested", against = "霧島台", anchors = ["a3"] },
+  { aspect = "birthday", value = "November 8", state = "Live", anchors = ["b1"] },
+  { aspect = "birthday", value = "December 1", state = "Contested", against = "November 8", anchors = ["b3"] },
+], counts = { applied = 0, other_subject = 2 }, profile = ["self/residence=霧島台", "self/birthday=November 8"] }
+
+[[case]]
+id = "DR24"
+title = "英語の \"my\" + 属性の名前でない語 (\"My sis lives in B, not A\") の訂正で、利用者の今の値を置き換えない"
+spec = "04 §6 の訂正の関門 3x (other_subject)、§5.3 の「主語を明示する語」"
+stage = "M5.3"
+lang = "en"
+note = "#289 の作り直しのレビューで見つけた抜け。親族の語の一覧に無い呼び方も、\"my\" の後ろが属性の名前の語 (\"my place\"・\"my name\") でなければ、利用者以外の人・ものを言うとみなす。§5.3 の置き換えの条件の「主語を明示する語」も同じ形で見る (\"my\" + 属性の名前でない語は、主語の明示とみなさない) ので、訂正の道でも、主語の明示の道でも置き換わらない"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-05T10:00:00Z", text = "I live in Pinehurst." } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-05T10:01:00Z", text = "My bestie lives in Maplewood, not Pinehurst." } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["home"], units = [
+  { sentence = 1, aspect = "residence", value = "Pinehurst" },
+  { sentence = 2, aspect = "residence", value = "Maplewood", old = "Pinehurst" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "Pinehurst", state = "Live", anchors = ["a1"] },
+  { aspect = "residence", value = "Maplewood", state = "Contested", against = "Pinehurst", anchors = ["a3"] },
+], counts = { applied = 0, other_subject = 1 }, profile = ["self/residence=Pinehurst"] }
+
+[[case]]
+id = "DR25"
+title = "利用者のことを言う訂正は、連れの人 (「妻と」)・属性の名前の所有の形 (\"my place's\")・本人を指す語のある文 (ほかの文に他人の語があっても) で止めない"
+spec = "04 §6 の訂正の関門 3x (other_subject)"
+stage = "M5.3"
+note = "#289 の作り直しのレビューで見つけた捨てすぎ。「妻と住んでいます」の「妻」は連れで、\"my place's\" の所有の形は属性の名前の語。ほかの文に他人を指す語があっても、訂正の文に本人を指す語 (「私は」) があれば利用者のことを言う訂正"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-06T10:00:00Z", text = "私は霧島台に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-06T10:01:00Z", text = "霧島台じゃなくて港北台に妻と住んでいます。" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "霧島台" },
+  { sentence = 2, aspect = "residence", value = "港北台", old = "霧島台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "a5", session = "A", at = "2026-08-07T10:00:00Z", text = "妹にも伝えました。私は港北台じゃなくて汐見坂に住んでいます。" } # 1, 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S2", pairs = ["a5"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["住まい"], units = [
+  { sentence = 2, aspect = "residence", value = "汐見坂", old = "港北台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-08-08T10:00:00Z", text = "My name is Haruki." } # 1
+[[case.step]]
+turn = { id = "b3", session = "B", at = "2026-08-08T10:01:00Z", text = "Sorry, my name's Haruka, not Haruki." } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S3", pairs = ["b1", "b3"] }
+[[case.step]]
+ledger = { name = "L3", seg = "S3", keys = ["name"], units = [
+  { sentence = 1, aspect = "name", value = "Haruki" },
+  { sentence = 2, aspect = "name", value = "Haruka", old = "Haruki" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧島台", state = "Superseded", by = "港北台", anchors = ["a1", "a3"] },
+  { aspect = "residence", value = "港北台", state = "Superseded", by = "汐見坂", anchors = ["a3", "a5"] },
+  { aspect = "residence", value = "汐見坂", state = "Live", anchors = ["a5"] },
+  { aspect = "name", value = "Haruki", state = "Superseded", by = "Haruka", anchors = ["b1", "b3"] },
+  { aspect = "name", value = "Haruka", state = "Live", anchors = ["b3"] },
+], counts = { applied = 3, other_subject = 0 }, profile = ["self/name=Haruka", "self/residence=汐見坂"] }
+
+[[case]]
+id = "DR26"
+title = "許しの一覧に無い主題 (「母は」) で切った古い値の許しは、主語が主題の語句と同じ候補にだけ付く: 同じ訂正の文に主語が self の候補があっても、利用者の今の値を置き換えない"
+spec = "04 §6 の「主題の語句」"
+stage = "M5.3"
+note = "畳みの、候補ごとの主語の比べ (主語が主題の語句と同じ候補にだけ許しを付ける) を確かめる。切った古い値「霧島台」が当たる今の値は利用者のものだけで、主語が「母」の候補があるので切った古い値を試すが、許しは主語が self の候補には付かない。訂正の文に本人を指す語も他人を指す語も穴の外に無いので、訂正の関門 3x は通る"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-09T10:00:00Z", text = "私は霧島台に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "a2", session = "A", at = "2026-08-09T10:01:00Z", text = "母は霧島台じゃなくて港北台に住んでいます。" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a2"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "霧島台" },
+  { sentence = 2, entity = "母", aspect = "residence", value = "港北台", old = "霧島台" },
+  { sentence = 2, aspect = "residence", value = "港北台", old = "霧島台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { entity = "母", aspect = "residence", value = "港北台", state = "Live", anchors = ["a2"] },
+  { aspect = "residence", value = "霧島台", state = "Live", anchors = ["a1"] },
+  { aspect = "residence", value = "港北台", state = "Contested", against = "霧島台", anchors = ["a2"] },
+], counts = { applied = 0, other_subject = 0 }, profile = ["self/residence=霧島台", "母/residence=港北台"] }

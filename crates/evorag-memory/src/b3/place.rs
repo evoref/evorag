@@ -191,19 +191,6 @@ pub(super) fn clause_at(
     })
 }
 
-/// 関門 6 の値の位置の節 (04 §5.2 の「値の位置の節」): [`clause_at`] と同じ切り方で、区切りを
-/// `instruction_clause_break` (「ので」「けど」「が、」"but"・"because"。関門 3b の節より広い) にしたもの。
-pub(super) fn instruction_clause_at(
-    text: &str,
-    sentence: &Range<usize>,
-    pos: &Range<usize>,
-    languages: &[&LanguageRules],
-) -> Range<usize> {
-    clause_by(text, sentence, pos, languages, |r| {
-        &r.safety.instruction_clause_break
-    })
-}
-
 /// 文 `sentence` の中の、値の位置 `pos` が掛かる節。区切りは、言語ごとに `breaks` が返す語 (同梱のすべての言語)。
 fn clause_by(
     text: &str,
@@ -217,7 +204,9 @@ fn clause_by(
     if maps.iter().any(Option::is_none) {
         return sentence.clone();
     }
-    let (mut start, mut end) = (sentence.start, sentence.end);
+    let mut start = sentence.start;
+    // 値の後の最初の区切りの語。
+    let mut after: Option<Range<usize>> = None;
     let value = pos.start.max(sentence.start)..pos.end.min(sentence.end);
     for r in languages {
         let edges = if bounded(r) { Edges::Word } else { Edges::Any };
@@ -231,14 +220,16 @@ fn clause_by(
                     let h = hit.source.start + sentence.start..hit.source.end + sentence.start;
                     if h.end <= value.start {
                         start = start.max(h.end);
-                    } else if h.start >= value.end {
-                        end = end.min(h.start);
+                    } else if h.start >= value.end
+                        && after.as_ref().is_none_or(|a| h.start < a.start)
+                    {
+                        after = Some(h);
                     }
                 }
             }
         }
     }
-    start..end
+    start..after.map_or(sentence.end, |a| a.start)
 }
 
 /// 関門 3b: 節 `clause` (本文 `text` の範囲) の中で、値の位置 `pos` と伏せる範囲 `mask` の外に否定の印 (どれかの

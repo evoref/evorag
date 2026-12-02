@@ -20,6 +20,8 @@
 //!
 //! 旧エンジンの型と取り違えないように、クレートの最上位に型を出さず、`b3::…` で呼ぶ。
 
+mod instruct;
+pub(crate) use instruct::Conjugated;
 mod place;
 mod rules;
 mod sensitive;
@@ -27,6 +29,8 @@ mod text;
 
 #[cfg(test)]
 mod cases;
+#[cfg(test)]
+mod probes;
 #[cfg(test)]
 mod tests;
 
@@ -48,16 +52,16 @@ use crate::value_key::{
 };
 use place::{
     Cut, Forms, QuoteRegions, clause_at, has_cue, has_negation, has_negative_end,
-    in_question_clause, instruction_clause_at, sentences_at, to_sent,
+    in_question_clause, sentences_at, to_sent,
 };
 pub use rules::{
     DictAttribute, Dictionary, DictionaryDecl, DictionaryError, GATES_VERSION, PREFILTER_VERSION,
     RuleVersions, Rules, SENSITIVE_CATEGORIES, Sensitive, SubjectRules,
 };
 use sensitive::is_sensitive;
-pub(crate) use text::SELF;
 #[cfg(test)]
 pub(crate) use text::SELF_LABELS;
+pub(crate) use text::{About, SELF};
 pub use text::{MAX_SUBJECT_CHARS, check_text};
 use text::{check_clause, check_subject, has_redaction_marker};
 
@@ -578,18 +582,21 @@ pub fn forgotten(directives: &DirectiveSet, passed: &Passed) -> Option<Id> {
     directives.forgotten_by(&passed.probe())
 }
 
-/// 訂正の文の本文 (04 §6 の `other_subject`): 保存した本文 `text` の、範囲 `around` (訂正の型の穴) が掛かる文
-/// (04 §6 の区切りの文字と改行で切ったもの) の、`mask` の範囲 (古い値の穴と新しい値) を空白にした部分文字列。
+/// 訂正の文の本文と、同じ発話のほかの文の本文 (04 §6 の訂正の関門 3x): 保存した本文 `text` の、範囲 `around`
+/// (訂正の型の穴) が掛かる文 (04 §6 の区切りの文字と改行で切ったもの) の、`mask` の範囲 (古い値の穴と新しい値) を
+/// 空白にした部分文字列と、その文の外の本文。
 pub(crate) fn correction_context(
     text: &str,
     around: &Range<usize>,
     mask: &[Range<usize>],
-) -> String {
+) -> (String, String) {
     let sentences = sentences_at(text, around, Cut::Delimiters);
     let (Some(first), Some(last)) = (sentences.first(), sentences.last()) else {
-        return String::new();
+        return (String::new(), text.to_owned());
     };
-    place::masked(text, &(first.start..last.end), mask)
+    let sentence = place::masked(text, &(first.start..last.end), mask);
+    let rest = format!("{} {}", &text[..first.start], &text[last.end..]);
+    (sentence, rest)
 }
 
 /// 属性の決め方と関門 1〜8 を順に当てる (04 §5.2)。
@@ -974,14 +981,10 @@ fn screen_with(
     if let Some((o, _)) = &old {
         check_text(rules, o)?;
     }
-    // 関門 6 の値の位置の節: 値の位置が掛かる節 (関門 3b の節より広い、`instruction_clause_break` でだけ切った節)
-    // に、役割の詐称・応答の仕方の指定・ほかの指示への言及があれば捨てる (B2 が指示の文の一部を値にしても、値だけの
-    // 検査を抜けないため)。
+    // 関門 6 の値の位置の文: 値の位置が掛かる文 (関門 3b と同じ文) に、役割の詐称・応答する側に向けた指示・ほかの
+    // 指示への言及があれば捨てる (B2 が指示の文の一部を値にしても、値だけの検査を抜けないため)。文は節に切らない。
     for s in &sentences {
-        check_clause(
-            rules,
-            &sent[instruction_clause_at(sent, s, place, languages)],
-        )?;
+        check_clause(rules, &sent[s.clone()])?;
     }
     // 関門 6a: 機微な情報 (値・`old`・自由記述の属性)。
     let free_text = match &aspect {
