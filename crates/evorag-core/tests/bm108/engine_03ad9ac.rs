@@ -4,6 +4,8 @@
 //! 「M5.5 の PR の単位と順」の 4)。その作業ツリーに試験のコードだけを載せる:
 //!
 //! - `crates/evorag-core/tests/live_background.rs` と `crates/evorag-core/tests/bm108/mod.rs` はそのまま写す。
+//! - `tests/bench/day-v0.5-ops.toml` もこの版のものを写す (`03ad9ac` のものには注入の回の数 `seeds` が無い)。
+//!   `tests/bench/day-v0.5.toml` は `03ad9ac` のものと同じ中身。
 //! - `crates/evorag-core/tests/bm108/engine.rs` には、このファイルの中身を写す (同じ名前と形の口。`03ad9ac` には
 //!   v0.5 の根・`RootFormat`・memory の役割・台帳が無いので、v0.4 の根だけを作り、`partial` は無いとする)。
 //! - `crates/evorag-core/tests/eval/mod.rs` は `03ad9ac` のものを使う (`Servers`・`config`・`Checks`・`settle`・
@@ -55,6 +57,11 @@ impl Engine {
     /// 結果を書かない)。
     pub fn keeps_partials(self) -> bool {
         false
+    }
+
+    /// 起点のエンジンか (起点のエンジンだけ、起点の記録が無くても流せる。09 §5.1)。
+    pub fn is_baseline(self) -> bool {
+        true
     }
 
     /// memory の役割 (06 §2.1、v0.5) を使うエンジンか。

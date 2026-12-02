@@ -62,6 +62,11 @@ impl Engine {
         self == Self::V05
     }
 
+    /// 起点のエンジンか (起点のエンジンだけ、起点の記録が無くても流せる。09 §5.1)。
+    pub fn is_baseline(self) -> bool {
+        false
+    }
+
     /// memory の役割 (06 §2.1) を使うエンジンか (起点の旧エンジンは使わない)。
     pub fn has_memory_role(self) -> bool {
         self == Self::V05
