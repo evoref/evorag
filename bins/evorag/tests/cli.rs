@@ -869,9 +869,10 @@ allow_unsafe_location = false
 fn commands_other_than_setup_and_the_tui_never_migrate_the_config() {
     let dir = TempDir::new("cli-no-migrate");
     let cfg = dir.path().join("config.toml");
+    // 接続先を書かないと、`doctor` が既定の 127.0.0.1:8080 (利用者の llama-server かもしれない) に繋ぐ。
     for old in [
-        "version = 1\n[storage]\nallow_unsafe_location = false\n",
-        "[storage]\nallow_unsafe_location = false\n",
+        "version = 1\n[storage]\nallow_unsafe_location = false\n[llm.chat]\nurl = \"http://127.0.0.1:9\"\n",
+        "[storage]\nallow_unsafe_location = false\n[llm.chat]\nurl = \"http://127.0.0.1:9\"\n",
     ] {
         for args in [
             &["backups", "list"][..],
