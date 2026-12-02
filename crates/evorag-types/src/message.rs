@@ -1370,6 +1370,22 @@ message_keys! {
     DoctorDeriveSelectionChanged => "doctor.derive_selection_changed",
     /// 台帳か指示を読めないので、指紋を確かめられない。
     DoctorDeriveUnreadable => "doctor.derive_unreadable",
+    /// 最後の導出で数えた理由の見出し (04 §5.3 の「数えた理由」。名前と件数だけ)。引数: `units`。
+    DoctorDeriveCounts => "doctor.derive_counts",
+    /// 数えた理由の 1 つの組の行。引数: `group` (組の名前)・`items` (`ui.sep.comma` で並べた「名前 数」)。
+    DoctorDeriveCountsGroup => "doctor.derive_counts_group",
+    /// 組の名前: 関門で捨てた候補 (04 §5.2)。
+    DoctorDeriveCountsGates => "doctor.derive_counts_gates",
+    /// 組の名前: 関門を通ったが別に数えた候補。
+    DoctorDeriveCountsNotes => "doctor.derive_counts_notes",
+    /// 組の名前: 訂正 (04 §6)。
+    DoctorDeriveCountsCorrections => "doctor.derive_counts_corrections",
+    /// 組の名前: 畳み (04 §5.3)。
+    DoctorDeriveCountsFold => "doctor.derive_counts_fold",
+    /// 組に数えた理由が無い。
+    DoctorDeriveCountsNone => "doctor.derive_counts_none",
+    /// 読むときの型が合わずに捨てた台帳の要素の数。引数: `count`。
+    DoctorDeriveCountsMismatched => "doctor.derive_counts_mismatched",
     CliHelpDoctorDeep => "cli.help.doctor_deep",
     /// `evorag setup` の memory の役割 (06 §3.2)。
     CliSetupMemoryDefault => "cli.setup.memory_default",

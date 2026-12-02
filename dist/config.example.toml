@@ -39,7 +39,8 @@ top_p = 0.95
 # [llm.chat.request_extra]
 # chat_template_kwargs = { enable_thinking = false }
 
-# 補助の呼び出し (ノートの検索の鍵など、型縛りの要求) に足す JSON。思考するモデルは思考を切ります。
+# 補助の呼び出し (会話の区切りの呼び出しなど、型縛りの要求) に足す JSON。思考するモデルは思考を切ります。
+# [llm.memory] を設定しないときは、区切りの呼び出しにもこれが効きます。
 # [llm.chat.aux_request_extra]
 # chat_template_kwargs = { enable_thinking = false }
 
@@ -75,7 +76,7 @@ allow_unsafe_location = false
 [memory]
 # 以前の会話を応答に添えるかの既定 (セッションごとに /sources で変えられます)。
 enabled = true
-# 裏の処理 (埋め込み・ノートの検索の鍵・自動の退避) を動かすか。止めても会話の保存と想起は動きます。
+# 裏の処理 (埋め込み・会話の区切りの呼び出し・導出・検索の鍵・自動の退避) を動かすか。止めても会話の保存と想起は動きます。
 sleep_time = true
 # 裏の処理を始めるまでの、操作の無い時間 (秒)。
 idle_seconds = 60

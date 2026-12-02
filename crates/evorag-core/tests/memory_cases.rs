@@ -138,8 +138,10 @@ const SKIPPED_FIELDS: &[(&str, &str, &str)] = &[
     (
         "FG03",
         "ledger.forced_call",
-        "閉じた区切りは選択が変わっても呼び直さず (04 §5.2.1 の `needs_call` の 5)、明示の作り直し (`evorag rebuild \
-         --ledgers`) がコアに無い。L1・L2 は、コアが書いた S1 の台帳を型にして走らせる側が書く",
+        "閉じた区切りは選択が変わっても呼び直さない (04 §5.2.1 の `needs_call` の 5)。明示の作り直し (`evorag rebuild \
+         --ledgers`、#341) は、すべての区切りを今の選択で呼び直す job を書くので、L2 の段 (S1 と S2 がある) で使うと、\
+         事例に答えの無い S2 の呼び直しが出て、`partial` の L2 の後に裏の処理を流さないという事例の組み立て (`note`) \
+         とも合わない。L1・L2 は、コアが書いた S1 の台帳を型にして走らせる側が書く",
     ),
     (
         "FG15",
@@ -1174,8 +1176,8 @@ impl Run {
                 self.fail(format!("ledger {name}: the core did not call {seg}"));
             } else {
                 // 閉じた区切りは、選択が変わっても自動では呼び直さない (04 §5.2.1 の「台帳を作り直すとき」、
-                // `needs_call` の 5)。明示の作り直し (`evorag rebuild --ledgers`) がコアに無いので、コアが書いた
-                // その区切りの台帳を型にして、今の選択の台帳を書く (SKIPPED_FIELDS の `ledger.forced_call`)。
+                // `needs_call` の 5)。明示の作り直し (`evorag rebuild --ledgers`) はすべての区切りを呼び直すので、
+                // コアが書いたその区切りの台帳を型にして、今の選択の台帳を書く (SKIPPED_FIELDS の `ledger.forced_call`)。
                 self.seed_ledger(&name, segment, l).await;
                 self.up().await;
             }

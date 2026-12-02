@@ -23,6 +23,7 @@ const V05_LINES: &[&str] = &[
     "取り込みの記録",
     "古い根:",
     "導出の指紋",
+    "最後の導出で数えた理由",
     "台帳:",
     "会話の区切り",
     "残っている区切り",
@@ -189,12 +190,12 @@ fn core_config(root: &Path) -> CoreConfig {
     }
 }
 
-/// 取り込んだ根で、`doctor` が取り込みの記録の要約と古い根の状態、導出の指紋、台帳と区切りの数を示す。取り込みの後の
-/// 導出の前は、どの単位にも当たらなかった取り込みの private を「まだ導いていない」と示し、導出の後は数 (見本では、
-/// 解かずに残る private の 1 件) を示す。`journal.partial_groups` があれば、その数と、忘れる・削除のやり直しを勧める。
+/// 取り込んだ根で、`doctor` が取り込みの記録の要約と古い根の状態、導出の指紋と数えた理由の件数、台帳と区切りの数を
+/// 示す。取り込みの後の導出の前は、どの単位にも当たらなかった取り込みの private を「まだ導いていない」と示し (数えた
+/// 理由は示さない)、導出の後は数 (見本では、解かずに残る private の 1 件) を示す。`journal.partial_groups` があれば、その数と、忘れる・削除のやり直しを勧める。
 /// 出力に会話の値と記録の ID は出ず、データ根のファイルは変わらない。
 ///
-/// verifies: 03 §10 (`evorag doctor` の v0.5 の項目), AC-FR-219-4 (どの単位にも当たらなかった取り込みの private が `doctor` に示される), AC-FR-207-1 (書き込みをしない)
+/// verifies: 03 §10 (`evorag doctor` の v0.5 の項目), 04 §5.3 (数えた理由を `doctor` が報告する), AC-FR-219-4 (どの単位にも当たらなかった取り込みの private が `doctor` に示される), AC-FR-207-1 (書き込みをしない)
 #[test]
 fn doctor_shows_the_v05_items_of_an_imported_root_without_values() {
     let tmp = TempDir::new("doctor-v05-imported");
@@ -225,6 +226,8 @@ fn doctor_shows_the_v05_items_of_an_imported_root_without_values() {
         assert!(t.contains(want), "{want}\n{t}");
     }
     assert!(!t.contains("ジャーナルの行の欠けた組"), "{t}");
+    // 導出の記録が無いので、数えた理由は示さない。
+    assert!(!t.contains("最後の導出で数えた理由"), "{t}");
     assert_no_values(&t);
 
     // (b) 起動の後の導出 (llama-server は区切りの呼び出しに答えないので、台帳は無く、単位も無い)。
@@ -244,6 +247,12 @@ fn doctor_shows_the_v05_items_of_an_imported_root_without_values() {
         "導出の指紋: 今の台帳と指示と合います",
         "どの単位にも当たらなかった取り込みの private: 1 件。TUI の /memory で一覧を確かめ、その値を /private で private にし直してください",
         "  (段と残りは、最後の導出に使った選択で数えました。",
+        // 数えた理由の件数 (04 §5.3。導出の記録から読む。台帳が無いので単位は無く、取り込んだ採るの指示 2 件が当たらない)。
+        "最後の導出で数えた理由 (書いた単位 0 件。理由の名前と件数だけを示し、値は示しません):",
+        "  関門で捨てた候補: なし",
+        "  関門を通って別に数えた候補: なし",
+        "  訂正: なし",
+        "  畳み: adopt_missed 2",
     ] {
         assert!(t.contains(want), "{want}\n{t}");
     }

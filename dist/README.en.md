@@ -185,7 +185,7 @@ Common options: `--data-root <path>` (change where the data is kept), `--config 
 
 On Linux, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME` are used when set.
 
-- Conversations are written to two places: the database (`evorag.redb`) and a separate journal (`journal/`). Confirmed conversations are not lost even after a forced exit or a power failure. Chunks, notes, embeddings and indexes can be rebuilt from the conversations, so they are not written to the journal.
+- Conversations are written to two places: the database (`evorag.redb`) and a separate journal (`journal/`). Confirmed conversations are not lost even after a forced exit or a power failure. Chunks, embeddings, indexes and the units derived from what it remembers can be rebuilt from the conversations, so they are not written to the journal.
 - At most once a day, a copy of the database is made in `backups/daily/` (7 days, plus 4 weekly copies). A backup is also taken before migrations, rebuilds and restores (`backups/pre-op/`).
 - After a v0.4 data root has been imported into v0.5, the old data root is kept in the same parent folder under the name `<name>-v0.4-<time>` (with the defaults, `%LOCALAPPDATA%\evorag\data-v0.4-<time>` on Windows and `~/.local/share/evorag-v0.4-<time>` on Linux; [6.10](#610-if-you-are-updating-from-v04)).
 - **Do not put the data root in a sync folder (such as OneDrive) or on a network drive.** By default, evorag refuses to start there.

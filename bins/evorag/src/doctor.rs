@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use evorag_core::probe::ProbeIssue;
 use evorag_llm::{Endpoint, HttpClient, LlmClient, RetryPolicy};
 use evorag_memory::{ModelBindingBody, ModelProbeBody};
 use evorag_store::OpenError;
@@ -714,10 +715,13 @@ fn probe_for(
 }
 
 /// 点検の結果が、今の要求の付け足し `extra` で点検したもので、型縛りの補助の呼び出し (区切りの呼び出し) に
-/// 使えないか (06 §3.3。memory_role.rs と同じ判定。点検し直す結果は、まだ分からないとして数えない)。
+/// 使えないか (06 §3.3。memory_role.rs と同じ判定で、B2 の型の点検に通らないものを含む。点検し直す結果と、v0.5 の根で
+/// B2 の型をまだ点検していない結果は、まだ分からないとして数えない)。
 fn probe_unusable(p: &ModelProbeBody, extra: &evorag_llm::RequestExtra) -> bool {
     evorag_core::probe::is_current(p, extra)
-        && !(p.structured_ok == Some(true) && p.thinking_off != Some(false))
+        && !(p.structured_ok == Some(true)
+            && p.thinking_off != Some(false)
+            && p.b2_ok != Some(false))
 }
 
 /// memory の役割と縮退 (06 §2.1)。設定した memory のサーバに繋いで、記録と点検の結果と比べる。chat の点検の結果は、
@@ -919,8 +923,8 @@ fn show_v05(
     if let Ok(Some(r)) = evorag_store::inspect::with_read(data_root, |r| {
         root_report::report(r, lang, memory_configured, now)
     }) {
-        // 導出の指紋 (03 §3.1.1)。
-        match r.derive {
+        // 導出の指紋 (03 §3.1.1) と、最後の導出で数えた理由の件数 (04 §5.3)。
+        match &r.derive {
             Some(d) => {
                 say(
                     c,
@@ -933,6 +937,11 @@ fn show_v05(
                 );
                 if d.selection_changed {
                     say(c, MessageKey::DoctorDeriveSelectionChanged, &[]);
+                }
+                if let Some(counts) = &d.counts {
+                    for line in derive_count_lines(c, counts) {
+                        println!("{line}");
+                    }
                 }
             }
             None => say(c, MessageKey::DoctorDeriveUnreadable, &[]),
@@ -1047,6 +1056,47 @@ fn show_v05(
     }
 }
 
+/// 最後の導出で数えた理由の件数 (04 §5.3 の「数えた理由」、OQ-56 の 3) を、利用者に見せる行にする。理由の名前
+/// (04 §5.3 の「数えた理由の名前」) と件数だけを示し、値は示さない (NFR-502)。組 (関門・別に数えた候補・訂正・
+/// 畳み) を分けて示す (同じ名前の `quoted`・`forgotten` を取り違えないため)。
+fn derive_count_lines(c: &Catalog, counts: &evorag_core::root_report::DeriveCounts) -> Vec<String> {
+    let mut out = vec![c.with(
+        MessageKey::DoctorDeriveCounts,
+        &[("units", &counts.units.to_string())],
+    )];
+    let groups = [
+        (MessageKey::DoctorDeriveCountsGates, &counts.gates),
+        (MessageKey::DoctorDeriveCountsNotes, &counts.notes),
+        (
+            MessageKey::DoctorDeriveCountsCorrections,
+            &counts.corrections,
+        ),
+        (MessageKey::DoctorDeriveCountsFold, &counts.fold),
+    ];
+    for (group, reasons) in groups {
+        let items = if reasons.is_empty() {
+            c.key(MessageKey::DoctorDeriveCountsNone)
+        } else {
+            reasons
+                .iter()
+                .map(|(name, count)| format!("{name} {count}"))
+                .collect::<Vec<_>>()
+                .join(&c.key(MessageKey::UiSepComma))
+        };
+        out.push(c.with(
+            MessageKey::DoctorDeriveCountsGroup,
+            &[("group", &c.key(group)), ("items", &items)],
+        ));
+    }
+    if counts.mismatched > 0 {
+        out.push(c.with(
+            MessageKey::DoctorDeriveCountsMismatched,
+            &[("count", &counts.mismatched.to_string())],
+        ));
+    }
+    out
+}
+
 /// 点検の結果を、利用者に見せる行にする (`doctor` と `setup` で使う)。
 pub fn probe_lines(c: &Catalog, role: &str, p: &ModelProbeBody) -> Vec<String> {
     let num = |v: Option<String>| v.unwrap_or_else(|| "-".to_owned());
@@ -1060,17 +1110,19 @@ pub fn probe_lines(c: &Catalog, role: &str, p: &ModelProbeBody) -> Vec<String> {
     match role {
         evorag_memory::ROLE_CHAT | evorag_memory::ROLE_MEMORY => {
             let memory = role == evorag_memory::ROLE_MEMORY;
-            let mut issues = Vec::new();
-            if p.thinking_off == Some(false) {
-                issues.push(c.key(if memory {
-                    MessageKey::UiProbeMemoryThinkingNotOff
-                } else {
-                    MessageKey::UiProbeThinkingNotOff
-                }));
-            }
-            if p.structured_ok == Some(false) {
-                issues.push(c.key(MessageKey::UiProbeStructuredBroken));
-            }
+            // 状態の行と同じ判定 (B2 の型の点検に通らないことも、型縛りの出力が使えないとして示す、06 §3.3)。
+            let issues: Vec<String> = evorag_core::probe::issues(p)
+                .into_iter()
+                .map(|issue| {
+                    c.key(match issue {
+                        ProbeIssue::ThinkingNotOff if memory => {
+                            MessageKey::UiProbeMemoryThinkingNotOff
+                        }
+                        ProbeIssue::ThinkingNotOff => MessageKey::UiProbeThinkingNotOff,
+                        ProbeIssue::StructuredBroken => MessageKey::UiProbeStructuredBroken,
+                    })
+                })
+                .collect();
             let issues = if issues.is_empty() {
                 c.key(MessageKey::DoctorProbeNoIssue)
             } else {
@@ -1188,5 +1240,105 @@ mod tests {
             assert!(!lines.contains("--reasoning-budget"), "{lines}");
             assert!(lines.contains("[llm.memory.request_extra]"), "{lines}");
         }
+    }
+
+    /// chat と memory の点検の行 (06 §3.3): B2 の型の点検だけに通らないモデルも、型縛りの出力が使えないと示す
+    /// (状態の行と同じ判定)。通ったモデルは問題なしと示す。
+    ///
+    /// verifies: 06 §3.3 (`doctor` が B2 の型の点検に通らないことを「型縛りの出力が使えない」として示す)
+    #[test]
+    fn probe_lines_show_a_failed_b2_type_check() {
+        for lang in ["ja", "en"] {
+            let c = Catalog::load(lang);
+            let broken = c.key(MessageKey::UiProbeStructuredBroken);
+            let no_issue = c.key(MessageKey::DoctorProbeNoIssue);
+            for role in [evorag_memory::ROLE_CHAT, evorag_memory::ROLE_MEMORY] {
+                let b2_failed = ModelProbeBody {
+                    role: role.into(),
+                    thinking_off: Some(true),
+                    structured_ok: Some(true),
+                    b2_ok: Some(false),
+                    ..ModelProbeBody::default()
+                };
+                let lines = probe_lines(&c, role, &b2_failed).join("\n");
+                assert!(lines.contains(&broken), "{role}: {lines}");
+                assert!(!lines.contains(&no_issue), "{role}: {lines}");
+
+                let passed = ModelProbeBody {
+                    b2_ok: Some(true),
+                    ..b2_failed
+                };
+                let lines = probe_lines(&c, role, &passed).join("\n");
+                assert!(!lines.contains(&broken), "{role}: {lines}");
+                assert!(lines.contains(&no_issue), "{role}: {lines}");
+            }
+        }
+    }
+
+    /// B2 の型の点検に通らない memory・chat のモデルは、区切りの呼び出しに使えない (memory の役割の行と縮退の行が
+    /// 「点検に通らない」と示す、06 §2.1・§3.3)。B2 の型をまだ点検していない結果は、まだ分からないとして数えない。
+    #[test]
+    fn a_failed_b2_type_check_makes_the_probe_unusable() {
+        let extra = evorag_llm::RequestExtra::default();
+        let passed = ModelProbeBody {
+            role: evorag_memory::ROLE_MEMORY.into(),
+            thinking_off: Some(true),
+            structured_ok: Some(true),
+            b2_ok: Some(true),
+            ..ModelProbeBody::default()
+        };
+        assert!(!probe_unusable(&passed, &extra));
+        let b2_failed = ModelProbeBody {
+            b2_ok: Some(false),
+            ..passed.clone()
+        };
+        assert!(probe_unusable(&b2_failed, &extra));
+        let b2_unknown = ModelProbeBody {
+            b2_ok: None,
+            ..passed
+        };
+        assert!(!probe_unusable(&b2_unknown, &extra));
+    }
+
+    /// 数えた理由の行 (04 §5.3、OQ-56 の 3): 組ごとに理由の名前と件数だけを並べ、理由の無い組は「なし」と示す。
+    /// 型が合わずに捨てた要素は、あるときだけ示す。
+    ///
+    /// verifies: 04 §5.3 (数えた理由を `doctor` が報告する。値は出さない)
+    #[test]
+    fn derive_count_lines_show_reason_names_and_counts() {
+        use evorag_core::root_report::DeriveCounts;
+        let counts = DeriveCounts {
+            units: 4,
+            gates: [("sensitive".to_owned(), 3), ("no_cue".to_owned(), 2)].into(),
+            corrections: [("quoted".to_owned(), 1)].into(),
+            fold: [("added".to_owned(), 4)].into(),
+            ..DeriveCounts::default()
+        };
+        let c = Catalog::load("ja");
+        let lines = derive_count_lines(&c, &counts);
+        assert_eq!(
+            lines,
+            [
+                "最後の導出で数えた理由 (書いた単位 4 件。理由の名前と件数だけを示し、値は示しません):",
+                "  関門で捨てた候補: no_cue 2、sensitive 3",
+                "  関門を通って別に数えた候補: なし",
+                "  訂正: quoted 1",
+                "  畳み: added 4",
+            ]
+        );
+        let c = Catalog::load("en");
+        let lines = derive_count_lines(
+            &c,
+            &DeriveCounts {
+                mismatched: 2,
+                ..counts
+            },
+        )
+        .join("\n");
+        assert!(
+            lines.contains("Candidates dropped by the gates: no_cue 2, sensitive 3"),
+            "{lines}"
+        );
+        assert!(lines.contains("not matching the type: 2"), "{lines}");
     }
 }

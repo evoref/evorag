@@ -1059,7 +1059,7 @@ fn ledger_envelopes(root: &Path) -> Vec<Envelope> {
 /// 数になる (呼び直すかの判定には当たらない)。`partial` の写し・規則の版の違う写し・`failed` の写しを植えると、その数と
 /// 呼び直すかの判定に当たる区切りが増え、指紋は合わなくなる。データ根のファイルは変わらない。
 ///
-/// verifies: 03 §10 (`evorag doctor` の v0.5 の項目: 台帳の数・段ごとの区切りの数・残っている区切りの数・導出の指紋)
+/// verifies: 03 §10 (`evorag doctor` の v0.5 の項目: 台帳の数・段ごとの区切りの数・残っている区切りの数・導出の指紋・数えた理由の件数), 04 §5.3 (数えた理由を `doctor` が報告する)
 #[tokio::test(flavor = "multi_thread")]
 async fn the_plain_doctor_counts_ledgers_stages_and_remaining_segments() {
     use evorag_core::root_report::{SelectionCount, StageCounts};
@@ -1095,6 +1095,13 @@ async fn the_plain_doctor_counts_ledgers_stages_and_remaining_segments() {
     assert_eq!(d.fingerprint, FingerprintState::Matches);
     assert_eq!(d.basis, SelectionBasis::Recorded);
     assert!(!d.selection_changed);
+    // 最後の導出で数えた理由の件数 (04 §5.3): 記録から読み、名前と数だけを持つ。京都と汐見坂を足し、汐見坂への
+    // 引っ越しで京都を置き換える (置き換えた京都も単位として残る)。
+    let counts = d.counts.as_ref().expect("the counted reasons");
+    assert_eq!(counts.units, 2, "{counts:?}");
+    assert_eq!(counts.fold.get("added"), Some(&2), "{counts:?}");
+    assert_eq!(counts.fold.get("replaced"), Some(&1), "{counts:?}");
+    assert_eq!(counts.mismatched, 0, "{counts:?}");
     let l = clean.ledgers.expect("the ledgers");
     assert_eq!(
         l.by_selection,
@@ -1170,7 +1177,11 @@ async fn the_plain_doctor_counts_ledgers_stages_and_remaining_segments() {
     // `partial` の区切りは呼び直すかの判定に当たり、呼び直しの job の区切りと重ねて数えない。
     assert_eq!((l.remaining, l.needs_call), (2, 1), "{l:?}");
     assert_eq!(
-        planted.derive.expect("the derive record").fingerprint,
+        planted
+            .derive
+            .as_ref()
+            .expect("the derive record")
+            .fingerprint,
         FingerprintState::Differs
     );
     // 2 回目も同じ。
