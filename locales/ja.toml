@@ -394,6 +394,7 @@ config_newer_hint = "この設定は、より新しい版の evorag のもので
 config_ignored = "設定のキー {key} は、この版ではまだ使いません (無視します)。"
 config_migrated = "設定ファイル {path} を今の版の形に書き換えました (元のファイルは {backup} に残しました)。"
 config_migrate_failed = "設定ファイルを今の版の形に書き換えられませんでした ({detail})。前の版の形のまま読んで続けます。"
+temp_copies_left = "前に強制終了や電源断で OS の一時のフォルダに残った、会話を含むデータベースの写しのうち {count} 個を消せませんでした。次の起動でもう一度消します。"
 config_memory_extra_unused = "設定の [llm.memory] に url も model も無いので、llm.memory.request_extra は使いません (区切りの呼び出しは chat のサーバとモデルで行い、llm.chat.aux_request_extra が効きます)。"
 prompt_language_fixed = "プロンプトの言語は、このデータ根では {recorded} に決まっています。設定の prompt.language は使いません。"
 error = "エラー: {detail}"

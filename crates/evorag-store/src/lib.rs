@@ -26,6 +26,7 @@ pub mod restore;
 pub mod root_probe;
 pub mod root_rename;
 mod store;
+pub mod temp_copy;
 #[doc(hidden)]
 pub mod testutil;
 pub mod version;
