@@ -23,9 +23,9 @@ pub use scan::{BackupLeftovers, ForgetScan, Leftovers, ScanError, forget_scan};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use evorag_store::lock::{DataRootLock, LockError};
+use evorag_store::temp_copy::{CopyKind, TempCopyDir};
 use evorag_store::{DB_FILE, OpenError, OpenOptions, Store, fsutil, meta};
 use evorag_types::{PromptLanguage, SystemClock, UuidV7Gen};
 
@@ -147,12 +147,15 @@ pub enum CopyError {
 /// ロックを放す。
 pub struct RootCopy {
     store: Option<Store>,
+    /// 写しのフォルダのパス (`_scratch` のもの)。
     dir: PathBuf,
     /// 写しの元のデータ根 (ジャーナル・索引・退避を読むだけで調べる)。
     source: PathBuf,
     /// 写しをストアとして開く前の `journal.last_seq` (無ければ 0)。ストアとして開くと、写しの側でジャーナルの印を
     /// 書いて値が変わるため、開く前に読んでおく。`meta` を読めなければ `None`。
     journal_seq: Option<u64>,
+    /// 写しのフォルダ。ストアを閉じた後に落ちて、フォルダを消す (残りの片付けは 03 §2.3)。
+    _scratch: TempCopyDir,
     _lock: Option<DataRootLock>,
 }
 
@@ -168,16 +171,17 @@ impl RootCopy {
         if !file.is_file() {
             return Err(CopyError::NoDatabase);
         }
-        let dir = scratch_dir(data_root)?;
+        // 写しは会話を含むので、ほかの利用者が読めないフォルダとファイルにする。
+        // データ根の中には置かない (TempCopyDir が確かめる)。
+        let scratch = TempCopyDir::create(CopyKind::Deep, data_root)?;
         let mut out = Self {
             store: None,
-            dir,
+            dir: scratch.path().to_path_buf(),
             source: data_root.to_path_buf(),
             journal_seq: None,
+            _scratch: scratch,
             _lock: lock,
         };
-        // 写しは会話を含むので、ほかの利用者が読めないフォルダとファイルにする。
-        fsutil::create_private_dir_new(&out.dir)?;
         let root = out.dir.join("root");
         fsutil::create_private_dir_new(&root)?;
         let copy = root.join(DB_FILE);
@@ -227,28 +231,7 @@ impl RootCopy {
 
 impl Drop for RootCopy {
     fn drop(&mut self) {
+        // ストアを先に閉じる。フォルダは、この後に落ちる `_scratch` が消す。
         drop(self.store.take());
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
-}
-
-/// 写しを置く一時のフォルダの名前 (OS の一時のフォルダの中。データ根の中には置かない)。
-fn scratch_dir(data_root: &Path) -> std::io::Result<PathBuf> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let dir = std::env::temp_dir().join(format!(
-        "evorag-deep-{}-{nanos}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::SeqCst)
-    ));
-    let inside = std::path::absolute(data_root)
-        .is_ok_and(|root| std::path::absolute(&dir).is_ok_and(|d| d.starts_with(&root)));
-    if inside {
-        return Err(std::io::Error::other(
-            "the temporary folder is inside the data root",
-        ));
-    }
-    Ok(dir)
 }
