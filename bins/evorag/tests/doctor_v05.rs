@@ -6,8 +6,10 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::Arc;
+
+mod common;
 
 use evorag_core::{Core, CoreConfig, PromptLanguage, RootFormat};
 use evorag_llm::replay::ReplayClient;
@@ -70,9 +72,7 @@ fn copy_dir(from: &Path, to: &Path) {
 fn evorag(dir: &Path, args: &[&str], stdin: &str) -> Output {
     let cfg = dir.join("config.toml");
     std::fs::write(&cfg, CONFIG).expect("write the config");
-    let exe = std::env::var_os("NEXTEST_BIN_EXE_evorag")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into());
-    let mut child = Command::new(exe)
+    let mut child = common::evorag_command(dir)
         .arg("--config")
         .arg(&cfg)
         .arg("--data-root")

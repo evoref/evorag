@@ -3,8 +3,10 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::Arc;
+
+mod common;
 
 use evorag_core::import_v04::{ImportOptions, Imported, run};
 use evorag_store::import_v04::import_dir;
@@ -53,9 +55,7 @@ fn closed_port() -> String {
 fn evorag(dir: &Path, config: &str, args: &[&str], stdin: &str) -> Output {
     let cfg = dir.join("config.toml");
     std::fs::write(&cfg, config).expect("write the config");
-    let exe = std::env::var_os("NEXTEST_BIN_EXE_evorag")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into());
-    let mut child = Command::new(exe)
+    let mut child = common::evorag_command(dir)
         .arg("--config")
         .arg(&cfg)
         .arg("--data-root")
@@ -475,9 +475,7 @@ fn restore_refuses_a_backup_older_than_v05() {
     let empty = tmp.path().join("fresh");
     let cfg = tmp.path().join("config.toml");
     std::fs::write(&cfg, "").expect("write the config");
-    let exe = std::env::var_os("NEXTEST_BIN_EXE_evorag")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into());
-    let out = Command::new(exe)
+    let out = common::evorag_command(tmp.path())
         .arg("--config")
         .arg(&cfg)
         .arg("--data-root")

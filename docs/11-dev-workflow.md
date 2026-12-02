@@ -77,6 +77,7 @@ evorag/
 - 試験は時刻・乱数・ネットワークに依存させない。時刻は `Clock` の trait、ID は種を固定した生成器で注入する (02 §6)。
 - llama-server を使う試験は、応答を記録して再生する形 (09 §3.3) を既定にする。実際のサーバを使う試験は別の入口 (`cargo xtask live-llm`) で、明示したときだけ流す。
 - setup の既定の接続先の探索は、試験では `EVORAG_TEST_SETUP_CANDIDATES` (debug のビルドだけ) で差し替え、手元の llama-server に繋がない。
+- `evorag` の実行ファイルを起動する CLI の試験は、必ず `bins/evorag/tests/common` の `evorag_command` を使う。設定・データ根・状態のフォルダの環境変数 (`LOCALAPPDATA` / `HOME` / `XDG_*`) を試験用の一時フォルダに向け、利用者の本物のフォルダ (ログ・設定・データ) に触れない。使わない起動は `isolation_guard` が落とす。
 
 ## 6. コードレビューと CI の運用
 

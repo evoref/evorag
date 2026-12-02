@@ -3,8 +3,10 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::Arc;
+
+mod common;
 
 use evorag_store::lock::DataRootLock;
 use evorag_store::testutil::TempDir;
@@ -17,9 +19,7 @@ const CONFIG: &str = "[llm.chat]\nurl = \"http://127.0.0.1:9\"\n";
 fn evorag(dir: &Path, args: &[&str]) -> Output {
     let cfg = dir.join("config.toml");
     std::fs::write(&cfg, CONFIG).expect("write the config");
-    let exe = std::env::var_os("NEXTEST_BIN_EXE_evorag")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into());
-    Command::new(exe)
+    common::evorag_command(dir)
         .arg("--config")
         .arg(&cfg)
         .arg("--data-root")
