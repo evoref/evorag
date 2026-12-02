@@ -88,10 +88,15 @@ impl Ready {
         index_ids.extend(self.plan.ledgers.iter().filter_map(|l| l.body.segment));
         index_ids.sort_unstable();
         index_ids.dedup();
+        let key = inner
+            .facts_key
+            .key()
+            .ok_or("the forget key is unavailable")?;
         let made = evorag_memory::unit_forget_ops(
             r,
             &evorag_memory::UnitForgetWrite {
                 writes: &writes,
+                key,
                 forget: (self.id, &self.plan.directive),
                 ends: &self.ends,
                 turns: &self.plan.turns,

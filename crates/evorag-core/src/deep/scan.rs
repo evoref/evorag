@@ -174,6 +174,9 @@ struct Scope {
     key: Option<ForgetKey>,
     /// すべての忘れるの指示 (印を解いたものを含む) の `vks` (v0.4 の退避の事実と比べる)。
     vks: BTreeSet<ValueKey>,
+    /// 掃除できない台帳と隔離した台帳を消す判定に使う忘れるの指示 (`vks` を持ち、印を解いていないもの) があるか
+    /// (04 §7.2 の「掃除できない台帳」)。あれば、当て直しが隔離した台帳をすべて消すので、残りに数える。
+    deletes_unscrubbable: bool,
 }
 
 /// 忘れた値の残りの走査 (03 §10.1 の表の「忘れた値の残りの走査」)。`copy` はデータ根の写し ([`RootCopy`])、
@@ -228,6 +231,11 @@ pub fn forget_scan(
             .iter()
             .flat_map(|(_, b)| b.vks.iter().filter_map(|h| ValueKey::from_hex(h)))
             .collect(),
+        deletes_unscrubbable: evorag_memory::apply::deletes_unscrubbable(&DirectiveSet::new(
+            raw.iter().cloned(),
+            evorag_memory::redaction_marker(lang.as_str()),
+            str::to_owned,
+        )),
     };
     if key.is_some() && scope.scrub.is_none() {
         return Err(ScanError::Read("the ledgers could not be read".into()));
@@ -338,8 +346,9 @@ fn journal(source: &Path, s: &Scope) -> Leftovers {
     Leftovers { left, unknown: 0 }
 }
 
-/// (3) 台帳: すべての台帳を、台帳の掃除の関数に通して除く要素があるか ([`BackupScrub::leftover`])。読めない台帳と、
-/// 鍵が使えないときのすべての台帳は、確かめられないに数える。
+/// (3) 台帳: すべての台帳を、台帳の掃除の関数に通して除く要素があるか ([`BackupScrub::leftover`]。掃除できない
+/// 台帳は、当て直しが消す判定と同じ)。封筒を読めない台帳は、当て直しが消す (消す判定に使う忘れるの指示がある) なら
+/// 残りに、そうでなければ確かめられないに数える。鍵が使えないときのすべての台帳は、確かめられないに数える。
 fn ledgers(db: &dyn Records, s: &Scope) -> Result<Leftovers, String> {
     let mut out = Leftovers::default();
     db.each(KIND_PROPOSAL, &mut |x| {
@@ -349,6 +358,11 @@ fn ledgers(db: &dyn Records, s: &Scope) -> Result<Leftovers, String> {
                 Some(false) => {}
                 None => out.unknown += 1,
             },
+            (Read::Newer { .. } | Read::Corrupt { .. }, Some(scrub))
+                if scrub.deletes_unreadable() =>
+            {
+                out.left += 1;
+            }
             _ => out.unknown += 1,
         }
         true
@@ -506,8 +520,9 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// (6) `quarantine`: 伏せ字の記録のターンの隔離の記録を残りに数える。隔離した台帳の原文 (元の種類が `proposal`) は、
-/// 最も新しい忘れるより前に隔離したもの (その忘れるが消したはずのもの) を残りに、後に隔離したものを確かめられない
-/// に数える (中を読めないため)。読めない隔離の記録は確かめられないに数える。
+/// 消す判定に使う忘れるの指示があれば (当て直しがすべて消すので) 残りに数え、無ければ、最も新しい忘れるより前に
+/// 隔離したもの (その忘れるが消したはずのもの) を残りに、後に隔離したものを確かめられないに数える (中を読めない
+/// ため)。読めない隔離の記録は確かめられないに数える。
 fn quarantine(db: &dyn Records, s: &Scope) -> Result<Leftovers, String> {
     #[derive(serde::Deserialize)]
     struct Orig {
@@ -530,7 +545,7 @@ fn quarantine(db: &dyn Records, s: &Scope) -> Result<Leftovers, String> {
         {
             out.left += 1;
         } else if o.kind == KIND_PROPOSAL {
-            if s.latest.is_some_and(|l| q.id < l) {
+            if s.deletes_unscrubbable || s.latest.is_some_and(|l| q.id < l) {
                 out.left += 1;
             } else {
                 out.unknown += 1;

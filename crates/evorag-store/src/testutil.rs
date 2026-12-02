@@ -98,6 +98,21 @@ pub fn raw_put_envelope(data_root: &Path, env: &crate::Envelope) {
     tx.commit().expect("commit");
 }
 
+/// 閉じた DB に封筒を、配置の byte を `layout` に替えて直接書く (試験で、封筒を読めない記録 (知らない配置の新しい
+/// 版の記録) を作るため)。
+pub fn raw_put_envelope_layout(data_root: &Path, env: &crate::Envelope, layout: u8) {
+    let db = redb::Database::create(data_root.join(crate::DB_FILE)).expect("open db");
+    let tx = db.begin_write().expect("begin");
+    {
+        let mut t = tx.open_table(crate::store::RECORDS).expect("records");
+        let k = crate::store::record_key(&env.kind, env.id);
+        let mut v = env.encode(&k);
+        v[0] = layout;
+        t.insert(k.as_slice(), v.as_slice()).expect("insert");
+    }
+    tx.commit().expect("commit");
+}
+
 /// 閉じた DB に関係 (順向きと逆向きの行) を直接書く (試験だけ)。
 pub fn raw_put_link(data_root: &Path, from: evorag_types::Id, rel: &str, to: evorag_types::Id) {
     let key = |a, r: &str, b| {

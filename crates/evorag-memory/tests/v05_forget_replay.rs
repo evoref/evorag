@@ -81,7 +81,7 @@ impl Env {
     fn replay(&self) -> Replay {
         let key = key();
         let env = ForgetEnv {
-            key: &key,
+            key: Some(&key),
             marker: M,
             ids: &*self.ids,
             now: Timestamp::from_millis(T0 + 60_000),
@@ -410,12 +410,14 @@ fn the_unit_forget_remaps_the_long_input_ranges() {
     };
     let fid = env.ids.next_id();
     let writes = env.writes();
+    let forget_key = key();
     let made = {
         let tx = env.store.read().unwrap();
         unit_forget_ops(
             &tx,
             &UnitForgetWrite {
                 writes: &writes,
+                key: &forget_key,
                 forget: (fid, &d),
                 ends: &[],
                 turns: std::slice::from_ref(&red),
@@ -476,4 +478,83 @@ fn the_replay_remaps_the_long_input_ranges() {
     let moved = long_inputs(&env, turn);
     assert!(!env.replay().changed());
     assert_eq!(long_inputs(&env, turn), moved);
+}
+
+/// 元の種類が台帳の隔離の記録の数。
+fn quarantined_ledgers(env: &Env) -> usize {
+    #[derive(serde::Deserialize)]
+    struct Orig {
+        kind: String,
+    }
+    let mut n = 0;
+    env.store
+        .read()
+        .unwrap()
+        .for_each(evorag_store::KIND_QUARANTINE, |x| {
+            if let Read::Ok(e) = x
+                && e.body_as::<Orig>().is_ok_and(|o| o.kind == KIND_PROPOSAL)
+            {
+                n += 1;
+            }
+            true
+        })
+        .unwrap();
+    n
+}
+
+/// 当て直しが読んだ壊れた台帳は、書き手が当て直しの依頼の直前に隔離するので、依頼の中の削除は空振りし、隔離の記録
+/// (忘れた値を平文で持ちうる) が残る。コミットの後に [`quarantined_ledger_deletes`] を書くと消える (コアは、依頼の
+/// 結果の `quarantined` が 1 以上なら、忘れると当て直しのコミットの後にこれを書く)。
+///
+/// verifies: 04 §7.2 (掃除できない台帳の細目の (4)), 03 §8 (記録 1 件の破損)
+#[test]
+fn a_ledger_quarantined_by_the_replay_write_is_deleted_after_the_commit() {
+    let dir = TempDir::new("v05-forget-quarantine");
+    let ledger_id = {
+        let env = Env::open(dir.path());
+        let mut d = DirectiveBody::new(DirectiveOp::Forget);
+        d.entity = Some("self".into());
+        d.aspect = Some("residence".into());
+        d.vks = vec![value_key(&key(), "汐見坂").to_hex()];
+        d.norm = Some(1);
+        let (_, ops) = env.writes().directive(&d).unwrap();
+        env.write(ops);
+        let id = evorag_types::IdGen::next_id(&*env.ids);
+        let mut e = Envelope::new(id, KIND_PROPOSAL, 1, Timestamp::from_millis(T0), "0.5.0");
+        e.set_body(&serde_json::json!({"call": "topic_title", "title": "汐見坂の暮らし"}))
+            .unwrap();
+        env.write(vec![WriteOp::Put(e)]);
+        id
+    };
+    evorag_store::testutil::raw_corrupt_record(dir.path(), KIND_PROPOSAL, ledger_id);
+    let env = Env::open(dir.path());
+    let key = key();
+    let fenv = ForgetEnv {
+        key: Some(&key),
+        marker: M,
+        ids: &*env.ids,
+        now: Timestamp::from_millis(T0 + 60_000),
+    };
+    let replay = {
+        let tx = env.store.read().unwrap();
+        replay_forgets(&tx, &fenv).unwrap()
+    };
+    assert!(replay.deleted.contains(&ledger_id), "{:?}", replay.deleted);
+    let outcome = env
+        .writer
+        .submit_wait(WriteRequest::conversation(replay.ops))
+        .unwrap();
+    assert_eq!(outcome.quarantined, 1, "the writer quarantined it first");
+    assert_eq!(
+        quarantined_ledgers(&env),
+        1,
+        "the delete in the request missed it"
+    );
+    let ops = {
+        let tx = env.store.read().unwrap();
+        quarantined_ledger_deletes(&tx, M).unwrap()
+    };
+    assert!(!ops.is_empty());
+    env.write(ops);
+    assert_eq!(quarantined_ledgers(&env), 0);
 }

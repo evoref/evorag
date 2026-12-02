@@ -484,6 +484,9 @@ pub(crate) struct Census {
     pub(crate) to_call: usize,
     /// そのうち `needs_call` が真の区切りの数。
     pub(crate) needs_call: usize,
+    /// `v` がこの版より新しい台帳と、封筒を読めない新しい形の台帳の数 (あれば区切りの呼び出しを止める、04 §5.2.1 の
+    /// 「新しい版の台帳があるとき」)。
+    pub(crate) newer: usize,
 }
 
 /// 台帳と区切りを数える (`doctor`、何も書かない)。区切りの決め方と判定は [`read`] と同じ。読めなければ `None`。
@@ -495,7 +498,17 @@ pub(super) fn census(r: &ReadTxn<'_>, now_ms: i64, judge: &Judge<'_>) -> Option<
     let mut out = Census::default();
     // 区切りの呼び出しの台帳。型として読めない台帳は、有効でない台帳として数える (04 §5.2.1 の「台帳の読み方」)。
     r.for_each(KIND_PROPOSAL, |x| {
-        let Read::Ok(e) = x else { return true };
+        let e = match x {
+            Read::Ok(e) => e,
+            Read::Newer { .. } => {
+                out.newer += 1;
+                return true;
+            }
+            Read::Corrupt { .. } => return true,
+        };
+        if evorag_memory::is_newer_ledger(&e) {
+            out.newer += 1;
+        }
         let (variant, model_key, fallback, status, valid) = match read_ledger(&e) {
             Some(LedgerRead::Segment(l)) => {
                 let valid = ledger_valid(&l, &env.turn_rev, env.versions).is_valid();

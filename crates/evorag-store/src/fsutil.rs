@@ -148,7 +148,7 @@ pub fn rename_dir_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 
 /// 所有者だけが読み書きできるフォルダを、新しく 1 段だけ作る (親は作らない)。既にあれば `AlreadyExists` で失敗する
 /// (同じ名前のフォルダをほかが先に作った隙を、作った後に気付かずに使わないため、03 §12.4 の「書き方」)。権限は
-/// [`create_private_dir`] と同じ。作った後に権限を付けられなければ、作ったフォルダを消してから失敗を返す。
+/// [`create_private_dir`] と同じ。
 ///
 /// # Errors
 ///
@@ -323,14 +323,7 @@ mod imp {
 
     pub fn create_private_dir_new(p: &Path) -> io::Result<()> {
         std::fs::create_dir(p)?;
-        let r = std::path::absolute(p)
-            .and_then(|abs| wide(&abs))
-            .and_then(|w| crate::winacl::restrict(&w, true));
-        if r.is_err() {
-            // 作ったばかりの空のフォルダを、権限を付けないまま残さない。
-            let _ = std::fs::remove_dir(p);
-        }
-        r
+        crate::winacl::restrict(&wide(&std::path::absolute(p)?)?, true)
     }
 
     pub fn is_link_or_reparse_point(meta: &std::fs::Metadata) -> bool {
@@ -551,12 +544,7 @@ mod imp {
 
     pub fn create_private_dir_new(p: &Path) -> io::Result<()> {
         std::fs::DirBuilder::new().mode(0o700).create(p)?;
-        let r = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
-        if r.is_err() {
-            // 作ったばかりの空のフォルダを、権限を付けないまま残さない。
-            let _ = std::fs::remove_dir(p);
-        }
-        r
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))
     }
 
     pub fn is_lock_error(e: &io::Error) -> bool {

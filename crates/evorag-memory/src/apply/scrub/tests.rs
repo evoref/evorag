@@ -587,6 +587,230 @@ fn raw_ledgers_are_scanned_whole() {
     );
 }
 
+/// 値を持たない新しい版の区切りの台帳 (よくある形。項目の名前・ID・ハッシュ・選び方の文字列を持つ)。`extra` は
+/// 本体に足す項目。
+fn newer_envelope(v: u32, extra: serde_json::Value) -> Envelope {
+    let mut body = serde_json::json!({
+        "call": "segment",
+        "segment": "0193a8c2-7f10-7000-8000-000000001111",
+        "schema": 2,
+        "variant": "default",
+        "model_key": "local-model",
+        "build_info": "b5432 (1a2b3c4)",
+        "sentences": [
+            {"s": 1, "turn": "0193a8c2-7f10-7000-8000-000000002222", "rev": 0, "start": 0, "end": 10},
+        ],
+        "inputs": {
+            "input_hash": "9f2c1e7a3b4d5c6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6",
+            "refs": [{"turn": "0193a8c2-7f10-7000-8000-000000003333", "rev": 0}],
+            "forgets_seen": "0193a8c2-7f10-7000-8000-00000000eeee",
+        },
+        "output": {"keys": ["京都の暮らし"], "units": [
+            {"s": 1, "l": "world", "e": "self", "a": "residence", "v": "京都", "m": "fact", "tn": "current", "old": "", "when": ""},
+        ]},
+        "status": "complete",
+        "attempts": 1,
+        "tokens": {"input": 2000, "output": 600, "ms": 8132},
+        "scrubbed": 0,
+        "failed_parts": 0,
+    });
+    if let (serde_json::Value::Object(b), serde_json::Value::Object(x)) = (&mut body, extra) {
+        b.extend(x);
+    }
+    let mut e = Envelope::new(
+        id(60),
+        "proposal",
+        v,
+        evorag_types::Timestamp::from_millis(0),
+        "0.6.0",
+    );
+    e.set_body(&body).expect("body");
+    e
+}
+
+/// 生の走査は、項目の名前・固定の項目 (`variant`・`model_key`・`build_info`・`status`・番号)・ID・16 進のハッシュの
+/// 部分文字列では当てない (値を持たない台帳を消さない)。知らない項目は名前も値も見る。単位の候補の値は見る。
+///
+/// verifies: 04 §7.2 (掃除できない台帳の細目の (2)。値を持たない台帳を消さない)
+#[test]
+fn the_raw_scan_ignores_names_fixed_fields_ids_and_hashes() {
+    // 型として読めない形 (`sentences` が並びでない) にして、生の走査に回す。
+    let raw = |extra: serde_json::Value| {
+        let mut x = serde_json::json!({"sentences": "packed"});
+        if let (serde_json::Value::Object(a), serde_json::Value::Object(b)) = (&mut x, extra) {
+            a.extend(b);
+        }
+        newer_envelope(1, x)
+    };
+    let none = raw(serde_json::json!({}));
+    for v in [
+        "32", "8", "Ken", "Ian", "Dad", "Ace", "1990", "Default", "default", "Kyoto", "complete",
+        "segment", "world", "fact", "current", "qwen3", "b5432", "1111", "ab",
+    ] {
+        let s = set(vec![(10, forget(v, &[]))]);
+        assert_eq!(scan_raw_ledger(&K, &s, &none), RawLedger::Keep, "{v}");
+    }
+    let s = set(vec![(10, forget("京都", &[]))]);
+    assert_eq!(scan_raw_ledger(&K, &s, &none), RawLedger::Delete, "a value");
+    let s = set(vec![(10, forget("Ken", &[]))]);
+    assert_eq!(
+        scan_raw_ledger(&K, &s, &raw(serde_json::json!({"speaker": "Ken"}))),
+        RawLedger::Delete,
+        "the value of an unknown field"
+    );
+    assert_eq!(
+        scan_raw_ledger(&K, &s, &raw(serde_json::json!({"Ken": 1}))),
+        RawLedger::Delete,
+        "the name of an unknown field"
+    );
+    assert_eq!(
+        scan_raw_ledger(
+            &K,
+            &s,
+            &raw(serde_json::json!({"output": {"titles": ["Ken の話"]}}))
+        ),
+        RawLedger::Delete,
+        "an unknown section"
+    );
+}
+
+/// 数字だけの値 (カード番号・口座番号の形) は、値の位置でも知らない項目でも外さずに走査する (16 進の形の文字列を
+/// 外すのは、知らない項目の中の UUID の形と、32 文字以上で a〜f を含むものだけ)。
+///
+/// verifies: 04 §7.2 (掃除できない台帳の細目の (2)), 04 §7.8
+#[test]
+fn digit_only_values_are_scanned() {
+    let card = "4111111111111111";
+    let account = "12345678901234567890123456789012";
+    let raw = |extra: serde_json::Value| {
+        let mut x = serde_json::json!({"sentences": "packed"});
+        if let (serde_json::Value::Object(a), serde_json::Value::Object(b)) = (&mut x, extra) {
+            a.extend(b);
+        }
+        newer_envelope(1, x)
+    };
+    for v in [card, account] {
+        let s = set(vec![(10, forget(v, &[]))]);
+        let unit = serde_json::json!({"output": {"keys": [v], "units": [
+            {"s": 1, "l": "world", "e": "self", "a": "card", "v": v, "m": "fact", "tn": "current", "old": "", "when": ""},
+        ]}});
+        assert_eq!(
+            scan_raw_ledger(&K, &s, &raw(unit)),
+            RawLedger::Delete,
+            "{v}"
+        );
+        assert_eq!(
+            scan_raw_ledger(&K, &s, &raw(serde_json::json!({"card": v}))),
+            RawLedger::Delete,
+            "{v} in an unknown field"
+        );
+    }
+    // 知らない項目の中の UUID と、a〜f を含む 32 文字以上の 16 進は外す。
+    let s = set(vec![(10, forget("32", &[]))]);
+    let hashes = serde_json::json!({
+        "topic": "0193a8c2-7f10-7000-8032-000000003232",
+        "prompt_hash": "32aa32bb32cc32dd32ee32ff3232323232aa32bb",
+    });
+    assert_eq!(scan_raw_ledger(&K, &s, &raw(hashes)), RawLedger::Keep);
+}
+
+/// 新しい版の台帳の試しの掃除でも、知らない項目と知らない節は生の走査と同じ除外で当てる (項目の名前・ID・ハッシュ
+/// で消さない)。知らない項目の値と、型の決まった値は当てる。
+///
+/// verifies: 04 §7.2 (掃除できない台帳の細目の (1) の (b))
+#[test]
+fn the_trial_scrub_of_newer_ledgers_ignores_ids_and_hashes_in_unknown_fields() {
+    let extra = serde_json::json!({
+        "topic": "0193a8c2-7f10-7000-8032-000000003232",
+        "prompt_hash": "32aa32bb32cc32dd32ee32ff3232323232aa32bb",
+        "speaker": "Ken",
+        "output_v2": {"titles": ["夕凪の話"]},
+    });
+    let e = newer_envelope(2, extra);
+    let body: LedgerBody = e.body_as().expect("readable");
+    let t = texts(&[
+        (body.sentences[0].turn, 0, "私は京都に住んでいます。"),
+        (body.inputs.refs[0].turn, 0, "そうですか。"),
+    ]);
+    let judge = |v: &str| {
+        judge_newer_ledger(
+            &e,
+            &body,
+            &ScrubContext {
+                key: &K,
+                directives: &set(vec![(10, forget(v, &[]))]),
+                first_turn: body.segment,
+                texts: &t,
+            },
+        )
+        .expect("judged")
+    };
+    assert_eq!(judge("32"), RawLedger::Keep, "IDs and hashes");
+    assert_eq!(
+        judge("prompt"),
+        RawLedger::Delete,
+        "an unknown name is scanned"
+    );
+    assert_eq!(judge("Ken"), RawLedger::Delete, "an unknown value");
+    assert_eq!(judge("夕凪"), RawLedger::Delete, "an unknown section");
+    assert_eq!(judge("京都"), RawLedger::Delete, "a typed value");
+}
+
+/// 印を解いた忘れるの指示は、掃除できない台帳を消す判定に使わない (根拠のターンを読めず、印を解いた後に言い直した
+/// 値の台帳まで消してしまうため)。
+///
+/// verifies: 04 §7.2 (掃除できない台帳の細目の (3)), 04 §7.5 (unblock), AC-FR-318-3
+#[test]
+fn unblocked_forgets_do_not_delete_unscrubbable_ledgers() {
+    let e = newer_envelope(1, serde_json::json!({"sentences": "packed"}));
+    let mut unblock = DirectiveBody::new(DirectiveOp::Unblock);
+    unblock.target = Some(id(10));
+    let s = set(vec![(10, forget("京都", &[])), (20, unblock)]);
+    assert!(!deletes_unscrubbable(&s));
+    assert_eq!(scan_raw_ledger(&K, &s, &e), RawLedger::Keep);
+    let s = set(vec![(10, forget("京都", &[]))]);
+    assert!(deletes_unscrubbable(&s));
+    assert_eq!(scan_raw_ledger(&K, &s, &e), RawLedger::Delete);
+}
+
+/// `v` が新しいが型として読める台帳は、試しに掃除して、除く要素があるときだけ消す (書き戻さない)。値を持たない
+/// 台帳は、短い値の忘れるでも残る。
+///
+/// verifies: 04 §7.2 (掃除できない台帳の細目の (1) の (b))
+#[test]
+fn newer_ledgers_are_judged_by_a_trial_scrub() {
+    let e = newer_envelope(2, serde_json::json!({}));
+    let body: LedgerBody = e.body_as().expect("readable");
+    let t = texts(&[
+        (body.sentences[0].turn, 0, "私は京都に住んでいます。"),
+        (body.inputs.refs[0].turn, 0, "そうですか。"),
+    ]);
+    let judge = |s: &DirectiveSet| {
+        judge_newer_ledger(
+            &e,
+            &body,
+            &ScrubContext {
+                key: &K,
+                directives: s,
+                first_turn: body.segment,
+                texts: &t,
+            },
+        )
+        .expect("judged")
+    };
+    for v in ["32", "Ken", "Default", "Ian", "8"] {
+        assert_eq!(
+            judge(&set(vec![(10, forget(v, &[]))])),
+            RawLedger::Keep,
+            "{v}"
+        );
+    }
+    assert_eq!(
+        judge(&set(vec![(10, forget("京都", &[]))])),
+        RawLedger::Delete
+    );
+}
+
 /// 決まった種から作る、小さな擬似乱数 (性質を多くの入力で確かめるため)。
 struct Lcg(u64);
 

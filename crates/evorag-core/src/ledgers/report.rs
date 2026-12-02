@@ -99,5 +99,6 @@ fn census(r: &ReadTxn<'_>, n: snapshot::Census) -> LedgerCensus {
         closed_without_ledger: n.closed_without_ledger,
         remaining: n.to_call,
         needs_call: n.needs_call,
+        newer: n.newer,
     }
 }

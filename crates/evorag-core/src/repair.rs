@@ -21,7 +21,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use evorag_memory::{ForgetEnv, ForgetKey, journal_cuts, redaction_marker, replay_forgets};
+use evorag_memory::{ForgetEnv, journal_cuts, redaction_marker, replay_forgets};
 use evorag_store::{
     OpenError, OpenOptions, ReadOnlyReason, Repaired, Store, WriteOp, WriteRequest, Writer,
     WriterHandle, meta,
@@ -189,7 +189,7 @@ fn replay(
 ) -> Result<ForgetsReplayed, RepairError> {
     let lang = language(store, o.prompt_language).as_str();
     let marker = redaction_marker(lang);
-    // 鍵が使えなければ (03 §3.1.1)、どの値の鍵にも当たらない置き換えの鍵 (すべて 0) で当て直す。
+    // 鍵が使えなければ (03 §3.1.1)、値の鍵で当てる部分だけを飛ばして当て直す。
     let key = crate::forget_key::ensure(store, None)
         .ok()
         .and_then(|k| k.key().cloned());
@@ -197,7 +197,6 @@ fn replay(
         key_missing: key.is_none(),
         ..ForgetsReplayed::default()
     };
-    let key = key.unwrap_or_else(|| ForgetKey::from_bytes([0; 32]));
     let replayed = {
         let r = store.read().map_err(|e| RepairError::Read(e.to_string()))?;
         let has_forgets = evorag_memory::latest_forget(&r)
@@ -205,7 +204,7 @@ fn replay(
             .is_some();
         out.key_missing &= has_forgets;
         let env = ForgetEnv {
-            key: &key,
+            key: key.as_ref(),
             marker,
             ids: &*o.ids,
             now: o.clock.now(),

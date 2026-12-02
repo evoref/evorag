@@ -387,9 +387,15 @@ async fn run_inner(inner: &Arc<Inner>, generation: u64, busy: &mut bool) -> Opti
         return None;
     }
     let version = state(inner).version;
-    // `memory.forget_key` が使えなければ、区切りだけを決めて呼ばない (03 §3.1.1 のフェイルクローズ)。
+    // `memory.forget_key` が使えなければ、区切りだけを決めて呼ばない (03 §3.1.1 のフェイルクローズ)。台帳に新しい
+    // 版の記録がある根 (巻き戻し) では、台帳を新しく書けない (03 §4.2 の規則 6) ので、呼んでも捨てることになり、
+    // 呼び出しを繰り返すため、区切りだけを決めて呼ばない (04 §5.2.1 の「新しい版の台帳があるとき」)。
+    let blocked = inner.store.creation_blocked(evorag_memory::KIND_PROPOSAL);
+    if blocked {
+        tracing::debug!("ledgers of a newer version are present; segment calls wait");
+    }
     let call = match crate::memory_role::resolve(inner).1 {
-        MemoryRoute::Call(c) if inner.facts_key.key().is_some() => {
+        MemoryRoute::Call(c) if inner.facts_key.key().is_some() && !blocked => {
             let key = Target::of(&c).halt_key();
             let mut st = state(inner);
             if halted_for(st.halted.as_ref(), &key) {

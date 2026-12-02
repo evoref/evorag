@@ -303,19 +303,9 @@ pub struct Prepared {
     /// 確かめたときの、写しを修復しても読めない外の退避。
     unreadable: Vec<PathBuf>,
     now_ms: i64,
-    /// 残った一時の写しを探す置き場所 (`None` なら OS の一時のフォルダ、03 §2.3)。
-    temp_copies: Option<PathBuf>,
 }
 
 impl Prepared {
-    /// 試験だけ: 残った一時の写し (03 §2.3) を、OS の一時のフォルダの代わりに `base` で探す。
-    #[doc(hidden)]
-    #[must_use]
-    pub fn temp_copies_in(mut self, base: &Path) -> Self {
-        self.temp_copies = Some(base.to_path_buf());
-        self
-    }
-
     /// 消す対象 (今の根か、古い根の今の場所)。[`Prepared::target_exists`] が偽なら、もう無い。
     #[must_use]
     pub fn target(&self) -> &Path {
@@ -387,14 +377,8 @@ impl Prepared {
             backup_dir_inside,
             protect,
             now_ms,
-            temp_copies,
             ..
         } = self;
-        // 異常終了で OS の一時のフォルダに残った、データ根の写しを消す (03 §2.3。消せなくても止めない)。
-        match &temp_copies {
-            Some(base) => crate::temp_copy::remove_leftovers_in(base),
-            None => crate::temp_copy::remove_leftovers(),
-        };
         let mut ids = BTreeSet::new();
         let mut folders: Vec<(PathBuf, Option<DataRootLock>, Ident)> = Vec::new();
         if let Some(Found { lock, id, ident }) = found {
@@ -568,7 +552,6 @@ pub fn prepare(opts: &ResetOptions<'_>) -> Result<Prepared, ResetError> {
         inside,
         unreadable: scan.unreadable,
         now_ms: opts.now_ms,
-        temp_copies: None,
     })
 }
 

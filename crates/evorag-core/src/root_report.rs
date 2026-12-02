@@ -64,6 +64,9 @@ pub struct LedgerCensus {
     pub remaining: usize,
     /// そのうち `needs_call` が真の区切りの数 (残りは呼び直しの job の区切り)。
     pub needs_call: usize,
+    /// 新しい版の台帳の数 (`v` がこの版より新しいものと、封筒を読めない新しい形のもの)。1 以上なら、この版は台帳を
+    /// 書けないので区切りの呼び出しを止めている (04 §5.2.1 の「新しい版の台帳があるとき」)。
+    pub newer: usize,
 }
 
 /// 選択 1 つの台帳の数。
