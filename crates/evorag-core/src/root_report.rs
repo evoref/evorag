@@ -8,7 +8,7 @@
 //! - どの単位にも当たらなかった取り込みの private の数 ([`ImportedPrivates`]。04 §7.5)。
 //! - 欠けた組のジャーナルの行の数 (`meta` の `journal.partial_groups`、[`partial_group_records`]。03 §6)。
 //! - 導出の指紋が合うか ([`DeriveRecord`])。導き直さずに、今の台帳と指示の成分から指紋を求めて記録と比べる
-//!   (`doctor --deep` と同じ比べ方と選択)。
+//!   (`doctor --deep` と同じ比べ方と選択)。最後の導出で数えた理由の件数 ([`DeriveCounts`]。04 §5.3) も、記録から読む。
 //!
 //! 段と残りの区切りは、導出の記録にある選択 (無ければ区切りの呼び出しの役割の記録のモデル) で数える (llama-server に
 //! 繋がないため。次の起動で呼ぶ先が変われば、数も変わりうる)。
@@ -33,13 +33,33 @@ pub struct RootReport {
 }
 
 /// 導出の指紋の照合 (03 §3.1.1 の `memory.derive_fingerprint`)。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeriveRecord {
     pub fingerprint: FingerprintState,
     /// 比べた選択の出どころ。
     pub basis: SelectionBasis,
     /// 記録した選択のモデルが、区切りの呼び出しの役割の記録の今のモデルと違う (次の起動で導き直す)。
     pub selection_changed: bool,
+    /// 最後の導出で数えた理由の件数 (記録が無い・読めなければ `None`)。
+    pub counts: Option<DeriveCounts>,
+}
+
+/// 最後の導出で数えた理由の件数 (04 §5.3 の「数えた理由」。導出の記録に指紋と一緒に書いたものを読むだけで、導き
+/// 直さない)。理由の名前 (04 §5.3 の「数えた理由の名前」) と数だけで、値と本文を持たない。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeriveCounts {
+    /// 書いた単位の数。
+    pub units: usize,
+    /// 関門で捨てた候補 (理由 → 数。04 §5.2)。
+    pub gates: BTreeMap<String, usize>,
+    /// 関門を通ったが別に数えた候補。
+    pub notes: BTreeMap<String, usize>,
+    /// 訂正の関門と効き方 (04 §6)。
+    pub corrections: BTreeMap<String, usize>,
+    /// 畳み (04 §5.3)。
+    pub fold: BTreeMap<String, usize>,
+    /// 読むときの型が合わずに捨てた台帳の要素の数。
+    pub mismatched: usize,
 }
 
 /// 台帳の数と区切りの数 (04 §5.2.1)。

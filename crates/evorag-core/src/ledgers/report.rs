@@ -50,6 +50,7 @@ pub(crate) fn report(
             fingerprint: c.fingerprint,
             basis: c.basis,
             selection_changed: c.selection_changed,
+            counts: c.counts,
         }),
         ledgers,
         imported_privates,

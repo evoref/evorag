@@ -170,6 +170,18 @@ impl RecordedCounts {
             mismatched: c.mismatched,
         }
     }
+
+    /// `doctor` に示す形にする (名前と数だけ)。
+    fn into_report(self, units: usize) -> crate::root_report::DeriveCounts {
+        crate::root_report::DeriveCounts {
+            units,
+            gates: self.gates,
+            notes: self.notes,
+            corrections: self.corrections,
+            fold: self.fold,
+            mismatched: self.mismatched,
+        }
+    }
 }
 
 fn recorded(r: &ReadTxn<'_>) -> Option<Recorded> {
@@ -428,6 +440,8 @@ pub(super) struct OfflineCheck {
     pub(super) basis: crate::deep::SelectionBasis,
     pub(super) fingerprint: crate::deep::FingerprintState,
     pub(super) selection_changed: bool,
+    /// 記録した、最後の導出で数えた理由の件数 (記録が無ければ `None`)。
+    pub(super) counts: Option<crate::root_report::DeriveCounts>,
 }
 
 /// [`OfflineCheck`] を求める。何も書かない。台帳か指示の件数を読めなければ `None`。
@@ -442,6 +456,7 @@ pub(super) fn offline_check(r: &ReadTxn<'_>, memory_configured: bool) -> Option<
         fingerprint: fingerprint_state(rec.as_ref(), &now),
         selection_changed: basis == SelectionBasis::Recorded
             && choice.intended_model() != role_model,
+        counts: rec.map(|x| x.counts.into_report(x.units)),
         choice,
         basis,
     })
