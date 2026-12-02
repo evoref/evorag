@@ -5,7 +5,8 @@
 //!
 //! - [`Day`]: 見本の会話 `tests/bench/day-v0.5.toml` (時刻どおりに書くための絶対時刻と、ファイルの SHA-256)。
 //! - [`Ops`]: 操作の注入の列 `tests/bench/day-v0.5-ops.toml` (splitmix64 と十分位の補間で生成し直して一致を
-//!   確かめ、`count` より先も同じ種で続ける)。
+//!   確かめ、`count` より先も同じ種で続ける)。注入の回は [`OPS_SEEDS`] 個の種で流す ([`Ops::for_seed`])。
+//! - [`pool`]・[`judge`]: 注入の回の行を合計し、起点と比べる。種の欠けた記録と、古い形 (種 1 つ) の起点は断る。
 //! - [`Counter`]・[`Counting`]: `LlmClient` を包んで数える。chat の要求 (応答と memory の役割) の数・`usage` と
 //!   `timings` のトークン数・要求ごとの壁時計の時間・要求が飛んでいる時間 (注入の時計)・止めた要求と、そのうち
 //!   出力を台帳 (`partial`) に残したもの。埋め込み・リランク・`/tokenize` は別に数える (BM-108 の数には入れない)。
@@ -50,6 +51,12 @@ pub const DAY_FILE: &str = "tests/bench/day-v0.5.toml";
 pub const OPS_FILE: &str = "tests/bench/day-v0.5-ops.toml";
 /// 起点の記録の既定の場所 (ワークスペースの根からの相対、09 §5.1 の「比べるもの」)。
 pub const BASELINE_FILE: &str = "docs/perf/0.5.0/baseline/BM-108.json";
+/// 注入の回の数。k 回目 (0 から) の種は `seed + k` (09 §5.1。計測の前に決めた値で、結果を見て変えない)。
+pub const OPS_SEEDS: usize = 10;
+/// 記録の行の `mode`: 止めずに流した回・注入の回 (種ごと)・注入の回の合計。
+pub const MODE_UNINTERRUPTED: &str = "uninterrupted";
+pub const MODE_OPS: &str = "ops";
+pub const MODE_POOLED: &str = "ops_pooled";
 /// 判定 (AC-NFR-108-1): 生成トークンは起点の 1/2 以下、捨てた ÷ 始めたは 10% 以下。
 pub const MAX_GENERATED_RATIO: f64 = 0.5;
 pub const MAX_DISCARD_RATE: f64 = 0.10;
@@ -58,7 +65,7 @@ pub const TIME_TARGET_CHAT: f64 = 0.5;
 pub const TIME_TARGET_MEMORY: f64 = 1.0 / 3.0;
 
 /// 道具の版の印: エンジンに依らない部品 (このファイルと走らせる側の `live_background.rs`) の SHA-256。起点と
-/// 新しい版で同じ道具を当てたことを、記録で比べられるように (エンジンの口 `engine.rs` は含めない)。
+/// 新しい版で同じ道具を当てたことを確かめられるように (エンジンの口 `engine.rs` は含めない。09 §5.1 の「判定」)。
 pub fn tool_sha256() -> String {
     let mut h = Sha256::new();
     h.update(include_str!("mod.rs").as_bytes());
@@ -278,6 +285,8 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ops {
     pub seed: u64,
+    /// 注入の回の数 (ファイルの `seeds`。[`OPS_SEEDS`] と同じであることを [`Self::check`] で確かめる)。
+    pub seeds: usize,
     pub count: usize,
     pub quantiles_ms: Vec<u64>,
     pub provisional: bool,
@@ -318,6 +327,7 @@ impl Ops {
         }
         Ok(Self {
             seed: int("seed")?,
+            seeds: usize::try_from(int("seeds")?).map_err(|e| e.to_string())?,
             count: usize::try_from(int("count")?).map_err(|e| e.to_string())?,
             quantiles_ms,
             provisional: v
@@ -349,6 +359,7 @@ impl Ops {
     pub fn fixed(run_ms: Vec<u64>) -> Self {
         Self {
             seed: 0,
+            seeds: OPS_SEEDS,
             count: run_ms.len(),
             quantiles_ms: Vec::new(),
             provisional: true,
@@ -366,8 +377,26 @@ impl Ops {
         self
     }
 
-    /// ファイルの列 (`run_ms`) が、種と十分位から生成し直した `count` 個と同じか。
+    /// k 回目 (0 から) の注入の回の列: 種 `seed + k` から、同じ手順と同じ十分位で生成する (k = 0 はファイルの列の
+    /// まま)。決まった列 ([`Self::fixed`]) は、種だけを替えて同じ列を使う。
+    #[must_use]
+    pub fn for_seed(&self, k: usize) -> Self {
+        let mut ops = self.clone();
+        ops.seed += k as u64;
+        if k > 0 && !self.fixed {
+            ops.listed = generate(ops.seed, &ops.quantiles_ms, ops.count);
+        }
+        ops
+    }
+
+    /// ファイルの列 (`run_ms`) が、種と十分位から生成し直した `count` 個と同じで、回の数が決めた数か。
     pub fn check(&self) -> Result<(), String> {
+        if self.seeds != OPS_SEEDS {
+            return Err(format!(
+                "seeds is {} but BM-108 runs {OPS_SEEDS} injection seeds (09 §5.1)",
+                self.seeds
+            ));
+        }
         let again = generate(self.seed, &self.quantiles_ms, self.count);
         if self.listed.len() != self.count {
             return Err(format!(
@@ -404,6 +433,7 @@ impl Ops {
             "file": file,
             "sha256": self.sha256,
             "seed": self.seed,
+            "seeds": self.seeds,
             "count": self.count,
             "quantiles_ms": self.quantiles_ms,
             "provisional": self.provisional,
@@ -857,7 +887,7 @@ impl Summary {
         }
     }
 
-    /// 記録の 1 行 (`runs` の要素)。
+    /// 記録の 1 行 (`runs` の要素。注入の回の `seed` は走らせる側が足す)。
     pub fn record(&self, config: &str, mode: &str, wall_ms: u64, settled: bool) -> Value {
         json!({
             "config": config,
@@ -914,96 +944,318 @@ pub async fn server_record(client: &dyn LlmClient) -> Value {
     }
 }
 
-/// 1 行の鍵 (同じ構成・同じ流し方・同じ memory のモデルの行を、前の記録から置き換える)。
-fn run_key(run: &Value) -> (String, String, String) {
+/// 構成の鍵 (構成の名前と memory のモデル)。
+fn config_key(run: &Value) -> (String, String) {
     let s = |v: &Value| v.as_str().unwrap_or_default().to_owned();
-    (
-        s(&run["config"]),
-        s(&run["mode"]),
-        s(&run["memory_model_fp"]),
-    )
+    (s(&run["config"]), s(&run["memory_model_fp"]))
 }
 
-/// 前の記録 `previous` (同じ `id` とエンジンのもの) の行のうち、`runs` に同じ鍵の無い行を残して足す (memory の
-/// 役割のモデルを替えて流し直しても、前の構成の行を失わないため)。
-pub fn merge_runs(previous: Option<&Value>, engine: &str, runs: Vec<Value>) -> Vec<Value> {
-    let keys: BTreeSet<_> = runs.iter().map(run_key).collect();
-    let mut out: Vec<Value> = previous
-        .filter(|p| p["id"] == "BM-108" && p["engine"] == engine)
-        .and_then(|p| p["runs"].as_array())
-        .map(|old| {
-            old.iter()
-                .filter(|r| !keys.contains(&run_key(r)))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    out.extend(runs);
-    out
+fn chat_key() -> (String, String) {
+    ("chat".to_owned(), String::new())
 }
 
-/// 起点 `baseline` と比べた判定 (AC-NFR-108-1)。生成トークンは chat の構成の行 (どちらの流し方も) で起点の
-/// chat の構成の同じ流し方の行と比べ、捨てた率は chat の構成の注入の行で見る。時間 (要求の時間の和) は記録だけ
-/// (目標: chat で 1/2、memory で 1/3)。起点が無い・同じエンジンの記録なら `None`。
-pub fn judge(runs: &[Value], engine: &str, baseline: &Value) -> Option<Value> {
-    if baseline["id"] != "BM-108" || baseline["engine"] == engine {
-        return None;
+fn runs_of(record: &Value) -> &[Value] {
+    record["runs"].as_array().map_or(&[], Vec::as_slice)
+}
+
+/// 今の記録 `current` の行に、前の記録 `previous` (同じ `id`・エンジン・見本・注入の列のもの) の行のうち、`current` が
+/// 流していない構成の行を足す (memory の役割のモデルを替えて流し直しても、前の構成の行を失わないため)。流した構成の
+/// 行はまとめて置き換える (一部の種だけを差し替えない、09 §5.1)。
+pub fn merge_runs(previous: Option<&Value>, current: &Value) -> Vec<Value> {
+    let runs = runs_of(current);
+    let keys: BTreeSet<_> = runs.iter().map(config_key).collect();
+    previous
+        .filter(|p| p["id"] == "BM-108" && p["engine"] == current["engine"])
+        .filter(|p| same_inputs(p, current).is_ok())
+        .map_or(&[][..], runs_of)
+        .iter()
+        .filter(|r| !keys.contains(&config_key(r)))
+        .chain(runs)
+        .cloned()
+        .collect()
+}
+
+/// 記録 `other` が、`current` と同じ見本・同じ注入の列 (種・回の数・十分位)・同じ道具・同じモデルで流したものか。
+/// memory の役割のモデルは見ない (起点と違うのが目的なので、09 §5.1)。
+fn same_inputs(other: &Value, current: &Value) -> Result<(), String> {
+    if other["ops"]["seeds"].is_null() {
+        return Err(format!(
+            "it is an old single-seed record (no ops.seeds); run it again with this tool \
+             ({OPS_SEEDS} injection seeds, 09 §5.1)"
+        ));
     }
-    let base_runs = baseline["runs"].as_array()?;
-    let base = |mode: &str| {
-        base_runs
-            .iter()
-            .find(|r| r["config"] == "chat" && r["mode"] == mode)
+    for (part, key) in [
+        ("ops", "seed"),
+        ("ops", "seeds"),
+        ("ops", "quantiles_ms"),
+        ("sample", "sha256"),
+    ] {
+        let (a, b) = (&other[part][key], &current[part][key]);
+        if a != b {
+            return Err(format!("its {part}.{key} is {a}, this run has {b}"));
+        }
+    }
+    let (a, b) = (&other["tool_sha256"], &current["tool_sha256"]);
+    if a != b || b.is_null() {
+        return Err(format!("its tool_sha256 is {a}, this run has {b}"));
+    }
+    for role in ["chat", "embed", "rerank"] {
+        let (a, b) = (&other["models"][role], &current["models"][role]);
+        // 埋め込みとリランカーは、どちらの記録にも無ければよい。
+        if role != "chat" && a.is_null() && b.is_null() {
+            continue;
+        }
+        for key in ["model_fp", "build_info", "n_ctx"] {
+            let (a, b) = (&a[key], &b[key]);
+            // サーバの情報を読めなかった記録 (どちらも null) は、同じと確かめられないので断る。
+            if a != b || b.is_null() {
+                return Err(format!("its models.{role}.{key} is {a}, this run has {b}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 合計する欄 (注入の回の行の数えたもの)。
+const POOLED_FIELDS: [&str; 15] = [
+    "calls",
+    "completed",
+    "stopped",
+    "kept_partial",
+    "discarded",
+    "dropped_other",
+    "errors",
+    "prompt_tokens",
+    "processed_tokens",
+    "generated_tokens",
+    "estimated_calls",
+    "llm_ms",
+    "busy_ms",
+    "wall_ms",
+    "injections",
+];
+
+/// 注入の回の行 `rows` (1 つの構成の、種ごとの行) を合計した行を作る。`ops` は記録の `ops` ([`Ops::record`])。
+/// 率は合計どうしの比 (種ごとの率の平均ではない)。
+///
+/// # Errors
+///
+/// 種が `seed` から続く [`OPS_SEEDS`] 個とちょうど 1 行ずつ合わない (欠け・重複・別の種) か、数えた欄が無いとき。
+pub fn pool(rows: &[&Value], ops: &Value) -> Result<Value, String> {
+    let first_seed = ops["seed"].as_u64().ok_or("ops.seed is missing")?;
+    let expected: Vec<u64> = (first_seed..).take(OPS_SEEDS).collect();
+    let mut rows = rows.to_vec();
+    rows.sort_by_key(|r| r["seed"].as_u64());
+    let found: Vec<Option<u64>> = rows.iter().map(|r| r["seed"].as_u64()).collect();
+    if !found.iter().copied().eq(expected.iter().copied().map(Some)) {
+        return Err(format!(
+            "the injection runs must have one row for each of the seeds {expected:?} \
+             (no seed may be dropped or replaced, 09 §5.1), found {found:?}"
+        ));
+    }
+    let field = |r: &Value, name: &str| {
+        r[name]
+            .as_u64()
+            .ok_or_else(|| format!("seed {}: {name} is missing", r["seed"]))
     };
-    let ratio = |a: &Value, b: &Value| match (a.as_f64(), b.as_f64()) {
+    let by_seed = rows
+        .iter()
+        .map(|r| field(r, "injections"))
+        .collect::<Result<Vec<u64>, String>>()?;
+    let unsettled: Vec<&Value> = rows
+        .iter()
+        .filter(|r| r["settled"] != true)
+        .map(|r| &r["seed"])
+        .collect();
+    let mut out = json!({
+        "mode": MODE_POOLED,
+        "seeds": expected,
+        "settled": unsettled.is_empty(),
+        "unsettled_seeds": unsettled,
+        "injections_by_seed": by_seed,
+    });
+    for name in POOLED_FIELDS {
+        let sum: u64 = rows
+            .iter()
+            .map(|r| field(r, name))
+            .sum::<Result<u64, String>>()?;
+        out[name] = json!(sum);
+    }
+    out["discard_rate"] = json!(ratio(&out["discarded"], &out["calls"]).unwrap_or(0.0));
+    for name in ["config", "date", "memory_model", "memory_model_fp"] {
+        out[name] = rows[0][name].clone();
+    }
+    Ok(out)
+}
+
+/// `a / b` (`b` が正の数のときだけ)。
+fn ratio(a: &Value, b: &Value) -> Option<f64> {
+    match (a.as_f64(), b.as_f64()) {
         (Some(a), Some(b)) if b > 0.0 => Some(a / b),
         _ => None,
+    }
+}
+
+/// 1 つの構成の、判定に使う行: 止めずに流した回と、注入の回の合計 (種ごとの行から合計し直す)。
+fn config_runs(record: &Value, key: &(String, String)) -> Result<[Value; 2], String> {
+    let of = |mode: &str| -> Vec<&Value> {
+        runs_of(record)
+            .iter()
+            .filter(|r| config_key(r) == *key && r["mode"] == mode)
+            .collect()
     };
+    let name = &key.0;
+    let [plain] = of(MODE_UNINTERRUPTED)[..] else {
+        return Err(format!("{name}: there must be one uninterrupted run"));
+    };
+    let pooled = pool(&of(MODE_OPS), &record["ops"]).map_err(|e| format!("{name}: {e}"))?;
+    Ok([plain.clone(), pooled])
+}
+
+/// 起点の記録を読む。`named` は利用者が指した場所 (`EVORAG_BM108_BASELINE`)、`default` は既定の場所。起点のエンジン
+/// `engine` を流すとき (`engine_is_baseline`) だけ、起点が無くてよい (`None`)。
+///
+/// # Errors
+///
+/// 起点が要るのに、ファイルが無い・読めない・別のエンジンの BM-108 の記録でないとき。起点のエンジンでも、`named` の
+/// ファイルを読めないとき。
+pub fn load_baseline(
+    named: Option<&Path>,
+    default: &Path,
+    engine: &str,
+    engine_is_baseline: bool,
+) -> Result<Option<Value>, String> {
+    if engine_is_baseline && named.is_none() {
+        return Ok(None);
+    }
+    let path = named.unwrap_or(default);
+    let fail = |e: String| format!("the BM-108 baseline {}: {e}", path.display());
+    let text = std::fs::read_to_string(path).map_err(|e| fail(e.to_string()))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| fail(e.to_string()))?;
+    if engine_is_baseline {
+        return Ok(None);
+    }
+    if v["id"] != "BM-108" || v["engine"].is_null() || v["engine"] == engine {
+        return Err(fail(format!(
+            "it must be a BM-108 record of another engine than {engine} (id {}, engine {})",
+            v["id"], v["engine"]
+        )));
+    }
+    Ok(Some(v))
+}
+
+/// 流し切れていない行なら、その理由 (`side` は「どちらの記録か」)。
+fn unsettled(side: &str, run: &Value) -> Option<String> {
+    if run["settled"] == true {
+        return None;
+    }
+    let seeds = match &run["unsettled_seeds"] {
+        Value::Null => String::new(),
+        s => format!(" (seeds {s})"),
+    };
+    Some(format!(
+        "{side}: {} {} did not settle{seeds}",
+        run["config"], run["mode"]
+    ))
+}
+
+/// 起点の記録 `baseline` を、`current` (見本・注入の列・道具・モデルの情報だけを見る) の起点に使えるか。時間のかかる計測の前にも
+/// 確かめる。
+///
+/// # Errors
+///
+/// 古い形 (種 1 つ) の記録・見本か注入の列か道具かモデルが違う記録・chat の構成の行が足りない記録のとき。
+pub fn check_baseline(baseline: &Value, current: &Value) -> Result<(), String> {
+    baseline_runs(baseline, current).map(|_| ())
+}
+
+fn baseline_runs(baseline: &Value, current: &Value) -> Result<[Value; 2], String> {
+    same_inputs(baseline, current)
+        .and_then(|()| config_runs(baseline, &chat_key()))
+        .map_err(|e| format!("the BM-108 baseline cannot be used: {e}"))
+}
+
+/// 記録 `record` を起点 `baseline` と比べた判定 (AC-NFR-108-1)。chat の構成の、止めずに流した回と注入の回の合計の
+/// それぞれで生成トークンを起点の chat の構成と比べ、捨てた率は注入の回の合計で見る。注入の合計が 0 なら、捨てた率は
+/// 測れていない (`not_measured`) とし、合格にしない。流し切れていない回が、`record` (memory の構成も) か起点の chat の
+/// 構成に 1 つでもあれば合格にしない。時間 (要求の時間の和) は記録だけ (目標: chat で 1/2、memory で 1/3)。
+///
+/// # Errors
+///
+/// 起点が使えない ([`check_baseline`]) か、`record` の構成の行 (止めずに流した回と 10 個の種) がそろわないとき。
+pub fn judge(record: &Value, baseline: &Value) -> Result<Value, String> {
+    let base = baseline_runs(baseline, record)?;
     let mut rows = Vec::new();
-    let mut generated_ok = true;
-    let mut discard_ok = true;
-    let mut seen_chat = false;
-    for r in runs {
-        let mode = r["mode"].as_str().unwrap_or_default();
-        let Some(b) = base(mode) else {
-            continue;
-        };
-        let generated = ratio(&r["generated_tokens"], &b["generated_tokens"]);
-        let time = ratio(&r["llm_ms"], &b["llm_ms"]);
-        let target = if r["config"] == "chat" {
+    let mut generated_ok = false;
+    let mut settled_ok = true;
+    let mut discard = "not_measured";
+    let mut injections = Value::Null;
+    let configs: BTreeSet<_> = runs_of(record).iter().map(config_key).collect();
+    for key in configs {
+        let ours = config_runs(record, &key)?;
+        let is_chat = key == chat_key();
+        let target = if is_chat {
             TIME_TARGET_CHAT
         } else {
             TIME_TARGET_MEMORY
         };
-        if r["config"] == "chat" {
-            seen_chat = true;
-            generated_ok &= generated.is_some_and(|g| g <= MAX_GENERATED_RATIO);
-            if mode == "ops" {
-                discard_ok &= r["discard_rate"]
-                    .as_f64()
-                    .is_some_and(|d| d <= MAX_DISCARD_RATE);
-            }
+        let mut few_tokens = true;
+        for (r, b) in ours.iter().zip(&base) {
+            let generated = ratio(&r["generated_tokens"], &b["generated_tokens"]);
+            let time = ratio(&r["llm_ms"], &b["llm_ms"]);
+            few_tokens &= generated.is_some_and(|g| g <= MAX_GENERATED_RATIO);
+            let reasons: Vec<String> = [unsettled("this record", r), unsettled("the baseline", b)]
+                .into_iter()
+                .flatten()
+                .collect();
+            settled_ok &= reasons.is_empty();
+            rows.push(json!({
+                "config": r["config"],
+                "mode": r["mode"],
+                "memory_model_fp": r["memory_model_fp"],
+                "settled": r["settled"],
+                "baseline_settled": b["settled"],
+                "unsettled": reasons,
+                "generated_ratio": generated,
+                "llm_time_ratio": time,
+                "time_target": target,
+                "time_target_met": time.map(|t| t <= target),
+                "calls": r["calls"],
+                "discarded": r["discarded"],
+                "discard_rate": r["discard_rate"],
+                "injections": r["injections"],
+            }));
         }
-        rows.push(json!({
-            "config": r["config"],
-            "mode": mode,
-            "memory_model_fp": r["memory_model_fp"],
-            "generated_ratio": generated,
-            "llm_time_ratio": time,
-            "time_target": target,
-            "time_target_met": time.map(|t| t <= target),
-            "discard_rate": r["discard_rate"],
-        }));
+        if is_chat {
+            let [_, pooled] = &ours;
+            generated_ok = few_tokens;
+            injections = json!({
+                "total": pooled["injections"],
+                "by_seed": pooled["injections_by_seed"],
+            });
+            discard = match (
+                pooled["injections"].as_u64(),
+                ratio(&pooled["discarded"], &pooled["calls"]),
+            ) {
+                (Some(1..), Some(d)) if d <= MAX_DISCARD_RATE => "ok",
+                (Some(1..), Some(_)) => "over",
+                _ => "not_measured",
+            };
+        }
     }
-    Some(json!({
+    let discard_ok = discard == "ok";
+    Ok(json!({
         "baseline_engine": baseline["engine"],
         "baseline_date": baseline["date"],
         "max_generated_ratio": MAX_GENERATED_RATIO,
         "max_discard_rate": MAX_DISCARD_RATE,
         "rows": rows,
-        "generated_ok": seen_chat && generated_ok,
-        "discard_ok": seen_chat && discard_ok,
-        "passed": seen_chat && generated_ok && discard_ok,
+        "injections": injections,
+        "generated_ok": generated_ok,
+        "discard": discard,
+        "discard_ok": discard_ok,
+        "settled_ok": settled_ok,
+        "passed": generated_ok && discard_ok && settled_ok,
     }))
 }
 
