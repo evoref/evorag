@@ -1,0 +1,36 @@
+{
+  "id": "EVAL-longmemeval-holdout-B-ingest",
+  "set": "holdout-B",
+  "evorag": "0.4.0",
+  "date": "2026-12-02",
+  "engine": "v0.4.0",
+  "engine_commit": "03ad9ac",
+  "tool_commit": "03ad9ac",
+  "tool_note": "the engine's own LongMemEval harness at 03ad9ac with --ingest-only (sealed slice: ingested only, no question was answered, 09 §5.2). Answering is done at the judgment gate (08 §2.6 M5.5 step 9) from the saved roots.",
+  "servers": {
+    "build": "llama.cpp b1-5d17261 (Vulkan, AMD Radeon 890M iGPU), one build for all three servers",
+    "chat": "-c 32768 -np 2 --jinja -ngl 99 (n_ctx 16384 per slot)",
+    "embed": "--embedding --pooling last -c 8192 -np 1 -b 4096 -ub 4096 -ngl 99",
+    "rerank": "--reranking -c 8192 -np 1 -b 4096 -ub 4096 -ngl 99"
+  },
+  "subset_file": "tests/longmemeval/holdout-v0.4.toml",
+  "source": "longmemeval_oracle.json",
+  "source_sha256": "821a2034d219ab45846873dd14c14f12cfe7776e73527a483f9dac095d38620c",
+  "sealed": true,
+  "questions_ingested": 64,
+  "settled": 64,
+  "sessions": 128,
+  "user_turns": 742,
+  "assistant_turns": 742,
+  "dropped_turns": 1,
+  "merged_turns": 0,
+  "ingest_seconds_total": 9088.5,
+  "write_fingerprints": [
+    {
+      "chat": "04e555181c24",
+      "embed": "0c044acef127",
+      "rerank": "cb952a6c3a57",
+      "write_path": 1
+    }
+  ]
+}
