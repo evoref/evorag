@@ -192,10 +192,10 @@ impl fmt::Display for FoldNote {
 /// 導出で数えた件数 (値は持たない、04 §5.3 の「数えた理由」)。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Counts {
-    /// 関門で捨てた候補 (理由ごと。関門 8 を含む。手がかりを待つ候補 (04 §5.2 の関門 3a) は、単位にならなかった
-    /// ときに畳みの中で `no_cue` として数える)。
+    /// 関門で捨てた候補 (理由ごと。関門 8 を含む。訂正を待つ候補 (04 §5.2 の関門 3a・3b) は、単位にならなかった
+    /// ときに畳みの中で最初に外れた理由で数える)。
     pub gates: BTreeMap<Reason, usize>,
-    /// 関門を通ったが別に数える候補 (関門 1〜7 を通ったもの。手がかりを待つ候補は単位になったときだけ)。
+    /// 関門を通ったが別に数える候補 (関門 1〜7 を通ったもの。訂正を待つ候補は単位になったときだけ)。
     pub notes: BTreeMap<Note, usize>,
     /// 訂正の関門と効き方。
     pub corrections: BTreeMap<CorrectionReason, usize>,
@@ -210,6 +210,12 @@ impl Counts {
     #[must_use]
     pub fn gate(&self, r: Reason) -> usize {
         self.gates.get(&r).copied().unwrap_or(0)
+    }
+
+    /// 別に数える理由の数。
+    #[must_use]
+    pub fn note(&self, n: Note) -> usize {
+        self.notes.get(&n).copied().unwrap_or(0)
     }
 
     /// 畳みの数。
@@ -303,9 +309,9 @@ struct Cand {
     pub was_free: Option<String>,
     /// 入力の順の鍵 (04 §5.3)。
     pub order: fold::Order,
-    /// 関門 3a だけに外れた、手がかりを待つ候補 (04 §5.2 の関門 3a の「訂正の新しい値」)。検証済みの訂正の許しを
-    /// 使うときだけ単位にする。
-    pub cueless: bool,
+    /// 検証済みの訂正の許しを使うときだけ単位にする候補 (04 §5.2 の関門 3a の「訂正の新しい値」と関門 3b の「訂正の
+    /// 型の叙法」) の、最初に外れた関門の理由 (単位にならなければ、その理由で数える)。
+    pub awaiting: Option<Reason>,
 }
 
 impl Cand {
@@ -402,7 +408,7 @@ fn cand_of(inputs: &Inputs<'_>, passed: Passed) -> Cand {
         card,
         was_free,
         order,
-        cueless: false,
+        awaiting: None,
     }
 }
 
@@ -506,14 +512,14 @@ pub fn derive(inputs: &Inputs<'_>, cache: &mut GateCache) -> Derived {
             };
             match result {
                 Outcome::Dropped(r) => *counts.gates.entry(r).or_default() += 1,
-                Outcome::CueMissing(p) => {
-                    // 手がかりを待つ候補: 忘れた値なら、最初に外れた `no_cue` で数えて捨てる (訂正の新しい値の
+                Outcome::Awaiting(p, reason) => {
+                    // 訂正を待つ候補: 忘れた値なら、最初に外れた理由で数えて捨てる (訂正の新しい値の
                     // 照合のために、捨てた候補には入れる)。
                     let forgotten = b3::forgotten(inputs.directives, &p).is_some();
                     let mut c = cand_of(inputs, p);
-                    c.cueless = true;
+                    c.awaiting = Some(reason);
                     if forgotten {
-                        *counts.gates.entry(Reason::NoCue).or_default() += 1;
+                        *counts.gates.entry(reason).or_default() += 1;
                         dropped.push(c);
                     } else {
                         cands.push(c);

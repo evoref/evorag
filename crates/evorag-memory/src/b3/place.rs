@@ -255,6 +255,27 @@ pub(super) fn has_negation(
     })
 }
 
+/// 関門 3b の「訂正の型の叙法」: 本文 `text` の、`mask` の範囲の外のどこかに否定の印 (どれかの言語の
+/// `negation_mark`。除外の語 `negation_mark_exclude` の一致にすっかり収まるものは数えない) があるか。
+/// [`has_negation`] と違い、節に切らず、どの言語の印も値の前と後ろの両方で見る (叙法を変えない側に広げる)。
+pub(super) fn has_negation_outside(
+    text: &str,
+    mask: &[Range<usize>],
+    languages: &[&LanguageRules],
+) -> bool {
+    let rest = masked(text, &(0..text.len()), mask);
+    mentions_negation(&rest, languages)
+}
+
+/// 文字列 `text` に否定の印 (どれかの言語。除外の語の一致にすっかり収まるものは数えない) があるか。
+pub(super) fn mentions_negation(text: &str, languages: &[&LanguageRules]) -> bool {
+    let forms = Forms::new(text);
+    languages.iter().any(|r| {
+        let p = &r.polarity;
+        forms.mention_outside(&p.negation_mark, &p.negation_mark_exclude, bounded(r))
+    })
+}
+
 /// 本文 `text` の範囲 `r` の部分文字列の、`mask` の範囲 (どれかに掛かる文字) を、続いた範囲ごとに空白 1 つに
 /// 置き換えたもの。
 pub(super) fn masked(text: &str, r: &Range<usize>, mask: &[Range<usize>]) -> String {

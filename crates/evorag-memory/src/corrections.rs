@@ -26,6 +26,7 @@ mod tests;
 use std::ops::Range;
 
 use crate::b2::{Candidate, Text};
+use crate::chars::is_separator;
 use crate::lexical::{evidence_language, find_all, word_bounded};
 use crate::prefilter::{MODE_CHAT, Prefiltered};
 use crate::rules::{fold, language_rules};
@@ -191,6 +192,33 @@ pub(crate) fn fixed_regions(
         out.push(chars_from(text, second.end, t, false));
     }
     out
+}
+
+/// 本文 `text` の範囲 `r` から、前後の区切りの文字 (空白・記号) を除いた範囲。空になれば `None`。
+pub(crate) fn trim_separators(text: &str, r: &Range<usize>) -> Option<Range<usize>> {
+    let s = text.get(r.clone())?;
+    let lead = s.len() - s.trim_start_matches(is_separator).len();
+    let trail = s.len() - s.trim_end_matches(is_separator).len();
+    (lead + trail < s.len()).then(|| r.start + lead..r.end - trail)
+}
+
+/// 訂正を待つ候補の値と比べるとき、`{new}` の穴の末尾から 1 回だけ除く語 (04 §5.2 の関門 3a の「訂正の新しい
+/// 値」)。長いものから試す。
+pub(crate) const COPULAS: [&str; 4] = ["でした", "だった", "です", "だ"];
+
+/// `{new}` の穴 `hole` (前後の記号・空白を除いたもの) が、値の範囲 `value` と同じか、末尾の [`COPULAS`] の 1 つを
+/// 除くと同じか。
+pub(crate) fn hole_is_value(text: &str, hole: &Range<usize>, value: &Range<usize>) -> bool {
+    if hole == value {
+        return true;
+    }
+    let Some(h) = text.get(hole.clone()) else {
+        return false;
+    };
+    COPULAS.iter().any(|c| {
+        h.ends_with(c)
+            && trim_separators(text, &(hole.start..hole.end - c.len())).as_ref() == Some(value)
+    })
 }
 
 /// 区切りの利用者の発話 `utterance` から、訂正の候補を 1 つまで作る (04 §6 の「候補を見つける時機」)。

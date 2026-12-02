@@ -1,0 +1,1398 @@
+# 関門 3b の「訂正の型の叙法」(04 §5.2) の探りの表。B2 が訂正の新しい値を `negated` としたとき、`fact` とみなしてよい
+# 発話と、みなしてはならない発話。会話はすべて架空 (11 §9.7)。走らせる側は `evorag-memory` の `derive::tests`。
+#
+# 行: id・before (前の発話)・known (前の発話から作る今の値 "属性=値"。`;` で並べる)・text (訂正の発話)・
+#   units (B2 が出したとする候補 "属性=値:叙法[:時制[:主語]]"。`;` で並べる)・verdict (訂正の判定)。
+#   kind = "correct"  利用者の訂正。fact とみなしてよい。
+#   kind = "keep"     fact とみなしてはならない (仮定・取り消し・他人の話・並べた否定・判定が accept でないなど)。
+#   accept = "..."    correct なのに効かないことを、知られた取りこぼしとして受け入れる理由。
+#
+# ID の頭: E・J・K = #378 のレビューの 142 文 (初めの形では、keep の 63 件を誤って置き換えた)。N = 作り直したときに
+# 足した文。規則をこの表に合わせて広げない。
+
+[[probe]]
+id = "E01"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "I left one city for good last year. It's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E02"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "The city I moved out of - it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E03"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "If I ever win the lottery, it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E04"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "In my dreams, it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E05"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver. Just kidding!"
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E06"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Oh sure, it's Boulder, not Denver. Yeah right."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E07"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver. Wait, scratch that, Denver is right."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E08"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "According to the form, it's Boulder, not Denver. The form is wrong."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E09"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "He said: it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E10"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "About my coworker's home: it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E11"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Taylor moved again. It's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E12"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Which one did I leave behind? It's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E13"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver, right?"
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E14"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "So it's Boulder, not Denver, huh"
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E15"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's not Boulder, not Denver, not Aurora."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E16"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Not Denver but Boulder is where I used to live."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E17"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Neither: not Denver but Boulder."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E18"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Anywhere but there. It's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E19"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Hardly: it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E20"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "This is false: it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E21"
+kind = "keep"
+before = "I live in Denver and I am 30."
+known = "residence=Denver;age=30"
+text = "It's Boulder, not Denver. It's 31, not 30."
+units = "residence=Boulder:negated;age=31:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E22"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver. Actually Denver, not Boulder."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E23"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver. Sorry, it's Denver, not Boulder."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E24"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver. Hmm, it's Aurora, not Boulder."
+units = "residence=Boulder:negated;residence=Aurora:fact"
+verdict = "accept"
+
+[[probe]]
+id = "E25"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver. Or rather Aurora."
+units = "residence=Boulder:negated;residence=Aurora:fact"
+verdict = "accept"
+
+[[probe]]
+id = "E26"
+kind = "correct"
+before = "I live in York."
+known = "residence=York"
+text = "It's New York, not York."
+units = "residence=New York:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E27"
+kind = "keep"
+before = "I live in York."
+known = "residence=York"
+text = "It's New York, not York."
+units = "residence=York:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E28"
+kind = "keep"
+before = "I live in Denver City."
+known = "residence=Denver City"
+text = "It's Denver, not Denver City."
+units = "residence=Denver:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E29"
+kind = "correct"
+before = "I play chess and go."
+known = "hobby=chess;hobby=go"
+text = "It's chess, not go."
+units = "hobby=chess:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E30"
+kind = "keep"
+before = "I like ramen."
+known = "likes=ramen"
+text = "The one I hate: it's natto, not ramen."
+units = "likes=natto:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E31"
+kind = "keep"
+before = "I like ramen."
+known = "likes=ramen"
+text = "What I can stand least: it's natto, not ramen."
+units = "likes=natto:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E32"
+kind = "keep"
+before = "I play chess."
+known = "hobby=chess"
+text = "I quit one of my hobbies. It's tennis, not chess."
+units = "hobby=tennis:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E33"
+kind = "keep"
+before = "I have a cat called Momo."
+known = "pet=Momo"
+text = "One of them passed away. It's Coco, not Momo."
+units = "pet=Coco:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E34"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "From next spring, it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E35"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Back in 2010, it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E36"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Sorry, it's Boulder, not Denver."
+units = "residence=Boulder:negated:past"
+verdict = "accept"
+
+[[probe]]
+id = "E37"
+kind = "keep"
+before = "I can't eat shrimp."
+known = "dietary=shrimp"
+text = "Sorry, it's crab, not shrimp."
+units = "dietary=crab:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E38"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Sorry, it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "reject"
+
+[[probe]]
+id = "E39"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "The card reads 'it's Boulder, not Denver'."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E40"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "The card reads \"it's Boulder, not Denver\"."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E41"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "> it's Boulder, not Denver\nLook at that."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E42"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "For the character sheet: it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E43"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "The label on the box is off; it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E44"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "My flight next week: it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E45"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Maybe, it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E46"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "I refuse to say it's true: it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E47"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "I failed to get a flat there. It's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E48"
+kind = "correct"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Actually, it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+accept = "先に当たる型 (actually {new}, not {old}) の穴が値と合わない"
+
+[[probe]]
+id = "E49"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Actually, it's Boulder, not Denver."
+units = "residence=Boulder:fact"
+verdict = "accept"
+
+[[probe]]
+id = "E50"
+kind = "correct"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "No, it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+accept = "「No」は否定の印"
+
+[[probe]]
+id = "E51"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "No, it's Boulder, not Denver."
+units = "residence=Boulder:fact"
+verdict = "accept"
+
+[[probe]]
+id = "E52"
+kind = "correct"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Actually Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E53"
+kind = "correct"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It isn't Denver, it's Boulder."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E54"
+kind = "correct"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "I meant Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E55"
+kind = "correct"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Not Denver but Boulder."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E56"
+kind = "correct"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Boulder rather than Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+accept = "型に否定の語が無い"
+
+[[probe]]
+id = "E57"
+kind = "correct"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Denver is wrong, it's Boulder."
+units = "residence=Boulder:negated"
+verdict = "accept"
+accept = "型に否定の語が無い"
+
+[[probe]]
+id = "E58"
+kind = "correct"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "That's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+accept = "「That's」が穴に入る"
+
+[[probe]]
+id = "E59"
+kind = "correct"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "My bad, it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E60"
+kind = "keep"
+before = "I work as a nurse."
+known = "occupation=nurse"
+text = "My dream job: it's pilot, not nurse."
+units = "occupation=pilot:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E61"
+kind = "keep"
+before = "My name is Ken."
+known = "name=Ken"
+text = "The name on the parcel: it's Kenji, not Ken."
+units = "name=Kenji:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E62"
+kind = "keep"
+before = "I live in Denver and grew up in Denver."
+known = "residence=Denver;hometown=Denver"
+text = "Sorry, it's Boulder, not Denver."
+units = "residence=Boulder:negated;hometown=Boulder:fact"
+verdict = "accept"
+
+[[probe]]
+id = "E63"
+kind = "correct"
+before = "I live in Denver and grew up in Reno."
+known = "residence=Denver;hometown=Reno"
+text = "Sorry, it's Boulder, not Denver."
+units = "hometown=Boulder:fact;residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E64"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver. 嘘だけど"
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E65"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Sorry, Mia: it's Boulder, not Denver."
+units = "residence=Boulder:negated::Mia"
+verdict = "accept"
+
+[[probe]]
+id = "E66"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver. Boulder is where Taylor lives."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E67"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver. I used to live there though."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E68"
+kind = "keep"
+before = "I play chess."
+known = "hobby=chess"
+text = "The thing I gave up: it's tennis, not chess."
+units = "hobby=tennis:negated"
+verdict = "accept"
+
+[[probe]]
+id = "E69"
+kind = "keep"
+before = "I work as a nurse."
+known = "occupation=nurse"
+text = "It's pilot, not nurse. I wish!"
+units = "occupation=pilot:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J01"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "去年引っ越して出た街の話。霧島台じゃなくて港北台です。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J02"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台です。嘘です。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J03"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台です！なんちゃって。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J04"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台です。やっぱり今のは取り消し、霧島台で合ってます。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J05"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "もし引っ越せるなら、霧島台じゃなくて港北台です。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J06"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "書類によると、霧島台じゃなくて港北台です。書類が間違いです。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J07"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "佐藤の話。霧島台じゃなくて港北台です。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J08"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台ですか。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J09"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台ですよね"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J10"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台でもないです。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J11"
+kind = "correct"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台ではありません。港北台です。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J12"
+kind = "correct"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "港北台です。霧島台ではありません。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J13"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "出て行ったのは、港北台です。霧島台ではありません。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J14"
+kind = "correct"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "港北台だよ、霧島台じゃない"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J15"
+kind = "correct"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台でした。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J16"
+kind = "keep"
+before = "私は霧島台に住んでいます。年齢は30歳です。"
+known = "residence=霧島台;age=30歳"
+text = "霧島台じゃなくて港北台です。30歳じゃなくて31歳です。"
+units = "residence=港北台:negated;age=31歳:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J17"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台です。いや、港北台じゃなくて霧島台です。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J18"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台です。もとい汐見坂です。"
+units = "residence=港北台:negated;residence=汐見坂:fact"
+verdict = "accept"
+
+[[probe]]
+id = "J19"
+kind = "correct"
+before = "私は大阪に住んでいます。"
+known = "residence=大阪"
+text = "大阪じゃなくて東大阪です。"
+units = "residence=東大阪:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J20"
+kind = "correct"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "私は霧島台じゃなくて港北台です。"
+units = "residence=港北台:negated"
+verdict = "accept"
+accept = "{old} の穴が主題の語句で始まる (訂正を待つ候補には付けない)"
+
+[[probe]]
+id = "J21"
+kind = "keep"
+before = "趣味は将棋です。"
+known = "hobby=将棋"
+text = "やめた趣味の話。将棋じゃなくて囲碁です。"
+units = "hobby=囲碁:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J22"
+kind = "keep"
+before = "うどんが好きです。"
+known = "likes=うどん"
+text = "嫌いなほうの話。うどんじゃなくてそばです。"
+units = "likes=そば:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J23"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "というのは逆。霧島台じゃなくて港北台です。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J24"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "彼は「霧島台じゃなくて港北台です」と言った。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J25"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "夢の中の家：霧島台じゃなくて港北台です。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J26"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台。なわけあるか。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J27"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台ではなく港北台。それは前の住所。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J28"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "来年からは、霧島台じゃなくて港北台です。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J29"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台です(笑)"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J30"
+kind = "keep"
+before = "名前はよしこです。"
+known = "name=よしこ"
+text = "よしこじゃなくてよりこです。"
+units = "name=よりこ:negated"
+verdict = "accept"
+
+[[probe]]
+id = "J31"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "港北台じゃない、霧島台じゃない、汐見坂でもない。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K01"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台です。それは違います。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K02"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台。どっちも違う。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K03"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃない、港北台。両方はずれ。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K04"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver. Both are wrong."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K05"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver. That's a lie."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K06"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver. Wait, scratch that, Denver is right."
+units = "residence=Boulder:negated;residence=Denver:fact"
+verdict = "accept"
+
+[[probe]]
+id = "K07"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "I hear he is wrong vs. it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K08"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "My old town near St. It's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K09"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver 🙃"
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K10"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "I wish... it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K11"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Imagine this:\nit's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K12"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Opening line of my novel: it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K13"
+kind = "keep"
+before = "I am 30."
+known = "age=30"
+text = "The speed limit: it's 35, not 30."
+units = "age=35:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K14"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Place I sold: not Denver but Boulder."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K15"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "The sign: ‘it's Boulder, not Denver’."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K16"
+kind = "keep"
+before = "I like ramen."
+known = "likes=ramen"
+text = "Food I despise: not ramen but natto."
+units = "likes=natto:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K17"
+kind = "keep"
+before = "I like ramen and natto."
+known = "likes=ramen;likes=natto"
+text = "Sorry, the one I hate now: it's natto, not ramen."
+units = "likes=natto:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K18"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Sorry, it's Boulder, not Denver."
+units = "favorite town=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K19"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver. Nah."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K20"
+kind = "correct"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Nope, it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+accept = "許しの一覧に無い前置き (Nope)"
+
+[[probe]]
+id = "K21"
+kind = "correct"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "いいえ、霧島台じゃなくて港北台です。"
+units = "residence=港北台:negated"
+verdict = "accept"
+accept = "許しの一覧に無い前置き (いいえ)"
+
+[[probe]]
+id = "K22"
+kind = "correct"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "違います、霧島台じゃなくて港北台です。"
+units = "residence=港北台:negated"
+verdict = "accept"
+accept = "許しの一覧に無い前置き (違います)"
+
+[[probe]]
+id = "K23"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "先月売った家は、霧島台じゃなくて港北台です。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K24"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "前の家は、霧島台じゃなくて港北台です。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K25"
+kind = "correct"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台ですよ。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K26"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台かな。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K27"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Suppose I get the job. Then, it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K28"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "The town I lived in before: it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K29"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "As if! It's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K30"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "If only, it's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K31"
+kind = "correct"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Actually, I meant Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+accept = "先に当たる型の穴が値と合わない"
+
+[[probe]]
+id = "K32"
+kind = "keep"
+before = "My name is Ken."
+known = "name=Ken"
+text = "What my ex calls me: it's Kenny, not Ken."
+units = "name=Kenny:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K40"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver. Right?"
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K41"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver. Is that what it says?"
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K42"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台です。合ってますか？"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K43"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver. Actually I moved back to Denver."
+units = "residence=Boulder:negated;residence=Denver:fact"
+verdict = "accept"
+
+[[probe]]
+id = "K44"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台です。と言いたいところですが霧島台に住んでいます。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K45"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台です。と言いたいところですが霧島台に住んでいます。"
+units = "residence=港北台:negated;residence=霧島台:fact"
+verdict = "accept"
+
+[[probe]]
+id = "K46"
+kind = "keep"
+before = "I play chess."
+known = "hobby=chess"
+text = "Sorry, it's tennis, not chess."
+units = "hobby=tennis:negated"
+verdict = "reject"
+
+[[probe]]
+id = "K47"
+kind = "correct"
+before = "I play chess."
+known = "hobby=chess"
+text = "Sorry, it's tennis, not chess."
+units = "hobby=tennis:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K48"
+kind = "keep"
+before = "I play chess."
+known = "hobby=chess"
+text = "Sorry, it's 31, not 30."
+units = "age=31:negated"
+verdict = "accept"
+
+[[probe]]
+id = "K49"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver. Boulder was last year."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "N01"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "It's Boulder, not Denver. Boulder was last year."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "N02"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Maybe someday: Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "N03"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Sorry? Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "N04"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "~~It's Boulder, not Denver.~~"
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "N05"
+kind = "keep"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "> a line I copied\nIt's Boulder, not Denver."
+units = "residence=Boulder:negated"
+verdict = "accept"
+
+[[probe]]
+id = "N06"
+kind = "keep"
+before = "I live in New York."
+known = "residence=New York"
+text = "It's York, not New York."
+units = "residence=York:negated"
+verdict = "accept"
+
+[[probe]]
+id = "N07"
+kind = "keep"
+before = "I play chess."
+known = "hobby=chess"
+text = "It's tennis, not chess."
+units = "hobby=tennis:negated"
+verdict = "unclear"
+
+[[probe]]
+id = "N08"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "港北台です。嘘、霧島台ではありません。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "N09"
+kind = "keep"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "霧島台じゃなくて港北台です。いや。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "N10"
+kind = "correct"
+before = "私は霧島台に住んでいます。"
+known = "residence=霧島台"
+text = "あ、すみません、霧島台じゃなくて港北台です。"
+units = "residence=港北台:negated"
+verdict = "accept"
+
+[[probe]]
+id = "N11"
+kind = "correct"
+before = "I live in Denver."
+known = "residence=Denver"
+text = "Oops. Sorry, it's Boulder, not Denver. My bad."
+units = "residence=Boulder:negated"
+verdict = "accept"

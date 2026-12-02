@@ -20,6 +20,7 @@
 //!
 //! 旧エンジンの型と取り違えないように、クレートの最上位に型を出さず、`b3::…` で呼ぶ。
 
+mod contrast;
 mod instruct;
 pub(crate) use instruct::Conjugated;
 mod place;
@@ -42,14 +43,14 @@ use evorag_types::Id;
 
 use crate::apply::{DirectiveSet, Probe, ProbeAspect, ResolvedEntity, ValueKeys};
 use crate::chars::{grapheme_boundaries, is_separator};
-use crate::corrections::{find_holes, fixed_regions};
 use crate::ledger::{ByteRange, LedgerLayer, LedgerMood, LedgerTense, LedgerUnit, SentenceSpan};
 use crate::lexical::{Signals, signals};
-use crate::prefilter::{MODE_CHAT, Prefiltered};
+use crate::prefilter::Prefiltered;
 use crate::unit::{UnitLayer, UnitTense};
 use crate::value_key::{
     Edges, ForgetKey, Haystack, Hit, Needle, ValueKey, aspect_key, normalize_v1,
 };
+use contrast::Contrast;
 use place::{
     Cut, Forms, QuoteRegions, clause_at, has_cue, has_negation, has_negative_end,
     in_question_clause, sentences_at, to_sent,
@@ -192,9 +193,22 @@ pub enum Note {
     WhenIgnored,
     /// 辞書の属性で、`l` を辞書の層に直した。
     LayerFixed,
+    /// 訂正の型の `{new}` の値の `negated` を、型が言い切る値として `fact` とみなした (04 §5.2 の関門 3b の「訂正の型の
+    /// 叙法」)。
+    MoodFromCorrection,
 }
 
 impl Note {
+    /// すべての理由。
+    pub const ALL: [Self; 6] = [
+        Self::ValueNormalized,
+        Self::ValueLoose,
+        Self::OldIgnored,
+        Self::WhenIgnored,
+        Self::LayerFixed,
+        Self::MoodFromCorrection,
+    ];
+
     /// 数えるときの名前。
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -204,6 +218,7 @@ impl Note {
             Self::OldIgnored => "old_ignored",
             Self::WhenIgnored => "when_ignored",
             Self::LayerFixed => "layer_fixed",
+            Self::MoodFromCorrection => "mood_from_correction",
         }
     }
 }
@@ -361,28 +376,6 @@ pub struct Utterance<'a> {
     /// 発話に当たった訂正の型 (`{old}` の穴のある型だけ。関門 3b の「訂正の型の否定」)。`[非表示]` の範囲を持つ
     /// 発話では作らない (訂正の候補にしないのと同じ、04 §6)。
     contrast: Option<Contrast>,
-}
-
-/// 関門 3b の「訂正の型の否定」の材料 (前のふるいの後の本文の位置)。
-#[derive(Debug, Clone)]
-struct Contrast {
-    /// `{new}` の穴。
-    new: Range<usize>,
-    /// 否定の印を見ない範囲: 型の固定の部分と `{old}` の穴。
-    mask: Vec<Range<usize>>,
-}
-
-impl Contrast {
-    /// 保存した本文 `text` に訂正の型を当てる。`{old}` の穴の無い型と、穴を前のふるいの後の本文に戻せないときは
-    /// `None`。
-    fn find(text: &str, filtered: &Prefiltered) -> Option<Self> {
-        let h = find_holes(MODE_CHAT, text)?;
-        let new = to_sent(filtered, &h.new)?;
-        let old = to_sent(filtered, &h.old?)?;
-        let mut mask = fixed_regions(filtered.text(), h.pattern, &new, &old);
-        mask.push(old);
-        Some(Self { new, mask })
-    }
 }
 
 impl<'a> Utterance<'a> {
@@ -747,16 +740,16 @@ pub(crate) fn quoted(rules: &Rules<'_>, text: &str, ranges: &[Range<usize>]) -> 
 ///
 /// 最初に外れた関門の理由を返す。
 pub fn screen(env: &Env<'_>, evidence: &Evidence<'_>, unit: &LedgerUnit) -> Result<Passed, Reason> {
-    screen_with(env, evidence, unit, Cue::Required)
+    screen_with(env, evidence, unit, Pass::Plain)
 }
 
-/// 関門 3a を当てるか。
+/// 関門の当て方。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Cue {
-    /// 当てる。
-    Required,
-    /// 当てない (手がかりを待つ候補を作るとき)。
-    Waived,
+enum Pass {
+    /// すべての関門を当てる。
+    Plain,
+    /// 訂正を待つ候補を作る: 関門 3a を当てず、関門 3b で「訂正の型の叙法」を使う。
+    AwaitingCorrection,
 }
 
 /// 関門 1〜7 の結果 (導出が覚える形、04 §5.3)。
@@ -764,31 +757,34 @@ enum Cue {
 pub(crate) enum Outcome {
     /// すべて通った。
     Passed(Passed),
-    /// 関門 3a だけに外れた (手がかりを待つ候補。04 §5.2 の関門 3a の「訂正の新しい値」)。検証済みの訂正の許しを
-    /// 使うときだけ単位になる。
-    CueMissing(Passed),
+    /// 検証済みの訂正の許しを使うときだけ単位になる候補と、最初に外れた関門の理由 (単位にならなければ、その理由で
+    /// 数える)。関門 3a だけに外れた手がかりを待つ候補 (04 §5.2 の関門 3a の「訂正の新しい値」) と、訂正の型が
+    /// 言い切る値の `negated` (関門 3b の「訂正の型の叙法」)。
+    Awaiting(Passed, Reason),
     /// 最初に外れた関門の理由。
     Dropped(Reason),
 }
 
-/// 属性の決め方と関門 1〜7 を当て、関門 3a だけに外れた候補は記録する形も返す (04 §5.2 の関門 3a の「訂正の新しい
-/// 値」)。関門 3a とほかの関門の両方に外れた候補は、最初に外れた `no_cue` で捨てる。
+/// 属性の決め方と関門 1〜7 を当て、検証済みの訂正を待つ候補は記録する形も返す (04 §5.2 の関門 3a の「訂正の新しい
+/// 値」と関門 3b の「訂正の型の叙法」)。ほかの関門にも外れた候補は、最初に外れた理由で捨てる。
 pub(crate) fn screen_outcome(env: &Env<'_>, evidence: &Evidence<'_>, unit: &LedgerUnit) -> Outcome {
-    match screen_with(env, evidence, unit, Cue::Required) {
-        Ok(p) => Outcome::Passed(p),
-        Err(Reason::NoCue) => match screen_with(env, evidence, unit, Cue::Waived) {
-            Ok(p) => Outcome::CueMissing(p),
-            Err(_) => Outcome::Dropped(Reason::NoCue),
-        },
-        Err(r) => Outcome::Dropped(r),
+    let first = match screen_with(env, evidence, unit, Pass::Plain) {
+        Ok(p) => return Outcome::Passed(p),
+        Err(r) => r,
+    };
+    let retry =
+        first == Reason::NoCue || (first == Reason::Polarity && unit.mood == LedgerMood::Negated);
+    if retry && let Ok(p) = screen_with(env, evidence, unit, Pass::AwaitingCorrection) {
+        return Outcome::Awaiting(p, first);
     }
+    Outcome::Dropped(first)
 }
 
 fn screen_with(
     env: &Env<'_>,
     evidence: &Evidence<'_>,
     unit: &LedgerUnit,
-    cue: Cue,
+    pass: Pass,
 ) -> Result<Passed, Reason> {
     let rules = env.rules;
     let mut notes = BTreeSet::new();
@@ -905,7 +901,7 @@ fn screen_with(
     };
 
     // 関門 3: 叙法。`negated` は辞書の属性の `world` だけ。
-    let mood = match unit.mood {
+    let mut mood = match unit.mood {
         LedgerMood::Fact => Mood::Fact,
         LedgerMood::Negated if dict.is_some() && layer == UnitLayer::World => Mood::Negated,
         LedgerMood::Negated | LedgerMood::Question | LedgerMood::Hypothetical => {
@@ -932,7 +928,7 @@ fn screen_with(
     let sentences = sentences_at(sent, place, Cut::Delimiters);
     // 関門 3a: `cue = true` の属性は、値の位置が掛かる文のどれかに、その属性の手がかりの語を求める。
     if let Some(d) = dict
-        && cue == Cue::Required
+        && pass == Pass::Plain
         && d.attribute().cue
         && !sentences
             .iter()
@@ -953,11 +949,22 @@ fn screen_with(
             return Err(Reason::Mood);
         }
     } else {
-        let mask = u
-            .contrast
-            .as_ref()
-            .filter(|c| c.new.start <= place.start && place.end <= c.new.end)
-            .map_or(&[][..], |c| c.mask.as_slice());
+        let mask = u.contrast.as_ref().map_or(&[][..], |c| c.mask_for(place));
+        // 訂正の型の叙法: 訂正を待つ候補を作るときだけ、型が言い切る値の `negated` を `fact` とみなす。値は発話の中で
+        // ここにだけ現れることも求める。
+        if pass == Pass::AwaitingCorrection
+            && mood == Mood::Negated
+            && u.contrast
+                .as_ref()
+                .is_some_and(|c| c.asserts(sent, place, languages))
+            && find_staged(&whole, &unit.value, &Needle::new(&unit.value), |_| true)
+                .0
+                .iter()
+                .all(|h| h.source == *place)
+        {
+            mood = Mood::Fact;
+            notes.insert(Note::MoodFromCorrection);
+        }
         let negation = sentences.iter().any(|s| {
             has_negation(
                 sent,

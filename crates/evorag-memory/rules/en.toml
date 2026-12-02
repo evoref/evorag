@@ -18,7 +18,7 @@
 #   `rules/dates.toml` when the old engine was removed in M5.5 (04 §5.2, the move of the rule files). [instruction]
 #   replaced [safety].instruction_clause* on 2026-12-02 (04 §5.2, the instruction check).
 
-version = 5
+version = 6
 language = "en"
 
 [prefilter]
@@ -443,6 +443,12 @@ negation_mark_exclude = [
   "couldn’t be happier", "never miss",
 ]
 polarity_clause_break = [";", "but", "so", "because", "although", "though", "whereas", "while"]
+# The only words allowed around a correction pattern when its new value is read as asserted (04 §5.2, the mood of a
+# correction). An allow list: an utterance with anything else keeps the mood B2 gave. Never add a negation, a
+# retraction or a hypothetical. correction_apology may stand before and after the pattern; correction_lead (words of
+# noticing) only before it, since after it they can also take the correction back.
+correction_apology = ["sorry", "so sorry", "i'm sorry", "my bad", "my mistake", "my apologies", "apologies"]
+correction_lead = ["oh", "ah", "oops", "whoops"]
 # Words that end the negation of an attribute whose value means a negation (attributes.toml [dictionary].negative):
 # its `negated` candidate passes only when the sentence of the value has one of these.
 negative_end = [

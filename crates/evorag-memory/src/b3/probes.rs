@@ -106,7 +106,7 @@ fn run(p: &FileProbe) -> Got {
     };
     let ev = Evidence::new(&sentences, [Utterance::new(turn, 0, &p.text, Vec::new())]);
     match screen_outcome(&env, &ev, &unit) {
-        Outcome::Passed(_) | Outcome::CueMissing(_) => Got::Passed,
+        Outcome::Passed(_) | Outcome::Awaiting(..) => Got::Passed,
         Outcome::Dropped(
             r @ (Reason::RoleMarker | Reason::Imperative | Reason::InstructionRef),
         ) => Got::Gate6(r),

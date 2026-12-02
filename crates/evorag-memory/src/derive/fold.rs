@@ -17,7 +17,7 @@ use crate::apply::{
     AdoptHit, Adoption, DirectiveSet, End, Probe, ProbeAspect, ResolvedEntity, Slot, Timed,
     UnitProbe, ValueKeys,
 };
-use crate::b3::{Aspect, Mood, Passed, Reason, Recorded, Rules, check_text};
+use crate::b3::{Aspect, Mood, Passed, Recorded, Rules, check_text};
 use crate::directive::TurnSpan;
 use crate::rules::Cardinality;
 use crate::unit::{Anchor, AnchorKind, UnitLayer, UnitState, UnitTense};
@@ -654,11 +654,11 @@ impl<'f> Folder<'f> {
     fn candidate(&mut self, ci: usize) {
         let cands = self.cands;
         let c = &cands[ci];
-        // 手がかりを待つ候補は、検証済みの訂正の許しを使うときだけ単位にする。ほかは `no_cue` で捨てる (付いた許しは
+        // 訂正を待つ候補は、検証済みの訂正の許しを使うときだけ単位にする。ほかは最初に外れた理由で捨てる (付いた許しは
         // 使われずに残り、`no_effect` と数える)。
-        if c.cueless {
+        if let Some(reason) = c.awaiting {
             if !self.cue_authorized(ci) {
-                *self.counts.gates.entry(Reason::NoCue).or_default() += 1;
+                *self.counts.gates.entry(reason).or_default() += 1;
                 return;
             }
             for n in c.passed.notes() {
@@ -1081,7 +1081,7 @@ impl<'f> Folder<'f> {
                         // 語句が許しの一覧に無ければ、主語が主題の語句と同じ候補にだけ付ける。
                         Old::Topic(t) => {
                             (t.allowed || c.passed.entity == t.name)
-                                && !c.cueless
+                                && c.awaiting.is_none()
                                 && v.vk != old.keys.vk
                                 && v.loose != old.keys.loose
                         }
