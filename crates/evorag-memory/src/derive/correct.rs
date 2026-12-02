@@ -12,8 +12,7 @@ use evorag_types::Id;
 use super::{Cand, Inputs, Speaker};
 use crate::apply::ValueKeys;
 use crate::b3::{About, Passed, Recorded, SELF, correction_context, quoted};
-use crate::chars::is_separator;
-use crate::corrections::fixed_regions;
+use crate::corrections::{fixed_regions, hole_is_value, trim_separators};
 use crate::ledger::{ByteRange, CorrInput, LedgerVerdict};
 use crate::value_key::normalize_v1;
 
@@ -116,14 +115,6 @@ pub(super) struct Topic {
     pub allowed: bool,
 }
 
-/// 保存した本文 `text` の範囲 `r` から、前後の区切りの文字 (空白・記号) を除いた範囲。空になれば `None`。
-fn trim_separators(text: &str, r: &Range<usize>) -> Option<Range<usize>> {
-    let s = text.get(r.clone())?;
-    let lead = s.len() - s.trim_start_matches(is_separator).len();
-    let trail = s.len() - s.trim_end_matches(is_separator).len();
-    (lead + trail < s.len()).then(|| r.start + lead..r.end - trail)
-}
-
 /// 古い値の穴の前後の読点・空白を除いた範囲 (04 §6 の「古い値は穴の全体」)。
 fn trim_old(text: &str, r: &Range<usize>) -> Option<Range<usize>> {
     let s = text.get(r.clone())?;
@@ -150,25 +141,6 @@ fn topic_tail<'t>(text: &'t str, whole: &Range<usize>) -> Option<(Range<usize>, 
         return None;
     }
     Some((trim_old(text, &(whole.start + i + n..whole.end))?, topic))
-}
-
-/// 手がかりを待つ候補の値と比べるとき、`{new}` の穴の末尾から 1 回だけ除く語 (04 §5.2 の関門 3a の「訂正の新しい
-/// 値」)。長いものから試す。
-const COPULAS: [&str; 4] = ["でした", "だった", "です", "だ"];
-
-/// `{new}` の穴 `hole` (前後の記号・空白を除いたもの) が、値の範囲 `value` と同じか、末尾の [`COPULAS`] の 1 つを
-/// 除くと同じか。
-fn hole_is_value(text: &str, hole: &Range<usize>, value: &Range<usize>) -> bool {
-    if hole == value {
-        return true;
-    }
-    let Some(h) = text.get(hole.clone()) else {
-        return false;
-    };
-    COPULAS.iter().any(|c| {
-        h.ends_with(c)
-            && trim_separators(text, &(hole.start..hole.end - c.len())).as_ref() == Some(value)
-    })
 }
 
 fn to_range(r: ByteRange) -> Range<usize> {
@@ -216,11 +188,12 @@ pub(super) fn prepare(
                 v.end == hole.end
             }
     };
-    // 手がかりを待つ候補 (関門 3a だけに外れたもの) は、穴が値の全体のときだけ新しい値の候補にする (04 §5.2 の
-    // 関門 3a の「訂正の新しい値」。主題の語句で切った古い値の許しは、畳みで付けない)。
+    // 訂正を待つ候補 (関門 3a だけに外れたものと、訂正の型の叙法で通したもの) は、穴が値の
+    // 全体のときだけ新しい値の候補にする (04 §5.2 の関門 3a の「訂正の新しい値」と関門 3b の「訂正の型の叙法」。主題の
+    // 語句で切った古い値の許しは、畳みで付けない)。
     let fits = |c: &Cand| {
         at_edge(&c.passed)
-            && (!c.cueless || hole_is_value(text, &hole, &to_range(c.passed.value.range)))
+            && (c.awaiting.is_none() || hole_is_value(text, &hole, &to_range(c.passed.value.range)))
     };
     let aligned: Vec<(usize, &Cand)> = cands.iter().copied().filter(|(_, c)| fits(c)).collect();
     if aligned.is_empty() {

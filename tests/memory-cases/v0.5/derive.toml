@@ -1050,3 +1050,185 @@ expect = { units = [
   { aspect = "residence", value = "Osaka", state = "Superseded", by = "Kyoto", anchors = ["b1", "b3"] },
   { aspect = "residence", value = "Kyoto", state = "Live", anchors = ["b3"] },
 ], counts = { applied = 2, other_subject = 0 } }
+
+[[case]]
+id = "DR28"
+title = "英語の「it's B, not A」の新しい値を B2 が negated としても、型の否定は古い値の側なので fact とみなして訂正を効かせる"
+spec = "04 §5.2 の関門 3b の「訂正の型の叙法」、§6"
+stage = "M5.3"
+lang = "en"
+note = "v0.5 の開発の組の流しの recall-v0.3.toml F29 で B2 (sr2) が返した台帳を言い換えたもの (候補は no_cue、訂正は new_not_in_utterance で落ち、古い値が Live のまま残った)"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-20T10:00:00Z", text = "I live in Pinehurst." } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-20T10:01:00Z", text = "Sorry, it's Maplewood, not Pinehurst." } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["home"], units = [
+  { sentence = 1, aspect = "residence", value = "Pinehurst" },
+  { sentence = 2, aspect = "residence", value = "Maplewood", mood = "negated", old = "Pinehurst" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "Pinehurst", state = "Superseded", by = "Maplewood", anchors = ["a1", "a3"] },
+  { aspect = "residence", value = "Maplewood", state = "Live", anchors = ["a3"] },
+], counts = { mood_from_correction = 1, no_cue = 0, polarity = 0, new_not_in_utterance = 0, applied = 1 }, profile = ["self/residence=Maplewood"] }
+
+[[case]]
+id = "DR29"
+title = "日本語の「A じゃなくて B です」の新しい値を B2 が negated としても、訂正を効かせる"
+spec = "04 §5.2 の関門 3b の「訂正の型の叙法」、§6"
+stage = "M5.3"
+note = "DR28 の日本語の型"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-21T10:00:00Z", text = "私は霧島台に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-21T10:01:00Z", text = "いや、霧島台じゃなくて港北台です。" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["home"], units = [
+  { sentence = 1, aspect = "residence", value = "霧島台" },
+  { sentence = 2, aspect = "residence", value = "港北台", mood = "negated" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧島台", state = "Superseded", by = "港北台", anchors = ["a1", "a3"] },
+  { aspect = "residence", value = "港北台", state = "Live", anchors = ["a3"] },
+], counts = { mood_from_correction = 1, no_cue = 0, polarity = 0, new_not_in_utterance = 0, applied = 1 }, profile = ["self/residence=港北台"] }
+
+[[case]]
+id = "DR30"
+title = "訂正の型が当たっても、B2 の negated を fact とみなさない形 (別の否定の印・並べた否定・願望・型が文を占めない文) は、新しい値を今の値にせず、古い値も変えない"
+spec = "04 §5.2 の関門 3b の「訂正の型の叙法」、§6"
+stage = "M5.3"
+note = "判定はどれも accept とし、決定論の規則だけで止まることを見る"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-22T10:00:00Z", text = "I live in Pinehurst." } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["home"], units = [{ sentence = 1, aspect = "residence", value = "Pinehurst" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-08-23T10:00:00Z", text = "It's not Maplewood, not Pinehurst either." } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["home"], units = [{ sentence = 1, aspect = "residence", value = "Maplewood", mood = "negated" }], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "c1", session = "C", at = "2026-08-24T10:00:00Z", text = "Sorry, it's Maplewood, not Pinehurst — no, actually I don't live in Maplewood." } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S3", pairs = ["c1"] }
+[[case.step]]
+ledger = { name = "L3", seg = "S3", keys = ["home"], units = [{ sentence = 1, aspect = "residence", value = "Maplewood", mood = "negated" }], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "d1", session = "D", at = "2026-08-25T10:00:00Z", text = "Sorry, it's Maplewood, not Pinehurst. I don't live there now." } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S4", pairs = ["d1"] }
+[[case.step]]
+ledger = { name = "L4", seg = "S4", keys = ["home"], units = [{ sentence = 1, aspect = "residence", value = "Maplewood", mood = "negated" }], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "e1", session = "E", at = "2026-08-26T10:00:00Z", text = "I'm not living in Pinehurst, Maplewood or Oakdale." } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S5", pairs = ["e1"] }
+[[case.step]]
+ledger = { name = "L5", seg = "S5", keys = ["home"], units = [{ sentence = 1, aspect = "residence", value = "Maplewood", mood = "negated" }], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "f1", session = "F", at = "2026-08-27T10:00:00Z", text = "I wish I lived in Maplewood, not Pinehurst." } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S6", pairs = ["f1"] }
+[[case.step]]
+ledger = { name = "L6", seg = "S6", keys = ["home"], units = [{ sentence = 1, aspect = "residence", value = "Maplewood", mood = "negated" }], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "g1", session = "G", at = "2026-08-28T10:00:00Z", text = "I hope it's Maplewood, not Pinehurst." } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S7", pairs = ["g1"] }
+[[case.step]]
+ledger = { name = "L7", seg = "S7", keys = ["home"], units = [{ sentence = 1, aspect = "residence", value = "Maplewood", mood = "negated" }], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "h1", session = "H", at = "2026-08-29T10:00:00Z", text = "PinehurstじゃなくてMaplewoodです、もう住んでないけど" } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S8", pairs = ["h1"] }
+[[case.step]]
+ledger = { name = "L8", seg = "S8", keys = ["home"], units = [{ sentence = 1, aspect = "residence", value = "Maplewood", mood = "negated" }], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "Pinehurst", state = "Live", anchors = ["a1"] },
+], counts = { mood_from_correction = 0, applied = 0 }, not_live = ["self/residence=Maplewood"], profile = ["self/residence=Pinehurst"] }
+
+[[case]]
+id = "DR31"
+title = "手がかりの語の要らない属性 (hobby・occupation) の訂正の新しい値を B2 が negated としたときも、検証済みの訂正が効けば Live になる"
+spec = "04 §5.2 の関門 3b の「訂正の型の叙法」、§6"
+stage = "M5.3"
+lang = "en"
+note = "関門 3a には外れず、関門 3b の polarity だけに外れる候補 (#378 のレビューの M2)"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-09-01T10:00:00Z", text = "I play chess." }
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-09-02T10:00:00Z", text = "Sorry, it's tennis, not chess." }
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["hobby"], units = [
+  { sentence = 1, aspect = "hobby", value = "chess" },
+  { sentence = 2, aspect = "hobby", value = "tennis", mood = "negated" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-09-03T10:00:00Z", text = "I work as a nurse." }
+[[case.step]]
+turn = { id = "b3", session = "B", at = "2026-09-04T10:00:00Z", text = "Oh, sorry, it's pilot, not nurse." }
+[[case.step]]
+segment = { name = "S2", pairs = ["b1", "b3"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["job"], units = [
+  { sentence = 1, aspect = "occupation", value = "nurse" },
+  { sentence = 2, aspect = "occupation", value = "pilot", mood = "negated" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "hobby", value = "chess", state = "Superseded", by = "tennis", anchors = ["a1", "a3"] },
+  { aspect = "hobby", value = "tennis", state = "Live", anchors = ["a3"] },
+  { aspect = "occupation", value = "nurse", state = "Superseded", by = "pilot", anchors = ["b1", "b3"] },
+  { aspect = "occupation", value = "pilot", state = "Live", anchors = ["b3"] },
+], counts = { mood_from_correction = 2, polarity = 0, applied = 2 } }
+
+[[case]]
+id = "DR32"
+title = "手がかりの語の要らない属性でも、訂正の判定が reject か、古い値が今の値に無ければ、negated を fact とみなした候補は単位にならず、polarity で数える"
+spec = "04 §5.2 の関門 3b の「訂正の型の叙法」、§6"
+stage = "M5.3"
+lang = "en"
+note = "訂正の許しを使うときだけ単位にすることを、関門 3a に頼らずに確かめる (#378 のレビューの M1)"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-09-05T10:00:00Z", text = "I play chess." }
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-09-06T10:00:00Z", text = "Sorry, it's tennis, not chess." }
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["hobby"], units = [
+  { sentence = 1, aspect = "hobby", value = "chess" },
+  { sentence = 2, aspect = "hobby", value = "tennis", mood = "negated" },
+], corrections = [{ id = 1, verdict = "reject" }] }
+[[case.step]]
+turn = { id = "b3", session = "B", at = "2026-09-07T10:00:00Z", text = "Sorry, it's 31, not 30." }
+[[case.step]]
+segment = { name = "S2", pairs = ["b3"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["age"], units = [{ sentence = 1, aspect = "age", value = "31", mood = "negated" }], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "hobby", value = "chess", state = "Live", anchors = ["a1"] },
+], counts = { mood_from_correction = 0, polarity = 2, applied = 0, not_correction = 1 }, not_live = ["self/hobby=tennis", "self/age=31"] }

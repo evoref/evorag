@@ -21,7 +21,7 @@ use crate::value_key::normalize_v1;
 
 /// 関門の実装の版 (規則の TOML の版とは別。関門の当て方のコードを変えたら上げる。導出の指紋と関門の結果の覚え
 /// (04 §5.3) に入る)。
-pub const GATES_VERSION: u32 = 3;
+pub const GATES_VERSION: u32 = 4;
 
 /// 前のふるいの規則の版 (台帳の `inputs` の `prefilter`、04 §5.2.1)。B2 と同じ定数 ([`crate::prefilter::PREFILTER_V2`])
 /// を使う。関門は今の規則の前のふるいで本文を見るので、関門の結果の覚えの鍵に入れる。

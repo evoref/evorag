@@ -750,6 +750,10 @@ pub struct PolarityRules {
     pub polarity_clause_break: Vec<String>,
     /// 値の意味が否定を含む属性の `negated` を通す、否定を終える語 (「食べられるようになった」など)。
     pub negative_end: Vec<String>,
+    /// 訂正の型の叙法 (04 §5.2) で、型の前と後ろに許す謝りの語。
+    pub correction_apology: Vec<String>,
+    /// 訂正の型の叙法で、型の前だけに許す語。
+    pub correction_lead: Vec<String>,
 }
 
 /// 読み取りの規則 (04 §5.3)。根拠の言語で選んで当てる。ただし、属性の手がかりの語・問いの印・節の区切りは、
@@ -909,6 +913,11 @@ impl LanguageRules {
                 &self.polarity.polarity_clause_break,
             ),
             ("polarity.negative_end", &self.polarity.negative_end),
+            (
+                "polarity.correction_apology",
+                &self.polarity.correction_apology,
+            ),
+            ("polarity.correction_lead", &self.polarity.correction_lead),
             ("reading.subject_self", &self.reading.subject_self),
             (
                 "reading.subject_self_exclude",

@@ -1328,7 +1328,7 @@ fn probe(table: &[Probe]) -> (Vec<String>, Vec<String>) {
         let ev = Evidence::new(&sentences, [Utterance::new(id(1), 0, text, Vec::new())]);
         let u = with(unit(sentence_of(text, v), a, v), |u| u.mood = mood);
         let got = match screen_outcome(&env, &ev, &u) {
-            Outcome::Passed(_) | Outcome::CueMissing(_) => None,
+            Outcome::Passed(_) | Outcome::Awaiting(..) => None,
             Outcome::Dropped(r) => Some(r),
         };
         match (keep, got) {

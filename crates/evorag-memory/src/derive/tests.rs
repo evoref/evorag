@@ -1635,3 +1635,102 @@ fn derive_scales_roughly_linearly() {
         dl.units.len()
     );
 }
+
+/// 関門 3b の「訂正の型の叙法」の探りの表 (`probes/correction-mood.toml`) の 1 行。
+#[derive(Debug, serde::Deserialize)]
+struct MoodProbe {
+    id: String,
+    kind: String,
+    before: String,
+    known: String,
+    text: String,
+    units: String,
+    verdict: String,
+    /// 効かないことを受け入れる理由 (`correct` の行だけ)。
+    #[serde(default)]
+    accept: Option<String>,
+}
+
+impl MoodProbe {
+    /// 値 `v` が最初に現れる文の番号 (前のふるいで送らない発話は 1)。
+    fn sentence(text: &str, v: &str) -> u32 {
+        let Screened::Send(f) = prefilter(MODE_CHAT, text) else {
+            return 1;
+        };
+        let at = split_v1(f.text())
+            .iter()
+            .position(|r| f.text()[r.clone()].contains(v));
+        u32::try_from(at.unwrap_or(0) + 1).expect("fits")
+    }
+
+    /// 前の発話と訂正の発話の台帳から導く。
+    fn derive(&self) -> Derived {
+        let pair = |x: &str| -> (String, String) {
+            let (a, v) = x.trim().split_once('=').expect("aspect=value");
+            (a.to_owned(), v.to_owned())
+        };
+        let mut w = World::default();
+        let before = w.say(&self.before);
+        let known: Vec<Value> = self
+            .known
+            .split(';')
+            .map(|x| {
+                let (a, v) = pair(x);
+                u(Self::sentence(&self.before, &v), &a, &v)
+            })
+            .collect();
+        w.ledger(&[before], &known);
+        let fix = w.say(&self.text);
+        let units: Vec<Value> = self
+            .units
+            .split(';')
+            .map(|x| {
+                let parts: Vec<&str> = x.split(':').collect();
+                let (a, v) = pair(parts[0]);
+                let mut j = u(Self::sentence(&self.text, &v), &a, &v);
+                for (key, part) in ["m", "tn", "e"].into_iter().zip(&parts[1..]) {
+                    if !part.is_empty() {
+                        j = with(j, key, part);
+                    }
+                }
+                j
+            })
+            .collect();
+        w.ledger_with(&[fix], &units, &[(1, &self.verdict)]);
+        w.derive()
+    }
+}
+
+/// B2 の `negated` を `fact` とみなすのは、利用者の訂正と言える形だけ (04 §5.2 の「訂正の型の叙法」)。誤った置き換えは
+/// 0 件で、効かない訂正は、受け入れた理由のある行だけ。
+#[test]
+fn the_mood_of_a_correction_changes_only_for_allowed_forms() {
+    #[derive(serde::Deserialize)]
+    struct File {
+        probe: Vec<MoodProbe>,
+    }
+    let root = std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
+        || std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        std::path::PathBuf::from,
+    );
+    let path = root.join("../../tests/memory-cases/v0.5/probes/correction-mood.toml");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let file: File = toml::from_str(&text).expect("the probe file");
+    let (mut wrong, mut lost, mut stale, mut applied) = (vec![], vec![], vec![], 0);
+    for p in &file.probe {
+        let changed = p.derive().counts.note(crate::b3::Note::MoodFromCorrection) > 0;
+        let line = format!("{}: {}", p.id, p.text);
+        match (p.kind.as_str(), changed, p.accept.is_some()) {
+            ("keep", true, _) => wrong.push(line),
+            ("keep", false, _) | ("correct", false, true) => {}
+            ("correct", true, false) => applied += 1,
+            ("correct", false, false) => lost.push(line),
+            ("correct", true, true) => stale.push(line),
+            (k, ..) => panic!("{}: unknown kind {k}", p.id),
+        }
+    }
+    assert!(wrong.is_empty(), "replaced by mistake: {wrong:#?}");
+    assert!(lost.is_empty(), "lost corrections: {lost:#?}");
+    assert!(stale.is_empty(), "remove `accept`: {stale:#?}");
+    assert_eq!((file.probe.len(), applied), (153, 17));
+}

@@ -76,6 +76,11 @@ const CASES: &[(&str, &str)] = &[
     ("derive.toml", "DR25"),
     ("derive.toml", "DR26"),
     ("derive.toml", "DR27"),
+    ("derive.toml", "DR28"),
+    ("derive.toml", "DR29"),
+    ("derive.toml", "DR30"),
+    ("derive.toml", "DR31"),
+    ("derive.toml", "DR32"),
     ("governance.toml", "GV10"),
     ("governance.toml", "GV11"),
     ("governance.toml", "GV12"),
@@ -1151,9 +1156,11 @@ impl Run {
                     last.counts.gate(*r)
                 } else if let Some(r) = CORRECTION_REASONS.iter().find(|r| r.as_str() == name) {
                     last.counts.correction(*r)
+                } else if let Some(n) = Note::ALL.iter().find(|n| n.as_str() == name) {
+                    last.counts.note(*n)
                 } else {
                     self.fail(format!(
-                        "the runner compares only gate and correction reasons, not `{name}`"
+                        "the runner compares only gate reasons, correction reasons and notes, not `{name}`"
                     ));
                     continue;
                 };

@@ -3331,7 +3331,8 @@ impl Run {
     }
 
     /// `counts`: 導出で数えた理由の件数。コアが指紋と一緒に記録した件数 (`memory.derive_fingerprint` の `counts`
-    /// の関門 (`gates`) と訂正 (`corrections`)、04 §5.3 の「数えた理由の名前」) と比べる。記録に無い理由は 0。
+    /// の関門 (`gates`)・訂正 (`corrections`)・別に数える理由 (`notes`)、04 §5.3 の「数えた理由の名前」) と比べる。
+    /// 記録に無い理由は 0。
     fn compare_counts(&mut self, want: &Table) {
         let recorded: Option<Json> = self
             .core()
@@ -3342,7 +3343,7 @@ impl Run {
             return;
         };
         for (name, n) in want {
-            let have = ["gates", "corrections"]
+            let have = ["gates", "corrections", "notes"]
                 .iter()
                 .find_map(|part| counts.get(part)?.get(name.as_str())?.as_u64())
                 .unwrap_or(0);
