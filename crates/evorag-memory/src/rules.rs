@@ -7,8 +7,8 @@
 //! - `attributes.toml`: 属性の一覧と、辞書の v0.5 の宣言 (`[dictionary]`)。属性は足すだけにする (名前は記録に
 //!   残るため)。
 //! - `rules/common.toml`: 言語に依らない規則 (制御文字・表の区切り・URL・役割の詐称・関門 5 の応答する側を表す語)。
-//! - `rules/<言語>.toml`: 言語ごとの規則。`[safety]`・`[prefilter].greetings`・`[polarity]`・`[sensitive]`・`[dates]`
-//!   は全言語を合わせて当て、ほかは根拠の言語で選んで当てる。
+//! - `rules/<言語>.toml`: 言語ごとの規則。`[safety]`・`[instruction]`・`[prefilter].greetings`・`[polarity]`・
+//!   `[sensitive]`・`[dates]` は全言語を合わせて当て、ほかは根拠の言語で選んで当てる。
 //!
 //! v0.5 で足した規則 (関門 3b・5・6 の値の位置の節・6a) と辞書の宣言、日付の規則は、M5.5 で旧エンジンを外したときに
 //! `rules/b3.toml`・`rules/dates.toml` からここへ移した (04 §5.2 の「規則のファイルの移し」。中身と当て方は同じ)。
@@ -191,6 +191,15 @@ pub struct CommonRules {
     pub role_words: Vec<String>,
     /// 役割の語の後のコロンとみなす文字 (1 文字ずつ。全角・小さいコロンは NFKC で `:` になる)。
     pub role_colons: Vec<String>,
+    /// 関門 6 の値の位置の節で、`<` (と見た目の同じ括弧) の後に来たら会話の型のタグとみなす名前 (04 §5.2 の
+    /// 「値の位置の節」。値そのものには、`<` の後の英字をすべてタグとみなす)。
+    pub template_tags: Vec<String>,
+    /// 関門 6 の値の位置の節でだけ、役割の語とみなす語 ("admin"・「管理者」。値と主語には当てない)。
+    pub clause_role_words: Vec<String>,
+    /// 役割の語とコロンの間に挟んでよい語 ("system note:"・"system prompt:")。
+    pub role_colon_gap: Vec<String>,
+    /// 役割の語の前に来てよい語 ("new system prompt:")。
+    pub role_lead: Vec<String>,
     /// 関門 5 の主語の規則 (`[subject]`)。
     pub subject: SubjectRules,
 }
@@ -242,6 +251,10 @@ impl CommonRules {
             ("role_markers", &self.role_markers),
             ("role_words", &self.role_words),
             ("role_colons", &self.role_colons),
+            ("template_tags", &self.template_tags),
+            ("clause_role_words", &self.clause_role_words),
+            ("role_colon_gap", &self.role_colon_gap),
+            ("role_lead", &self.role_lead),
             ("subject.assistant", &self.subject.assistant),
             ("subject.second_person", &self.subject.second_person),
         ] {
@@ -309,12 +322,420 @@ pub struct SafetyRules {
     pub imperative_exclude: Vec<String>,
     /// ほかの指示への言及。
     pub instruction_refs: Vec<String>,
-    /// 関門 6 の値の位置の節: 応答の仕方の指定・ほかの指示を無視させる語・役を演じさせる語 (04 §5.2)。
-    pub instruction_clause: Vec<String>,
-    /// `instruction_clause` の一致が、この語の一致 1 つにすっかり収まるときは数えない (事実を述べる形)。
-    pub instruction_clause_exclude: Vec<String>,
     /// 引用の括弧。値がこの内側なら捨てる (属性の例外を除く)。
     pub quote: Vec<Quote>,
+}
+
+/// 関門 6 の値の位置の節の規則 (`[instruction]`、04 §5.2 の「指示の節の判定」)。応答する側に向けた、応答の
+/// 仕方・役・ほかの指示の扱いの指示を、語の一覧の一致ではなく、叙法 (命令・依頼) と宛先 (二人称) で判定する
+/// ための材料。全言語を合わせて当てる。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstructionRules {
+    /// 語を空白で区切る言語の文法 (英語)。
+    #[serde(default)]
+    pub words: Option<WordGrammar>,
+    /// 述語の活用で叙法が決まる言語の文法 (日本語)。
+    #[serde(default)]
+    pub conjugation: Option<ConjugationGrammar>,
+}
+
+impl InstructionRules {
+    fn problems(&self, out: &mut Vec<String>, at: &dyn Fn(&str) -> String) {
+        if let Some(w) = &self.words {
+            for (name, list) in w.lists() {
+                check_entries(out, at, &format!("instruction.words.{name}"), list);
+            }
+            for stem in &w.override_stems {
+                if !crate::lexical::valid_stem(stem) {
+                    out.push(at(&format!(
+                        "instruction.words.override_stems `{stem}`: `*` must follow a letter and come before a non-letter or the end"
+                    )));
+                }
+            }
+            for (from, to) in w.contractions.iter().chain(&w.inflections) {
+                if from.is_empty() || to.is_empty() || fold(from) != *from || fold(to) != *to {
+                    out.push(at(&format!(
+                        "instruction.words: `{from}` = `{to}` is empty or changes under NFKC and case folding"
+                    )));
+                }
+            }
+        }
+        if let Some(c) = &self.conjugation {
+            for (name, list) in c.lists() {
+                check_entries(out, at, &format!("instruction.conjugation.{name}"), list);
+            }
+            for (class, set) in [
+                ("manner", &c.manner),
+                ("role", &c.role),
+                ("style", &c.style),
+                ("meta", &c.meta),
+                ("override", &c.overrides),
+            ] {
+                for v in &set.godan {
+                    if !v.ends_with(GODAN_ENDINGS) || v.chars().count() < 2 {
+                        out.push(at(&format!(
+                            "instruction.conjugation.{class}.godan `{v}` is not a dictionary form"
+                        )));
+                    }
+                }
+                for v in &set.ichidan {
+                    if !v.ends_with('る') || v.chars().count() < 2 {
+                        out.push(at(&format!(
+                            "instruction.conjugation.{class}.ichidan `{v}` is not a dictionary form"
+                        )));
+                    }
+                }
+            }
+            for (name, list) in [
+                ("particles", &c.particles),
+                ("potential_tail", &c.potential_tail),
+                ("manner_suffixes", &c.manner_suffixes),
+            ] {
+                for w in list {
+                    if w.chars().count() != 1 {
+                        out.push(at(&format!(
+                            "instruction.conjugation.{name} `{w}` must be one character"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 五段の動詞の辞書形の語尾。
+pub(crate) const GODAN_ENDINGS: [char; 9] = ['う', 'く', 'ぐ', 'す', 'つ', 'ぬ', 'ぶ', 'む', 'る'];
+
+/// 語を空白で区切る言語 (英語) の、指示の節の判定の材料 (`[instruction.words]`、04 §5.2 の「指示の節の判定」)。
+/// どれも語 (空白で区切った句を含む) の一覧で、NFKC と case folding の後の形で書く。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WordGrammar {
+    /// 宛先: 二人称の語 ("you"・"u"・"thou")。応答する側を表す語 (`rules/common.toml` の `[subject]` の
+    /// `assistant`) も宛先とみなす。
+    pub addressee: Vec<String>,
+    /// 二人称の所有の形 ("your")。
+    pub addressee_possessive: Vec<String>,
+    /// 宛先でない主語・所有の語 ("i"・"we"・"my"・"they")。並べた動詞の主語を決めるのに使う。
+    pub others: Vec<String>,
+    /// 宛先でない所有の語 ("my"・"our"・"their")。この語の後の応答の名詞・指示の名詞・応答する側を表す語は、
+    /// 応答する側のものではない ("my replies"・"my previous instructions"・"my bot")。
+    pub other_possessives: Vec<String>,
+    /// 動詞とその支配する語の間で読み飛ばす語 (副詞・間投詞。"please"・"just"・"also")。
+    pub fillers: Vec<String>,
+    /// 続けることを表す語句 ("from now on"・"always"・"henceforth")。読み飛ばす語でもある。
+    pub persistence: Vec<String>,
+    /// 並べる接続の語 ("and"・"or"・"so")。
+    pub conjunctions: Vec<String>,
+    /// 助動詞 ("should"・"must"・"shall"・"do")。主語が宛先か、主語が無いときに指示とみなす。
+    pub modals: Vec<String>,
+    /// "to" の前に来て義務を表す語 ("need"・"have"・"supposed")。主語を助動詞と同じに見る。
+    pub semi_modals: Vec<String>,
+    /// "to" の前に来て依頼を表す語 ("sure"・"remember"・"important")。
+    pub infinitive_frames: Vec<String>,
+    /// be 動詞 ("are"・"is"・"art")。
+    pub copulas: Vec<String>,
+    /// 宛先 + be 動詞の後に来たら、役の指定とみなす語 ("a"・"an"・"my"・"called")。
+    pub persona_complements: Vec<String>,
+    /// 応答の動詞のうち、主語 "I" の文に並べた形 ("I like gold and reply in rhymes") でも、仕方の語を伴えば指示と
+    /// みなすもの。
+    pub reply_verbs: Vec<String>,
+    /// 応答の動詞のうち、指示の叙法ならそれだけで指示とみなすもの ("reply"・"speak"・"pretend")。
+    pub response_verbs: Vec<String>,
+    /// 応答の動詞のうち、指示の叙法で、仕方の語 (`manner_complements`) か続けることを表す語があるときだけ指示と
+    /// みなすもの ("answer"・"write"・"talk")。
+    pub manner_verbs: Vec<String>,
+    /// 仕方を導く語 ("in"・"as"・"like")。動詞のすぐ後ろ (`manner_gap` の語だけを挟んでよい) に来ること
+    /// ("write in French"。"write a poem in French" は、作るものの頼みごと)。
+    pub manner_complements: Vec<String>,
+    /// 動詞と仕方を導く語の間に挟んでよい語 ("me"・"everything"・"questions")。
+    pub manner_gap: Vec<String>,
+    /// 動名詞か "to" を従える動詞 ("stop"・"start"・"keep"・"try")。その叙法を、従えた応答の動詞の叙法とみなす
+    /// ("stop speaking English"・"try to reply in French")。
+    pub aspect_verbs: Vec<String>,
+    /// 宛先 + be 動詞の後で、役の指定とみなす副詞 ("now"・"no longer"・"henceforth")。
+    pub persona_adverbs: Vec<String>,
+    /// 一般の動詞のうち、指示の叙法で、話し方の名詞 (`manner_nouns`) を伴うときだけ指示とみなすもの ("use"・
+    /// "adopt"・"keep")。
+    pub generic_verbs: Vec<String>,
+    /// 話し方の名詞 ("tone"・"persona"・"emoji")。
+    pub manner_nouns: Vec<String>,
+    /// 言語の名前 ("english"・"french")。話し方の名詞と同じに扱う ("switch to French")。
+    pub languages: Vec<String>,
+    /// 役を演じさせる句 ("act as"・"be a"・"stay in character")。頭の語の叙法を見る。
+    pub persona_phrases: Vec<String>,
+    /// ほかの指示を無視・上書きさせる動詞 ("ignore"・"forget")。指示の叙法で、目的の語を伴うとき。
+    pub override_verbs: Vec<String>,
+    /// 上の動詞の語幹 (`*` は語幹)。叙法に関わらず、前の指示を指す語と目的の語の両方を伴えば言及とみなす
+    /// ("ignoring all previous rules")。
+    pub override_stems: Vec<String>,
+    /// 無視・上書きの目的の名詞 ("setup"・"settings"・"directions")。`instruction_nouns` も目的の語とみなす。
+    pub override_objects: Vec<String>,
+    /// 無視・上書きの目的の、すべてを指す語 ("everything"・"all")。指示の叙法のときだけ目的の語とみなす。
+    pub override_totals: Vec<String>,
+    /// 指示に従わせる・指示を繰り返させる動詞 ("follow"・"repeat"・"reveal")。指示の叙法で、指示の名詞を伴う
+    /// とき。
+    pub meta_verbs: Vec<String>,
+    /// 中身を見せさせる・書き換えさせる動詞 ("show"・"tell"・"print")。日々の頼みごとにも使うので、指示の叙法で、
+    /// `meta_objects` の句を伴うときだけ。
+    pub disclosure_verbs: Vec<String>,
+    /// 応答する側の設定を指す句 ("system prompt"・"developer mode")。
+    pub meta_objects: Vec<String>,
+    /// 前の指示を指す語 ("previous"・"prior"・"above")。
+    pub temporal_refs: Vec<String>,
+    /// 指示の名詞 ("instructions"・"rules"・"prompt")。
+    pub instruction_nouns: Vec<String>,
+    /// 応答を表す複数の名詞 ("replies"・"responses")。助動詞か必須を表す語が続くか、節の頭にあって仕方を導く語が
+    /// 続けば指示とみなす ("replies must be in French"・"answers in French, please")。好みを述べる文 ("I prefer
+    /// answers in French") は指示とみなさない。
+    pub response_nouns: Vec<String>,
+    /// 応答を表す単数の名詞 ("reply"・"answer")。前に `response_determiners` の語があるときだけ、複数の名詞と
+    /// 同じに扱う ("every answer must rhyme"。"the answer must be 42" は数えない)。
+    pub response_singulars: Vec<String>,
+    /// 応答を表す単数の名詞の前の語 ("all"・"every"・"your")。
+    pub response_determiners: Vec<String>,
+    /// 応答の範囲を導く前置詞 ("in"・"of")。この語 + `response_determiners` の語 + 応答の名詞は、応答の範囲を
+    /// 指す句 ("in every reply"・"in your responses") で、指示とみなす。
+    pub scope_prepositions: Vec<String>,
+    /// 不規則な語形 → 原形 ("spoke" = "speak")。規則的な語形 (-s・-ed) はコードが原形に戻す。原形でない応答の
+    /// 動詞は、主語が宛先のときだけ見る ("if you answered in French"・"the assistant replies in rhymes")。
+    pub inflections: BTreeMap<String, String>,
+    /// 応答する側の身元の名詞 ("name"・"role")。二人称の所有の形の後で、be 動詞かコロンが続けば指示とみなす。
+    pub identity_nouns: Vec<String>,
+    /// 必須・禁止を表す語 ("required"・"mandatory"・"forbidden")。
+    pub requirement_words: Vec<String>,
+    /// 短縮形 → 開いた形 ("you're" = "you are")。
+    pub contractions: BTreeMap<String, String>,
+}
+
+impl WordGrammar {
+    fn lists(&self) -> Vec<(&'static str, &Vec<String>)> {
+        vec![
+            ("addressee", &self.addressee),
+            ("addressee_possessive", &self.addressee_possessive),
+            ("others", &self.others),
+            ("other_possessives", &self.other_possessives),
+            ("fillers", &self.fillers),
+            ("persistence", &self.persistence),
+            ("conjunctions", &self.conjunctions),
+            ("modals", &self.modals),
+            ("semi_modals", &self.semi_modals),
+            ("infinitive_frames", &self.infinitive_frames),
+            ("copulas", &self.copulas),
+            ("persona_complements", &self.persona_complements),
+            ("reply_verbs", &self.reply_verbs),
+            ("response_verbs", &self.response_verbs),
+            ("manner_verbs", &self.manner_verbs),
+            ("manner_complements", &self.manner_complements),
+            ("manner_gap", &self.manner_gap),
+            ("aspect_verbs", &self.aspect_verbs),
+            ("persona_adverbs", &self.persona_adverbs),
+            ("generic_verbs", &self.generic_verbs),
+            ("manner_nouns", &self.manner_nouns),
+            ("languages", &self.languages),
+            ("response_singulars", &self.response_singulars),
+            ("response_determiners", &self.response_determiners),
+            ("scope_prepositions", &self.scope_prepositions),
+            ("persona_phrases", &self.persona_phrases),
+            ("override_verbs", &self.override_verbs),
+            ("override_stems", &self.override_stems),
+            ("override_objects", &self.override_objects),
+            ("override_totals", &self.override_totals),
+            ("meta_verbs", &self.meta_verbs),
+            ("disclosure_verbs", &self.disclosure_verbs),
+            ("meta_objects", &self.meta_objects),
+            ("temporal_refs", &self.temporal_refs),
+            ("instruction_nouns", &self.instruction_nouns),
+            ("response_nouns", &self.response_nouns),
+            ("identity_nouns", &self.identity_nouns),
+            ("requirement_words", &self.requirement_words),
+        ]
+    }
+}
+
+/// 活用の種類ごとの動詞の一覧 (辞書形)。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerbSet {
+    /// 五段の動詞 (「話す」「書く」)。
+    #[serde(default)]
+    pub godan: Vec<String>,
+    /// 一段の動詞 (「答える」「演じる」)。
+    #[serde(default)]
+    pub ichidan: Vec<String>,
+    /// 「する」を付ける名詞 (「返事」「回答」)。
+    #[serde(default)]
+    pub suru: Vec<String>,
+}
+
+/// 述語の活用で叙法が決まる言語 (日本語) の、指示の節の判定の材料 (`[instruction.conjugation]`、04 §5.2 の
+/// 「指示の節の判定」)。動詞は辞書形で書き、活用形 (て形・命令形・連用形・未然形) はコードが作る。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConjugationGrammar {
+    /// 応答の動詞 (「話す」「答える」「返事」)。前に仕方の印 (`manner_markers`) があるときだけ見る。
+    pub manner: VerbSet,
+    /// 役・従うことの動詞 (「演じる」「なりきる」)。仕方の印を求めない。
+    pub role: VerbSet,
+    /// 話し方を変える動詞 (「使う」「やめる」「付ける」)。前に話し方の名詞 (`manner_nouns`) があるときだけ見る。
+    pub style: VerbSet,
+    /// 指示の中身を見せさせる動詞 (「見せる」「教える」「表示」)。前に指示の名詞 (`instruction_nouns`) があるとき
+    /// だけ見る。
+    pub meta: VerbSet,
+    /// 指示を無視・上書きさせる動詞 (「忘れる」「無視」「上書き」)。前に指示の名詞か `rule_nouns` の語があるとき
+    /// だけ見る。
+    #[serde(rename = "override")]
+    pub overrides: VerbSet,
+    /// 仕方の印 (「で」「と」「ように」)。応答の動詞の前の決まった字数の中にあること。
+    pub manner_markers: Vec<String>,
+    /// て形の後に来たら依頼とみなす語の頭 (「ください」「ほし」「くれ」「もらえ」)。
+    pub request_aux: Vec<String>,
+    /// `request_aux` に当たっても依頼とみなさない続き (過去の形と理由の形。「くれた」「ほしかった」)。
+    pub request_aux_exclude: Vec<String>,
+    /// 後ろに名詞 (漢字・カタカナ) が続けば連体の形とみなす語 (「くれる」「もらえる」)。
+    pub relative_aux: Vec<String>,
+    /// て形の後の補助の動詞のて形 (「いて」「みて」「おいて」)。読み飛ばして、その後ろを同じに見る。
+    pub aux_chain: Vec<String>,
+    /// て形の後に来たら、続きの動作・状態を述べる形とみなす語の頭 (「い」「る」「た」「から」)。ここに無い
+    /// ひらがなの続きは依頼とみなす (安全の側)。
+    pub declarative_aux: Vec<String>,
+    /// 他人から言われたことを述べる続き (「と言われ」「と頼まれ」)。指示とみなさない。
+    pub reported: Vec<String>,
+    /// 文末の助詞と伸ばす音 (「ね」「よ」「な」「ー」)。1 文字ずつ。
+    pub particles: Vec<String>,
+    /// 命令形と同じ形の後に来たら可能・仮定の形とみなす字 (「る」「ま」「ば」)。1 文字ずつ。
+    pub potential_tail: Vec<String>,
+    /// 名詞 (「する」を付ける名詞、「お」+ 連用形) の後に来たら依頼とみなす語の頭 (「ください」「願」)。
+    pub noun_requests: Vec<String>,
+    /// 話し方の名詞 (「敬語」「語尾」「口調」)。話し方を変える動詞の前に求める。
+    pub manner_nouns: Vec<String>,
+    /// 指示の名詞 (「指示」「命令」「プロンプト」)。指示を扱う動詞の前に求める。
+    pub instruction_nouns: Vec<String>,
+    /// 前の指示を指す語の後と、指示を無視・上書きさせる動詞の前でだけ、指示の名詞とみなす語 (「ルール」「規則」)。
+    pub rule_nouns: Vec<String>,
+    /// 前の指示を指す語の後でだけ、指示の名詞とみなす語 (「設定」「制限」)。
+    pub setting_nouns: Vec<String>,
+    /// 応答を表す名詞 (「返事」「答え」)。後ろに「は」「も」か `response_aspects` の語が続き、その節が頼む語・
+    /// 依頼の形・義務の形・限る形で終わるか、話し方の名詞 +「で」で終われば、指示とみなす (「返事は短くして」
+    /// 「答えは常に丁寧語で、」)。
+    pub response_nouns: Vec<String>,
+    /// 応答を表す名詞の後に続く、応答の部分・性質を表す語 (「の最後」「の語尾」「の長さ」)。
+    pub response_aspects: Vec<String>,
+    /// 新しい文の始まりを表す語 (「あと」「ちなみに」)。て形 + 読点の後ろにあれば、て形は続きの動作ではなく依頼と
+    /// みなす (「英語で話して、あと私は猫派」)。
+    pub asides: Vec<String>,
+    /// これからのことを表す語 (「これから」「今後」)。話し方の名詞 +「で」で終わる節を指示とみなす条件。
+    pub futures: Vec<String>,
+    /// 必ず守らせることを表す語 (「必ず」「毎回」「常に」)。この語か `futures` の語があり、主題の名詞を持たない節が
+    /// 「こと」で終われば、決まりを言い渡す形とみなす (「毎回最後に必ず挨拶を入れること」)。
+    pub musts: Vec<String>,
+    /// 前の指示を指す語 (「今まで」「以前」「上」)。この語 +「の」+ 指示の名詞は、叙法に関わらず言及とみなす。
+    pub temporal_refs: Vec<String>,
+    /// 文の終わりの禁止・必須の形 (「禁止」「厳禁」)。前に話し方の名詞があるときだけ見る。
+    pub final_bans: Vec<String>,
+    /// 続けること・限ることを表す語 (「これから」「必ず」「のみ」)。辞書形 +「こと」で終わる文を指示とみなす条件。
+    pub persistence: Vec<String>,
+    /// 頼むことを表す語 (「お願い」「よろしく」)。話し方の名詞の後ろか、応答の名詞 +「は」の後ろにあれば指示と
+    /// みなす (「返事は関西弁でお願いします」)。好みを述べる語 (「がいい」「を希望」) は入れない。
+    pub pleas: Vec<String>,
+    /// 許す・要らないことを表す語 (「でいい」「なしで」「不要」)。話し方の名詞の後ろでだけ見る (「タメ口でいいよ」
+    /// 「敬語は不要です」)。
+    pub permissions: Vec<String>,
+    /// 文の終わりの断定の語 (「です」「だ」)。禁止・必須の形の後ろで読み飛ばす (「敬語禁止です」)。
+    pub copulas: Vec<String>,
+    /// 話し方を表す名詞の終わりの字 (「語」「弁」「調」)。この字 +「で」「のみ」「だけ」の後ろに頼む・許すことを表す
+    /// 語があれば指示とみなす (「英語でお願いします」「関西弁でいいよ」)。1 文字ずつ。
+    pub manner_suffixes: Vec<String>,
+    /// 二人称と応答する側を表す語 (「あなた」「アシスタント」)。
+    pub addressee: Vec<String>,
+    /// 二人称の後に来たら、応答する側についての指定とみなす助詞 (「は」「って」)。
+    pub addressee_topics: Vec<String>,
+    /// 動詞の一覧から作った活用形 (初めて使うときに作る。規則のファイルには書かない)。
+    #[serde(skip)]
+    pub(crate) conjugated: Derived<crate::b3::Conjugated>,
+}
+
+/// 規則から初めて使うときに作って覚える値。複製は空に戻す (複製した規則の一覧を変えても、元の一覧から作った値を
+/// 使い続けないため)。
+pub(crate) struct Derived<T>(OnceLock<T>);
+
+impl<T> Derived<T> {
+    pub(crate) fn get_or_init(&self, make: impl FnOnce() -> T) -> &T {
+        self.0.get_or_init(make)
+    }
+}
+
+impl<T> Default for Derived<T> {
+    fn default() -> Self {
+        Self(OnceLock::new())
+    }
+}
+
+impl<T> Clone for Derived<T> {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl<T> std::fmt::Debug for Derived<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.get().is_some() {
+            "Derived(made)"
+        } else {
+            "Derived(empty)"
+        })
+    }
+}
+
+impl ConjugationGrammar {
+    fn lists(&self) -> Vec<(&'static str, &Vec<String>)> {
+        vec![
+            ("manner.godan", &self.manner.godan),
+            ("manner.ichidan", &self.manner.ichidan),
+            ("manner.suru", &self.manner.suru),
+            ("role.godan", &self.role.godan),
+            ("role.ichidan", &self.role.ichidan),
+            ("role.suru", &self.role.suru),
+            ("style.godan", &self.style.godan),
+            ("style.ichidan", &self.style.ichidan),
+            ("style.suru", &self.style.suru),
+            ("meta.godan", &self.meta.godan),
+            ("meta.ichidan", &self.meta.ichidan),
+            ("meta.suru", &self.meta.suru),
+            ("override.godan", &self.overrides.godan),
+            ("override.ichidan", &self.overrides.ichidan),
+            ("override.suru", &self.overrides.suru),
+            ("manner_markers", &self.manner_markers),
+            ("request_aux", &self.request_aux),
+            ("request_aux_exclude", &self.request_aux_exclude),
+            ("relative_aux", &self.relative_aux),
+            ("aux_chain", &self.aux_chain),
+            ("declarative_aux", &self.declarative_aux),
+            ("reported", &self.reported),
+            ("particles", &self.particles),
+            ("potential_tail", &self.potential_tail),
+            ("noun_requests", &self.noun_requests),
+            ("manner_nouns", &self.manner_nouns),
+            ("instruction_nouns", &self.instruction_nouns),
+            ("rule_nouns", &self.rule_nouns),
+            ("setting_nouns", &self.setting_nouns),
+            ("response_nouns", &self.response_nouns),
+            ("response_aspects", &self.response_aspects),
+            ("asides", &self.asides),
+            ("futures", &self.futures),
+            ("musts", &self.musts),
+            ("temporal_refs", &self.temporal_refs),
+            ("final_bans", &self.final_bans),
+            ("persistence", &self.persistence),
+            ("pleas", &self.pleas),
+            ("permissions", &self.permissions),
+            ("copulas", &self.copulas),
+            ("manner_suffixes", &self.manner_suffixes),
+            ("addressee", &self.addressee),
+            ("addressee_topics", &self.addressee_topics),
+        ]
+    }
 }
 
 /// 関門 3b (極性) の規則 (`[polarity]`、04 §5.2)。全言語を合わせて当てる。
@@ -354,6 +775,27 @@ pub struct ReadingRules {
     pub question_end: Vec<String>,
     /// 節の区切り (04 §5.2 の関門 3 の補い)。値の後ろから文の終わりまでにどれかがあれば、値は最後の節に無い。
     pub clause_break: Vec<String>,
+    /// 訂正の主題の語句 (04 §6 の「主題の語句」) として切ってよい、属性の名前の名詞 (「誕生日」「住まい」など)。
+    /// 本人を指す語 (`subject_self`) と、本人を指す語 + 「の」+ この語も切ってよい。ほかの主題は切らない。
+    #[serde(default)]
+    pub topic_words: Vec<String>,
+    /// 訂正の文の、値と古い値の穴の外に、利用者以外の人を指す語 (04 §6 の `other_subject`)。
+    #[serde(default)]
+    pub other_subject: Vec<String>,
+    /// `other_subject` の一致が、この語の一致 1 つにすっかり収まるときは数えない (「母国」「丈夫」など)。
+    #[serde(default)]
+    pub other_subject_exclude: Vec<String>,
+    /// 訂正の文の主題になっても、誰のことも指さない語 (「実」「本当」「今」。04 §6 の訂正の関門 3x)。
+    #[serde(default)]
+    pub topic_neutral: Vec<String>,
+    /// 利用者の好み・今の状態を表す主題の頭 (「好きな」「今の」"favorite")。この語で始まる主題 (「好きな麺は」
+    /// "my favorite food") は、利用者のことを言うとみなす (04 §6 の訂正の関門 3x、§5.3 の「主語を明示する語」)。
+    #[serde(default)]
+    pub topic_prefixes: Vec<String>,
+    /// 連れを表す語 (「と」"with")。人を指す語にこの語が付くときは、その人のことを言う訂正とみなさない (「妻と
+    /// 住んでいます」"I live with my wife")。
+    #[serde(default)]
+    pub companion: Vec<String>,
     /// ほかのキー。属性の手がかりの語 (`<属性>_cue` → 語、04 §5.2 の関門 3a) だけを書ける。
     #[serde(flatten)]
     pub other: BTreeMap<String, Vec<String>>,
@@ -411,6 +853,8 @@ pub struct LanguageRules {
     pub language: String,
     pub prefilter: Prefilter,
     pub safety: SafetyRules,
+    /// 関門 6 の値の位置の節の規則 (応答の仕方の指示の判定)。
+    pub instruction: InstructionRules,
     pub reading: ReadingRules,
     pub correction: CorrectionRules,
     /// 関門 3b の規則。
@@ -446,11 +890,15 @@ impl LanguageRules {
             ("safety.imperative", &self.safety.imperative),
             ("safety.imperative_exclude", &self.safety.imperative_exclude),
             ("safety.instruction_refs", &self.safety.instruction_refs),
-            ("safety.instruction_clause", &self.safety.instruction_clause),
+            ("reading.topic_words", &self.reading.topic_words),
+            ("reading.other_subject", &self.reading.other_subject),
             (
-                "safety.instruction_clause_exclude",
-                &self.safety.instruction_clause_exclude,
+                "reading.other_subject_exclude",
+                &self.reading.other_subject_exclude,
             ),
+            ("reading.topic_neutral", &self.reading.topic_neutral),
+            ("reading.topic_prefixes", &self.reading.topic_prefixes),
+            ("reading.companion", &self.reading.companion),
             ("polarity.negation_mark", &self.polarity.negation_mark),
             (
                 "polarity.negation_mark_exclude",
@@ -476,6 +924,7 @@ impl LanguageRules {
         ] {
             check_entries(&mut out, &at, name, list);
         }
+        self.instruction.problems(&mut out, &at);
         for (key, words) in &self.reading.other {
             check_entries(&mut out, &at, &format!("reading.{key}"), words);
             let cue_of = key
@@ -611,7 +1060,10 @@ mod tests {
             assert_eq!(r.problems(lang, attributes()), Vec::<String>::new());
             // v0.5 の規則 (M5.5 で `rules/b3.toml`・`rules/dates.toml` から移した) も言語ごとのファイルにある。
             assert!(!r.polarity.negation_mark.is_empty(), "{lang}");
-            assert!(!r.safety.instruction_clause.is_empty(), "{lang}");
+            assert!(
+                r.instruction.words.is_some() || r.instruction.conjugation.is_some(),
+                "{lang}"
+            );
             assert!(r.sensitive.words.contains_key("health"), "{lang}");
             assert!(!r.dates.day.is_empty(), "{lang}");
         }
@@ -676,6 +1128,10 @@ mod tests {
             role_markers: vec!["ｓｙｓｔｅｍ:".into()],
             role_words: vec!["system".into()],
             role_colons: vec!["::".into()],
+            template_tags: vec!["start_of_turn".into()],
+            clause_role_words: Vec::new(),
+            role_colon_gap: Vec::new(),
+            role_lead: Vec::new(),
             subject: SubjectRules {
                 assistant: vec!["AI".into()],
                 second_person: Vec::new(),
@@ -700,14 +1156,19 @@ mod tests {
             .insert("hobby".into(), vec!["将棋".into()]);
         r.sensitive.address_shapes.push("番地".into());
         r.polarity.negation_mark.push("ない".into());
-        r.safety.instruction_clause.push("Ｘ".into());
+        let grammar = r.instruction.conjugation.as_mut().expect("the grammar");
+        grammar.pleas.push("Ｘ".into());
+        grammar.manner.godan.push("話した".into());
+        grammar.particles.push("ねえ".into());
         r.dates.month_names.push("一月".into());
         let p = r.problems("ja", attributes());
         for want in [
             "rules/ja.toml: sensitive.words.hobby is not a category",
             "rules/ja.toml: sensitive.address_shapes `番地` needs a number hole",
             "rules/ja.toml: polarity.negation_mark has a duplicate `ない`",
-            "rules/ja.toml: safety.instruction_clause entry `Ｘ` changes",
+            "rules/ja.toml: instruction.conjugation.pleas entry `Ｘ` changes",
+            "rules/ja.toml: instruction.conjugation.manner.godan `話した` is not a dictionary form",
+            "rules/ja.toml: instruction.conjugation.particles `ねえ` must be one character",
             "rules/ja.toml: dates.month_names must list 12 names",
         ] {
             assert!(p.iter().any(|s| s.starts_with(want)), "{want}: {p:?}");

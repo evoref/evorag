@@ -11,7 +11,7 @@ use std::hash::Hash;
 
 use evorag_types::Id;
 
-use super::correct::{CorrectionReason, OLD_MAX_CHARS, Prepared};
+use super::correct::{CorrectionReason, OLD_MAX_CHARS, Prepared, Topic};
 use super::{Adopted, Cand, Counts, FoldNote, GroupKey};
 use crate::apply::{
     AdoptHit, Adoption, DirectiveSet, End, Probe, ProbeAspect, ResolvedEntity, Slot, Timed,
@@ -307,12 +307,12 @@ enum Event<'s> {
 }
 
 /// 訂正の古い値の取り方 (04 §6 の「古い値は穴の全体」「主題の語句」)。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Old {
+#[derive(Debug, Clone, Copy)]
+enum Old<'t> {
     /// `{old}` の穴の全体。
     Whole,
     /// 主題の語句の後ろ。
-    Topic,
+    Topic(&'t Topic),
 }
 
 /// 検証済みの訂正が、新しい値の候補に与えた置き換えの許し (04 §5.3 の「単値の辞書の属性」の 2 つ目)。
@@ -634,21 +634,21 @@ impl<'f> Folder<'f> {
     }
 
     /// 手がかりを待つ候補 `ci` (04 §5.2 の関門 3a の「訂正の新しい値」) が、畳みで使う置き換えの許しを持つか: 許しの
-    /// 相手が、同じ組の今の値 (時制 `current` の `Live`) で、候補自身の単位でなく、候補が辞書の属性の `world` の
-    /// `current` の言い切りで、長い一度の入力に掛からない (単値・多値の置き換えが許しを使う条件と同じ)。
+    /// 相手が今も今の値 (時制 `current` の `Live`) で、候補自身の単位でなく、候補が長い一度の入力に掛からない
+    /// (単値・多値の置き換えが許しを使う条件と同じ)。許しの相手が同じ組で、候補が辞書の属性の `world` の `current`
+    /// の言い切りであることは、許しを付けるとき ([`Self::authorize`]) に確かめてある。
     fn cue_authorized(&self, ci: usize) -> bool {
         let c = &self.cands[ci];
-        let p = &c.passed;
-        if c.long || c.card.is_none() || p.mood != Mood::Fact || p.tense != UnitTense::Current {
+        if c.long {
             return false;
         }
-        let (Some(a), Some(&g)) = (self.authorized.get(&ci), self.group_of.get(&c.group)) else {
+        let Some(a) = self.authorized.get(&ci) else {
             return false;
         };
         let existing = self.by_id.get(&c.id).copied();
-        self.by_id.get(&a.target).is_some_and(|&t| {
-            Some(t) != existing && self.units[t].gid == g && self.units[t].is_live_current()
-        })
+        self.by_id
+            .get(&a.target)
+            .is_some_and(|&t| Some(t) != existing && self.units[t].is_live_current())
     }
 
     fn candidate(&mut self, ci: usize) {
@@ -999,10 +999,16 @@ impl<'f> Folder<'f> {
     fn correction(&mut self, pi: usize) {
         let corrections = self.corrections;
         let p = &corrections[pi];
-        // 古い値は穴の全体を先に試し、外れたら主題の語句の後ろを試す (04 §6 の「主題の語句」)。主題の語句で切った
-        // 古い値の許しは、手がかりを待つ候補には付けない (04 §5.2 の関門 3a の「訂正の新しい値」)。
+        // 古い値は穴の全体を先に試し、外れたら主題の語句の後ろを試す (04 §6 の「主題の語句」)。主題の語句が許しの
+        // 一覧に無ければ、主語が主題の語句と同じ候補があるときだけ試す。主題の語句で切った古い値の許しは、手がかりを
+        // 待つ候補には付けない (04 §5.2 の関門 3a の「訂正の新しい値」)。
+        let cands = self.cands;
         let result = match (self.authorize(p, &p.old, Old::Whole), &p.old_topic) {
-            (Err(_), Some(topic)) => self.authorize(p, topic, Old::Topic),
+            (Err(_), Some(t))
+                if t.allowed || p.cands.iter().any(|&ci| cands[ci].passed.entity == t.name) =>
+            {
+                self.authorize(p, &t.old, Old::Topic(t))
+            }
             (r, _) => r,
         };
         let (ci, auth) = match result {
@@ -1071,9 +1077,13 @@ impl<'f> Folder<'f> {
                     && c.passed.tense == UnitTense::Current
                     && match which {
                         Old::Whole => true,
-                        // 主題の語句で切った古い値: 手がかりを待つ候補と、古い値と同じ値の候補には付けない。
-                        Old::Topic => {
-                            !c.cueless && v.vk != old.keys.vk && v.loose != old.keys.loose
+                        // 主題の語句で切った古い値: 手がかりを待つ候補と、古い値と同じ値の候補には付けない。主題の
+                        // 語句が許しの一覧に無ければ、主語が主題の語句と同じ候補にだけ付ける。
+                        Old::Topic(t) => {
+                            (t.allowed || c.passed.entity == t.name)
+                                && !c.cueless
+                                && v.vk != old.keys.vk
+                                && v.loose != old.keys.loose
                         }
                     }
             })

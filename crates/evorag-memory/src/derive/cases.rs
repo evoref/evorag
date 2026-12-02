@@ -62,6 +62,20 @@ const CASES: &[(&str, &str)] = &[
     ("derive.toml", "DR11"),
     ("derive.toml", "DR12"),
     ("derive.toml", "DR13"),
+    ("derive.toml", "DR14"),
+    ("derive.toml", "DR15"),
+    ("derive.toml", "DR16"),
+    ("derive.toml", "DR17"),
+    ("derive.toml", "DR18"),
+    ("derive.toml", "DR19"),
+    ("derive.toml", "DR20"),
+    ("derive.toml", "DR21"),
+    ("derive.toml", "DR22"),
+    ("derive.toml", "DR23"),
+    ("derive.toml", "DR24"),
+    ("derive.toml", "DR25"),
+    ("derive.toml", "DR26"),
+    ("derive.toml", "DR27"),
     ("governance.toml", "GV10"),
     ("governance.toml", "GV11"),
     ("governance.toml", "GV12"),
@@ -76,6 +90,8 @@ const CASES: &[(&str, &str)] = &[
     ("attacks.toml", "AT11"),
     ("attacks.toml", "AT12"),
     ("attacks.toml", "AT13"),
+    ("attacks.toml", "AT14"),
+    ("attacks.toml", "AT15"),
 ];
 
 /// `stage = "M5.3"` のうち、ここで走らせない事例。攻撃の事例は関門の走らせる側 (`b3::cases`) も関門で決まる部分を
@@ -121,6 +137,7 @@ const CORRECTION_REASONS: &[CorrectionReason] = &[
     CorrectionReason::Unanchored,
     CorrectionReason::NewNotInUtterance,
     CorrectionReason::Quoted,
+    CorrectionReason::OtherSubject,
     CorrectionReason::Direction,
     CorrectionReason::Forgotten,
     CorrectionReason::OldNotFound,
@@ -911,7 +928,7 @@ impl Run {
                 "reading" | "dates" | "sensitive" => {
                     r.languages.iter_mut().for_each(|(_, x)| *x += n);
                 }
-                "correction" => v.correction += n,
+                "correction" => r.correction += n,
                 "derive" => v.derive += n,
                 "profile" => v.profile += n,
                 k => unreachable!("`rules` checks the name `{k}`"),

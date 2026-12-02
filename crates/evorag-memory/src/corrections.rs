@@ -134,6 +134,65 @@ pub fn find_holes(mode: &str, stored: &str) -> Option<Holes> {
     })
 }
 
+/// 型の固定の部分の文字数 (読点と空白を数えない。型の文字列の `{new}`・`{old}` の外)。
+fn fixed_chars(s: &str) -> usize {
+    s.chars()
+        .filter(|c| !(c.is_whitespace() || matches!(c, '、' | '，' | ',')))
+        .count()
+}
+
+/// 本文 `text` の位置 `from` から前 (`back`) か後ろへ `n` 文字の範囲。
+fn chars_from(text: &str, from: usize, n: usize, back: bool) -> Range<usize> {
+    if back {
+        let start = text
+            .get(..from)
+            .and_then(|s| {
+                s.char_indices()
+                    .rev()
+                    .nth(n.saturating_sub(1))
+                    .map(|(i, _)| i)
+            })
+            .unwrap_or(0);
+        start..from
+    } else {
+        let tail = text.get(from..).unwrap_or("");
+        let end = tail
+            .char_indices()
+            .nth(n)
+            .map_or(text.len(), |(i, _)| from + i);
+        from..end
+    }
+}
+
+/// 型の固定の部分がある範囲 (2 つの穴の間と、型の頭・末尾の固定の部分の長さの分)。訂正の関門 3 (括弧の内側に
+/// あってはならない、04 §6) と、関門 3b の訂正の型の否定 (伏せる範囲、04 §5.2) に使う。
+pub(crate) fn fixed_regions(
+    text: &str,
+    pattern: &str,
+    new: &Range<usize>,
+    old: &Range<usize>,
+) -> Vec<Range<usize>> {
+    let (first, second) = if new.start <= old.start {
+        (new, old)
+    } else {
+        (old, new)
+    };
+    let mut out = Vec::new();
+    if first.end <= second.start {
+        out.push(first.end..second.start);
+    }
+    let head = pattern.split('{').next().unwrap_or("");
+    let tail = pattern.rsplit('}').next().unwrap_or("");
+    let (h, t) = (fixed_chars(head), fixed_chars(tail));
+    if h > 0 {
+        out.push(chars_from(text, first.start, h, true));
+    }
+    if t > 0 {
+        out.push(chars_from(text, second.end, t, false));
+    }
+    out
+}
+
 /// 区切りの利用者の発話 `utterance` から、訂正の候補を 1 つまで作る (04 §6 の「候補を見つける時機」)。
 ///
 /// `previous` は候補の発話の直前の応答 (同じセッションの、候補の発話より前の最後の応答のターン。無ければ

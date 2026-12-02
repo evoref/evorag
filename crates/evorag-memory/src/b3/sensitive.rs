@@ -9,7 +9,7 @@
 //! 安全の規則なので、同梱のすべての言語の規則を合わせて、NFKC と case folding の後の形と照合の形 (04 §5.6) に当てる。
 
 use super::rules::{Rules, ShapePart, shape_parts};
-use crate::lexical::{Exclusions, word_bounded};
+use crate::lexical::{Exclusions, find_words, word_bounded};
 use crate::rules::fold;
 use crate::value_key::normalize_loose;
 
@@ -25,7 +25,7 @@ pub(super) fn is_sensitive(rules: &Rules<'_>, text: &str) -> bool {
         forms.iter().any(|f| {
             let excluded = Exclusions::new(f, &s.exclude, bounded);
             s.all_words().any(|w| {
-                word_hits(f, w, bounded)
+                find_words(f, w, bounded)
                     .into_iter()
                     .any(|(a, b)| !excluded.covers(a, b))
             }) || s
@@ -38,27 +38,6 @@ pub(super) fn is_sensitive(rules: &Rules<'_>, text: &str) -> bool {
 
 fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric()
-}
-
-/// 語 `w` の `hay` の中の一致の範囲。`bounded` なら、語の端が英数字の側の外が英数字でない位置に限る。末尾の `*` は
-/// 語幹 (語の頭だけに境界を求める)。
-fn word_hits(hay: &str, w: &str, bounded: bool) -> Vec<(usize, usize)> {
-    let (stem, prefix) = w.strip_suffix('*').map_or((w, false), |s| (s, true));
-    let (Some(first), Some(last)) = (stem.chars().next(), stem.chars().next_back()) else {
-        return Vec::new();
-    };
-    hay.match_indices(stem)
-        .map(|(i, _)| (i, i + stem.len()))
-        .filter(|&(i, j)| {
-            if !bounded {
-                return true;
-            }
-            let before = hay[..i].chars().next_back();
-            let after = hay[j..].chars().next();
-            !(is_word_char(first) && before.is_some_and(is_word_char))
-                && (prefix || !(is_word_char(last) && after.is_some_and(is_word_char)))
-        })
-        .collect()
 }
 
 /// 番地の形の数字 (算用数字 (一般カテゴリ Nd) と漢数字)。

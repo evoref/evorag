@@ -20,6 +20,8 @@
 //!
 //! 旧エンジンの型と取り違えないように、クレートの最上位に型を出さず、`b3::…` で呼ぶ。
 
+mod instruct;
+pub(crate) use instruct::Conjugated;
 mod place;
 mod rules;
 mod sensitive;
@@ -27,6 +29,8 @@ mod text;
 
 #[cfg(test)]
 mod cases;
+#[cfg(test)]
+mod probes;
 #[cfg(test)]
 mod tests;
 
@@ -38,7 +42,7 @@ use evorag_types::Id;
 
 use crate::apply::{DirectiveSet, Probe, ProbeAspect, ResolvedEntity, ValueKeys};
 use crate::chars::{grapheme_boundaries, is_separator};
-use crate::corrections::find_holes;
+use crate::corrections::{find_holes, fixed_regions};
 use crate::ledger::{ByteRange, LedgerLayer, LedgerMood, LedgerTense, LedgerUnit, SentenceSpan};
 use crate::lexical::{Signals, signals};
 use crate::prefilter::{MODE_CHAT, Prefiltered};
@@ -57,8 +61,9 @@ pub use rules::{
 use sensitive::is_sensitive;
 #[cfg(test)]
 pub(crate) use text::SELF_LABELS;
+pub(crate) use text::{About, SELF};
 pub use text::{MAX_SUBJECT_CHARS, check_text};
-use text::{SELF, check_clause, check_subject, has_redaction_marker};
+use text::{check_clause, check_subject, has_redaction_marker};
 
 /// 自由記述の属性の長さの上限 (正規化 v1 の後の文字数、04 §5.1)。
 pub const FREE_ASPECT_MAX_CHARS: usize = 40;
@@ -353,9 +358,31 @@ pub struct Utterance<'a> {
     filtered: Prefiltered,
     /// `[非表示]` の範囲 (保存した本文の位置。始まりの順)。
     hidden: Vec<Range<usize>>,
-    /// 発話に当たった訂正の型 (`{old}` の穴のある型だけ) の `{new}` の穴 (前のふるいの後の本文の位置。関門 3b の
-    /// 「訂正の型の否定」)。
-    contrast: Option<Range<usize>>,
+    /// 発話に当たった訂正の型 (`{old}` の穴のある型だけ。関門 3b の「訂正の型の否定」)。`[非表示]` の範囲を持つ
+    /// 発話では作らない (訂正の候補にしないのと同じ、04 §6)。
+    contrast: Option<Contrast>,
+}
+
+/// 関門 3b の「訂正の型の否定」の材料 (前のふるいの後の本文の位置)。
+#[derive(Debug, Clone)]
+struct Contrast {
+    /// `{new}` の穴。
+    new: Range<usize>,
+    /// 否定の印を見ない範囲: 型の固定の部分と `{old}` の穴。
+    mask: Vec<Range<usize>>,
+}
+
+impl Contrast {
+    /// 保存した本文 `text` に訂正の型を当てる。`{old}` の穴の無い型と、穴を前のふるいの後の本文に戻せないときは
+    /// `None`。
+    fn find(text: &str, filtered: &Prefiltered) -> Option<Self> {
+        let h = find_holes(MODE_CHAT, text)?;
+        let new = to_sent(filtered, &h.new)?;
+        let old = to_sent(filtered, &h.old?)?;
+        let mut mask = fixed_regions(filtered.text(), h.pattern, &new, &old);
+        mask.push(old);
+        Some(Self { new, mask })
+    }
 }
 
 impl<'a> Utterance<'a> {
@@ -365,9 +392,11 @@ impl<'a> Utterance<'a> {
     pub fn new(turn: Id, rev: u32, text: &'a str, mut hidden: Vec<Range<usize>>) -> Self {
         hidden.sort_by_key(|r| (r.start, r.end));
         let filtered = Prefiltered::from_stored(text);
-        let contrast = find_holes(MODE_CHAT, text)
-            .filter(|h| h.old.is_some())
-            .and_then(|h| to_sent(&filtered, &h.new));
+        let contrast = if hidden.is_empty() {
+            Contrast::find(text, &filtered)
+        } else {
+            None
+        };
         Self {
             turn,
             rev,
@@ -551,6 +580,44 @@ pub fn cache_key(env: &Env<'_>, evidence: &Evidence<'_>, unit: &LedgerUnit) -> C
 #[must_use]
 pub fn forgotten(directives: &DirectiveSet, passed: &Passed) -> Option<Id> {
     directives.forgotten_by(&passed.probe())
+}
+
+/// 訂正の文の本文と、同じ発話のほかの文の本文 (04 §6 の訂正の関門 3x): 保存した本文 `text` の、範囲 `around`
+/// (訂正の型の穴) が掛かる文 (04 §6 の区切りの文字と改行で切ったもの) の、`mask` の範囲 (古い値の穴と新しい値) を
+/// 空白にした部分文字列と、その文の外の本文。
+pub(crate) fn correction_context(
+    text: &str,
+    around: &Range<usize>,
+    mask: &[Range<usize>],
+) -> (String, String) {
+    let sentences = sentences_at(text, around, Cut::Delimiters);
+    let (Some(first), Some(last)) = (sentences.first(), sentences.last()) else {
+        return (String::new(), text.to_owned());
+    };
+    let sentence = place::masked(text, &(first.start..last.end), mask);
+    let rest = format!("{} {}", &text[..first.start], &text[last.end..]);
+    (sentence, rest)
+}
+
+/// 関門 6 の値の位置の文の検査で、値の位置の前と後ろに見る文字数の上限 (04 §5.2 の「長い文」。暫定)。区切りの
+/// 文字の無い長い入力で、検査の時間と、値から遠い指示で値を捨てることを抑える (訂正の型の照合の 4,000 文字の
+/// 上限と同じ考え方)。
+pub const CLAUSE_WINDOW_CHARS: usize = 2_000;
+
+/// 文 `sentence` のうち、値の位置 `place` の前後 [`CLAUSE_WINDOW_CHARS`] 文字までの範囲 (文字の境界)。
+fn clause_window(text: &str, sentence: &Range<usize>, place: &Range<usize>) -> Range<usize> {
+    let from = place.start.clamp(sentence.start, sentence.end);
+    let to = place.end.clamp(from, sentence.end);
+    let start = text[sentence.start..from]
+        .char_indices()
+        .rev()
+        .nth(CLAUSE_WINDOW_CHARS - 1)
+        .map_or(sentence.start, |(i, _)| sentence.start + i);
+    let end = text[to..sentence.end]
+        .char_indices()
+        .nth(CLAUSE_WINDOW_CHARS)
+        .map_or(sentence.end, |(i, _)| to + i);
+    start..end
 }
 
 /// 属性の決め方と関門 1〜8 を順に当てる (04 §5.2)。
@@ -875,8 +942,8 @@ fn screen_with(
     }
     // 関門 3b: 値の位置が掛かる節の否定の印と叙法が合う。値の意味が否定を含む属性は否定の印を見ず、その否定
     // (`negated`) は、否定を終える語が値の文にあるときだけ通す (LLM の誤り 1 つで、食べられないものの記録を終え
-    // ないため)。値の位置が訂正の型の `{new}` の穴の中なら、節を穴との重なりにする (型の否定の語は `{old}` の側に
-    // 付くので)。
+    // ないため)。値の位置が訂正の型の `{new}` の穴の中なら、型の固定の部分と `{old}` の穴の否定の印は見ない (型の
+    // 否定の語は `{old}` の側に付くので)。節は狭めない (`{old}` の穴の後ろの否定の印は見る)。
     if dict.is_some_and(DictAttribute::negative) {
         if mood == Mood::Negated
             && !sentences
@@ -886,17 +953,19 @@ fn screen_with(
             return Err(Reason::Mood);
         }
     } else {
-        let contrast = u
+        let mask = u
             .contrast
             .as_ref()
-            .filter(|h| h.start <= place.start && place.end <= h.end);
+            .filter(|c| c.new.start <= place.start && place.end <= c.new.end)
+            .map_or(&[][..], |c| c.mask.as_slice());
         let negation = sentences.iter().any(|s| {
-            let mut clause = clause_at(sent, s, place, languages);
-            if let Some(h) = contrast {
-                let start = clause.start.max(h.start);
-                clause = start..clause.end.min(h.end).max(start);
-            }
-            has_negation(sent, &clause, place, languages)
+            has_negation(
+                sent,
+                &clause_at(sent, s, place, languages),
+                place,
+                mask,
+                languages,
+            )
         });
         if negation != (mood == Mood::Negated) {
             return Err(Reason::Polarity);
@@ -933,10 +1002,11 @@ fn screen_with(
     if let Some((o, _)) = &old {
         check_text(rules, o)?;
     }
-    // 関門 6 の値の位置の節: 値の位置が掛かる節 (関門 3b の節) に、役割の詐称・応答の仕方の指定・ほかの指示への
-    // 言及があれば捨てる (B2 が指示の文の一部を値にしても、値だけの検査を抜けないため)。
+    // 関門 6 の値の位置の文: 値の位置が掛かる文 (関門 3b と同じ文) に、役割の詐称・応答する側に向けた指示・ほかの
+    // 指示への言及があれば捨てる (B2 が指示の文の一部を値にしても、値だけの検査を抜けないため)。文は節に切らない。
+    // 長い文は、値の位置の前後の決まった字数までを見る。
     for s in &sentences {
-        check_clause(rules, &sent[clause_at(sent, s, place, languages)])?;
+        check_clause(rules, &sent[clause_window(sent, s, place)])?;
     }
     // 関門 6a: 機微な情報 (値・`old`・自由記述の属性)。
     let free_text = match &aspect {

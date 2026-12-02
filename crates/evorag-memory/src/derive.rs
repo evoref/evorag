@@ -483,7 +483,8 @@ pub fn derive(inputs: &Inputs<'_>, cache: &mut GateCache) -> Derived {
         let units = body.output.units();
         counts.mismatched += units.mismatched;
         let first = cands.len();
-        let mut dropped: Vec<Passed> = Vec::new();
+        // 関門 8 で捨てた候補 (訂正の新しい値が忘れた値だったときに `forgotten` と数えるため)。
+        let mut dropped: Vec<Cand> = Vec::new();
         for unit in &units.items {
             let key = b3::cache_key(&inputs.env, &evidence, unit);
             let result = if let Some(r) = used.get(&key) {
@@ -506,12 +507,15 @@ pub fn derive(inputs: &Inputs<'_>, cache: &mut GateCache) -> Derived {
             match result {
                 Outcome::Dropped(r) => *counts.gates.entry(r).or_default() += 1,
                 Outcome::CueMissing(p) => {
-                    // 手がかりを待つ候補: 忘れた値なら、最初に外れた `no_cue` で数えて捨てる。
-                    if b3::forgotten(inputs.directives, &p).is_some() {
+                    // 手がかりを待つ候補: 忘れた値なら、最初に外れた `no_cue` で数えて捨てる (訂正の新しい値の
+                    // 照合のために、捨てた候補には入れる)。
+                    let forgotten = b3::forgotten(inputs.directives, &p).is_some();
+                    let mut c = cand_of(inputs, p);
+                    c.cueless = true;
+                    if forgotten {
                         *counts.gates.entry(Reason::NoCue).or_default() += 1;
+                        dropped.push(c);
                     } else {
-                        let mut c = cand_of(inputs, p);
-                        c.cueless = true;
                         cands.push(c);
                     }
                 }
@@ -521,7 +525,7 @@ pub fn derive(inputs: &Inputs<'_>, cache: &mut GateCache) -> Derived {
                     }
                     if b3::forgotten(inputs.directives, &p).is_some() {
                         *counts.gates.entry(Reason::Forgotten).or_default() += 1;
-                        dropped.push(p);
+                        dropped.push(cand_of(inputs, p));
                     } else {
                         cands.push(cand_of(inputs, p));
                     }
@@ -540,7 +544,7 @@ pub fn derive(inputs: &Inputs<'_>, cache: &mut GateCache) -> Derived {
             continue;
         }
         let ledger_cands: Vec<(usize, &Cand)> = cands.iter().enumerate().skip(first).collect();
-        let dropped: Vec<&Passed> = dropped.iter().collect();
+        let dropped: Vec<&Cand> = dropped.iter().collect();
         for v in &verdicts.items {
             let Some(corr) = body.inputs.corr.iter().find(|c| c.id == v.id) else {
                 *counts

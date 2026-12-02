@@ -224,7 +224,10 @@ fn the_rule_versions_of_ledger_validity_are_pinned() {
     );
     // 関門の結果の覚えの鍵が持つ前のふるいと文の分け方の版も同じ。
     let gates = crate::b3::Rules::bundled().versions();
-    assert_eq!((gates.prefilter, gates.splitter), (2, 1));
+    assert_eq!(
+        (gates.prefilter, gates.splitter, gates.correction),
+        (2, 1, 1)
+    );
 }
 
 #[test]

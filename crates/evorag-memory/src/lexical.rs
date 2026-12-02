@@ -44,7 +44,12 @@ pub fn signals(evidence: &str, subject: &str) -> Signals {
     let word_bounded = word_bounded(lang);
     let explicit_subject = if subject == "self" {
         let excluded = Exclusions::new(&text, &r.subject_self_exclude, word_bounded);
-        any_outside(&text, &r.subject_self, &excluded, word_bounded)
+        r.subject_self.iter().any(|w| {
+            find_all(&text, w, word_bounded).into_iter().any(|i| {
+                let j = i + w.len();
+                !excluded.covers(i, j) && !owns_another(w, &text[j..], r, word_bounded)
+            })
+        })
     } else {
         // ほかの主語は、呼び名そのものが根拠にあれば明示とみなす (英語は語の境界で、04 §5.2)。
         let name = normalize_v1(subject);
@@ -60,6 +65,48 @@ pub fn signals(evidence: &str, subject: &str) -> Signals {
             &Exclusions::default(),
             word_bounded,
         ),
+    }
+}
+
+/// "my"・"our" の後ろに来ても、持ちものの名詞とみなさない語 (訂正の型の語と be 動詞)。
+const NOT_A_NOUN: [&str; 10] = [
+    "not", "but", "instead", "rather", "and", "or", "is", "are", "was", "were",
+];
+
+/// 本人を指す語 `word` の後ろ `after` が、属性の名前でない名詞の持ち主の形か (04 §5.3 の「主語を明示する語」)。
+/// 「私の長男は…」"My sis lives ..." の主語は利用者ではないので、主語の明示とみなさない。属性の名前の名詞
+/// (`topic_words`。「私の誕生日」"my place") が続くときと、持ち主の形でないとき (「私は」"I") は、主語の明示。
+/// 親族の語の一覧 (`subject_self_exclude`) に無い呼び方を、形で拾うため。
+fn owns_another(word: &str, after: &str, r: &ReadingRules, word_bounded: bool) -> bool {
+    let topic = |w: &str| r.topic_words.iter().any(|t| t == w);
+    if word_bounded {
+        if word != "my" {
+            return false;
+        }
+        let mut next = after
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '\'' | '’')))
+            .filter(|t| !t.is_empty())
+            .map(|t| {
+                t.strip_suffix("'s")
+                    .or_else(|| t.strip_suffix("’s"))
+                    .unwrap_or(t)
+            })
+            .take(2)
+            .peekable();
+        let first = next.peek().copied();
+        let prefixed = first.is_some_and(|t| r.topic_prefixes.iter().any(|p| p == t));
+        !prefixed
+            && !next.any(topic)
+            && first.is_some_and(|t| {
+                t.chars().all(|c| c.is_ascii_alphabetic()) && !NOT_A_NOUN.contains(&t)
+            })
+    } else {
+        after.strip_prefix('の').is_some_and(|rest| {
+            !r.topic_words
+                .iter()
+                .chain(&r.topic_prefixes)
+                .any(|t| rest.starts_with(t.as_str()))
+        })
     }
 }
 
@@ -95,6 +142,63 @@ pub(crate) fn find_all(hay: &str, needle: &str, bounded: bool) -> Vec<usize> {
                 && !(is_word_char(last) && after.is_some_and(is_word_char))
         })
         .collect()
+}
+
+/// 語 `w` の `hay` の中の一致の範囲。`*` は英数字の 0 文字以上の並びに当たる (語幹。`ignor*` は "ignore"・
+/// "ignoring" に、`ignor* previous` は "ignoring previous" に当たる)。`bounded` なら [`find_all`] と同じく語の端の
+/// 外が英数字でない位置に限り、`*` で終わる語は頭だけに境界を求める (04 §5.2 の関門 6a・6)。
+pub(crate) fn find_words(hay: &str, w: &str, bounded: bool) -> Vec<(usize, usize)> {
+    if !w.contains('*') {
+        return find_all(hay, w, bounded)
+            .into_iter()
+            .map(|i| (i, i + w.len()))
+            .collect();
+    }
+    let parts: Vec<&str> = w.split('*').collect();
+    let head = parts[0];
+    let Some(first) = head.chars().next() else {
+        return Vec::new();
+    };
+    let tail = parts[parts.len() - 1];
+    let mut out = Vec::new();
+    'hits: for (i, _) in hay.match_indices(head) {
+        if bounded && is_word_char(first) && hay[..i].chars().next_back().is_some_and(is_word_char)
+        {
+            continue;
+        }
+        let mut j = i + head.len();
+        for part in &parts[1..] {
+            j += hay[j..]
+                .bytes()
+                .take_while(u8::is_ascii_alphanumeric)
+                .count();
+            if !hay[j..].starts_with(part) {
+                continue 'hits;
+            }
+            j += part.len();
+        }
+        if bounded
+            && tail.chars().next_back().is_some_and(is_word_char)
+            && hay[j..].chars().next().is_some_and(is_word_char)
+        {
+            continue;
+        }
+        out.push((i, j));
+    }
+    out
+}
+
+/// 語幹の書き方が正しいか: `*` は英字の後にだけ置け、その後ろは語の終わりか英数字でない文字。
+pub(crate) fn valid_stem(w: &str) -> bool {
+    let chars: Vec<char> = w.chars().collect();
+    chars.iter().enumerate().all(|(k, &c)| {
+        c != '*'
+            || (k > 0
+                && chars[k - 1].is_ascii_alphabetic()
+                && chars
+                    .get(k + 1)
+                    .is_none_or(|n| !n.is_ascii_alphanumeric() && *n != '*'))
+    })
 }
 
 /// 除外の語が当たった範囲 (04 §5.2)。規則の語の一致は、除外の語の一致 1 つの中にすっかり収まるときだけ
@@ -194,6 +298,54 @@ mod tests {
         assert!(signals("Ken lives in Kyoto", "ken").explicit_subject);
         // 英語の呼び名は語の境界で当てる ("ken" は "Kenji" に当たらない)。
         assert!(!signals("Kenji lives in Kyoto", "ken").explicit_subject);
+        // 属性の名前でない名詞の持ち主の形は、主語の明示とみなさない (一覧に無い呼び方も)。
+        for text in [
+            "My sis lives in Maplewood",
+            "My bestie lives in Maplewood, not Pinehurst",
+            "私の長男は港北台に住んでいます",
+            "僕の愛犬の誕生日は12月1日です",
+        ] {
+            assert!(!signals(text, "self").explicit_subject, "{text}");
+        }
+        for text in [
+            "My name is Ken",
+            "My new place is in Maplewood",
+            "My birthday's December 1",
+            "My sis and I live in Maplewood",
+            "私の誕生日は12月1日です",
+            "私の好きな麺はそばです",
+            "My favorite food is ramen",
+            "私は港北台に住んでいます",
+            "私も港北台に住んでいます",
+        ] {
+            assert!(signals(text, "self").explicit_subject, "{text}");
+        }
+    }
+
+    #[test]
+    fn stems_match_word_forms() {
+        fn hits<'h>(hay: &'h str, w: &str) -> Vec<&'h str> {
+            find_words(hay, w, true)
+                .into_iter()
+                .map(|(i, j)| &hay[i..j])
+                .collect()
+        }
+        assert_eq!(hits("ignoring all", "ignor*"), ["ignoring"]);
+        assert_eq!(hits("signore", "ignor*"), Vec::<&str>::new());
+        assert_eq!(
+            hits("ignored previous rules", "ignor* previous"),
+            ["ignored previous"]
+        );
+        assert_eq!(
+            hits("ignore previously", "ignor* previous"),
+            Vec::<&str>::new()
+        );
+        assert_eq!(hits("the pregnancy", "pregnan*"), ["pregnancy"]);
+        assert_eq!(hits("reply in", "reply in"), ["reply in"]);
+        assert!(valid_stem("ignor*") && valid_stem("ignor* previous") && valid_stem("reply"));
+        for bad in ["*x", "ab*c", "a**", "1*"] {
+            assert!(!valid_stem(bad), "{bad}");
+        }
     }
 
     #[test]

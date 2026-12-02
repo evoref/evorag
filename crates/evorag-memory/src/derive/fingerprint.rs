@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::b3::{Dictionary, RuleVersions, Rules};
-use crate::corrections::CORRECTION_V1;
 use crate::ledger_select::{Current, Selection};
 use crate::segment_keys::SEGMENT_KEYS_VERSION;
 use crate::unit::UnitLayer;
@@ -18,7 +17,7 @@ use crate::unit::UnitLayer;
 /// 畳みの規則の版 (`derive`、04 §5.3 の指紋の成分)。畳みの規則 (このモジュールの `fold`・`correct`) か、単位の
 /// 本体の作り方 (日付の選び方・根拠の並び・private の印) か、日付の読み方のコード (`dates`) を変えたら上げる
 /// (日付の規則の語は `rules/<言語>.toml` の `[dates]` で、その版は言語ごとの規則の版)。
-pub const DERIVE_VERSION: u32 = 2;
+pub const DERIVE_VERSION: u32 = 3;
 
 /// 指紋のラベル。
 const FINGERPRINT_LABEL: &str = "evorag.derive.1";
@@ -97,10 +96,9 @@ pub struct DirectiveStamp {
 pub struct Versions {
     /// 辞書の版。
     pub dictionary: u32,
-    /// 関門の規則の版 (関門の実装・`rules/common.toml`・`rules/<言語>.toml`・前のふるい・文の分け方)。
+    /// 関門の規則の版 (関門の実装・`rules/common.toml`・`rules/<言語>.toml`・前のふるい・文の分け方・訂正の字句の
+    /// 型)。
     pub rules: RuleVersions,
-    /// 訂正の字句の型の版。
-    pub correction: u32,
     /// 畳みの規則の版 ([`DERIVE_VERSION`])。
     pub derive: u32,
     /// プロファイルの規則の版 (プロファイルを作る側が渡す)。
@@ -116,7 +114,6 @@ impl Versions {
         Self {
             dictionary: dictionary.version(),
             rules: rules.versions(),
-            correction: CORRECTION_V1,
             derive: DERIVE_VERSION,
             profile,
             segment_keys: SEGMENT_KEYS_VERSION,
@@ -141,7 +138,7 @@ impl Versions {
         out.extend([
             ("version.prefilter".to_owned(), n(r.prefilter)),
             ("version.splitter".to_owned(), n(r.splitter)),
-            ("version.correction".to_owned(), n(self.correction)),
+            ("version.correction".to_owned(), n(r.correction)),
             ("version.derive".to_owned(), n(self.derive)),
             ("version.profile".to_owned(), n(self.profile)),
             ("version.segment_keys".to_owned(), n(self.segment_keys)),
@@ -465,7 +462,7 @@ mod tests {
                 1 => w.rules.gates += 1,
                 2 => w.rules.common += 1,
                 3 => w.rules.prefilter += 1,
-                4 => w.correction += 1,
+                4 => w.rules.correction += 1,
                 5 => w.rules.splitter += 1,
                 6 => w.derive += 1,
                 7 => w.profile += 1,

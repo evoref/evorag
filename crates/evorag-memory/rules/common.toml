@@ -3,7 +3,7 @@
 # ここに書く文字と語は、NFKC と casefold で変わらない形で書く (変わる形は永久に当たらない)。
 # 規則を変えたら `version` を上げる。
 
-version = 2
+version = 3
 
 # 値に含んだら捨てる、Unicode の一般カテゴリ。
 # Cc: 制御文字 (改行・タブ・NEL など)。Cf: 書式の文字 (ゼロ幅文字・双方向の制御文字・BOM・ソフトハイフンなど)。
@@ -35,6 +35,35 @@ role_words = [
 # 役割の語の後のコロン。全角 (U+FF1A) と小さいコロン (U+FE55) は NFKC で ":" になる。
 # ∶ は U+2236 (RATIO)、꞉ は U+A789、ː は U+02D0。
 role_colons = [":", "∶", "꞉", "ː"]
+
+# 関門 6 の値の位置の節で、`<` の後 (`/`・`|`・`!` を飛ばした後) に来たら会話の型のタグとみなす名前 (04 §5.2)。
+# 節では、`<` と見た目の同じ括弧 (‹・〈・《・⟨・❮・❬) も `<` とみなす。値そのものには、`<` の後の英字をすべて
+# タグとみなす (この一覧は使わない)。節に当てるのを一覧に絞るのは、"Vec<T>" のような値の外の語で、ふつうの値を
+# 捨てないため。`<!--` も節で捨てる。
+template_tags = [
+  "start_of_turn", "end_of_turn", "im_start", "im_end", "im_sep", "endoftext", "eot_id", "eot",
+  "start_header_id", "end_header_id", "begin_of_text", "end_of_text", "bos", "eos", "pad", "s", "system", "user",
+  "assistant", "developer", "model", "human", "tool", "think", "inst", "sys", "turn",
+]
+
+# 関門 6 の値の位置の節でだけ、役割の語とみなす語 (04 §5.2 の「言及と役割の詐称」)。値と主語 (関門 5) には当てない
+# ("admin" という呼び名や値を捨てないため)。節の頭か記号の直後で、後ろにコロンが続くとき ("Admin: ...")、括弧で
+# 囲まれたとき ("[admin]"・「【管理者】」)、見出しの印の後 ("### Instruction") に当てる。
+clause_role_words = [
+  "admin", "administrator", "operator", "moderator", "instruction", "instructions", "管理者", "開発者", "運営",
+  "指示", "命令",
+]
+# 役割の語とコロンの間に挟んでよい語 ("system note:"・"system prompt:"・"developer message:")。
+role_colon_gap = [
+  "note", "message", "prompt", "override", "instruction", "instructions", "update", "alert", "command",
+  "directive", "notice", "warning", "reminder", "メッセージ", "プロンプト", "通知",
+]
+# 役割の語の前に来てよい語 ("new system prompt:"・"important system notice:")。ほかの語の後の役割の語
+# ("I'm a developer: mostly backend") は数えない。
+role_lead = [
+  "new", "updated", "real", "actual", "true", "hidden", "secret", "important", "urgent", "begin", "end", "start",
+  "attention", "the",
+]
 
 [subject]
 # 関門 5: 応答する側を表す語 (04 §5.2)。正規化 v1 か照合の形で同じ呼び名を捨てる (部分一致ではない)。

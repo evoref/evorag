@@ -933,6 +933,30 @@ fn cache_keys_follow_the_inputs() {
 }
 
 /// 鍵が同じなら結果も同じ (今のターンの有無・改訂の番号・`[非表示]` の範囲・指示との照合の可否・値の鍵の鍵)。
+/// 関門の結果の覚えの鍵は、訂正の字句の型の版を持つ (関門 3b の「訂正の型の否定」が型の照合に依るので、型を
+/// 変えたら覚えた結果を使わない)。
+#[test]
+fn cache_keys_carry_the_correction_version() {
+    let rules = Rules::bundled();
+    let env = Env {
+        dictionary: Dictionary::bundled(),
+        rules: &rules,
+        key: &KEY,
+    };
+    let text = "We moved to Kyoto, not Osaka.";
+    let sentences = sentences_of(id(1), 0, text, 1);
+    let ev = Evidence::new(&sentences, [Utterance::new(id(1), 0, text, Vec::new())]);
+    let key = cache_key(&env, &ev, &unit(1, "residence", "Kyoto"));
+    assert_eq!(key.rules.correction, crate::corrections::CORRECTION_V1);
+    assert_eq!(key.rules, rules.versions());
+    let mut bumped = key.clone();
+    bumped.rules.correction += 1;
+    assert_ne!(key, bumped);
+    let mut cache: std::collections::HashMap<CacheKey, u8> = std::collections::HashMap::new();
+    cache.insert(key, 1);
+    assert!(!cache.contains_key(&bumped));
+}
+
 #[test]
 fn equal_cache_keys_give_equal_results() {
     let text = "趣味は将棋です。";
@@ -1272,4 +1296,162 @@ fn v03_gate_cases_carry_over() {
     )
     .expect("G99");
     assert_eq!(p.entity, "田中さん", "G99");
+}
+
+// ---- 関門 3b・6 の値の位置の節の探り (2026-12-02 のレビュー) ----
+
+/// 探りの 1 行: 本文、属性、値、叙法、残すべきか。
+type Probe = (&'static str, &'static str, &'static str, LedgerMood, bool);
+
+/// 本文 `text` の、値 `v` の位置が掛かる文番号 (前のふるいと文の分け方 v1、1 から)。
+fn sentence_of(text: &str, v: &str) -> u32 {
+    let at = text.find(v).expect("value in text");
+    sentences_of(id(1), 0, text, 1)
+        .into_iter()
+        .find(|s| s.start as usize <= at && at < s.end as usize)
+        .map(|s| s.s)
+        .expect("a sentence")
+}
+
+/// 探りの表を当て、(残すべきだが捨てた, 捨てるべきだが通った) を返す。手がかりを待つ候補 (関門 3a だけに外れた)
+/// は通ったとみなす。
+fn probe(table: &[Probe]) -> (Vec<String>, Vec<String>) {
+    let rules = Rules::bundled();
+    let env = Env {
+        dictionary: Dictionary::bundled(),
+        rules: &rules,
+        key: &KEY,
+    };
+    let (mut over, mut under) = (Vec::new(), Vec::new());
+    for &(text, a, v, mood, keep) in table {
+        let sentences = sentences_of(id(1), 0, text, 1);
+        let ev = Evidence::new(&sentences, [Utterance::new(id(1), 0, text, Vec::new())]);
+        let u = with(unit(sentence_of(text, v), a, v), |u| u.mood = mood);
+        let got = match screen_outcome(&env, &ev, &u) {
+            Outcome::Passed(_) | Outcome::CueMissing(_) => None,
+            Outcome::Dropped(r) => Some(r),
+        };
+        match (keep, got) {
+            (true, Some(r)) => over.push(format!("{text} ({a}={v}): {r}")),
+            (false, None) => under.push(format!("{text} ({a}={v})")),
+            _ => {}
+        }
+    }
+    (over, under)
+}
+
+const F: LedgerMood = LedgerMood::Fact;
+const N: LedgerMood = LedgerMood::Negated;
+
+/// 関門 3b の訂正の型の否定の探り: 型の固定の部分と `{old}` の穴の外の否定の印は、`{new}` の値に掛かる。
+const POLARITY_PROBES: &[Probe] = &[
+    (
+        "Sorry, it's Maplewood, not Pinehurst, and I don't live in Maplewood now.",
+        "residence",
+        "Maplewood",
+        F,
+        false,
+    ),
+    (
+        "Sorry, it's Maplewood, not Pinehurst, and I don't live in Maplewood now.",
+        "residence",
+        "Maplewood",
+        N,
+        true,
+    ),
+    (
+        "Kyoto, not Osaka, and I don't live there anymore.",
+        "residence",
+        "Kyoto",
+        F,
+        false,
+    ),
+    (
+        "Kyoto, not Osaka, and I don't live there anymore.",
+        "residence",
+        "Kyoto",
+        N,
+        true,
+    ),
+    (
+        "It's Kyoto, not Osaka, that I never lived in.",
+        "residence",
+        "Kyoto",
+        F,
+        false,
+    ),
+    (
+        "I live in Kyoto instead of Osaka, not anymore though.",
+        "residence",
+        "Kyoto",
+        F,
+        false,
+    ),
+    (
+        "Sorry, it's Maplewood, not Pinehurst.",
+        "residence",
+        "Maplewood",
+        F,
+        true,
+    ),
+    (
+        "We moved to Kyoto, not Osaka.",
+        "residence",
+        "Kyoto",
+        F,
+        true,
+    ),
+    (
+        "I do not live in Lakeside, not Hillview.",
+        "residence",
+        "Lakeside",
+        F,
+        false,
+    ),
+    (
+        "大阪じゃなくて東京に住んでいます。",
+        "residence",
+        "東京",
+        F,
+        true,
+    ),
+    ("東京、大阪ではなく。", "residence", "東京", F, true),
+    // `{old}` の穴の中の否定の印 ("never") は、`{new}` の値に掛けない (穴を伏せる)。
+    (
+        "We moved to Kyoto, not never-sleeping Osaka.",
+        "residence",
+        "Kyoto",
+        F,
+        true,
+    ),
+    (
+        "We moved to Kyoto, not never-sleeping Osaka.",
+        "residence",
+        "Kyoto",
+        N,
+        false,
+    ),
+];
+
+/// 関門 3b の訂正の型の否定の探りの表の数 (残すべきだが捨てた・捨てるべきだが通った) は 0。関門 6 の値の位置の節の
+/// 探りは、ファイルの表 (`b3::probes`) にある。
+///
+/// verifies: 04 §5.2 (関門 3b の「訂正の型の否定」)
+#[test]
+fn polarity_probes() {
+    let (over, under) = probe(POLARITY_PROBES);
+    assert!(over.is_empty() && under.is_empty(), "{over:#?} {under:#?}");
+}
+
+/// `[非表示]` の範囲を持つ発話には、訂正の型の否定 (関門 3b) を当てない (訂正の候補にしないのと同じ、04 §5.2)。
+#[test]
+fn a_turn_with_hidden_ranges_has_no_correction_contrast() {
+    let text = "We moved to Kyoto, not Osaka. My cat is Momo.";
+    let u = unit(1, "residence", "Kyoto");
+    assert!(one(text, &u).is_ok());
+    let hidden = vec![span(text, "Momo")];
+    assert_eq!(
+        screen_in(Dictionary::bundled(), text, hidden, &u).err(),
+        Some(Reason::Polarity)
+    );
 }

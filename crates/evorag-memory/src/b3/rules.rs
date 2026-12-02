@@ -21,7 +21,7 @@ use crate::value_key::normalize_v1;
 
 /// 関門の実装の版 (規則の TOML の版とは別。関門の当て方のコードを変えたら上げる。導出の指紋と関門の結果の覚え
 /// (04 §5.3) に入る)。
-pub const GATES_VERSION: u32 = 2;
+pub const GATES_VERSION: u32 = 3;
 
 /// 前のふるいの規則の版 (台帳の `inputs` の `prefilter`、04 §5.2.1)。B2 と同じ定数 ([`crate::prefilter::PREFILTER_V2`])
 /// を使う。関門は今の規則の前のふるいで本文を見るので、関門の結果の覚えの鍵に入れる。
@@ -165,6 +165,7 @@ impl<'r> Rules<'r> {
                 .collect(),
             prefilter: PREFILTER_VERSION,
             splitter: crate::sentences::SPLITTER_V1,
+            correction: crate::corrections::CORRECTION_V1,
         }
     }
 }
@@ -190,6 +191,9 @@ pub struct RuleVersions {
     pub prefilter: u32,
     /// 文の分け方の版 (文番号の文、[`crate::SPLITTER_V1`])。
     pub splitter: u32,
+    /// 訂正の字句の型の版 ([`crate::corrections::CORRECTION_V1`])。関門 3b の「訂正の型の否定」は型の照合
+    /// ([`crate::corrections::find_holes`]) に依るので、関門の結果の覚えの鍵にも入れる。
+    pub correction: u32,
 }
 
 /// 辞書の属性 1 つと、その v0.5 の宣言。
