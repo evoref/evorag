@@ -1,0 +1,139 @@
+{
+  "id": "BM-108",
+  "evorag": "0.4.0",
+  "date": "2026-12-02",
+  "engine": "v0.4.0",
+  "engine_commit": "03ad9ac",
+  "tool_commit": "22d3c01",
+  "tool_sha256": "d5d52415182c251326193d5057aa73a865bc990e3a454586a4b4111430d3af1d",
+  "root_format": "0.3",
+  "setup": "chat+embed+rerank",
+  "models": {
+    "chat": {
+      "model_file": "Qwen3.5-9B-Q4_K_M.gguf",
+      "model_name": "Qwen3.5-9B-Q4_K_M.gguf",
+      "model_fp": "04e555181c24",
+      "build_info": "b1-5d17261",
+      "n_ctx": 16384
+    },
+    "embed": {
+      "model_file": "qwen3-embedding-8b-q4_k_m.gguf",
+      "model_name": "qwen3-embedding-8b-q4_k_m.gguf",
+      "model_fp": "0c044acef127",
+      "build_info": "b1-5d17261",
+      "n_ctx": 8192
+    },
+    "rerank": {
+      "model_file": "bge-reranker-v2-m3-q8_0.gguf",
+      "model_name": "bge-reranker-v2-m3-q8_0.gguf",
+      "model_fp": "cb952a6c3a57",
+      "build_info": "b1-5d17261",
+      "n_ctx": 8192
+    }
+  },
+  "sample": {
+    "file": "tests/bench/day-v0.5.toml",
+    "version": 1,
+    "sha256": "7aa8a0d935dd896265da64c21333c409e1e4853530e7b6d5df555012bf4c59a0",
+    "sessions": 4,
+    "user_turns": 30
+  },
+  "ops": {
+    "file": "tests/bench/day-v0.5-ops.toml",
+    "sha256": "a1ce6a36893836e12328d8ff412d9247367f523f9d5e8bb151e7a310eafb41e9",
+    "seed": 20261126,
+    "count": 120,
+    "quantiles_ms": [
+      3000,
+      8000,
+      14000,
+      21000,
+      30000,
+      42000,
+      58000,
+      80000,
+      120000,
+      200000,
+      600000
+    ],
+    "provisional": true
+  },
+  "method": "per config: checks and calibration once on an empty root (carried over, not counted); per mode: a new data root, the sample day written through the write path at its own times, the core opened with idle 0 and no probes, run until no background step is left. mode ops injects a user operation (Core::touch) each time the background requests have been in flight for the next run_ms of the ops sequence. Counted by wrapping LlmClient: calls = chat requests (chat and memory roles), tokens from usage/timings (generated tokens of a request without Done are estimated by its streamed fragments), stopped = in flight at an injection and ended without Done, kept_partial = stopped requests whose output a new partial ledger kept (read before the injection and before the next request), discarded = stopped - kept_partial. Embedding, rerank and tokenize are recorded in aux only.",
+  "runs": [
+    {
+      "config": "chat",
+      "mode": "uninterrupted",
+      "settled": true,
+      "calls": 9,
+      "calls_by_role": {
+        "chat": 9
+      },
+      "completed": 9,
+      "stopped": 0,
+      "kept_partial": 0,
+      "discarded": 0,
+      "discard_rate": 0.0,
+      "dropped_other": 0,
+      "errors": 0,
+      "prompt_tokens": 7051,
+      "processed_tokens": 4316,
+      "generated_tokens": 2106,
+      "generated_by_role": {
+        "chat": 2106
+      },
+      "estimated_calls": 0,
+      "llm_ms": 178003,
+      "busy_ms": 178003,
+      "wall_ms": 189771,
+      "injections": 0,
+      "aux": {
+        "embed_calls": 3,
+        "embed_inputs": 99,
+        "embed_ms": 10528,
+        "rerank_calls": 0,
+        "tokenize_calls": 35
+      },
+      "date": "2026-12-02",
+      "memory_model": null,
+      "memory_model_fp": null
+    },
+    {
+      "config": "chat",
+      "mode": "ops",
+      "settled": true,
+      "calls": 11,
+      "calls_by_role": {
+        "chat": 11
+      },
+      "completed": 10,
+      "stopped": 1,
+      "kept_partial": 0,
+      "discarded": 1,
+      "discard_rate": 0.09090909090909091,
+      "dropped_other": 0,
+      "errors": 0,
+      "prompt_tokens": 8795,
+      "processed_tokens": 709,
+      "generated_tokens": 3285,
+      "generated_by_role": {
+        "chat": 3285
+      },
+      "estimated_calls": 1,
+      "llm_ms": 261692,
+      "busy_ms": 261692,
+      "wall_ms": 273258,
+      "injections": 1,
+      "aux": {
+        "embed_calls": 3,
+        "embed_inputs": 99,
+        "embed_ms": 10438,
+        "rerank_calls": 0,
+        "tokenize_calls": 35
+      },
+      "date": "2026-12-02",
+      "memory_model": null,
+      "memory_model_fp": null
+    }
+  ],
+  "judgement": null
+}
