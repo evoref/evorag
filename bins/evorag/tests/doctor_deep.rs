@@ -743,3 +743,62 @@ fn doctor_deep_guides_a_v04_root_to_import() {
     assert!(!t.contains("導出のし直しの照合"), "{t}");
     assert_eq!(files(&data), before, "doctor --deep must not write");
 }
+
+/// 起動 (ここでは `doctor` と `doctor --deep`) は、前の強制終了で一時のフォルダに残った写し (名前の PID のプロセスが
+/// 無いもの) を消し、ほかの名前のものには触れない。`doctor --deep` の写しも、終われば残らない。
+///
+/// verifies: 03 §2.3 (起動での残りの片付け), 03 §10.1 (写しは調べ終えたら消す)
+#[test]
+fn startup_removes_leftover_temporary_copies() {
+    let tmp = TempDir::new("cli-temp-copies");
+    v05_root(&tmp.path().join("data"));
+    let temp = tmp.path().join("temp");
+    std::fs::create_dir(&temp).expect("the temporary folder");
+    let mut child = Command::new(if cfg!(windows) { "cmd" } else { "true" })
+        .args(if cfg!(windows) {
+            &["/C", "exit 0"][..]
+        } else {
+            &[][..]
+        })
+        .spawn()
+        .expect("a child process");
+    let dead = child.id();
+    child.wait().expect("the child ends");
+    let leftover = temp.join(format!("evorag-deep-{dead}-1-0"));
+    evorag_store::fsutil::create_private_dir_new(&leftover).expect("a leftover");
+    std::fs::write(leftover.join("evorag.redb"), b"conversation").expect("a copy");
+    let other = temp.join("evorag-deep-x");
+    std::fs::create_dir(&other).expect("another folder");
+
+    let run = |args: &[&str]| {
+        let cfg = tmp.path().join("config.toml");
+        std::fs::write(&cfg, CONFIG).expect("write the config");
+        let exe = std::env::var_os("NEXTEST_BIN_EXE_evorag")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into());
+        Command::new(exe)
+            .arg("--config")
+            .arg(&cfg)
+            .arg("--data-root")
+            .arg(tmp.path().join("data"))
+            .args(args)
+            .env("TMP", &temp)
+            .env("TEMP", &temp)
+            .env("TMPDIR", &temp)
+            .output()
+            .expect("run evorag")
+    };
+    let out = run(&["doctor"]);
+    assert!(!leftover.exists(), "{}", text(&out));
+    assert!(other.is_dir());
+    let out = run(&["doctor", "--deep"]);
+    let left: Vec<String> = std::fs::read_dir(&temp)
+        .expect("the temporary folder")
+        .map(|e| {
+            e.expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(left, ["evorag-deep-x"], "{}", text(&out));
+}

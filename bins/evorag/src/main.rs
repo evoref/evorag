@@ -932,6 +932,21 @@ fn open_core(
     })
 }
 
+/// OS の一時のフォルダに残ったデータ根の写しを消す (03 §2.3)。結果はログに書き、`show` なら消せなかった数を
+/// stderr に 1 行で示す (パスは示さない、NFR-502)。
+fn remove_temp_copies(catalog: &Catalog, show: bool) {
+    let done = evorag_store::temp_copy::remove_leftovers();
+    if show && done.failed > 0 {
+        eprintln!(
+            "{}",
+            catalog.with(
+                MessageKey::CliTempCopiesLeft,
+                &[("count", &done.failed.to_string())]
+            )
+        );
+    }
+}
+
 fn main() -> ExitCode {
     let raw: Vec<OsString> = std::env::args_os().collect();
     let places = config::default_places();
@@ -1062,7 +1077,10 @@ fn main() -> ExitCode {
         );
     };
     // 前に強制終了・電源断で OS の一時のフォルダに残った、データ根の写しを消す (03 §2.3)。消せなくても止めない。
-    evorag_store::temp_copy::remove_leftovers();
+    // TUI と sleep は、ログを始めた後に消す (結果をログに書くため)。
+    if !matches!(args.command, None | Some(Sub::Sleep { .. })) {
+        remove_temp_copies(&catalog, true);
+    }
 
     let url = cfg.chat_url();
     let api_key = cfg.chat_api_key();
@@ -1367,6 +1385,8 @@ fn main() -> ExitCode {
     if let Some(p) = &places {
         let _ = evorag_core::logging::init(&p.state_dir.join("logs"), clock.now().as_millis());
     }
+    // TUI は画面に出さずにログだけに書く (sleep は CLI と同じく示す)。
+    remove_temp_copies(&catalog, args.command.is_some());
     let llm: Arc<dyn evorag_llm::LlmClient> = llm;
     let open = || {
         open_core(

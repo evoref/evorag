@@ -253,7 +253,11 @@ enum Copied {
 /// から `meta` を読む。写しは読んだら消す。
 fn repaired_copy(file: &Path) -> Copied {
     // 写しは会話を含むので、ほかの利用者が読めないフォルダに置く (残りの片付けは 03 §2.3)。
-    let Ok(scratch) = TempCopyDir::create(CopyKind::Probe) else {
+    // `file` の親 (データ根・退避のフォルダ) の中には置かない。
+    let Some(root) = file.parent() else {
+        return Copied::Failed;
+    };
+    let Ok(scratch) = TempCopyDir::create(CopyKind::Probe, root) else {
         return Copied::Failed;
     };
     let copy = scratch.path().join(DB_FILE);

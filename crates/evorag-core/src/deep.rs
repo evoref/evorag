@@ -172,7 +172,8 @@ impl RootCopy {
             return Err(CopyError::NoDatabase);
         }
         // 写しは会話を含むので、ほかの利用者が読めないフォルダとファイルにする。
-        let scratch = TempCopyDir::create_in(&scratch_base(data_root)?, CopyKind::Deep)?;
+        // データ根の中には置かない (TempCopyDir が確かめる)。
+        let scratch = TempCopyDir::create(CopyKind::Deep, data_root)?;
         let mut out = Self {
             store: None,
             dir: scratch.path().to_path_buf(),
@@ -233,17 +234,4 @@ impl Drop for RootCopy {
         // ストアを先に閉じる。フォルダは、この後に落ちる `_scratch` が消す。
         drop(self.store.take());
     }
-}
-
-/// 写しを置く一時のフォルダ (OS の一時のフォルダ。データ根の中には置かない。フォルダを作る前に確かめる)。
-fn scratch_base(data_root: &Path) -> std::io::Result<PathBuf> {
-    let base = std::env::temp_dir();
-    let inside = std::path::absolute(data_root)
-        .is_ok_and(|root| std::path::absolute(&base).is_ok_and(|b| b.starts_with(&root)));
-    if inside {
-        return Err(std::io::Error::other(
-            "the temporary folder is inside the data root",
-        ));
-    }
-    Ok(base)
 }

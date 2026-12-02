@@ -6,9 +6,10 @@
 //! 印があってロックの無い隙が無い)。正しく終われば写しのフォルダを消す。
 //!
 //! 強制終了・電源断で残ったフォルダは、次の起動と `reset` が [`remove_leftovers`] で消す。消すのは、名前が上の形に
-//! 正確に合い、リンク・リパースポイントでない今の利用者のフォルダで、使われていないものだけ: 印があればそのロックが
-//! 取れる (作ったプロセスが終わった) もの、印が無ければ (印を作る前に止まった・印を作らない前の版が作った) 名前の
-//! PID のプロセスが無いか、名前の時刻とフォルダの更新時刻から [`STALE_AFTER`] を過ぎたもの。
+//! 正確に合い、リンク・リパースポイントでない今の利用者だけのフォルダで、名前の PID が自分でなく、使われていない
+//! ものだけ: 印があればそのロックが取れる (作ったプロセスが終わった) もの (ロックを確かめられなければ時刻だけで
+//! 見る)、印が無ければ (印を作る前に止まった・印を作らない前の版が作った) 名前の PID のプロセスが無いもの。どちらも、
+//! 名前の時刻とフォルダの更新時刻から [`STALE_AFTER`] を過ぎたものは消す。
 
 use std::fs::{File, TryLockError};
 use std::io;
@@ -57,19 +58,27 @@ pub struct TempCopyDir {
 }
 
 impl TempCopyDir {
-    /// OS の一時のフォルダ ([`std::env::temp_dir`]) の直下に作る。
+    /// OS の一時のフォルダ ([`std::env::temp_dir`]) の直下に、データ根 `data_root` の写しのフォルダを作る
+    /// ([`TempCopyDir::create_in`])。
     ///
     /// # Errors
-    /// フォルダを作れないとき (既にある・権限を付けられないを含む)。
-    pub fn create(kind: CopyKind) -> io::Result<Self> {
-        Self::create_in(&std::env::temp_dir(), kind)
+    /// [`TempCopyDir::create_in`] と同じ。
+    pub fn create(kind: CopyKind, data_root: &Path) -> io::Result<Self> {
+        Self::create_in(&std::env::temp_dir(), kind, data_root)
     }
 
-    /// `base` の直下に、所有者だけの権限のフォルダを新しく作り、印のロックを取る。
+    /// `base` の直下に、所有者だけの権限のフォルダを新しく作り、印のロックを取る。`base` がデータ根 `data_root`
+    /// の中 (同じを含む) なら作らない (データ根に書かないため)。
     ///
     /// # Errors
-    /// フォルダを作れないとき (既にある・権限を付けられないを含む)。
-    pub fn create_in(base: &Path, kind: CopyKind) -> io::Result<Self> {
+    /// `base` がデータ根の中にある・どちらかの正規の経路を求められない (確かめられないので写さない)・フォルダを
+    /// 作れない (既にある・権限を付けられないを含む) とき。
+    pub fn create_in(base: &Path, kind: CopyKind, data_root: &Path) -> io::Result<Self> {
+        if inside(base, data_root)? {
+            return Err(io::Error::other(
+                "the temporary folder is inside the data root",
+            ));
+        }
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -101,11 +110,21 @@ impl Drop for TempCopyDir {
     }
 }
 
+/// `base` がフォルダ `root` の中 (同じを含む) か。正規の経路 (Windows の大文字と小文字・8.3 の短い名前・
+/// ジャンクション、Unix のシンボリックリンクを解いたもの) で比べる。
+fn inside(base: &Path, root: &Path) -> io::Result<bool> {
+    let base = std::fs::canonicalize(base)?;
+    let root = std::fs::canonicalize(root)?;
+    Ok(base.starts_with(&root))
+}
+
 /// 印のファイルを途中の名前で作ってロックを取り、印の名前に改名する。できなければ印を残さない。
 fn lock_marker(dir: &Path) -> Option<File> {
     let tmp = dir.join(IN_USE_TMP);
     let file = fsutil::create_new_file(&tmp, 0o600).ok()?;
-    if file.try_lock().is_ok() && std::fs::rename(&tmp, dir.join(IN_USE_FILE)).is_ok() {
+    if file.try_lock().is_ok()
+        && fsutil::retry_transient(|| std::fs::rename(&tmp, dir.join(IN_USE_FILE))).is_ok()
+    {
         return Some(file);
     }
     drop(file);
@@ -168,7 +187,8 @@ fn remove_leftovers_at(base: &Path, now: SystemTime) -> Cleanup {
         {
             continue;
         }
-        if !unused(&path, &name, &meta, now) {
+        // 自分のプロセスの写しには触れない (落とすときに自分で消す)。
+        if name.pid == std::process::id() || !unused(&path, &name, &meta, now) {
             out.in_use += 1;
             continue;
         }
@@ -209,20 +229,40 @@ fn parse_name(name: &str) -> Option<Name> {
     })
 }
 
-/// 使われていない残りか。印があれば、そのロックが取れるか (取れたらすぐ放す)。印が無い・ロックを確かめられない
-/// ときは、PID のプロセスが無いか、古いか。
+/// 使われていない残りか。
+///
+/// - 印があれば、ロックが取れたら残り、ほかが持っていれば使っている (取れたロックはすぐ放す)。印はあるのに開けない・
+///   ロックを確かめられない (ロックに対応しないネットワークのファイルシステムなど) ときは、PID を使わずに時刻だけで
+///   見る (一時のフォルダを共有する別の機械のプロセスの PID は、この機械では無いと見えるため)。
+/// - 印が無ければ、PID のプロセスが無いか、時刻が古いか。
 fn unused(dir: &Path, name: &Name, meta: &std::fs::Metadata, now: SystemTime) -> bool {
-    if let Ok(marker) = fsutil::open_nofollow(&dir.join(IN_USE_FILE)) {
-        match marker.try_lock() {
+    match open_marker(&dir.join(IN_USE_FILE)) {
+        Ok(marker) => match marker.try_lock() {
             Ok(()) => return true,
             Err(TryLockError::WouldBlock) => return false,
             Err(TryLockError::Error(_)) => {}
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if pid::gone(name.pid) {
+                return true;
+            }
         }
-    }
-    if name.pid != std::process::id() && pid::gone(name.pid) {
-        return true;
+        Err(_) => {}
     }
     stale(name.created, meta.modified().ok(), now)
+}
+
+/// 片付けで印を開く。読み書きで開く (NFS の `flock` の代わりの `fcntl` の書き込みのロックは、読むだけの取っ手では
+/// 取れないため)。Unix ではリンクをたどらず (`O_NOFOLLOW`)、FIFO などで止まらない (`O_NONBLOCK`)。
+fn open_marker(path: &Path) -> io::Result<File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    o.open(path)
 }
 
 /// 名前の時刻と更新時刻のどちらからも [`STALE_AFTER`] を過ぎたか (未来の時刻は過ぎていないとみなす)。
@@ -231,10 +271,11 @@ fn stale(created: SystemTime, modified: Option<SystemTime>, now: SystemTime) -> 
     now.duration_since(newest).is_ok_and(|d| d > STALE_AFTER)
 }
 
+/// Unix: 持ち主が実効の利用者で、ほかに権限を許していない (写しのフォルダは 0700 で作る)。
 #[cfg(unix)]
 fn owned_by_current_user(_path: &Path, meta: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    meta.uid() == fsutil::effective_uid()
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    meta.uid() == fsutil::effective_uid() && meta.permissions().mode() & 0o077 == 0
 }
 
 /// Windows: 持ち主の SID ではなく DACL で見る (写しのフォルダには、今の利用者だけを許す DACL を付けている。管理者
@@ -312,6 +353,34 @@ mod tests {
         pid
     }
 
+    /// 動いている、ほかのプロセス (標準入力を待つ子のプロセス)。落とすと止める。
+    struct LiveChild(std::process::Child);
+
+    impl LiveChild {
+        fn spawn() -> Self {
+            #[cfg(windows)]
+            let mut cmd = std::process::Command::new("cmd");
+            #[cfg(windows)]
+            cmd.args(["/C", "pause"]);
+            #[cfg(unix)]
+            let mut cmd = std::process::Command::new("cat");
+            cmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null());
+            Self(cmd.spawn().expect("spawn a child process"))
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    impl Drop for LiveChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     /// 写しの残りのフォルダを、印なしで作る (中に DB の代わりのファイルを置く)。
     fn leftover(base: &Path, kind: CopyKind, pid: u32, created: SystemTime) -> PathBuf {
         let nanos = created.duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -319,6 +388,11 @@ mod tests {
         fsutil::create_private_dir_new(&path).unwrap();
         std::fs::write(path.join("evorag.redb"), b"conversation").unwrap();
         path
+    }
+
+    /// 写しの元のデータ根の代わり (一時のフォルダの外)。
+    fn data_root() -> crate::testutil::TempDir {
+        crate::testutil::TempDir::new("temp-copy-root")
     }
 
     #[test]
@@ -359,74 +433,180 @@ mod tests {
     }
 
     #[test]
-    fn the_current_process_is_alive_and_a_finished_child_is_gone() {
+    fn live_processes_are_alive_and_a_finished_child_is_gone() {
         assert!(!pid::gone(std::process::id()));
+        let child = LiveChild::spawn();
+        assert!(!pid::gone(child.pid()));
         assert!(pid::gone(dead_pid()));
     }
 
-    /// 写しのフォルダは所有者だけの権限で、作るとすぐに印のロックを持つ。使っている間は片付けで消えず、落とすと消える。
+    /// 写しのフォルダは所有者だけの権限で、作るとすぐに印のロックを持つ。ロックを持つ間は、名前の PID が無くても
+    /// 古くても使っているとみなす。自分のプロセスの写しは片付けで見ない。落とすと消える。
     ///
     /// verifies: 03 §2.3 (作り方と使っている写しの見分け), AC-NFR-503-1 (所有者だけの権限)
     #[test]
     fn a_copy_in_use_is_kept_and_removed_when_dropped() {
         let base = crate::testutil::TempDir::new("temp-copy-in-use");
-        let copy = TempCopyDir::create_in(base.path(), CopyKind::Probe).unwrap();
+        let root = data_root();
+        let copy = TempCopyDir::create_in(base.path(), CopyKind::Probe, root.path()).unwrap();
         let path = copy.path().to_path_buf();
         assert!(fsutil::is_private(&path).unwrap());
         assert!(path.join(IN_USE_FILE).is_file());
         assert!(!path.join(IN_USE_TMP).exists());
         std::fs::write(path.join("evorag.redb"), b"conversation").unwrap();
 
-        // 一日後とみなしても、ロックを持つ間は使っている。
         let later = SystemTime::now() + 2 * DAY;
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        let as_if_dead = Name {
+            pid: dead_pid(),
+            created: UNIX_EPOCH,
+        };
+        assert!(!unused(&path, &as_if_dead, &meta, later), "the lock wins");
         let out = remove_leftovers_at(base.path(), later);
-        assert_eq!(out.in_use, 1, "{out:?}");
-        assert_eq!(out.removed, 0);
+        assert_eq!((out.in_use, out.removed), (1, 0), "{out:?}");
         assert!(path.join("evorag.redb").is_file());
 
         drop(copy);
         assert!(!path.exists());
     }
 
-    /// 印のロックが外れた写し (作ったプロセスが終わった) は、名前の PID に関わらず消す。
+    /// 写しは、データ根の中 (同じを含む) や、確かめられない置き場所には作らない。
+    ///
+    /// verifies: 03 §2.3 (置き場所)
+    #[test]
+    fn a_copy_is_never_made_inside_the_data_root() {
+        let root = data_root();
+        let sub = root.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        for base in [root.path(), sub.as_path()] {
+            let err = TempCopyDir::create_in(base, CopyKind::Deep, root.path()).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "the temporary folder is inside the data root"
+            );
+        }
+        let absent = root.path().join("absent");
+        assert!(TempCopyDir::create_in(&absent, CopyKind::Deep, root.path()).is_err());
+        assert_eq!(std::fs::read_dir(&sub).unwrap().count(), 0);
+        let elsewhere = crate::testutil::TempDir::new("temp-copy-elsewhere");
+        assert!(TempCopyDir::create_in(elsewhere.path(), CopyKind::Deep, root.path()).is_ok());
+    }
+
+    /// 印のロックが外れた写し (作ったプロセスが終わった) は、名前の PID のプロセスが動いていても消す。
     ///
     /// verifies: 03 §2.3 (残りの片付け)
     #[test]
     fn a_copy_whose_marker_is_not_locked_is_removed() {
         let base = crate::testutil::TempDir::new("temp-copy-unlocked");
-        let path = leftover(
-            base.path(),
-            CopyKind::Deep,
-            std::process::id(),
-            SystemTime::now(),
-        );
+        let child = LiveChild::spawn();
+        let path = leftover(base.path(), CopyKind::Deep, child.pid(), SystemTime::now());
         std::fs::write(path.join(IN_USE_FILE), b"").unwrap();
         let out = remove_leftovers_in(base.path());
         assert_eq!(out.removed, 1, "{out:?}");
         assert!(!path.exists());
     }
 
-    /// 印の無い残りは、PID のプロセスが無ければ消し、動いていれば一日を過ぎるまで残す。
+    /// 印はあるのにロックを確かめられない (ここでは開けない) ときは、PID を見ずに時刻だけで見る (一時のフォルダを
+    /// 共有する別の機械の写しを消さないため)。
+    ///
+    /// verifies: 03 §2.3 (残りの片付け)
+    #[test]
+    fn a_copy_whose_marker_cannot_be_checked_is_judged_by_age_only() {
+        let base = crate::testutil::TempDir::new("temp-copy-unchecked");
+        let now = SystemTime::now();
+        let path = leftover(base.path(), CopyKind::Probe, dead_pid(), now);
+        std::fs::create_dir(path.join(IN_USE_FILE)).unwrap();
+        let out = remove_leftovers_at(base.path(), now);
+        assert_eq!((out.in_use, out.removed), (1, 0), "{out:?}");
+        let out = remove_leftovers_at(base.path(), now + 2 * DAY);
+        assert_eq!(out.removed, 1, "{out:?}");
+        assert!(!path.exists());
+    }
+
+    /// 印の無い残りは、PID のプロセスが無ければ消し、動いていれば一日を過ぎるまで残す。自分の PID の写しには、
+    /// 古くても触れない。
     ///
     /// verifies: 03 §2.3 (残りの片付け)
     #[test]
     fn a_copy_without_a_marker_is_judged_by_its_process_and_age() {
         let base = crate::testutil::TempDir::new("temp-copy-unmarked");
         let now = SystemTime::now();
+        let child = LiveChild::spawn();
         let dead = leftover(base.path(), CopyKind::Probe, dead_pid(), now);
-        let live = leftover(base.path(), CopyKind::Deep, std::process::id(), now);
+        let live = leftover(base.path(), CopyKind::Deep, child.pid(), now);
+        let own = leftover(base.path(), CopyKind::Deep, std::process::id(), UNIX_EPOCH);
 
         let out = remove_leftovers_at(base.path(), now);
-        assert_eq!((out.removed, out.in_use), (1, 1), "{out:?}");
+        assert_eq!((out.removed, out.in_use), (1, 2), "{out:?}");
         assert!(!dead.exists());
         assert!(live.join("evorag.redb").is_file());
 
         let out = remove_leftovers_at(base.path(), now + 2 * DAY);
-        assert_eq!(out.removed, 1, "{out:?}");
+        assert_eq!((out.removed, out.in_use), (1, 1), "{out:?}");
         assert!(!live.exists());
+        assert!(
+            own.join("evorag.redb").is_file(),
+            "our own copy is ours to remove"
+        );
     }
 
-    /// 名前が合わないもの・フォルダでないもの・リンクには触れない (リンクの先もたどらない)。
+    /// 消す写しの中のリンク (ジャンクション・シンボリックリンク) の先と、ハードリンクの相方は残る。
+    ///
+    /// verifies: 03 §2.3 (消すもの: 中のリンクの先をたどらない)
+    #[test]
+    fn links_inside_a_leftover_are_not_followed() {
+        let base = crate::testutil::TempDir::new("temp-copy-inner-links");
+        let outside = crate::testutil::TempDir::new("temp-copy-inner-links-outside");
+        let target = outside.path().join("keep");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("data"), b"keep").unwrap();
+        let partner = outside.path().join("partner");
+        std::fs::write(&partner, b"partner").unwrap();
+
+        let path = leftover(base.path(), CopyKind::Deep, dead_pid(), SystemTime::now());
+        assert!(
+            make_dir_link(&target, &path.join("link")),
+            "a link was made"
+        );
+        std::fs::hard_link(&partner, path.join("hard")).unwrap();
+
+        let out = remove_leftovers_in(base.path());
+        assert_eq!(out.removed, 1, "{out:?}");
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(target.join("data")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&partner).unwrap(), b"partner");
+    }
+
+    /// 所有者だけの権限でないフォルダ (ほかの利用者が作った・権限を広げた) は、名前が合い PID が無くても消さない。
+    ///
+    /// verifies: 03 §2.3 (消すもの: 今の利用者のもの)
+    #[test]
+    fn a_folder_that_others_may_use_is_left_alone() {
+        let base = crate::testutil::TempDir::new("temp-copy-shared");
+        let path = leftover(base.path(), CopyKind::Probe, dead_pid(), SystemTime::now());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            // Users (S-1-5-32-545) に読む権限を足す。
+            let ok = std::process::Command::new("icacls")
+                .arg(&path)
+                .args(["/grant", "*S-1-5-32-545:(OI)(CI)R"])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(ok.success());
+        }
+        let out = remove_leftovers_at(base.path(), SystemTime::now() + 2 * DAY);
+        assert_eq!(out, Cleanup::default());
+        assert!(path.join("evorag.redb").is_file());
+    }
+
+    /// 名前が合わないもの・フォルダでないもの・名前の合うリンクには触れない。リンクの先は、たどれば消す条件に
+    /// 当たるフォルダ (所有者だけの権限・印なし・PID が無い) にしてある。
     ///
     /// verifies: 03 §2.3 (消さないもの)
     #[test]
@@ -441,18 +621,15 @@ mod tests {
             format!("evorag-other-{dead}-{nanos}-0"),
         ];
         for name in &others {
-            std::fs::create_dir(base.path().join(name)).unwrap();
+            fsutil::create_private_dir_new(&base.path().join(name)).unwrap();
         }
         let file = base.path().join(format!("evorag-probe-{dead}-{nanos}-1"));
         std::fs::write(&file, b"x").unwrap();
 
-        // リンクの先は、ほかの場所の大事なフォルダ。
         let target_parent = crate::testutil::TempDir::new("temp-copy-link-target");
-        let target = target_parent.path().join("keep");
-        std::fs::create_dir(&target).unwrap();
-        std::fs::write(target.join("data"), b"keep").unwrap();
+        let target = leftover(target_parent.path(), CopyKind::Deep, dead, now);
         let link = base.path().join(format!("evorag-deep-{dead}-{nanos}-2"));
-        let linked = make_dir_link(&target, &link);
+        assert!(make_dir_link(&target, &link), "a link was made");
 
         let out = remove_leftovers_at(base.path(), now + 2 * DAY);
         assert_eq!(out, Cleanup::default());
@@ -460,18 +637,18 @@ mod tests {
             assert!(base.path().join(name).is_dir(), "{name}");
         }
         assert!(file.is_file());
-        assert_eq!(std::fs::read(target.join("data")).unwrap(), b"keep");
-        if linked {
-            assert!(std::fs::symlink_metadata(&link).is_ok(), "the link is kept");
-        }
+        assert!(std::fs::symlink_metadata(&link).is_ok(), "the link is kept");
+        assert_eq!(
+            std::fs::read(target.join("evorag.redb")).unwrap(),
+            b"conversation"
+        );
     }
 
     /// フォルダへのリンクを作る (Unix はシンボリックリンク、Windows は権限の要らないジャンクション)。作れなければ偽。
     fn make_dir_link(target: &Path, link: &Path) -> bool {
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(target, link).unwrap();
-            true
+            std::os::unix::fs::symlink(target, link).is_ok()
         }
         #[cfg(windows)]
         {
@@ -481,9 +658,10 @@ mod tests {
                 .arg("/J")
                 .arg(link)
                 .arg(target)
-                .output()
-                .is_ok_and(|o| o.status.success())
-                && link.exists()
+                .stdout(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+                && std::fs::symlink_metadata(link).is_ok()
         }
     }
 
