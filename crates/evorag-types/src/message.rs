@@ -1340,6 +1340,8 @@ message_keys! {
     DoctorLedgersStages => "doctor.ledgers_stages",
     /// 残っている区切りの数。引数: `count`・`needs`・`redo`。
     DoctorLedgersRemaining => "doctor.ledgers_remaining",
+    /// 新しい版の台帳があるので、区切りの呼び出しを止めている。引数: `count`。
+    DoctorLedgersNewer => "doctor.ledgers_newer",
     /// 段と残りを、導出の記録の選択で数えた。
     DoctorLedgersBasisRecorded => "doctor.ledgers_basis_recorded",
     /// 段と残りを、役割の記録のモデルで数えた (導出の記録に選択が無い)。
@@ -1384,8 +1386,6 @@ message_keys! {
     CliConfigMigrateFailed => "cli.config_migrate_failed",
     /// `[llm.memory]` に `url` も `model` も無いのに `request_extra` を書いた (07 §4.2)。
     CliConfigMemoryExtraUnused => "cli.config_memory_extra_unused",
-    /// 起動時に、OS の一時のフォルダに残ったデータ根の写しを消せなかった (03 §2.3)。引数: `count`。
-    CliTempCopiesLeft => "cli.temp_copies_left",
 }
 
 /// 漢字・仮名・全角の文字を含むか。`ja` 以外の文言カタログの検査 (`cargo xtask i18n`) と、英語の UI の試験で

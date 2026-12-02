@@ -364,7 +364,7 @@ impl Seed {
         let key = self.key();
         let tx = self.store.read().expect("read");
         let env = ForgetEnv {
-            key: &key,
+            key: Some(&key),
             marker: MARKER,
             ids: &*self.ids,
             now: self.clock.now(),

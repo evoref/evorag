@@ -37,8 +37,10 @@ const TURN_V: u32 = 1;
 
 /// 当て直しの環境。
 pub struct ForgetEnv<'a> {
-    /// 値の鍵の HMAC の鍵 (台帳の掃除に使う)。
-    pub key: &'a ForgetKey,
+    /// 値の鍵の HMAC の鍵 (台帳の掃除に使う)。`memory.forget_key` が使えなければ `None`: 値の鍵で当てる部分
+    /// (台帳の掃除の値の鍵による部分と、掃除できない台帳の値の鍵による判定) だけを飛ばし、鍵の要らない層は当てる
+    /// (03 §3.1.1、04 §7.2)。
+    pub key: Option<&'a ForgetKey>,
     /// 伏せ字の印 (プロンプトの言語で選ぶ、04 §7.3。[`crate::redaction_marker`])。
     pub marker: &'a str,
     /// job の ID。ストアと同じ、単調に増える ID の作り手を渡す。
@@ -161,6 +163,8 @@ fn job(
 /// v0.5 の根の単位の忘れるの書き込みの材料 (04 §7.2 の表の `evorag.redb` とジャーナル)。
 pub struct UnitForgetWrite<'a> {
     pub writes: &'a crate::write::Writes<'a>,
+    /// 値の鍵の HMAC の鍵 (掃除できない台帳を生のまま走査する、04 §7.2 の「掃除の補い」)。
+    pub key: &'a ForgetKey,
     /// 忘れるの指示 (先に決めた ID と本体)。
     pub forget: (Id, &'a crate::directive::DirectiveBody),
     /// 足す `end` の指示 (ID と本体)。
@@ -190,7 +194,11 @@ pub struct UnitForgetOps {
 /// v0.5 の根の単位の忘れるの書き込みを作る (04 §7.2)。前提 (伏せるターンの改訂の番号・掃除する台帳の本体)、
 /// 忘れると `end` の指示、ターンの伏せ字、台帳の差し替え、消す派生の記録 (伏せ字にしたターンのチャンクと埋め込み・
 /// ノート・訂正、掃除した台帳の区切りの鍵の埋め込み、隔離の記録: 対象のものと、種類 `proposal` のすべて)、
-/// 索引の整理と退避の写し直しの job、compact の印、ジャーナルの書き直し。
+/// 掃除できない台帳のうち、足す忘れるの指示を含む忘れるの指示に当たるものと、封筒を読めない台帳 (区切りの鍵の
+/// 埋め込みごと。04 §7.2 の「掃除できない台帳」、[`scrub_ledgers`])、索引の整理と退避の写し直しの job、compact の印、
+/// ジャーナルの書き直し。
+/// 掃除で変わった台帳 (`ledgers`) のうち、`v` がこの版より新しいものは書き換えられない (03 §4.2 の規則 6) ので
+/// 差し替えず、掃除できない台帳として扱う。
 ///
 /// # Errors
 /// 記録を読めないとき、本体を書けないとき、掃除する台帳が読めないとき。
@@ -205,11 +213,26 @@ pub fn unit_forget_ops(
     for (turn, rev) in w.hidden {
         ops.push(crate::write::expect_turn(*turn, *rev));
     }
+    // 掃除できない台帳と隔離した台帳 (足す忘れるの指示も当てる)。
+    let set = directive_set(tx, w.marker, Some((w.forget.0, w.forget.1.clone())))?;
+    let deletes = scrub_ledgers(
+        tx,
+        Some(w.key),
+        &set,
+        &BTreeMap::new(),
+        LedgerWork::DeleteOnly,
+    )?;
     let mut replaced = Vec::new();
     for (id, body) in w.ledgers {
         let Some(Read::Ok(old)) = tx.get(crate::ledger::KIND_PROPOSAL, *id)? else {
             return Err(MemoryError::NotFound(*id));
         };
+        if !matches!(
+            crate::ledger::ledger_shape(&old),
+            crate::ledger::LedgerShape::Scrubbable(_)
+        ) {
+            continue;
+        }
         ops.push(WriteOp::ExpectBody {
             kind: crate::ledger::KIND_PROPOSAL.into(),
             id: *id,
@@ -243,8 +266,15 @@ pub fn unit_forget_ops(
         ops.extend(crate::write::ledger_embedding_deletes(tx, e.id)?);
         ops.push(WriteOp::Put(e));
     }
+    ops.extend(deletes.ops);
     // 消す派生の記録。
     let mut purge = Purge::default();
+    for e in deletes.embeddings {
+        purge.add(KIND_EMBEDDING, e);
+    }
+    for q in deletes.quarantined {
+        purge.add(KIND_QUARANTINE, q);
+    }
     let redacted: BTreeSet<Id> = w.turns.iter().map(|t| t.id).collect();
     for &turn in &redacted {
         for (c, _) in tx.links_to(turn, REL_CHUNK_OF)? {
@@ -281,6 +311,8 @@ pub fn unit_forget_ops(
     ops.extend(purge.ops());
     let mut index_ids: Vec<Id> = purge.ids();
     index_ids.extend(w.index_ids.iter().copied());
+    index_ids.extend(deletes.deleted);
+    index_ids.extend(deletes.segments);
     index_ids.sort_unstable();
     index_ids.dedup();
     ops.push(job(
@@ -311,9 +343,19 @@ pub fn unit_forget_ops(
 
 /// 隔離した台帳の原文 (種類 `quarantine` の、元の種類が `proposal` のもの) の ID。
 fn quarantined_ledgers(tx: &ReadTxn<'_>) -> Result<Vec<Id>, MemoryError> {
+    Ok(quarantined_ledger_origins(tx)?
+        .into_iter()
+        .map(|(q, _)| q)
+        .collect())
+}
+
+/// 隔離した台帳の原文の ID と、元の台帳の ID (読めれば。退避の写しの中の同じ台帳を ID で除くため)。
+fn quarantined_ledger_origins(tx: &ReadTxn<'_>) -> Result<Vec<(Id, Option<Id>)>, MemoryError> {
     #[derive(Deserialize)]
     struct Orig {
         kind: String,
+        #[serde(default)]
+        id: Option<String>,
     }
     let mut out = Vec::new();
     tx.for_each(KIND_QUARANTINE, |r| {
@@ -321,7 +363,7 @@ fn quarantined_ledgers(tx: &ReadTxn<'_>) -> Result<Vec<Id>, MemoryError> {
             && let Ok(o) = e.body_as::<Orig>()
             && o.kind == crate::ledger::KIND_PROPOSAL
         {
-            out.push(e.id);
+            out.push((e.id, o.id.and_then(|s| s.parse().ok())));
         }
         true
     })?;
@@ -683,7 +725,7 @@ pub struct Replay {
     /// 伏せ字の後の番号でハッシュが合う `put` の行があればそれを当て、無ければ想起・候補の帯・裏の LLM の
     /// 呼び出し・書き出しから除いて、状態の行と `doctor` に示す (04 §7.2 の DB の層)。
     pub mismatched: Vec<Id>,
-    /// 消した派生の記録。
+    /// 消した派生の記録 (掃除できずに消した台帳を含む)。
     pub deleted: Vec<Id>,
     /// 掃除した台帳 (v0.5 の根)。
     pub ledgers: Vec<Id>,
@@ -708,6 +750,8 @@ impl Replay {
 ///    したターンの隔離の記録。
 /// 3. 台帳 (v0.5 の根): すべての区切りの呼び出しの台帳を掃除し (04 §7.2 の「台帳の掃除」)、変えた台帳の区切りの鍵の
 ///    うち除いた鍵の埋め込みを消し、区切りの鍵を索引の掃除の job に入れ、導出の指紋を消す (全件を導き直させる)。
+///    掃除できない台帳 (新しい版・`segment` 以外の呼び出し・型として読めない台帳) は、生のまま走査して忘れた値に
+///    当たれば、区切りの鍵の埋め込みごと消す (04 §7.2 の「掃除の補い」)。
 ///
 /// 2・3 はターンの本文の結果に関わらず当てる (ジャーナルの書き直しの済み具合では飛ばさない)。DB を変えるときは、
 /// 同じ操作の列に job と `compact.pending` を足す。呼ぶ側は、事実を書く経路のロックを `tx` を開く前から書き終える
@@ -827,22 +871,37 @@ pub fn replay_forgets(tx: &ReadTxn<'_>, env: &ForgetEnv<'_>) -> Result<Replay, M
     // 3. 台帳 (v0.5 の根、「当て直しの一覧」の 2・4): すべての区切りの呼び出しの台帳を、読める忘れるの指示で
     //    掃除する。掃除で除いた区切りの鍵の埋め込みを消し、区切りの鍵を索引から除き、導出の指紋を消す (全件を
     //    導き直させる。台帳を同じ ID で書き換えても、記録した導出の成分は変わらないため)。
+    //    掃除できない台帳は、当たれば消す。隔離した台帳は、消す判定に使う忘れるの指示があればすべて消す
+    //    (04 §7.2 の「掃除できない台帳」)。
     if tx.is_v05_root() {
-        let scrubbed = scrub_ledgers(tx, env, &patched_texts)?;
-        if !scrubbed.ops.is_empty() {
+        let set = directive_set(tx, env.marker, None)?;
+        let scrubbed = scrub_ledgers(
+            tx,
+            env.key,
+            &set,
+            &patched_texts,
+            LedgerWork::ScrubAndDelete,
+        )?;
+        if !scrubbed.is_empty() {
             ops.extend(scrubbed.ops);
             for e in scrubbed.embeddings {
                 purge.add(KIND_EMBEDDING, e);
             }
+            for q in scrubbed.quarantined {
+                purge.add(KIND_QUARANTINE, q);
+            }
             out.ledgers = scrubbed.ledgers;
             out.segment_keys = scrubbed.segments;
+            out.deleted = scrubbed.deleted;
             // どの指示が台帳を変えたかは掃除の結果から分からないので、読める忘れるの指示のすべての退避を写し直す。
             touched.extend(bodies.iter().map(|(id, _)| *id));
             ops.push(WriteOp::SetDeriveFingerprint(None));
         }
     }
 
-    out.deleted = purge.ids();
+    out.deleted.extend(purge.ids());
+    out.deleted.sort_unstable();
+    out.deleted.dedup();
     ops.extend(purge.ops());
 
     if !ops.is_empty() {
@@ -857,6 +916,17 @@ pub fn replay_forgets(tx: &ReadTxn<'_>, env: &ForgetEnv<'_>) -> Result<Replay, M
         }
         for d in &touched {
             ops.push(forget_backups_job(env.ids, env.now, *d, ids.clone())?);
+        }
+        // 読める忘れるの指示が無い (この版より新しい `v` の指示だけで台帳を消した) ときも、消した ID を退避から除く
+        // (指示を持たない job。写し直しは生きている DB のすべての指示で判定する、03 §7.3)。
+        if touched.is_empty() {
+            ops.push(job(
+                env.ids,
+                env.now,
+                JOB_FORGET_BACKUPS,
+                ids.clone(),
+                None,
+            )?);
         }
         ops.push(WriteOp::SetCompactPending);
         out.directives = touched.into_iter().collect();
@@ -874,34 +944,14 @@ fn attribute_to(purge: &Purge, before: usize, ds: &[Id], touched: &mut BTreeSet<
     }
 }
 
-/// 当て直しの台帳の層の結果 ([`scrub_ledgers`])。
-#[derive(Debug, Default)]
-struct ScrubbedLedgers {
-    /// 前提 (読んだときの本体) と、掃除した台帳の書き込み。
-    ops: Vec<WriteOp>,
-    /// 掃除した台帳。
-    ledgers: Vec<Id>,
-    /// 掃除した台帳の区切り。
-    segments: Vec<Id>,
-    /// 掃除で除いた区切りの鍵の埋め込み (消す)。
-    embeddings: Vec<Id>,
-}
-
-/// v0.5 の根のすべての区切りの呼び出しの台帳を、読める忘れるの指示で掃除する (04 §7.2 の「当て直しの一覧」の 2、
-/// 操作のときと同じ [`crate::apply::scrub_ledger`])。何度当てても同じ (2 回目は何も変えない)。掃除に渡す本文は、
-/// 今の DB の本文と、この当て直しで伏せ字にしたターンの伏せ字の後の本文 (`patched`)。掃除は伏せ字の前と後の
-/// どちらの本文があっても同じ結果になる。読めないターンと無いターンは「本文が無い」として渡す (掃除は当たったと
-/// みなす側に倒す)。読めない指示は当てない (読める指示だけで掃除しても、後で当てる分が増えるだけで、戻らない)。
-fn scrub_ledgers(
+/// 読める忘れるなどの指示 (`directive`) の集まり。`extra` (まだ書いていない忘れるの指示) を足す。読めない指示は
+/// 当てない。
+fn directive_set(
     tx: &ReadTxn<'_>,
-    env: &ForgetEnv<'_>,
-    patched: &BTreeMap<Id, (u32, String)>,
-) -> Result<ScrubbedLedgers, MemoryError> {
-    use crate::apply::{DirectiveSet, ScrubContext, ScrubError, TurnTexts, scrub_ledger};
+    marker: &str,
+    extra: Option<(Id, crate::directive::DirectiveBody)>,
+) -> Result<crate::apply::DirectiveSet, MemoryError> {
     use crate::directive::{DirectiveBody, KIND_DIRECTIVE};
-    use crate::ledger::{KIND_PROPOSAL, LedgerRead, read_ledger};
-
-    let mut out = ScrubbedLedgers::default();
     let mut bodies: Vec<(Id, DirectiveBody)> = Vec::new();
     tx.for_each(KIND_DIRECTIVE, |r| {
         if let Read::Ok(e) = r
@@ -911,22 +961,117 @@ fn scrub_ledgers(
         }
         true
     })?;
-    let set = DirectiveSet::new(bodies, env.marker, str::to_owned);
+    bodies.extend(extra);
+    Ok(crate::apply::DirectiveSet::new(
+        bodies,
+        marker,
+        str::to_owned,
+    ))
+}
+
+/// 台帳の層 ([`scrub_ledgers`]) で何をするか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LedgerWork {
+    /// 掃除できる台帳を掃除して書き戻し、掃除できない台帳のうち当たるものを消す (当て直し)。
+    ScrubAndDelete,
+    /// 掃除できない台帳のうち当たるものを消すだけ (忘れるの実行。掃除できる台帳は計画が掃除する)。
+    DeleteOnly,
+}
+
+/// 台帳の層の結果 ([`scrub_ledgers`])。
+#[derive(Debug, Default)]
+struct ScrubbedLedgers {
+    /// 前提 (読んだときの本体) と、掃除した台帳の書き込みと、掃除できない台帳を消す操作。
+    ops: Vec<WriteOp>,
+    /// 掃除した台帳。
+    ledgers: Vec<Id>,
+    /// 掃除できずに消した台帳 (04 §7.2 の「掃除できない台帳」) と、消す隔離した台帳の元の台帳の ID (索引と退避から
+    /// 除く)。
+    deleted: Vec<Id>,
+    /// 掃除した台帳と消した台帳の区切り。
+    segments: Vec<Id>,
+    /// 掃除で除いた区切りの鍵と、消した台帳の区切りの鍵の埋め込み (呼び手が [`Purge`] で消す)。
+    embeddings: Vec<Id>,
+    /// 消す隔離した台帳 (元の種類が `proposal` の `quarantine` の記録。呼び手が [`Purge`] で消す)。
+    quarantined: Vec<Id>,
+}
+
+impl ScrubbedLedgers {
+    fn is_empty(&self) -> bool {
+        self.ops.is_empty() && self.embeddings.is_empty() && self.quarantined.is_empty()
+    }
+}
+
+/// v0.5 の根の台帳の層 (04 §7.2 の「台帳の掃除」と「掃除できない台帳」、「当て直しの一覧」の 2)。台帳を 1 回だけ
+/// 走査し、形 ([`crate::ledger::ledger_shape`]) で分ける。
+///
+/// - 掃除できる台帳 ([`LedgerWork::ScrubAndDelete`] のときだけ): 読める忘れるの指示で掃除し (何度当てても同じ)、
+///   変わったものを書き戻す。掃除で除いた区切りの鍵の埋め込みを消す。
+/// - `v` がこの版より新しいが型として読める台帳: 試しに掃除し ([`crate::apply::judge_newer_ledger`])、除く要素が
+///   あれば消す (書き戻さない)。
+/// - `call` が `segment` 以外の台帳と型として読めない台帳: 生のまま走査し ([`crate::apply::scan_raw_ledger`])、
+///   当たれば消す。
+/// - 封筒を読めない台帳 (新しい形・壊れた記録): 走査できないので消す (安全の側。削除は本体を解釈せずにできる、
+///   03 §4.2 の規則 6)。隔離した台帳 (`quarantine` の元の種類が `proposal`) もすべて消す。
+///
+/// 消すかを決めるのは、`vks` を持ち印を解いていない忘れるの指示があるときだけ ([`crate::apply::deletes_unscrubbable`])。
+/// 値の鍵で当てる判定 (新しい版の台帳と生の走査) は、忘れるの鍵が使えない (`key` が `None`) ときは飛ばす (鍵の
+/// 要らない、封筒を読めない台帳と隔離した台帳は消す)。掃除に渡す本文は、今の DB の本文と、当て直しで伏せ字にした
+/// ターンの伏せ字の後の本文 (`patched`)。読めないターンと無いターンは「本文が無い」として渡す。
+fn scrub_ledgers(
+    tx: &ReadTxn<'_>,
+    key: Option<&ForgetKey>,
+    set: &crate::apply::DirectiveSet,
+    patched: &BTreeMap<Id, (u32, String)>,
+    work: LedgerWork,
+) -> Result<ScrubbedLedgers, MemoryError> {
+    use crate::apply::{
+        RawLedger, ScrubContext, ScrubError, TurnTexts, deletes_unscrubbable, judge_newer_ledger,
+        scan_raw_ledger, scrub_ledger,
+    };
+    use crate::ledger::{KIND_PROPOSAL, LedgerBody, LedgerShape, ledger_shape};
+
+    let mut out = ScrubbedLedgers::default();
     if set.forgets().is_empty() {
         return Ok(out);
     }
-    let mut ledgers: Vec<(Envelope, crate::ledger::LedgerBody)> = Vec::new();
+    let deleting = deletes_unscrubbable(set);
+    let mut scrubbable: Vec<(Envelope, LedgerBody)> = Vec::new();
+    let mut newer: Vec<(Envelope, LedgerBody)> = Vec::new();
+    // 消す台帳 (封筒を読めない台帳は封筒が無い)。
+    let mut gone: Vec<(Id, Option<Envelope>)> = Vec::new();
     tx.for_each(KIND_PROPOSAL, |r| {
-        if let Read::Ok(e) = r
-            && let Some(LedgerRead::Segment(body)) = read_ledger(&e)
-        {
-            ledgers.push((e, *body));
+        match r {
+            Read::Ok(e) => match ledger_shape(&e) {
+                LedgerShape::Scrubbable(body) => {
+                    if work == LedgerWork::ScrubAndDelete {
+                        scrubbable.push((e, *body));
+                    }
+                }
+                LedgerShape::Newer(body) => {
+                    if deleting && key.is_some() {
+                        newer.push((e, *body));
+                    }
+                }
+                LedgerShape::Raw => {
+                    if let Some(k) = key
+                        && scan_raw_ledger(k, set, &e) == RawLedger::Delete
+                    {
+                        gone.push((e.id, Some(e)));
+                    }
+                }
+            },
+            Read::Newer { id, .. } | Read::Corrupt { id, .. } => {
+                if deleting {
+                    gone.push((id, None));
+                }
+            }
         }
         true
     })?;
     // 台帳の出典のターンの今の本文 (改訂の番号と本文)。`None` は読めない・無いターン。
     let mut texts: BTreeMap<Id, Option<(u32, String)>> = BTreeMap::new();
-    for (_, body) in &ledgers {
+    for (_, body) in scrubbable.iter().chain(&newer) {
         let turns = body
             .sources()
             .into_iter()
@@ -963,17 +1108,32 @@ fn scrub_ledgers(
             all.insert(*t, *rev, text);
         }
     }
-    for (e, mut body) in ledgers {
+    // 忘れるの鍵が使えなければ、どの値の鍵にも当たらない置き換えの鍵で掃除する (鍵の要らない伏せ字の層だけが効く)。
+    let zero = ForgetKey::from_bytes([0; 32]);
+    let scrub_key = key.unwrap_or(&zero);
+    let scrub_error = |err: ScrubError| match err {
+        ScrubError::Body(b) => MemoryError::Body(b),
+        ScrubError::TurnNotGiven(t) => MemoryError::NotFound(t),
+    };
+    for (e, body) in newer {
         let cx = ScrubContext {
-            key: env.key,
-            directives: &set,
+            key: scrub_key,
+            directives: set,
             first_turn: body.segment,
             texts: &all,
         };
-        let scrubbed = scrub_ledger(&mut body, &cx).map_err(|err| match err {
-            ScrubError::Body(b) => MemoryError::Body(b),
-            ScrubError::TurnNotGiven(t) => MemoryError::NotFound(t),
-        })?;
+        if judge_newer_ledger(&e, &body, &cx).map_err(scrub_error)? == RawLedger::Delete {
+            gone.push((e.id, Some(e)));
+        }
+    }
+    for (e, mut body) in scrubbable {
+        let cx = ScrubContext {
+            key: scrub_key,
+            directives: set,
+            first_turn: body.segment,
+            texts: &all,
+        };
+        let scrubbed = scrub_ledger(&mut body, &cx).map_err(scrub_error)?;
         if !scrubbed.changed() {
             continue;
         }
@@ -1005,9 +1165,101 @@ fn scrub_ledgers(
         out.ledgers.push(e.id);
         out.segments.extend(body.segment);
     }
+    delete_ledgers(tx, &gone, &mut out)?;
+    if deleting {
+        for (q, orig) in quarantined_ledger_origins(tx)? {
+            out.quarantined.push(q);
+            // 元の台帳の ID も、退避から除く ID に入れる (退避の写しには、隔離する前の壊れた記録が残りうる)。
+            out.deleted.extend(orig);
+        }
+    }
     out.segments.sort_unstable();
     out.segments.dedup();
     Ok(out)
+}
+
+/// 台帳 `gone` を、関係・副索引 (宣言したすべての副索引) と、その台帳を指す区切りの鍵の埋め込みごと消す操作を
+/// `out` に足す。区切りは区切りへの関係から求める (本体を読まない)。封筒を読めた台帳は、読んだときの本体を前提に
+/// する。
+fn delete_ledgers(
+    tx: &ReadTxn<'_>,
+    gone: &[(Id, Option<Envelope>)],
+    out: &mut ScrubbedLedgers,
+) -> Result<(), MemoryError> {
+    use crate::ledger::{KIND_PROPOSAL, LEDGER_LOOKUPS, REL_LEDGER_SEGMENT};
+    use evorag_store::LookupRange;
+
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let ids: BTreeSet<Id> = gone.iter().map(|(id, _)| *id).collect();
+    for field in LEDGER_LOOKUPS {
+        let all = LookupRange::Between {
+            from: None,
+            to: None,
+        };
+        for entry in tx.lookup(KIND_PROPOSAL, field, &all, false, None)? {
+            if ids.contains(&entry.id) {
+                out.ops.push(WriteOp::DeleteLookup {
+                    kind: KIND_PROPOSAL.into(),
+                    field: (*field).into(),
+                    value: entry.value,
+                    id: entry.id,
+                });
+            }
+        }
+    }
+    for (id, e) in gone {
+        if let Some(e) = e {
+            out.ops.push(WriteOp::ExpectBody {
+                kind: KIND_PROPOSAL.into(),
+                id: *id,
+                body: Some(e.body_digest()),
+            });
+        }
+        out.segments.extend(
+            tx.links_from(*id, REL_LEDGER_SEGMENT)?
+                .into_iter()
+                .map(|(seg, _)| seg),
+        );
+        out.embeddings.extend(
+            crate::read::embeddings_of(tx, *id)?
+                .into_iter()
+                .map(|(emb, _)| emb),
+        );
+        out.ops.push(WriteOp::Delete {
+            kind: KIND_PROPOSAL.into(),
+            id: *id,
+        });
+        out.ops.push(WriteOp::DeleteLinksOf(*id));
+        out.deleted.push(*id);
+    }
+    Ok(())
+}
+
+/// 隔離した台帳 (元の種類が `proposal` の `quarantine` の記録) をすべて消す操作 (04 §7.2 の「掃除できない台帳」。
+/// 中を読めないため)。書き手は、読んだ壊れた台帳を依頼の前に隔離するので、忘れると当て直しの依頼が消そうとした
+/// 壊れた台帳は、隔離の記録になって残る。呼び手は、その依頼のコミットの後にこれを書く。消す判定に使う忘れるの
+/// 指示 (`vks` を持ち、印を解いていないもの) が無いか、消す記録が無ければ空。`marker` は伏せ字の印。
+///
+/// # Errors
+/// 記録を読めないとき。
+pub fn quarantined_ledger_deletes(
+    tx: &ReadTxn<'_>,
+    marker: &str,
+) -> Result<Vec<WriteOp>, MemoryError> {
+    if !crate::apply::deletes_unscrubbable(&directive_set(tx, marker, None)?) {
+        return Ok(Vec::new());
+    }
+    let mut purge = Purge::default();
+    for q in quarantined_ledgers(tx)? {
+        purge.add(KIND_QUARANTINE, q);
+    }
+    let mut ops = purge.ops();
+    if !ops.is_empty() {
+        ops.push(WriteOp::SetCompactPending);
+    }
+    Ok(ops)
 }
 
 /// ジャーナルの層の書き直しの対象 (04 §7.2 の「ジャーナルの層の見つけ方」、03 §6)。忘れるの指示の伏せ字の

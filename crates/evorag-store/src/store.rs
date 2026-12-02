@@ -1508,6 +1508,20 @@ impl Store {
         &self.version
     }
 
+    /// 種類 `kind` の記録を新しく作れないか: その種類に `v` が新しい記録があると分かっていて (巻き戻しで開いたとき
+    /// と、読んだとき)、その種類が新しい版の記録があっても作る種類でない (03 §4.2 の規則 6)。作ろうとすると
+    /// [`StoreError::KindHasNewerRecords`] で断られる。
+    pub fn creation_blocked(&self, kind: &str) -> bool {
+        self.kinds
+            .get(kind)
+            .is_some_and(|s| !s.create_when_newer_present)
+            && self
+                .newer_kinds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(kind)
+    }
+
     /// この版が書く DB の形式の版 (開くときに渡した [`FormatPlan`] の版)。v0.5 の根なら [`FORMAT_V05`]。
     pub fn format_version(&self) -> &str {
         &self.plan.version

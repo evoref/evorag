@@ -257,19 +257,18 @@ async fn recheck_locked(inner: &Arc<Inner>) -> Outcome {
     let mut failed = false;
     let lang = inner.language.as_str();
     let marker = redaction_marker(lang);
-    // 忘れるの鍵が使えなければ (03 §3.1.1)、どの値の鍵にも当たらない置き換えの鍵 (すべて 0) で当て直す。鍵に
-    // 頼らない層 (ターンの本文・消す派生の記録・ジャーナル) は当てる。
+    // 忘れるの鍵が使えなければ (03 §3.1.1)、値の鍵で当てる部分だけを飛ばして当て直す。鍵に頼らない層 (ターンの
+    // 本文・消す派生の記録・ジャーナル・封筒を読めない台帳と隔離した台帳) は当てる。
     let key = inner.facts_key.key().cloned();
     let key_missing = key.is_none();
     {
-        let key = key.unwrap_or_else(|| evorag_memory::ForgetKey::from_bytes([0; 32]));
         let store = inner.store.clone();
         let ids = inner.ids.clone();
         let now = inner.clock.now();
         let planned = tokio::task::spawn_blocking(move || {
             let r = store.read().map_err(|e| e.to_string())?;
             let env = ForgetEnv {
-                key: &key,
+                key: key.as_ref(),
                 marker,
                 ids: &*ids,
                 now,
@@ -296,9 +295,12 @@ async fn recheck_locked(inner: &Arc<Inner>) -> Outcome {
                 drop(inner.pre.stop());
                 // 伏せ字にするターンの `Patch` は、書き手が伏せ字の後の `put` の行を先にジャーナルに書く。
                 inner.points.mark("reapply_before_write");
-                match crate::write(inner, replay.ops).await {
-                    Ok(()) => {
+                match crate::write_outcome(inner, WriteRequest::conversation(replay.ops)).await {
+                    Ok(o) => {
                         inner.points.mark("reapply_commit");
+                        if o.quarantined > 0 {
+                            purge_quarantined_ledgers(inner).await;
+                        }
                         out.changed = true;
                         tracing::info!(
                             patched = replay.patched.len(),
@@ -408,6 +410,9 @@ pub(crate) async fn after_unit_forget(
     gone: HashSet<Id>,
 ) -> bool {
     let journal_pending = rewrite_failed(outcome.journal_rewrite.as_ref());
+    if outcome.quarantined > 0 {
+        purge_quarantined_ledgers(inner).await;
+    }
     after_change(inner, gone).await;
     if journal_pending {
         let mut st = state(inner);
@@ -416,6 +421,29 @@ pub(crate) async fn after_unit_forget(
     }
     schedule_backups(inner);
     journal_pending
+}
+
+/// 書き手が忘れるか当て直しの依頼の前に隔離した壊れた台帳 (隔離の記録) を消す (04 §7.2 の「掃除できない台帳」)。
+/// 書けなければ、次の起動の当て直しが消す。
+async fn purge_quarantined_ledgers(inner: &Arc<Inner>) {
+    let store = inner.store.clone();
+    let marker = redaction_marker(inner.language.as_str());
+    let ops = tokio::task::spawn_blocking(move || {
+        let r = store.read().map_err(|e| e.to_string())?;
+        evorag_memory::quarantined_ledger_deletes(&r, marker).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+    match ops {
+        Ok(ops) if ops.is_empty() => {}
+        Ok(ops) => {
+            if let Err(e) = crate::write(inner, ops).await {
+                tracing::warn!(error = %e, "quarantined ledgers could not be deleted");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "quarantined ledgers could not be read"),
+    }
 }
 
 /// ジャーナルの層 (04 §7.2): 伏せ字の後の行のあるターンの、それより前の行を除く書き直し。書き直しが済んで
@@ -903,6 +931,11 @@ impl RecopyRules {
             KIND_EMBEDDING => e
                 .body_as::<EmbeddingBody>()
                 .is_ok_and(|b| view.is_dropped(b.target)),
+            // 掃除できない台帳のうち、本体を生のまま走査して忘れた値に当たるもの (04 §7.2 の「掃除の補い」、v0.5 の根)。
+            evorag_memory::KIND_PROPOSAL => self
+                .ledger_scrub
+                .as_ref()
+                .is_some_and(|s| s.unscrubbable_hit(e)),
             KIND_NOTE => e.body_as::<NoteBody>().is_ok_and(|b| {
                 let recorded = |t: Id| b.src_revs.iter().find(|s| s.turn == t).map(|s| s.rev);
                 b.src_revs.iter().any(|s| stale(s.turn, s.rev))

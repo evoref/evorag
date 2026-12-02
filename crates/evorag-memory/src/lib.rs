@@ -49,7 +49,7 @@ pub use directive::{
 pub use forget::{
     ForgetEnv, Replay, TurnForgets, UnitForgetOps, UnitForgetWrite, directive_as_fact_directive,
     for_each_forget_body, forget_backups_for_all, forget_backups_job, journal_cuts, latest_forget,
-    replay_forgets, unit_forget_ops,
+    quarantined_ledger_deletes, replay_forgets, unit_forget_ops,
 };
 pub use import_v04::{
     COPY_KINDS, CorrectionBody, Disposition, EndedValue, Exclusion, FactBody, FactDirectiveBody,
@@ -80,9 +80,9 @@ pub use ledger::{
     ByteRange, CALL_SEGMENT, CorrInput, KIND_PROPOSAL, LEDGER_SCHEMA, LOOKUP_LEDGER_SEGMENT,
     LOOKUP_LEDGER_SELECTION, LedgerBody, LedgerCorrection, LedgerCorrectionOut, LedgerError,
     LedgerHead, LedgerInputs, LedgerLayer, LedgerMood, LedgerOutput, LedgerOutputError, LedgerRead,
-    LedgerRef, LedgerStatus, LedgerTense, LedgerTokens, LedgerUnit, LedgerUnitOut, LedgerVerdict,
-    REL_LEDGER_SEGMENT, REL_LEDGER_TURN, Section, SegmentUpdate, SentenceSpan, Through,
-    UnknownFields, read_ledger, selection_key,
+    LedgerRef, LedgerShape, LedgerStatus, LedgerTense, LedgerTokens, LedgerUnit, LedgerUnitOut,
+    LedgerVerdict, REL_LEDGER_SEGMENT, REL_LEDGER_TURN, Section, SegmentUpdate, SentenceSpan,
+    Through, UnknownFields, is_newer_ledger, ledger_shape, read_ledger, selection_key,
 };
 pub use ledger_select::{
     CallDecision, CallReason, Current, Invalid, KeepReason, Rule, RuleVersions, SelectEnv,

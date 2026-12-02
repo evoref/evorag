@@ -421,6 +421,36 @@ pub fn read_ledger(e: &Envelope) -> Option<LedgerRead> {
     })
 }
 
+/// 台帳の掃除から見た台帳の形 ([`ledger_shape`])。
+#[derive(Debug, Clone, PartialEq)]
+pub enum LedgerShape {
+    /// 掃除して書き戻せる区切りの呼び出しの台帳 (04 §7.2 の「台帳の掃除」)。
+    Scrubbable(Box<LedgerBody>),
+    /// `v` がこの版より新しいが、型として読める区切りの呼び出しの台帳。書き換えられない (03 §4.2 の規則 6) ので、
+    /// 試しに掃除して消すかを決める ([`crate::apply::judge_newer_ledger`])。
+    Newer(Box<LedgerBody>),
+    /// `call` が `segment` 以外の台帳と、型として読めない台帳。本体を生のまま走査する
+    /// ([`crate::apply::scan_raw_ledger`])。
+    Raw,
+}
+
+/// `v` がこの版より新しい台帳か (03 §4.2 の規則 6。この版では台帳を新しく書けなくなる、04 §5.2.1 の「新しい版の
+/// 台帳があるとき」)。
+#[must_use]
+pub fn is_newer_ledger(e: &Envelope) -> bool {
+    e.kind == KIND_PROPOSAL && e.v > PROPOSAL_V
+}
+
+/// 台帳の記録の、台帳の掃除から見た形 (04 §7.2 の「掃除できない台帳」)。本体を 1 回だけ読む。
+#[must_use]
+pub fn ledger_shape(e: &Envelope) -> LedgerShape {
+    match read_ledger(e) {
+        Some(LedgerRead::Segment(body)) if e.v > PROPOSAL_V => LedgerShape::Newer(body),
+        Some(LedgerRead::Segment(body)) => LedgerShape::Scrubbable(body),
+        Some(LedgerRead::OtherCall(_) | LedgerRead::Unreadable(_)) | None => LedgerShape::Raw,
+    }
+}
+
 /// 台帳の `output` を書き換えられない理由。
 #[derive(Debug, thiserror::Error)]
 pub enum LedgerOutputError {

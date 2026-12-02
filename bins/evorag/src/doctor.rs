@@ -994,6 +994,9 @@ fn show_v05(
                         ("redo", &n(l.remaining - l.needs_call)),
                     ],
                 );
+                if l.newer > 0 {
+                    say(c, MessageKey::DoctorLedgersNewer, &[("count", &n(l.newer))]);
+                }
                 say(
                     c,
                     if d.basis == root_report::SelectionBasis::Recorded {

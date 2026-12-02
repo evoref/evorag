@@ -9,7 +9,7 @@ use evorag_store::import_v04::FileSnapshot;
 use evorag_store::lock::{DataRootLock, LOCK_FILE};
 use evorag_store::reset::{
     Done, ImportSource, LeftoverOf, Prepared, ResetError, ResetOptions, RunHooks, Target,
-    deleting_leftovers,
+    deleting_leftovers, prepare,
 };
 use evorag_store::root_rename::read_meta;
 use evorag_store::testutil::{TempDir, raw_hold_db, raw_set_meta};
@@ -18,13 +18,6 @@ use evorag_types::{ManualClock, Timestamp, UuidV7Gen};
 
 /// 2026-11-27 00:00 UTC。
 const NOW: i64 = 1_795_737_600_000;
-
-/// [`evorag_store::reset::prepare`] の、残った一時の写し (03 §2.3) を本物の OS の一時のフォルダで探さないもの
-/// (試験は、ほかの試験のプロセスの写しや利用者の写しに触れない)。無いフォルダを渡す。
-fn prepare(opts: &ResetOptions<'_>) -> Result<Prepared, ResetError> {
-    let none = Path::new(env!("CARGO_TARGET_TMPDIR")).join("reset-no-temp-copies");
-    evorag_store::reset::prepare(opts).map(|p| p.temp_copies_in(&none))
-}
 
 /// データ根 `root` を作り (閉じる)、`backups` に日次の退避を 1 つ作る (`backups` が `None` なら根の中)。
 fn make_root(root: &Path, seed: u64, backups: Option<&Path>) -> String {
@@ -1019,46 +1012,4 @@ fn a_broken_backup_is_kept_and_shown_without_stopping_the_reset() {
     assert_eq!(done.backups_removed, 2);
     assert!(broken.join(DB_FILE).is_file());
     s.assert_nothing_left(&others);
-}
-
-/// `reset` は手順の初めに、異常終了で一時のフォルダに残った写し (名前の PID のプロセスが無いもの) を消し、使って
-/// いる写しには触れない。
-///
-/// verifies: 03 §10.2 (手順の (1) の前に残った写しを消す), 03 §2.3 (残りの片付け)
-#[test]
-fn reset_removes_leftover_temporary_copies() {
-    use evorag_store::temp_copy::{CopyKind, TempCopyDir};
-
-    let dir = TempDir::new("reset-temp-copies");
-    let root = dir.path().join("data");
-    make_root(&root, 7, None);
-    let temp = dir.path().join("temp");
-    std::fs::create_dir(&temp).unwrap();
-    let leftover = temp.join(format!("evorag-probe-{}-1-0", dead_pid()));
-    evorag_store::fsutil::create_private_dir_new(&leftover).unwrap();
-    std::fs::write(leftover.join(DB_FILE), b"conversation").unwrap();
-    let in_use = TempCopyDir::create_in(&temp, CopyKind::Deep, &root).unwrap();
-
-    let p = evorag_store::reset::prepare(&current(&root, None, &[])).expect("prepare");
-    run_current(p.temp_copies_in(&temp));
-    assert!(!leftover.exists());
-    assert!(!root.exists());
-    assert!(
-        in_use.path().join("in-use").is_file(),
-        "a copy in use is kept"
-    );
-}
-
-/// 終わったプロセスの PID (子のプロセスを動かして待つ)。
-fn dead_pid() -> u32 {
-    #[cfg(windows)]
-    let mut cmd = std::process::Command::new("cmd");
-    #[cfg(windows)]
-    cmd.args(["/C", "exit 0"]);
-    #[cfg(unix)]
-    let mut cmd = std::process::Command::new("true");
-    let mut child = cmd.spawn().expect("spawn a child process");
-    let pid = child.id();
-    child.wait().expect("wait for the child");
-    pid
 }

@@ -15,7 +15,7 @@ use evorag_types::Id;
 
 use super::keys::SubstringKeys;
 use super::set::{DirectiveSet, Forget};
-use super::strings::{AllStrings, all_strings, element_strings};
+use super::strings::{LedgerStrings, UnknownLedgerStrings, all_strings, element_strings};
 use crate::ledger::{
     ByteRange, LedgerBody, LedgerCorrection, LedgerOutput, LedgerUnit, SentenceSpan, UnknownFields,
 };
@@ -249,25 +249,77 @@ pub enum RawLedger {
     Delete,
 }
 
-/// 型として読めない台帳 (`LedgerRead::Unreadable`) と、`call` が `segment` 以外の台帳を、本体を生のまま走査する
-/// (04 §7.2 の「掃除の補い」)。本体のどれかの文字列 (map の項目の名前を含む) の語句か部分文字列の値の鍵か照合の鍵
-/// が、どれかの忘れるの指示の `vks` に当たれば [`RawLedger::Delete`] を返す (印を解いた指示も当てる。台帳の中の
-/// 根拠のターンを読めないため)。
+/// 掃除できない台帳を消す判定に使う忘れるの指示: `vks` を持ち、印を解いていない (`unblock` の相手でない) もの
+/// (04 §7.2 の「掃除できない台帳」。掃除できない台帳は根拠のターンを読めないので、印を解いた指示を当てると、
+/// 印を解いた後に言い直した値の台帳まで消してしまう、§7.5)。
+fn deleting_forgets(directives: &DirectiveSet) -> impl Iterator<Item = &Forget> {
+    directives
+        .forgets()
+        .iter()
+        .filter(|f| f.unblocked().is_none() && !f.vks().is_empty())
+}
+
+/// 掃除できない台帳を消す判定に使う忘れるの指示があるか。無ければ、封筒を読めない台帳と隔離した台帳を含めて、
+/// 何も消さない (04 §7.2 の「掃除できない台帳」の細目)。
+#[must_use]
+pub fn deletes_unscrubbable(directives: &DirectiveSet) -> bool {
+    deleting_forgets(directives).next().is_some()
+}
+
+/// 型として読めない台帳と、`call` が `segment` 以外の台帳を、本体を生のまま走査する (04 §7.2 の「掃除の補い」)。
+/// 本体の値でありうる文字列 (この版の型が知る項目の名前・値でない固定の項目・ID とハッシュの形の文字列を除く。
+/// 知らない項目は名前も含める) の語句か部分文字列の値の鍵か照合の鍵が、印を解いていない忘れるの指示の `vks` に
+/// 当たれば [`RawLedger::Delete`] を返す。文字列を集められなければ当たったとみなす。
 #[must_use]
 pub fn scan_raw_ledger(key: &ForgetKey, directives: &DirectiveSet, ledger: &Envelope) -> RawLedger {
-    let forgets = directives.forgets();
-    if forgets.iter().all(|f| f.vks().is_empty()) {
+    if !deletes_unscrubbable(directives) {
         return RawLedger::Keep;
     }
-    let Ok(AllStrings(strings)) = ledger.body_as::<AllStrings>() else {
+    let Ok(LedgerStrings(strings)) = ledger.body_as::<LedgerStrings>() else {
         return RawLedger::Delete;
     };
     let keys = SubstringKeys::of_all(key, strings.iter().map(String::as_str));
-    if forgets.iter().any(|f| keys.hits(f.vks())) {
+    if deleting_forgets(directives).any(|f| keys.hits(f.vks())) {
         RawLedger::Delete
     } else {
         RawLedger::Keep
     }
+}
+
+/// `v` がこの版より新しいが型として読める区切りの呼び出しの台帳 (`ledger` は封筒、`body` はその本体を型として読んだ
+/// もの) を、消すかを決める (書き戻さない。03 §4.2 の規則 6、04 §7.2 の「掃除できない台帳」の細目の (1) の (b))。
+///
+/// 消す判定に使う忘れるの指示が無ければ ([`deletes_unscrubbable`]) 消さない。型の決まった部分は試しに掃除し、
+/// `keys`・単位の候補・訂正の判定・`corr` の要素を除くなら消す (位置の写し直しと `input_hash` だけの変わりでは
+/// 消さない)。知らない項目・知らない節・`invalid` の理由は、生の走査と同じ除外 (この版が知る項目の名前と、ID と
+/// ハッシュの形の文字列を外す) で走査し、印を解いていない忘れるの指示に当たれば消す (文字列を集められなければ消す)。
+///
+/// # Errors
+/// [`scrub_ledger`] の誤り (台帳の出典のターンを渡していない)。
+pub fn judge_newer_ledger(
+    ledger: &Envelope,
+    body: &LedgerBody,
+    cx: &ScrubContext<'_>,
+) -> Result<RawLedger, ScrubError> {
+    if !deletes_unscrubbable(cx.directives) {
+        return Ok(RawLedger::Keep);
+    }
+    let mut trial = body.clone();
+    let s = scrub_ledger(&mut trial, cx)?;
+    if s.keys + s.units + s.corrections > 0 || s.corr > 0 {
+        return Ok(RawLedger::Delete);
+    }
+    let Ok(UnknownLedgerStrings(strings)) = ledger.body_as::<UnknownLedgerStrings>() else {
+        return Ok(RawLedger::Delete);
+    };
+    let keys = SubstringKeys::of_all(cx.key, strings.iter().map(String::as_str));
+    Ok(
+        if deleting_forgets(cx.directives).any(|f| keys.hits(f.vks())) {
+            RawLedger::Delete
+        } else {
+            RawLedger::Keep
+        },
+    )
 }
 
 fn count(n: usize) -> u32 {
