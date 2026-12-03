@@ -254,6 +254,11 @@ async fn ask(
         }),
     }
     until(rx, |e| matches!(e, Event::SessionOpened { .. })).await;
+    // 裏の処理が済んでから送る。試験の待機の時間は 0 なので、前の問いのセッションを消す操作 (利用者の操作) が
+    // 裏の処理を起こし、消す前のターンの埋め込みが送る直前に動き出す。送ると手順は止まるが、llama-server は
+    // 受けた埋め込みを処理し終えるまで次の要求を待たせるので、問いの埋め込みが締切 (200 ms、05 §3.4) を過ぎる。
+    // 既定の待機の時間 (60 秒) では、消した直後に裏の処理は動かない (08 §6)。
+    core.settle_background_within(Duration::from_secs(60)).await;
     core.command(Command::Send {
         text: query.into(),
         long_inputs: Vec::new(),
