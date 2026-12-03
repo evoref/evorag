@@ -442,7 +442,7 @@ export_refused_forget = "Not exported: re-applying forgets is not finished. Star
 compact_low_space = "Removing traces of deleted records from the database file (compact) was skipped because there is not enough free space ({free} MiB free, {need} MiB needed). Once you free up space, it is done at the next start."
 compact_failed = "Removing traces of deleted records from the database file (compact) failed ({detail}). It will be retried at the next start."
 forget_mismatched = "{count} messages do not match what was forgotten. They are not used for recall, background work or export (evorag doctor shows the count)."
-forget_key_missing = "The forget key (memory.forget_key) cannot be used, so retracting the facts that match forgotten values and recopying the facts in the backups are on hold. Redacting the messages and rewriting the journal are done (evorag doctor shows the state)."
+forget_key_missing = "The forget key (memory.forget_key) cannot be used, so scrubbing the ledgers of forgotten values (including the ledgers in the backups) is on hold. Redacting the messages and rewriting the journal are done (evorag doctor shows the state)."
 forget_journal_pending = "The conversation journal still has pre-redaction lines of forgotten messages (they could not be rewritten because another program has the file open). The rewrite will be retried when evorag is idle."
 setup_guide = """
 llama-server was not found (addresses tried: {tried}). No configuration file was written.
@@ -793,7 +793,7 @@ compact_pending = "Traces of deleted records remain in the free space of the dat
 forget_mismatched = "Messages that do not match what was forgotten: {count} (not used for recall, background work or export)"
 forget_pending = "Re-applying forgets is not finished. Start evorag once to re-apply them"
 forget_journal_lines = "The journal still has {lines} pre-redaction lines of forgotten messages ({directives} forget directives). Start evorag once to rewrite them"
-forget_key_missing = "The forget key (memory.forget_key) cannot be used. Retracting the facts that match forgotten values and recopying the facts in the backups are on hold"
+forget_key_missing = "The forget key (memory.forget_key) cannot be used. Scrubbing the ledgers of forgotten values (including the ledgers in the backups) is on hold"
 index_ok = "Lexical index: {docs} entries ({segments} segments)"
 index_missing = "Lexical index: not yet created (made from the conversations at start)"
 index_rebuild = "Lexical index: cannot be read ({detail}). It is rebuilt from the conversations at the next start"
