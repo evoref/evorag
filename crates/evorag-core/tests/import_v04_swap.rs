@@ -988,6 +988,196 @@ fn a_new_root_written_only_to_its_journal_after_verification_is_never_removed() 
     }
 }
 
+/// 照合の結果が DB に無い `.v05-import` (DB を失った・DB のコミットの前に止まった) でも、ジャーナルに結果の行があって、
+/// その後へ進んでいれば、使った根なので消さずに止める (03 §12.4 の (d))。結果の行で終わっていれば、作りかけとして
+/// 片付ける (ジャーナルに書いた後・DB のコミットの前に止まった根)。
+///
+/// verifies: AC-FR-219-3
+#[test]
+fn a_new_root_without_its_database_is_kept_if_it_was_used_after_verification() {
+    type Lose = fn(&Path);
+    let loses: [(&str, Lose); 3] = [
+        ("no database", |new| {
+            std::fs::remove_file(new.join(DB_FILE)).expect("lose the database");
+        }),
+        ("no report in the database", |new| {
+            raw_remove_meta(new, meta::IMPORT_REPORT);
+        }),
+        // ジャーナルに結果の行を書いた後・DB のコミットの前に止まった (行の連番も DB に無い)。
+        ("stopped between the line and the commit", |new| {
+            let report: serde_json::Value =
+                serde_json::from_str(&meta_of(new)[meta::IMPORT_REPORT]).expect("a report");
+            let seq = report["journal_last_seq"].as_u64().expect("a number");
+            raw_remove_meta(new, meta::IMPORT_REPORT);
+            raw_set_meta(new, meta::JOURNAL_LAST_SEQ, &(seq - 1).to_string());
+        }),
+    ];
+    for (label, lose) in loses {
+        for used in [false, true] {
+            let (_tmp, old) = copied_fixture("swap-lost-db");
+            let before = files(&old);
+            let new = import_dir(&old).expect("named");
+            stop_after_verification(&old);
+            if used {
+                write_journal_only(&new);
+            }
+            lose(&new);
+            let left = files(&new);
+            for round in 0..2 {
+                let r = resume_on_startup(&old);
+                if used {
+                    let err = r.expect_err("used");
+                    assert!(
+                        matches!(err, ImportError::NewRootUsed { .. }),
+                        "{label}: {err}"
+                    );
+                    assert_eq!(err.exit_code(), 1);
+                    assert_eq!(files(&new), left, "{label}: the new root is kept");
+                } else if round == 0 {
+                    assert!(
+                        matches!(r, Ok(Resumed::RemovedUnfinished)),
+                        "{label}: {r:?}"
+                    );
+                    assert!(!new.exists(), "{label}");
+                } else {
+                    assert!(matches!(r, Ok(Resumed::Nothing)), "{label}: {r:?}");
+                }
+                assert_eq!(files(&old), before, "{label}: the old root is untouched");
+            }
+        }
+    }
+}
+
+/// 照合の結果の行が改行で終わるのに壊れている (チェックサムが合わない) `.v05-import` は、使ったかを確かめられないので、DB が
+/// 無くても、DB に照合の結果が無くても、消さずに両方を残して止める (03 §12.4 の (d))。行が途中で切れているだけ (書きかけ) な
+/// ら、作りかけとして片付ける。
+///
+/// verifies: AC-FR-219-3
+#[test]
+fn a_new_root_with_a_damaged_report_line_is_kept() {
+    for lost_db in [false, true] {
+        for torn in [false, true] {
+            let label = format!("lost database {lost_db}, torn {torn}");
+            let (_tmp, old) = copied_fixture("swap-bad-report");
+            let before = files(&old);
+            let new = import_dir(&old).expect("named");
+            stop_after_verification(&old);
+            let f = journal_file(&new);
+            let text = std::fs::read_to_string(&f).expect("read");
+            assert!(
+                text.lines()
+                    .last()
+                    .expect("a line")
+                    .contains("import.report")
+            );
+            let text = if torn {
+                text[..text.len() - 20].to_owned()
+            } else {
+                text.replace("journal_last_seq", "journal_last_seQ")
+            };
+            std::fs::write(&f, text).expect("damage the line");
+            if lost_db {
+                std::fs::remove_file(new.join(DB_FILE)).expect("lose the database");
+            } else {
+                raw_remove_meta(&new, meta::IMPORT_REPORT);
+            }
+            let left = files(&new);
+            if torn {
+                let r = resume_on_startup(&old);
+                assert!(
+                    matches!(r, Ok(Resumed::RemovedUnfinished)),
+                    "{label}: {r:?}"
+                );
+                assert!(!new.exists(), "{label}");
+            } else {
+                for err in [
+                    resume_on_startup(&old).expect_err("unclear"),
+                    import_and_swap(&options(&old), &mut |_: &Plan<'_>| true).expect_err("unclear"),
+                ] {
+                    assert!(
+                        matches!(err, ImportError::NewRootUnclear { .. }),
+                        "{label}: {err}"
+                    );
+                    assert_eq!(err.exit_code(), 1, "{label}");
+                }
+                assert_eq!(files(&new), left, "{label}: the new root is kept");
+                // 示す次の手順 (別の場所へ移して、やり直す) が通る。
+                std::fs::rename(&new, old.with_file_name("moved")).expect("move it away");
+                drop(import_yes(&old));
+                continue;
+            }
+            assert_eq!(files(&old), before, "{label}: the old root is untouched");
+        }
+    }
+}
+
+/// 作りかけの片付けが途中で止まっても、ジャーナルを DB の次に消しているので、照合を終えた根として作り直せる残りを作らない
+/// (Windows: 開いているファイルを消せない)。閉じれば、次で片付く。
+///
+/// verifies: AC-FR-219-3, 03 §12.4 (消す順)
+#[cfg(windows)]
+#[test]
+fn a_stopped_removal_does_not_leave_a_journal_that_looks_verified() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let (_tmp, old) = copied_fixture("swap-remove-order");
+    let new = import_dir(&old).expect("named");
+    stop_after_verification(&old);
+    raw_remove_meta(&new, meta::IMPORT_REPORT);
+    // `journal` より先に並ぶ、消せないファイル (OS の作るものは、取り込みの根の中にあってよい)。
+    let blocked = new.join("desktop.ini");
+    std::fs::write(&blocked, b"").expect("a file");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&blocked)
+        .expect("hold the file");
+    let err = resume_on_startup(&old).expect_err("cannot remove");
+    assert!(matches!(err, ImportError::CannotRemove { .. }), "{err}");
+    assert!(!new.join(DB_FILE).exists() && !new.join("journal").exists());
+    drop(held);
+    let r = resume_on_startup(&old);
+    assert!(matches!(r, Ok(Resumed::RemovedUnfinished)), "{r:?}");
+    assert!(!new.exists());
+}
+
+/// 取り込んだ後の今のデータ根に `import-v04` を実行しても、DB が無い・壊れている・正しく閉じていないときを含めて、取り
+/// 込みは要らないと断り (v0.4 で開く・直すように案内しない)、何も変えない。
+///
+/// verifies: 03 §12.4 (取り込める根)
+#[test]
+fn an_imported_root_is_never_imported_again_even_without_its_database() {
+    type Damage = fn(&Path);
+    let damages: [(&str, Damage); 4] = [
+        ("intact", |_| {}),
+        ("no database", |r| {
+            std::fs::remove_file(r.join(DB_FILE)).expect("remove");
+        }),
+        ("broken", |r| {
+            std::fs::write(r.join(DB_FILE), vec![7u8; 40_000]).expect("damage");
+        }),
+        ("not closed cleanly", needs_repair),
+    ];
+    for (label, damage) in damages {
+        let (_tmp, root) = copied_fixture("swap-again");
+        drop(import_yes(&root));
+        damage(&root);
+        let before = files(&root);
+        let err = import_and_swap(&options(&root), &mut |_: &Plan<'_>| true)
+            .expect_err("nothing to import");
+        let ImportError::Refused(r) = &err else {
+            panic!("{label}: {err}");
+        };
+        assert_eq!(
+            r.next_step(),
+            evorag_store::import_v04::NextStep::NothingToImport,
+            "{label}: {err}"
+        );
+        assert_eq!(err.exit_code(), 1, "{label}");
+        assert_eq!(files(&root), before, "{label}: nothing changed");
+        assert!(!import_dir(&root).expect("named").exists(), "{label}");
+    }
+}
+
 /// `.v05-import` の DB をほかが開いているときは、壊れたとせずに触れずに止める (2。03 §12.4 の (c))。閉じた後は、
 /// 作りかけとして片付く。
 ///
@@ -1056,7 +1246,7 @@ fn a_new_root_whose_database_cannot_be_repaired_is_left_alone() {
 
 /// `import.source` を DB の最初のコミットに入れても (03 §12.4 の「書き方」、DB の側は evorag-store の
 /// `format_v05` の試験が見る)、ジャーナルの行の順は `format.version` の印 → `import.source` を含む `meta` の行 →
-/// 記録の行のまま。修復の要る作りかけの DB も、外の写しから `import.source` を読める。
+/// 記録の行のままで、照合の結果 (`import.report`) の行は最後。修復の要る作りかけの DB も、外の写しから `import.source` を読める。
 #[test]
 fn the_journal_keeps_the_meta_lines_first() {
     let (_tmp, old) = copied_fixture("swap-first-commit");
@@ -1067,11 +1257,13 @@ fn the_journal_keeps_the_meta_lines_first() {
     assert!(!clean);
     assert!(m.contains_key(meta::IMPORT_SOURCE));
     assert!(!m.contains_key(meta::IMPORT_REPORT));
-    let lines: Vec<serde_json::Value> = std::fs::read_to_string(journal_file(&new))
+    let mut lines: Vec<serde_json::Value> = std::fs::read_to_string(journal_file(&new))
         .expect("the journal")
         .lines()
         .map(|l| serde_json::from_str(l).expect("a line"))
         .collect();
+    let last = lines.pop().expect("a line");
+    assert_eq!(last["env"]["key"], meta::IMPORT_REPORT, "{last}");
     let metas = lines.iter().take_while(|v| v["op"] == "meta").count();
     assert!(
         lines[metas..].iter().all(|v| v["op"] != "meta"),

@@ -858,6 +858,8 @@ message_keys! {
     /// 引数: `path`。
     DoctorRoot => "doctor.root",
     DoctorDbMissing => "doctor.db_missing",
+    /// DB のファイルが無いが、ジャーナルに行がある (DB を失った)。引数: `lines`。
+    DoctorDbLost => "doctor.db_lost",
     /// 引数: `format`, `writer`。
     DoctorDbOk => "doctor.db_ok",
     /// 引数: `detail`。
@@ -994,10 +996,16 @@ message_keys! {
     ImportV04LeftoverInUse => "import_v04.leftover_in_use",
     /// 照合の後に新しい根へ書いたのに、古い根も変わっている。引数: `new`。
     ImportV04NewRootUsed => "import_v04.new_root_used",
+    ImportV04NewRootUnclear => "import_v04.new_root_unclear",
     /// `.v05-import` の取り込み元の記録が、この根のものでない。引数: `new`。
     ImportV04ForeignSource => "import_v04.foreign_source",
     /// データ根が無く、入れ替えが途中 (根を作らずに断った)。引数: `new`。
     CliImportPending => "cli.import_pending",
+    /// `import.source` があって `import.report` が無い、ふだん使う名前のデータ根なので開かずに断った (03 §12.4 の
+    /// 「書き方」)。引数: `path`。
+    CliUnfinishedImport => "cli.unfinished_import",
+    /// 照合の前に止まった取り込みの新しい根 (`.v05-import`) なので開かずに断った。引数: `path`・`original`。
+    CliUnfinishedNewRoot => "cli.unfinished_new_root",
     /// v0.4 の根なので、在り場所では開かずに断った (何も書いていない、03 §12.4)。引数: `path`・`format`。
     CliNeedsImport => "cli.needs_import",
     /// 前回正しく閉じていない v0.4 の根か、DB が無い・読めない v0.4 の根なので、修復も作り直しもせずに断った (何も
@@ -1007,6 +1015,9 @@ message_keys! {
     CliFormatUnknown => "cli.format_unknown",
     /// v0.5 の根へ、v0.4 以前の形式の退避を戻そうとした (何も変えていない)。引数: `backup`・`format`。
     CliRestoreBackupV04 => "cli.restore_backup_v04",
+    CliRestoreOtherRoot => "cli.restore_other_root",
+    CliRestoreUnproven => "cli.restore_unproven",
+    CliRestoreUnprovenDamaged => "cli.restore_unproven_damaged",
     /// `rebuild --facts` は v0.5 では受け付けない (03 §10、OQ-55 の 5)。
     CliRebuildFactsV05 => "cli.rebuild_facts_v05",
     /// `rebuild --ledgers` の確認の前に示す、頼む呼び直し (03 §10、04 §5.2.1)。引数: `count`。
@@ -1077,6 +1088,8 @@ message_keys! {
     ResetAskOldNoDatabase => "reset.ask_old_no_database",
     /// `reset --old` の重ねた確認: 語を打たせる (`--yes` でも省かない)。引数: `word`。
     ResetAskOldChangedConfirm => "reset.ask_old_changed_confirm",
+    ResetAskOldOnlyHere => "reset.ask_old_only_here",
+    ResetAskOldTotal => "reset.ask_old_total",
     /// 足した様子: 増えた行の数。引数: `lines`。
     ResetAddedLines => "reset.added_lines",
     /// 足した様子: 古い根の連番が減っていて、数えられない。
@@ -1179,7 +1192,7 @@ message_keys! {
     ResetRenameNotUndone => "reset.rename_not_undone",
     /// 今の根の取り込みが途中 (`.v05-import` がある)。引数: `root`・`new`。
     ResetImportPending => "reset.import_pending",
-    /// 今の根が作りかけの取り込みの根 (照合の前)。引数: `root`。
+    /// 今の根に取り込みの照合の結果が無い。引数: `root`。
     ResetImportUnfinished => "reset.import_unfinished",
     /// 古い根の親のフォルダが無い。引数: `path`。
     ResetOldParentMissing => "reset.old_parent_missing",

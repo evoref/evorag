@@ -577,14 +577,18 @@ pub struct OldRootAdded {
     pub last_seq: u64,
     /// 書きかけの末尾の行か、書き直しの一時のファイルがある。
     pub unfinished: bool,
+    /// 今の根に無く、古い根にだけある会話と操作の記録 (セッション・ターン・指示) の数 (03 §10.2 の「古い根にだけある会話」。
+    /// 取り込みの後に足したものは `lines` で数え、ここには入れない)。
+    pub only_here: u32,
 }
 
 impl OldRootAdded {
-    /// 足した記録も消すことを確かめるときに打たせる語 (増えた行の数。数えられなければ `discard`)。CLI と画面で同じ。
+    /// 足した記録 (と、古い根にだけある会話) も消すことを確かめるときに打たせる語 (増えた行の数と会話の記録の数の和。行を
+    /// 数えられなければ `discard`)。CLI と画面で同じ。
     #[must_use]
     pub fn confirm_word(&self) -> String {
         match self.lines {
-            OldRootLines::Count(n) => n.to_string(),
+            OldRootLines::Count(n) => n.saturating_add(self.only_here.into()).to_string(),
             OldRootLines::WentBack
             | OldRootLines::NoDatabase
             | OldRootLines::NoJournal

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use evorag_store::backup::{DAILY_DIR, WEEKLY_DIR};
-use evorag_store::restore::{BackupOwner, restore_candidates};
+use evorag_store::restore::{BackupOf, BackupOwner, RootTraces, restore_candidates};
 use evorag_store::testutil::TempDir;
 use evorag_store::{DB_FILE, OpenOptions, Store, meta};
 use evorag_types::{ManualClock, Timestamp, UuidV7Gen};
@@ -94,21 +94,16 @@ fn roots_sharing_a_backup_dir_keep_their_own_backups() {
     let candidates = restore_candidates(&new_root, Some(&shared), &BackupOwner::Id(new_id.clone()));
     assert!(!candidates.is_empty());
     assert!(
-        candidates
-            .iter()
-            .all(|b| b.data_root_id.as_deref() == Some(new_id.as_str())),
+        candidates.iter().all(|(of, b)| *of == BackupOf::ThisRoot
+            && b.data_root_id.as_deref() == Some(new_id.as_str())),
         "only the new root's backups are offered"
     );
     // 根の ID が分からないときは、ほかの根と分かっている ID (取り込み元) の退避を除く。
-    let unknown = BackupOwner::Unknown {
-        not: vec![old_id.clone()],
-    };
-    let candidates = restore_candidates(&new_root, Some(&shared), &unknown);
-    assert!(
-        candidates
-            .iter()
-            .all(|b| b.data_root_id.as_deref() != Some(old_id.as_str()))
-    );
+    let unknown = BackupOwner::Unknown(RootTraces {
+        import_sources: vec!["{}".into()],
+        ..RootTraces::default()
+    });
+    assert!(restore_candidates(&new_root, Some(&shared), &unknown).is_empty());
 
     // ID の分からない退避は、候補の終わりに示し、整理で消さない。
     let odd = shared.join(DAILY_DIR).join("00000000");
@@ -121,6 +116,6 @@ fn roots_sharing_a_backup_dir_keep_their_own_backups() {
         "an unknown backup is never pruned"
     );
     let candidates = restore_candidates(&new_root, Some(&shared), &BackupOwner::Id(new_id));
-    let last = candidates.last().expect("some");
-    assert!(last.data_root_id.is_none() && last.dir == odd);
+    let (of, last) = candidates.last().expect("some");
+    assert!(*of == BackupOf::Unproven && last.data_root_id.is_none() && last.dir == odd);
 }

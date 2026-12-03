@@ -106,12 +106,7 @@ impl Store {
         out.metas_restored = restore_metas(&mut tx, &lines)?;
         let has_forgets = self.rebuild_relations(&mut tx, forget_directive, &mut out)?;
         if has_forgets {
-            let mut m = tx.tx.open_table(META).map_err(db)?;
-            m.insert(
-                crate::meta::FORGET_RECHECK.as_bytes(),
-                crate::meta::FORGET_RECHECK_SET.as_bytes(),
-            )
-            .map_err(db)?;
+            tx.set_forget_recheck()?;
             out.forget_recheck = true;
         }
         // 作り直した DB は、ジャーナルの末尾の組をコミットしたか分からない (次に開くときに切り詰めない、03 §6)。

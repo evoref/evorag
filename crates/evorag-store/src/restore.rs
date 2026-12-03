@@ -5,7 +5,7 @@
 //!   `compact.pending` を引き継ぐ。次に開いたときに、退避の後のジャーナルの行 (削除の行を含む) が取り込まれる。
 //! - `purge_backups`: 削除した記録を、保持している退避から除いて写し直す。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -16,6 +16,8 @@ use crate::backup::{self, BACKUPS_DIR, DAILY_DIR, PRE_OP_DIR, WEEKLY_DIR};
 use crate::envelope::Envelope;
 use crate::fsutil;
 use crate::lock::DataRootLock;
+use crate::reset::{RecordIds, has_any_record_in};
+use crate::root_probe::{MetaRead, Repair, read_meta_file_probed, read_meta_probed};
 use crate::store::{DB_FILE, META, OpenError, StoreError};
 
 pub const BROKEN_DIR: &str = "broken";
@@ -39,6 +41,8 @@ pub struct BackupInfo {
     pub journal_seq: Option<u64>,
     /// 退避の `meta` の `data_root.id` (どの根の退避か)。読めなければ `None` (ID の分からない退避)。
     pub data_root_id: Option<String>,
+    /// 退避の `meta` の `import.source` (`import-v04` で作った根の退避だけが持つ)。
+    pub import_source: Option<String>,
 }
 
 fn io(e: std::io::Error) -> StoreError {
@@ -55,40 +59,87 @@ pub fn move_broken(root: &Path, now_ms: i64) -> std::io::Result<PathBuf> {
     Ok(to)
 }
 
-/// 退避の DB の (`journal.last_seq`, `data_root.id`)。読めない値は `None`。
-fn backup_meta_of(file: &Path) -> (Option<u64>, Option<String>) {
+/// 退避の DB の `meta`。読めなければ空。
+fn backup_meta_of(file: &Path) -> BTreeMap<String, String> {
     // 読むだけで開く (書き込みのできる開き方は、開くときと閉じるときにファイルの頭を書くので、`doctor` と
     // `backups list` が退避を書き換えてしまう。AC-FR-207-1)。読むだけで開けない (修復が要る) 退避は、版と根の ID を
     // 示さない。
-    let Ok(db) = redb::ReadOnlyDatabase::open(file) else {
-        return (None, None);
-    };
-    let Ok(rtx) = db.begin_read() else {
-        return (None, None);
-    };
-    let Ok(t) = rtx.open_table(META) else {
-        return (None, None);
-    };
-    let get = |k: &str| {
-        t.get(k.as_bytes())
-            .ok()
-            .flatten()
-            .map(|v| String::from_utf8_lossy(v.value()).into_owned())
-    };
-    (
-        get(crate::meta::JOURNAL_LAST_SEQ).and_then(|s| s.parse().ok()),
-        get(crate::meta::DATA_ROOT_ID),
-    )
+    redb::ReadOnlyDatabase::open(file)
+        .ok()
+        .and_then(|db| crate::store::read_meta_db_any(&db).ok())
+        .unwrap_or_default()
 }
 
-/// 戻す候補を見分ける、今の根の ID (03 §7.1 の「退避と根の ID」)。
+/// 退避がどの根のものか ([`BackupOwner::judge`]、03 §7.1 の「退避と根の ID」)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupOf {
+    /// 今の根。
+    ThisRoot,
+    /// ほかの根。
+    AnotherRoot,
+    /// 分からない。
+    Unproven,
+}
+
+/// 戻す候補を見分ける、今の根の手がかり (03 §7.1 の「退避と根の ID」)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackupOwner {
     /// 今の根の `data_root.id`。
     Id(String),
-    /// 今の根の ID が分からない (DB を開けない)。`not` は、ほかの根と分かっている ID (ジャーナルの `import.source`
-    /// にある取り込み元の古い根の ID)。
-    Unknown { not: Vec<String> },
+    /// 今の根の ID が分からない (DB を開けない・取り込みの照合の結果が無い)。
+    Unknown(RootTraces),
+}
+
+/// ID の分からない根の、退避を見分ける手がかり。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RootTraces {
+    /// 根の `import.source` の値 (`import-v04` で作った根だけ。ジャーナルの行と DB)。
+    pub import_sources: Vec<String>,
+    /// ジャーナルの `put` の行にある会話の記録の (種類, ID)。
+    pub conversation: RecordIds,
+}
+
+impl RootTraces {
+    /// 根 `root` のジャーナルと DB の `meta` `in_db` から集める。
+    fn of(root: &Path, in_db: Option<&BTreeMap<String, String>>) -> Self {
+        let mut import_sources: Vec<String> = crate::journal::scan_metas(root)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(k, _)| k == crate::meta::IMPORT_SOURCE)
+            .map(|(_, v)| v)
+            .collect();
+        import_sources.extend(
+            in_db
+                .and_then(|m| m.get(crate::meta::IMPORT_SOURCE))
+                .cloned(),
+        );
+        Self {
+            import_sources,
+            conversation: crate::journal::old_root_traces(root)
+                .map(|t| t.conversation)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// 退避 `b` (DB の写しは `file`) がこの根のものか。`import.source` は根を作る最初のコミットで書いて書き換えないので、それが違えばほかの根。
+    /// どちらにも無ければ、会話の記録の ID (時刻と乱数で作る) が重なるかで見る。
+    fn judge(&self, b: &BackupInfo, file: &Path) -> BackupOf {
+        // `meta` を読めない退避。
+        if b.data_root_id.is_none() {
+            return BackupOf::Unproven;
+        }
+        if !self.import_sources.is_empty() {
+            return match &b.import_source {
+                Some(s) if self.import_sources.contains(s) => BackupOf::ThisRoot,
+                _ => BackupOf::AnotherRoot,
+            };
+        }
+        // 同じ v0.4 の根を 2 度取り込んだ根は、会話の ID が同じなので、取り込みで作った根の退避は見分けられない。
+        if b.import_source.is_none() && has_any_record_in(file, &self.conversation) {
+            return BackupOf::ThisRoot;
+        }
+        BackupOf::Unproven
+    }
 }
 
 impl BackupOwner {
@@ -98,44 +149,80 @@ impl BackupOwner {
     pub fn of(root: &Path, broken_db: Option<&Path>) -> Self {
         let id_in = |file: &Path| {
             let db = redb::ReadOnlyDatabase::open(file).ok()?;
-            let id = crate::store::read_meta_db_any(&db)
-                .ok()?
-                .get(crate::meta::DATA_ROOT_ID)
-                .cloned();
+            let m = crate::store::read_meta_db_any(&db).ok();
             let _ = db.close();
-            id
+            let mut m = m?;
+            // 取り込みの照合の結果の無い根 (断る前にジャーナルから作った DB) の ID は、作り直したときの新しい ID で、
+            // 失った DB の退避の ID と合わない。案内した `backups list` に退避が出るように、分からないとみなす。
+            if m.contains_key(crate::meta::IMPORT_SOURCE)
+                && !m.contains_key(crate::meta::IMPORT_REPORT)
+            {
+                return None;
+            }
+            m.remove(crate::meta::DATA_ROOT_ID)
         };
         let found = id_in(&root.join(DB_FILE)).or_else(|| broken_db.and_then(id_in));
         if let Some(id) = found {
             return Self::Id(id);
         }
-        let not = crate::journal::scan_metas(root)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(k, _)| k == crate::meta::IMPORT_SOURCE)
-            .filter_map(|(_, v)| {
-                serde_json::from_str::<serde_json::Value>(&v)
-                    .ok()?
-                    .get("data_root_id")?
-                    .as_str()
-                    .map(str::to_owned)
-            })
-            .collect();
-        Self::Unknown { not }
+        Self::Unknown(RootTraces::of(root, None))
     }
 
-    /// 退避 `b` を戻す候補にするか: 今の根の退避と、ID の分からない退避。ほかの根の退避は除く。
-    fn admits(&self, b: &BackupInfo) -> bool {
+    /// 退避 `b` がどの根のものか。
+    #[must_use]
+    pub fn judge(&self, b: &BackupInfo) -> BackupOf {
         match (self, &b.data_root_id) {
-            (_, None) => true,
-            (Self::Id(id), Some(x)) => id == x,
-            (Self::Unknown { not }, Some(x)) => !not.contains(x),
+            (_, None) => BackupOf::Unproven,
+            (Self::Id(id), Some(x)) if id == x => BackupOf::ThisRoot,
+            (Self::Id(_), Some(_)) => BackupOf::AnotherRoot,
+            (Self::Unknown(traces), Some(_)) => traces.judge(b, &b.dir.join(DB_FILE)),
         }
     }
+}
 
-    /// 退避 `b` が今の根のものと分かっているか。
-    fn owns(&self, b: &BackupInfo) -> bool {
-        matches!((self, &b.data_root_id), (Self::Id(id), Some(x)) if id == x)
+/// 利用者の指した退避の DB の写し (フォルダなら中の `evorag.redb`、ファイルなら名前に関わらずそれ)。
+fn backup_db(backup: &Path) -> PathBuf {
+    if backup.is_dir() {
+        backup.join(DB_FILE)
+    } else {
+        backup.to_path_buf()
+    }
+}
+
+/// `evorag restore` の前に、利用者の指した退避 `backup` (フォルダか DB の写し) が根 `root` のものかを、何も書かずに
+/// 確かめる (03 §7.1 の「退避と根の ID」)。あるのに `meta` を読めない退避は、どの根のものか分からないとする。戻しても混ざる会話の無い根 (ジャーナルに会話が無い) では、確かめない。
+///
+/// DB を失って作り直した根は ID が新しいので、ID が違うだけではほかの根の退避とみなさない。
+#[must_use]
+pub fn restores_into(root: &Path, backup: &Path) -> BackupOf {
+    let file = backup_db(backup);
+    if !file.exists() {
+        // 無い退避は、戻すときに断る。
+        return BackupOf::ThisRoot;
+    }
+    let current = match read_meta_probed(root, Repair::Copy) {
+        MetaRead::Readable { meta, .. } => Some(meta),
+        _ => None,
+    };
+    let traces = RootTraces::of(root, current.as_ref());
+    let mut m = match read_meta_file_probed(&file, Repair::Copy) {
+        MetaRead::Readable { meta, .. } => meta,
+        _ => BTreeMap::new(),
+    };
+    let info = BackupInfo {
+        dir: backup.to_path_buf(),
+        kind: BackupKind::PreOp,
+        modified: SystemTime::UNIX_EPOCH,
+        journal_seq: None,
+        data_root_id: m.remove(crate::meta::DATA_ROOT_ID),
+        import_source: m.remove(crate::meta::IMPORT_SOURCE),
+    };
+    let judged = traces.judge(&info, &file);
+    let same_id = info.data_root_id.is_some()
+        && current.and_then(|mut m| m.remove(crate::meta::DATA_ROOT_ID)) == info.data_root_id;
+    match judged {
+        BackupOf::Unproven if same_id || traces.conversation.is_empty() => BackupOf::ThisRoot,
+        other => other,
     }
 }
 
@@ -147,11 +234,12 @@ pub fn restore_candidates(
     root: &Path,
     backups: Option<&Path>,
     owner: &BackupOwner,
-) -> Vec<BackupInfo> {
+) -> Vec<(BackupOf, BackupInfo)> {
     let (mut own, rest): (Vec<_>, Vec<_>) = list_backups(root, backups)
         .into_iter()
-        .filter(|b| owner.admits(b))
-        .partition(|b| owner.owns(b));
+        .map(|b| (owner.judge(&b), b))
+        .filter(|(of, _)| *of != BackupOf::AnotherRoot)
+        .partition(|(of, _)| *of == BackupOf::ThisRoot);
     own.extend(rest);
     own
 }
@@ -201,13 +289,16 @@ pub fn list_backups(root: &Path, backups: Option<&Path>) -> Vec<BackupInfo> {
             let Ok(meta) = std::fs::metadata(&file) else {
                 continue;
             };
-            let (journal_seq, data_root_id) = backup_meta_of(&file);
+            let mut m = backup_meta_of(&file);
             out.push(BackupInfo {
                 dir: path,
                 kind,
                 modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                journal_seq,
-                data_root_id,
+                journal_seq: m
+                    .get(crate::meta::JOURNAL_LAST_SEQ)
+                    .and_then(|s| s.parse().ok()),
+                data_root_id: m.remove(crate::meta::DATA_ROOT_ID),
+                import_source: m.remove(crate::meta::IMPORT_SOURCE),
             });
         }
     }
@@ -514,11 +605,7 @@ pub fn restore(
     config_file: Option<&Path>,
     carry: &dyn Fn(&Envelope) -> bool,
 ) -> Result<Option<PathBuf>, OpenError> {
-    let src = if backup.is_dir() {
-        backup.join(DB_FILE)
-    } else {
-        backup.to_path_buf()
-    };
+    let src = backup_db(backup);
     // 退避の写しが開けることを先に確かめる。
     Database::open(&src).map_err(|e| OpenError::Unreadable(format!("{}: {e}", src.display())))?;
     let _lock = DataRootLock::acquire(root)?;

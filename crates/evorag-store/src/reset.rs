@@ -7,8 +7,8 @@
 //! 1. [`prepare`]: 確かめる (何も消さない)。対象がリンク・マウントポイントでない、今の根・設定・状態のフォルダと
 //!    重ならない、evorag のデータ根である (`data_root.id` が読め、`--old` では `import.source` の ID と同じ)、
 //!    ロックが取れる。`--old` では、取り込みの後に古い根へ会話と操作を足していない (手順の (0)。足していれば、
-//!    利用者が増えた行の数を確かめたときだけ続ける)。前の `reset` が止まって残した `<名前>.deleting-<日時>` の
-//!    フォルダも見つけ、続きとして消すものに入れる。
+//!    利用者が増えた行の数を確かめたときだけ続ける。今の根に無い会話が古い根にだけあるときも同じ)。
+//!    前の `reset` が止まって残した `<名前>.deleting-<日時>` のフォルダも見つけ、続きとして消すものに入れる。
 //!    消すフォルダのファイルの一覧を取り、消す直前に比べる (確認を待つ間に置かれたファイルを消さないため)。
 //!    `--old` では、古い根だと積極的に示せないものは断る (03 §10.2 の「古い根の読み方」)。消しかけのフォルダは、根の
 //!    ID を読める DB か消しかけの印 ([`DELETING_MARK`]) で見分ける (「消しかけの見分け」)。
@@ -40,9 +40,11 @@ use crate::lock::{DataRootLock, LOCK_FILE, LockError, PID_FILE};
 use crate::meta;
 use crate::old_root_files::{at_path, is_stamp, unknown_entries};
 use crate::restore::{BROKEN_DIR, is_leftover};
-use crate::root_probe::{MetaRead, Repair, read_meta_probed, without_panic};
+use crate::root_probe::{IdsRead, MetaRead, Repair, old_root_ids, read_meta_probed, without_panic};
 use crate::root_rename::{RenameHooks, RenameRootError, Summary, rename_summarized};
-use crate::store::{DB_FILE, FORMAT_V05, RECORDS, RESERVE_FILE, record_key, split_record_key};
+use crate::store::{
+    DB_FILE, FORMAT_V05, RECORDS, RESERVE_FILE, Read, Store, classify, record_key, split_record_key,
+};
 use crate::version::Version;
 
 /// 消しかけのフォルダの名前の中ほど (`<名前>.deleting-<UTC の日時>`、03 §10.2 の手順の (1))。
@@ -137,6 +139,33 @@ impl std::fmt::Debug for HasAnyRecord<'_> {
     }
 }
 
+/// 会話と操作の記録 (種類, ID) のうち、今の根の DB で読めないものを答える関数 (読めなければ誤り。無いとはみなさない)。古い根にだけ
+/// ある会話を見つけるのに使う (03 §10.2)。
+#[derive(Clone, Copy)]
+pub struct LackedRecords<'a>(pub &'a dyn Fn(&RecordIds) -> io::Result<RecordIds>);
+
+impl std::fmt::Debug for LackedRecords<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LackedRecords(..)")
+    }
+}
+
+/// `import.report` の値の `excluded` (取り込みで除いた記録) の (種類, ID)。読めないものは入れない (古い根にだけある会話として
+/// 数える側に倒れる)。
+#[must_use]
+pub fn excluded_records(report: &str) -> RecordIds {
+    let v: serde_json::Value = serde_json::from_str(report).unwrap_or_default();
+    let excluded = v.get("excluded").and_then(|a| a.as_array());
+    excluded
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let kind = e.get("kind")?.as_str()?;
+            Some((kind.to_owned(), e.get("id")?.as_str()?.parse().ok()?))
+        })
+        .collect()
+}
+
 /// 消す対象。
 #[derive(Debug, Clone, Copy)]
 pub enum Target<'a> {
@@ -149,8 +178,12 @@ pub enum Target<'a> {
         source: &'a ImportSource,
         /// 今の根の記録。
         current_has: HasAnyRecord<'a>,
-        /// 取り込みの後に古い根へ足した記録を消すことを、利用者が確かめた様子。`None` なら、足していれば断る
-        /// ([`ResetError::OldRootChanged`])。調べ直したものがこれと違うときも断る (確かめた後に増えた・変わった
+        /// 今の根に無い会話と操作の記録。
+        current_lacks: LackedRecords<'a>,
+        /// 取り込みで除いた記録 ([`excluded_records`])。
+        excluded: &'a RecordIds,
+        /// 取り込みの後に古い根へ足した記録 (と、古い根にだけある会話) を消すことを、利用者が確かめた様子。`None` なら、
+        /// あれば断る ([`ResetError::OldRootChanged`])。調べ直したものがこれと違うときも断る (確かめた後に増えた・変わった
         /// 行を、黙って消さないため。03 §10.2 の手順の (0))。
         discard_added: Option<OldRootAdded>,
     },
@@ -208,10 +241,11 @@ pub enum ResetError {
     /// 対象がマウントポイント (Unix で、親のフォルダとファイルシステムが違う。改名できない)。何も変えていない。
     #[error("{} is a mount point", path.display())]
     MountPoint { path: PathBuf },
-    /// 取り込みの後に、古い根へ記録 (会話・操作・設定など) を足した (v0.4 で使った、手順の (0))。利用者がこれを
-    /// 確かめていない ([`Target::Old`] の `discard_added` が違う) ので、何も変えていない。`unreadable_backups` は、
-    /// 処分しても消さない、写しを修復しても読めない外の退避 (確認の画面に示す)。
-    #[error("records were added to {} after the import", path.display())]
+    /// 取り込みの後に、古い根へ記録 (会話・操作・設定など) を足した (v0.4 で使った、手順の (0)) か、今の根に無い会話が
+    /// 古い根にだけある (03 §10.2 の「古い根にだけある会話」)。利用者がこれを確かめていない ([`Target::Old`] の
+    /// `discard_added` が違う) ので、何も変えていない。`unreadable_backups` は、処分しても消さない、
+    /// 写しを修復しても読めない外の退避 (確認の画面に示す)。
+    #[error("{} holds records that are not in the current data root", path.display())]
     OldRootChanged {
         path: PathBuf,
         added: OldRootAdded,
@@ -488,6 +522,8 @@ pub struct Prepared {
     inside_dbs: OldRootInside,
     /// 確かめたときの、写しを修復しても読めない外の退避。
     unreadable: Vec<PathBuf>,
+    /// 古い根と消しかけの DB の会話の記録と、そのうち今の根に無かったもの (利用者が数を確かめた)。
+    conversation: OldConversation,
     now_ms: i64,
     /// 残った一時の写しを探す置き場所 (`None` なら OS の一時のフォルダ、03 §2.3)。
     temp_copies: Option<PathBuf>,
@@ -598,6 +634,31 @@ impl Prepared {
     #[must_use]
     pub fn unreadable_backups(&self) -> &[PathBuf] {
         &self.unreadable
+    }
+
+    /// 今の根を開いた後に、古い根の会話の記録が、確かめたとき (利用者が数を確かめた) より今の根から失われていないかを
+    /// 調べ直す (開くとジャーナルを取り込むため。03 §10.2 の「古い根にだけある会話」)。
+    ///
+    /// # Errors
+    /// 今の根を読めないとき、失われていたとき ([`ResetError::OldRootChanged`])。どちらも何も変えていない。
+    pub fn recheck_current(&self, current: &Store) -> Result<(), ResetError> {
+        let known = &self.conversation;
+        let lacks = |wanted: &RecordIds| lacked_in_store(current, wanted);
+        let mut lost = only_in_old(&known.copied, current.data_root(), LackedRecords(&lacks))?;
+        lost.retain(|id| !known.only_here.contains(id));
+        if lost.is_empty() {
+            return Ok(());
+        }
+        Err(ResetError::OldRootChanged {
+            path: self.target.clone(),
+            added: OldRootAdded {
+                lines: OldRootLines::Count(0),
+                last_seq: 0,
+                unfinished: false,
+                only_here: count(known.only_here.len() + lost.len()),
+            },
+            unreadable_backups: self.unreadable.clone(),
+        })
     }
 
     /// 消す (03 §10.2 の手順の (1)〜(4))。`--old` では、消し残しが無いときだけ、最後に `mark` に
@@ -932,10 +993,14 @@ pub fn prepare(opts: &ResetOptions<'_>) -> Result<Prepared, ResetError> {
         .filter(|b| !real(&b.path).starts_with(&real_target))
         .collect();
     let mut inside_dbs = OldRootInside::default();
+    let mut conversation = OldConversation::default();
     // 古い根: 取り込みの後に記録を足していないか (手順の (0))。ロックを持ったまま、古い根と消しかけと退避を合わせて調べ、
     // 確かめたものと違えば断る。
     if let Target::Old {
+        current_root,
         source,
+        current_lacks,
+        excluded,
         discard_added,
         ..
     } = opts.target
@@ -968,6 +1033,10 @@ pub fn prepare(opts: &ResetOptions<'_>) -> Result<Prepared, ResetError> {
         } else {
             added_after_import(&parts, &outside, source)
         };
+        let damaged;
+        (conversation, damaged) =
+            OldConversation::read(&parts, source, current_root, current_lacks, excluded)?;
+        let added = with_conversation(added, &conversation, damaged);
         if let Some((path, added)) = added
             && discard_added != Some(added)
         {
@@ -996,6 +1065,7 @@ pub fn prepare(opts: &ResetOptions<'_>) -> Result<Prepared, ResetError> {
         inside,
         inside_dbs,
         unreadable: scan.unreadable,
+        conversation,
         now_ms: opts.now_ms,
         temp_copies: None,
     })
@@ -1069,8 +1139,13 @@ pub fn read_records(root: &Path, kind: &str) -> io::Result<Vec<Envelope>> {
 /// `root` のロックを持っていること。`evorag reset --old` の [`HasAnyRecord`] に使う。
 #[must_use]
 pub fn has_any_record(root: &Path, wanted: &RecordIds) -> bool {
+    has_any_record_in(&root.join(DB_FILE), wanted)
+}
+
+/// [`has_any_record`] の、DB のファイル `file` を名前に関わらず読むもの。
+pub(crate) fn has_any_record_in(file: &Path, wanted: &RecordIds) -> bool {
     let read = || {
-        let db = ReadOnlyDatabase::open(root.join(DB_FILE)).ok()?;
+        let db = ReadOnlyDatabase::open(file).ok()?;
         let table = db.begin_read().ok()?.open_table(RECORDS).ok()?;
         Some(wanted.iter().any(|(kind, id)| {
             table
@@ -1079,6 +1154,162 @@ pub fn has_any_record(root: &Path, wanted: &RecordIds) -> bool {
         }))
     };
     without_panic(read).flatten().unwrap_or(false)
+}
+
+/// 根 `root` の DB に、読める形では無い会話と操作の記録 (`wanted` のうちの。読むだけで開く)。呼び手は `root` のロックを持っている
+/// こと。`evorag reset --old` の [`LackedRecords`] に使う。
+///
+/// # Errors
+/// DB を開けない・読めないとき。
+pub fn lacked_records(root: &Path, wanted: &RecordIds) -> io::Result<RecordIds> {
+    let read = || {
+        let db = ReadOnlyDatabase::open(root.join(DB_FILE)).map_err(io::Error::other)?;
+        let rtx = db.begin_read().map_err(io::Error::other)?;
+        let table = rtx.open_table(RECORDS).map_err(io::Error::other)?;
+        let mut out = RecordIds::new();
+        for (kind, id) in wanted {
+            let k = record_key(kind, *id);
+            let found = table.get(k.as_slice()).map_err(io::Error::other)?;
+            if !found.is_some_and(|v| matches!(classify(kind, *id, &k, v.value()), Read::Ok(_))) {
+                out.insert((kind.clone(), *id));
+            }
+        }
+        Ok(out)
+    };
+    without_panic(read).unwrap_or_else(|| Err(io::Error::other("the database is damaged")))
+}
+
+/// 開いている今の根 `store` に、読める形では無い会話と操作の記録 (`wanted` のうちの)。
+///
+/// # Errors
+/// DB を読めないとき (壊れたページで redb が panic したときを含む)。
+pub fn lacked_in_store(store: &Store, wanted: &RecordIds) -> io::Result<RecordIds> {
+    let read = || {
+        let r = store.read().map_err(io::Error::other)?;
+        let mut out = RecordIds::new();
+        for (kind, id) in wanted {
+            let found = r.get(kind, *id).map_err(io::Error::other)?;
+            if !matches!(found, Some(Read::Ok(_))) {
+                out.insert((kind.clone(), *id));
+            }
+        }
+        Ok(out)
+    };
+    without_panic(read).unwrap_or_else(|| Err(io::Error::other("the database is damaged")))
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// 古い根と消しかけの DB にある会話と操作の記録 (03 §10.2 の「古い根にだけある会話」)。
+#[derive(Debug, Default)]
+struct OldConversation {
+    /// 取り込んだ会話と操作の記録 (種類は今の根のもの。取り込みで除いたものと、取り込みの後に足したものを除く)。
+    copied: RecordIds,
+    /// そのうち、今の根に無いもの。
+    only_here: RecordIds,
+}
+
+impl OldConversation {
+    /// DB を読めた古い根と消しかけ `parts` から読む。DB は読めたのに記録の表が壊れているフォルダがあれば、それも返す。
+    fn read<'a>(
+        parts: &[(&'a Path, &OldDb)],
+        source: &ImportSource,
+        current_root: &Path,
+        current_lacks: LackedRecords<'_>,
+        excluded: &RecordIds,
+    ) -> Result<(Self, Option<&'a Path>), ResetError> {
+        let mut damaged = None;
+        let mut copied = RecordIds::new();
+        for (path, db) in parts {
+            if !matches!(db.read, OldDbRead::Read(_)) {
+                continue;
+            }
+            let mut ids = match old_root_ids(path) {
+                IdsRead::Ids(ids) => ids,
+                IdsRead::InUse => {
+                    return Err(ResetError::DbInUse {
+                        path: path.to_path_buf(),
+                    });
+                }
+                IdsRead::CannotCopy(reason) => {
+                    return Err(ResetError::DbNotCopied {
+                        path: path.to_path_buf(),
+                        reason,
+                    });
+                }
+                IdsRead::Damaged => {
+                    damaged = Some(*path);
+                    continue;
+                }
+            };
+            // 取り込みの後に足した記録は、増えた行として数えている (ジャーナルを読めなければ、除かずに数える)。
+            if let Some(at) = source.imported_at
+                && ids.iter().any(|(_, id)| id.timestamp().as_millis() > at)
+            {
+                let added = journal::old_root_put_since(path, at).unwrap_or_default();
+                ids.retain(|x| x.1.timestamp().as_millis() <= at || !added.contains(x));
+            }
+            copied.extend(ids);
+        }
+        copied.retain(|id| !excluded.contains(id));
+        // 取り込みは、`fact_directive` を同じ ID の `directive` に写す (照合で ID の集合が一致している、03 §12.4)。
+        let copied = copied
+            .into_iter()
+            .map(|(kind, id)| match kind.as_str() {
+                journal::FACT_DIRECTIVE_KIND => (journal::V05_DIRECTIVE_KIND.to_owned(), id),
+                _ => (kind, id),
+            })
+            .collect();
+        let only_here = only_in_old(&copied, current_root, current_lacks)?;
+        Ok((Self { copied, only_here }, damaged))
+    }
+}
+
+/// 古い根の会話と操作の記録 `copied` のうち、今の根 `current_root` に無く、今の根で消した (ジャーナルに削除の行がある) のでもない
+/// もの。
+fn only_in_old(
+    copied: &RecordIds,
+    current_root: &Path,
+    current_lacks: LackedRecords<'_>,
+) -> io::Result<RecordIds> {
+    if copied.is_empty() {
+        return Ok(RecordIds::new());
+    }
+    let mut out = (current_lacks.0)(copied)?;
+    if !out.is_empty() {
+        let deleted = journal::scan_deleted(current_root)?;
+        out.retain(|(_, id)| !deleted.contains_key(id));
+    }
+    Ok(out)
+}
+
+/// 取り込みの後に足した記録の様子 `added` に、古い根にだけある会話の数を加える。会話の記録が壊れているフォルダ `damaged` が
+/// あれば、DB が壊れている古い根と同じに、数えられないものとする。
+fn with_conversation<'a>(
+    added: Option<(Option<&'a Path>, OldRootAdded)>,
+    conversation: &OldConversation,
+    damaged: Option<&'a Path>,
+) -> Option<(Option<&'a Path>, OldRootAdded)> {
+    let only_here = count(conversation.only_here.len());
+    if only_here == 0 && damaged.is_none() {
+        return added;
+    }
+    let more = OldRootAdded {
+        lines: if damaged.is_some() {
+            OldRootLines::NoDatabase
+        } else {
+            OldRootLines::Count(0)
+        },
+        last_seq: 0,
+        unfinished: false,
+        only_here,
+    };
+    Some(match added {
+        None => (damaged, more),
+        Some((at, a)) => (at, both(a, more)),
+    })
 }
 
 fn exists(p: &Path) -> bool {
@@ -1661,6 +1892,7 @@ fn added_in_backups<'a>(
             lines: OldRootLines::MissingRoot,
             last_seq: outside.iter().filter_map(|b| b.seq).max().unwrap_or(0),
             unfinished: false,
+            only_here: 0,
         };
         (None, added)
     })
@@ -1671,6 +1903,7 @@ fn newer_backup(last_seq: u64) -> OldRootAdded {
         lines: OldRootLines::NewerBackup,
         last_seq,
         unfinished: false,
+        only_here: 0,
     }
 }
 
@@ -1694,6 +1927,7 @@ fn both(a: OldRootAdded, b: OldRootAdded) -> OldRootAdded {
         },
         last_seq: a.last_seq.max(b.last_seq),
         unfinished: a.unfinished || b.unfinished,
+        only_here: a.only_here.saturating_add(b.only_here),
     }
 }
 
@@ -1744,6 +1978,7 @@ fn added_to(root: &Path, db: &OldDb, source: &ImportSource) -> (u64, Option<OldR
         lines,
         last_seq: max_seq.max(db.inner.last_seq),
         unfinished,
+        only_here: 0,
     };
     (max_seq, Some(added))
 }

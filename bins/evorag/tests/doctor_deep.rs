@@ -147,7 +147,7 @@ fn doctor_deep_exit_codes_and_no_writes() {
     let out = evorag(tmp.path(), &["doctor", "--deep"]);
     let t = text(&out);
     assert_eq!(out.status.code(), Some(0), "{t}");
-    assert!(t.contains("データベースがまだ無いので"), "{t}");
+    assert!(t.contains("データベースが無いので"), "{t}");
 
     // まだ導いていない根。
     v05_root(&data);

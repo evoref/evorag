@@ -8,8 +8,9 @@ use evorag_core::probe::ProbeIssue;
 use evorag_llm::{Endpoint, HttpClient, LlmClient, RetryPolicy};
 use evorag_memory::{ModelBindingBody, ModelProbeBody};
 use evorag_store::OpenError;
+use evorag_store::import_v04::unfinished_import_in_journal;
 use evorag_store::inspect::{DbState, inspect_collect};
-use evorag_store::restore::BackupKind;
+use evorag_store::restore::{BackupKind, BackupOf};
 use evorag_tui::catalog::Catalog;
 use evorag_types::MessageKey;
 
@@ -115,6 +116,16 @@ pub fn run(
                 .unwrap_or(unknown);
             say(c, MessageKey::DoctorNeedsV04Open, &[("format", &format)]);
         }
+        // 作り直しても開けない根 (照合の結果の行が無い取り込みの根) には、作り直すとは示さない。
+        DbState::Missing if unfinished_import_in_journal(data_root) => {
+            println!("{}", crate::import::unfinished_import_text(c, data_root));
+        }
+        // DB を失った根: 「まだありません」とは言わない。
+        DbState::Missing if report.journal.pending > 0 => say(
+            c,
+            MessageKey::DoctorDbLost,
+            &[("lines", &report.journal.pending.to_string())],
+        ),
         DbState::Missing => say(c, MessageKey::DoctorDbMissing, &[]),
         DbState::NeedsRepair(d) => say(c, MessageKey::DoctorDbRepair, &[("detail", d)]),
         DbState::Unreadable(d) => say(c, MessageKey::DoctorDbBad, &[("detail", d)]),
@@ -297,6 +308,10 @@ pub fn run_deep(c: &Catalog, cfg: &crate::config::Config, data_root: &Path) -> E
     }
     let copy = match RootCopy::open(data_root) {
         Ok(copy) => copy,
+        Err(CopyError::NoDatabase) if unfinished_import_in_journal(data_root) => {
+            println!("{}", crate::import::unfinished_import_text(c, data_root));
+            return ExitCode::from(1);
+        }
         Err(CopyError::NoDatabase) => {
             say(c, MessageKey::DoctorDeepNoDatabase, &[]);
             return ExitCode::SUCCESS;
@@ -316,6 +331,10 @@ pub fn run_deep(c: &Catalog, cfg: &crate::config::Config, data_root: &Path) -> E
         }
         Err(CopyError::Open(OpenError::NeedsImport { .. } | OpenError::NeedsV04Open { .. })) => {
             say(c, MessageKey::DoctorDeepNeedsImport, &[]);
+            return ExitCode::from(1);
+        }
+        Err(CopyError::Open(OpenError::UnfinishedImport)) => {
+            println!("{}", crate::import::unfinished_import_text(c, data_root));
             return ExitCode::from(1);
         }
         Err(e) => {
@@ -894,7 +913,7 @@ fn show_v05(
                 }
             }
             Some(None) => say(c, MessageKey::DoctorImportReportUnreadable, &[]),
-            None => {}
+            None => println!("{}", crate::import::unfinished_import_text(c, data_root)),
         }
         match report
             .meta
@@ -1180,7 +1199,7 @@ pub fn list_backups(c: &Catalog, data_root: &Path, backup_dir: Option<&Path>) ->
     if list.is_empty() {
         say(c, MessageKey::BackupsNone, &[]);
     }
-    for b in list {
+    for (of, b) in list {
         let kind = match b.kind {
             BackupKind::Daily => "daily",
             BackupKind::Weekly => "weekly",
@@ -1189,10 +1208,10 @@ pub fn list_backups(c: &Catalog, data_root: &Path, backup_dir: Option<&Path>) ->
         let seq = b
             .journal_seq
             .map_or_else(|| "-".to_owned(), |s| s.to_string());
-        let key = if b.data_root_id.is_some() {
-            MessageKey::BackupsItem
-        } else {
-            MessageKey::BackupsItemUnknownRoot
+        let key = match of {
+            BackupOf::ThisRoot => MessageKey::BackupsItem,
+            // 候補に、ほかの根の退避は入らない。
+            BackupOf::Unproven | BackupOf::AnotherRoot => MessageKey::BackupsItemUnknownRoot,
         };
         say(
             c,

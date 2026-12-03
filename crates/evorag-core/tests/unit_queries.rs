@@ -768,9 +768,9 @@ fn recheck_flag(root: &Path, at: i64) -> Option<String> {
         .expect("meta")
 }
 
-/// 単位を伏せ字で忘れた後に、DB からターン・忘れるの指示・セッションの副索引を失い (伏せ字の前の写しはジャーナルの
-/// 後ろに書き戻され、その状態の退避もある)、`repair` で直した根。ターンと指示の ID と、`repair` の結果を返す。
-async fn forget_then_lose_and_repair(root: &Path) -> (Id, Id, evorag_core::repair::RepairReport) {
+/// 単位を伏せ字で忘れた根。伏せ字の前の写しがジャーナルの後ろに書き戻され、その状態の退避もある (写し直しの job は
+/// 無い)。ターンと指示の ID を返す。
+async fn forget_with_a_stale_backup(root: &Path) -> (Id, Id) {
     let (turn, before) = {
         let seed = Seed::open(root, NOW - 90 * MIN, 1);
         seed.probe();
@@ -846,6 +846,13 @@ async fn forget_then_lose_and_repair(root: &Path) -> (Id, Id, evorag_core::repai
     };
     assert!(!files_with(&journal, REPAIR_VALUE).is_empty());
     assert!(!files_with(&root.join("backups"), REPAIR_VALUE).is_empty());
+    (turn, directive)
+}
+
+/// [`forget_with_a_stale_backup`] の後に、DB からターン・忘れるの指示・セッションの副索引を失い、`repair` で直した根。
+/// ターンと指示の ID と、`repair` の結果を返す。
+async fn forget_then_lose_and_repair(root: &Path) -> (Id, Id, evorag_core::repair::RepairReport) {
+    let (turn, directive) = forget_with_a_stale_backup(root).await;
     // DB から、ターンと忘れるの指示と、セッションの副索引を失う。
     evorag_store::testutil::raw_remove_record(root, KIND_TURN, turn);
     evorag_store::testutil::raw_remove_record(root, evorag_memory::KIND_DIRECTIVE, directive);
@@ -916,6 +923,27 @@ async fn repair_sets_the_recheck_flag_and_the_next_start_scrubs_the_backups() {
     core.shutdown().await;
     let hits = files_with(&root.join("backups"), REPAIR_VALUE);
     assert!(hits.is_empty(), "{hits:?}");
+    assert_eq!(recheck_flag(&root, NOW + 5 * MIN), None);
+}
+
+/// DB のファイルを失った根を、`repair` を通さずに起動してジャーナルから作り直したときも、失った DB にあった退避の
+/// 写し直しの job を作り直し、忘れた値を退避とジャーナルから除く。
+///
+/// verifies: 03 §3.1.1 (`forget.recheck`: DB の無い根をジャーナルから作り直したとき), 03 §7.3
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_rebuilds_a_lost_database_scrubs_the_backups() {
+    let dir = TempDir::new("unit-lost-recheck");
+    let root = dir.path().to_path_buf();
+    forget_with_a_stale_backup(&root).await;
+    std::fs::remove_file(root.join(evorag_store::DB_FILE)).expect("lose the database");
+    let (core, _rx) = start(&root, NOW + 4 * MIN, &chat(&[])).await;
+    run_background(&core).await;
+    assert_eq!(core.pending_cleanup_jobs(), 0);
+    core.shutdown().await;
+    for part in ["backups", evorag_store::JOURNAL_DIR] {
+        let hits = files_with(&root.join(part), REPAIR_VALUE);
+        assert!(hits.is_empty(), "{hits:?}");
+    }
     assert_eq!(recheck_flag(&root, NOW + 5 * MIN), None);
 }
 

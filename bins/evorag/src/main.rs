@@ -21,6 +21,7 @@ use clap::{FromArgMatches, Parser};
 use evorag_core::{Core, CoreConfig, PromptLanguage, RootFormat, StartError};
 use evorag_llm::{Endpoint, Generation, HttpClient, RetryPolicy};
 use evorag_store::lock::LockError;
+use evorag_store::restore::BackupOf;
 use evorag_store::{OpenError, ReadOnlyReason};
 use evorag_tui::app::{App, Status};
 use evorag_tui::catalog::{Catalog, Language};
@@ -356,6 +357,9 @@ fn rebuild(
         Err(RebuildError::Open(OpenError::NeedsV04Open { format })) => {
             import::needs_v04_open(catalog, data_root, format.as_deref())
         }
+        Err(RebuildError::Open(OpenError::UnfinishedImport)) => {
+            import::unfinished_import(catalog, data_root)
+        }
         Err(e) => fail(
             catalog,
             1,
@@ -388,6 +392,9 @@ fn rebuild_ledgers(
         }
         RebuildError::Open(OpenError::NeedsV04Open { format }) => {
             import::needs_v04_open(catalog, data_root, format.as_deref())
+        }
+        RebuildError::Open(OpenError::UnfinishedImport) => {
+            import::unfinished_import(catalog, data_root)
         }
         e => fail(
             catalog,
@@ -534,6 +541,9 @@ fn repair(
         }
         Err(RepairError::Open(OpenError::NeedsV04Open { format })) => {
             import::needs_v04_open(catalog, data_root, format.as_deref())
+        }
+        Err(RepairError::Open(OpenError::UnfinishedImport)) => {
+            import::unfinished_import(catalog, data_root)
         }
         Err(RepairError::NoDataRoot(path)) => fail(
             catalog,
@@ -798,9 +808,13 @@ fn open_core(
         let latest: Vec<_> =
             evorag_store::restore::restore_candidates(data_root, backup_dir, &owner)
                 .into_iter()
-                .filter(|b| !import::backup_older_than_v05(&b.dir))
+                .filter(|(_, b)| !import::backup_older_than_v05(&b.dir))
                 .collect();
-        if let Some(b) = latest.first() {
+        // この根の退避だと確かめられなければ、会話が混ざりうることを示して尋ねる (03 §7.1)。
+        let chosen = latest.first().filter(|(of, b)| {
+            *of == BackupOf::ThisRoot || import::confirm_restore(catalog, data_root, &b.dir)
+        });
+        if let Some((_, b)) = chosen {
             if let Err(e) = evorag_store::restore::restore(
                 data_root,
                 &b.dir,
@@ -895,6 +909,9 @@ fn open_core(
                 data_root,
                 format.as_deref(),
             ));
+        }
+        Err(StartError::Store(OpenError::UnfinishedImport)) => {
+            return Err(import::unfinished_import(catalog, data_root));
         }
         Err(StartError::Store(OpenError::ImportPending { new_root })) => {
             return Err(fail(
