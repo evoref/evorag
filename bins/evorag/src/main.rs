@@ -693,7 +693,8 @@ pub(crate) fn ask_yes(prompt: &str) -> bool {
     match std::io::stdin().lock().read_line(&mut line) {
         Ok(0) | Err(_) => false,
         Ok(_) => {
-            let answer = line.trim();
+            // IME がオンのまま打った全角の y も受ける (03 §10.2)。
+            let answer: String = line.trim().chars().map(evorag_types::half_width).collect();
             answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
         }
     }

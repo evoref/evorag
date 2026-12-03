@@ -12,3 +12,13 @@ pub use id::{Id, IdGen, ParseIdError, UuidV7Gen};
 pub use language::PromptLanguage;
 pub use message::{Message, MessageKey, has_cjk};
 pub use time::{Clock, ManualClock, SystemClock, Timestamp};
+
+/// 全角の英数字と記号 (U+FF01〜U+FF5E) を半角にそろえる。確かめの語を、IME がオンのまま打っても比べられるように
+/// する (03 §10.2 の「足した古い根」)。
+#[must_use]
+pub fn half_width(c: char) -> char {
+    match c {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(u32::from(c) - 0xfee0).unwrap_or(c),
+        _ => c,
+    }
+}

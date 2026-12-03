@@ -22,6 +22,7 @@ pub mod export_checks;
 mod forget_ops;
 mod forgets;
 pub use forgets::ForgetStatus;
+pub use old_root::next_steps as old_root_next_steps;
 pub mod import_v04;
 mod ledgers;
 pub mod localtime;
@@ -2494,7 +2495,11 @@ async fn handle_command(inner: &Arc<Inner>, cmd: Command) {
             plan,
         } => unit_ops::forget(inner, target, options, plan),
         Command::ShowOldRoot => old_root::show(inner),
-        Command::DisposeOldRoot { missing_ok } => old_root::dispose(inner, missing_ok),
+        Command::DisposeOldRoot {
+            seen,
+            missing_ok,
+            discard_added,
+        } => old_root::dispose(inner, seen, missing_ok, discard_added),
         // 前景の実行は task で流す (命令の待ち行列を止めない。止める命令を受けるため)。
         Command::Sleep => sleep::start_foreground(inner),
         // 利用者の中止の操作 (04 §4 の「譲る」): 前景の実行の手順が、飛んでいる要求を止めて書き終えたものを残す。

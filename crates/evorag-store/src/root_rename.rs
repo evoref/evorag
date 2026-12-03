@@ -19,6 +19,7 @@ use crate::fsutil;
 use crate::import_v04::FileSnapshot;
 use crate::lock::{DataRootLock, LockError};
 use crate::meta;
+use crate::root_probe::{MetaRead, Repair, read_meta_probed};
 use crate::store::{DB_FILE, read_meta_db_any};
 
 /// データ根の `meta` を、読むだけで開いて読む (redb の [`ReadOnlyDatabase`]。何も書かず、修復も compact もしない)。
@@ -46,18 +47,38 @@ pub struct RootSummary {
 }
 
 impl RootSummary {
-    /// 根 `root` の要約を取る。何も書かない。呼び手は `root` のロックを持っていること。
+    /// 根 `root` の要約を取る。何も書かない (正しく閉じていない DB は、根の外の写しを修復して読む、03 §10.2 の「古い
+    /// 根の読み方」)。呼び手は `root` のロックを持っていること。
     ///
     /// # Errors
     /// DB の `meta` を読めない・フォルダを読めないとき。
     pub fn take(root: &Path) -> io::Result<Self> {
-        let m = read_meta(root)?;
+        let m = match read_meta_probed(root, Repair::Copy) {
+            MetaRead::Readable { meta: m, .. } => m,
+            other => {
+                return Err(io::Error::other(format!(
+                    "the database cannot be read ({other:?})"
+                )));
+            }
+        };
         Ok(Self {
             data_root_id: m.get(meta::DATA_ROOT_ID).cloned(),
             journal_last_seq: m
                 .get(meta::JOURNAL_LAST_SEQ)
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0),
+            files: FileSnapshot::take_listing(root)?,
+        })
+    }
+
+    /// ファイルの一覧だけの要約 (DB が無い・壊れている古い根の処分だけに使う、[`Summary::Listing`])。
+    ///
+    /// # Errors
+    /// フォルダを読めないとき。
+    fn listing(root: &Path) -> io::Result<Self> {
+        Ok(Self {
+            data_root_id: None,
+            journal_last_seq: 0,
             files: FileSnapshot::take_listing(root)?,
         })
     }
@@ -146,6 +167,24 @@ impl Gap {
     };
 }
 
+/// 改名の前後で比べる要約の取り方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Summary {
+    /// DB の `meta` とファイルの一覧。DB を読めなければ改名しない。
+    Database,
+    /// ファイルの一覧だけ (DB が無い・壊れていると確かめた古い根の処分、03 §10.2)。
+    Listing,
+}
+
+impl Summary {
+    fn take(self, root: &Path) -> io::Result<RootSummary> {
+        match self {
+            Self::Database => RootSummary::take(root),
+            Self::Listing => RootSummary::listing(root),
+        }
+    }
+}
+
 /// 試験だけ: 改名の閉じ方と、隙にほかのプロセスの動きを作る関数。
 #[doc(hidden)]
 pub struct RenameHooks<'a> {
@@ -195,6 +234,17 @@ pub fn rename_locked_root_with(
     lock: DataRootLock,
     from: &Path,
     to: &Path,
+    hooks: RenameHooks<'_>,
+) -> Result<Renamed, RenameRootError> {
+    rename_summarized(lock, from, to, Summary::Database, hooks)
+}
+
+/// [`rename_locked_root`] の本体 (比べる要約の取り方を選ぶ)。
+pub(crate) fn rename_summarized(
+    lock: DataRootLock,
+    from: &Path,
+    to: &Path,
+    summary: Summary,
     mut hooks: RenameHooks<'_>,
 ) -> Result<Renamed, RenameRootError> {
     if std::fs::symlink_metadata(to).is_ok() {
@@ -209,7 +259,7 @@ pub fn rename_locked_root_with(
             lock.relocated(to)
         }
         Gap::Relock => {
-            let before = RootSummary::take(from).map_err(RenameRootError::Summary)?;
+            let before = summary.take(from).map_err(RenameRootError::Summary)?;
             drop(lock);
             call(&mut hooks.before, from);
             if let Err(e) = rename_patiently(from, to, patience) {
@@ -223,7 +273,7 @@ pub fn rename_locked_root_with(
                 Ok(l) => l,
                 Err(e) => return Err(undo(RenameRootError::Relock(e), from, to, patience)),
             };
-            match RootSummary::take(to) {
+            match summary.take(to) {
                 Ok(after) if after == before => lock,
                 Ok(_) => {
                     drop(lock);

@@ -23,7 +23,12 @@
 //!   開いた形式の版 `0.3` の根) に書き、v0.4 の事実の表を書き、v0.4 の日次の退避を外の置き場所に作ってから、
 //!   `evorag import-v04` と同じ関数 (`import_and_swap`) で取り込んで入れ替える (03 §12.4)。古い根の処分
 //!   (`dispose_old_root`) はコアの命令 (`DisposeOldRoot`、03 §10.2 と同じ関数) で行う。`changed = true` は、コアを
-//!   閉じて古い根を v0.4.0 として開き、会話を 1 つ足す (取り込みの後に v0.4 で使った)。取り込みの事例の `restart` は、
+//!   閉じて古い根を v0.4.0 として開き、会話を 1 つ足す (取り込みの後に v0.4 で使った)。`changed = "opened"` は、
+//!   古い根を v0.4.0 として開いて何も書かずに閉じ、v0.4 の日次の退避を 1 つ足す (v0.4.0 で開いて閉じたときと同じく、
+//!   DB と退避のファイルが変わり、ジャーナルは変わらない。v0.4.0 と同じエンジン 03ad9ac で見た変わり方を模す)。
+//!   `changed = "broken"` は、古い根の DB を壊す。
+//!   `confirm = true` は、照会 (`ShowOldRoot`) で足した様子を受け取り、それを `discard_added` に添えて処分する
+//!   (画面の重ねた確かめの後と同じ)。取り込みの事例の `restart` は、
 //!   通常の起動と同じく、先に止まった取り込みを扱い (`resume_on_startup`)、v0.4 の根のままならコアを起動しない。
 //! - **reset** (`reset`): 事例に `reset` の段があれば、データ根を一時のフォルダの `evorag` に、外の退避の置き場所を
 //!   `backups` に置き、最初の `reset` の段で、根の外の物 (この根の日次の退避・ほかの根とその退避・利用者のファイル・
@@ -73,8 +78,9 @@ use evorag_memory::{
 use evorag_store::KIND_QUARANTINE;
 use evorag_store::testutil::TempDir;
 use evorag_types::api::{
-    BackgroundState, Command, Event, FactGroupKey, FactSubject, ForgetOptions, PrivateInfo,
-    PrivateScope, UnitAspect, UnitForgetPreview, UnitList, UnitRef, UnitRow, UnitRowRef,
+    BackgroundState, Command, Event, FactGroupKey, FactSubject, ForgetOptions, OldRootNotice,
+    OldRootState, OldRootStatus, PrivateInfo, PrivateScope, UnitAspect, UnitForgetPreview,
+    UnitList, UnitRef, UnitRow, UnitRowRef,
 };
 use evorag_types::{Id, ManualClock, MessageKey, Timestamp, UuidV7Gen};
 use serde_json::{Value as Json, json};
@@ -2003,27 +2009,80 @@ impl Run {
     }
 
     /// `dispose_old_root`: コアの命令で古い根を処分する (`DisposeOldRoot`、03 §10.2 と同じ関数)。`changed = true` は、
-    /// 先にコアを閉じて古い根を v0.4.0 として開き、会話を 1 つ足す (取り込みの後に v0.4 で使った。古い根の要約が
-    /// 変わる)。比べる元の要約 (`old_root` の `intact`) は、足した後のものにする。
+    /// 先にコアを閉じて古い根を v0.4.0 として開き、会話を 1 つ足す (取り込みの後に v0.4 で使った。ジャーナルの行が
+    /// 増える)。`changed = "opened"` は、古い根を v0.4.0 として開いて何も書かずに閉じ、v0.4 の日次の退避を 1 つ足す
+    /// (DB と退避のファイルが変わり、ジャーナルは変わらない)。比べる元の要約 (`old_root` の `intact`) は、変えた後の
+    /// ものにする。`confirm = true` は、照会で受け取った足した様子を添えて処分する (重ねた確かめの後)。
     async fn dispose_old_root(&mut self, op: &Table) {
         let Some((old, _)) = self.old_root.clone() else {
             self.fail("dispose_old_root: no old root in the case");
             return;
         };
-        if op.get("changed").and_then(Value::as_bool) == Some(true) {
+        let changed = match op.get("changed") {
+            None | Some(Value::Boolean(false)) => None,
+            Some(Value::Boolean(true)) => Some("conversation"),
+            Some(Value::String(s)) if s == "opened" => Some("opened"),
+            Some(Value::String(s)) if s == "broken" => Some("broken"),
+            Some(other) => {
+                self.fail(format!("dispose_old_root: unknown changed {other}"));
+                return;
+            }
+        };
+        if let Some(how) = changed {
             self.close().await;
             self.now += 1_000;
             self.seed_no += 1;
             let seed = Seed::open_v04(&old, self.now, self.seed_no * 1_000);
-            seed.session("取り込みの後の会話");
+            if how == "conversation" {
+                seed.session("取り込みの後の会話");
+            }
             drop(seed);
+            if how == "broken" {
+                std::fs::write(old.join("evorag.redb"), b"not a database").expect("damage the DB");
+            }
+            if how == "opened" {
+                // v0.4.0 が日をまたいで開いたときの日次の退避 (DB の写し)。
+                let day = old.join("backups").join("daily").join("20991231");
+                std::fs::create_dir_all(&day).expect("a daily backup folder");
+                std::fs::copy(old.join("evorag.redb"), day.join("evorag.redb"))
+                    .expect("a daily backup");
+            }
             self.old_root = Some((old.clone(), root_files(&old)));
         }
         self.up().await;
+        self.drain();
+        self.core().command(Command::ShowOldRoot);
+        let shown = match self.event(|e| matches!(e, Event::OldRootInfo { .. })).await {
+            Event::OldRootInfo {
+                state: OldRootState::Kept(notice),
+            } => Some(notice),
+            _ => None,
+        };
+        let discard_added = if op.get("confirm").and_then(Value::as_bool) == Some(true) {
+            match &shown {
+                Some(OldRootNotice {
+                    status: OldRootStatus::Changed { added },
+                    ..
+                }) => Some(*added),
+                other => {
+                    self.fail(format!("dispose_old_root: nothing to confirm ({other:?})"));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        // 処分できない古い根の状態にはハッシュが無い (処分は理由で断られる)。
+        let seen = shown
+            .and_then(|n| n.seen)
+            .unwrap_or_else(|| evorag_types::api::OldRootHash::new(String::new()));
         let before = self.snapshot();
         self.drain();
-        self.core()
-            .command(Command::DisposeOldRoot { missing_ok: false });
+        self.core().command(Command::DisposeOldRoot {
+            seen,
+            missing_ok: false,
+            discard_added,
+        });
         let ev = self
             .event(|e| {
                 matches!(
@@ -5271,12 +5330,39 @@ async fn gv13_old_root_disposed_before_forget() {
     run_case("governance.toml", "GV13").await;
 }
 
-/// 取り込みの後に v0.4 で古い根を使っていたら (要約が変わった)、処分を断って古い根を変えず、忘れるも断る。
+/// 取り込みの後に v0.4 で古い根に会話を足していたら、増えた行の数を確かめないうちは処分を断って古い根を変えず、
+/// 忘れるも断る。
 ///
-/// verifies: 04 §7.1 (古い根の処分を先に求める), 03 §10.2 (手順 (0)), AC-FR-220-1
+/// verifies: 04 §7.1 (古い根の処分を先に求める), 03 §10.2 (手順 (0)), AC-FR-220-1, AC-FR-220-2 (確かめずには消さない)
 #[tokio::test(flavor = "multi_thread")]
 async fn gv14_changed_old_root_is_kept() {
     run_case("governance.toml", "GV14").await;
+}
+
+/// 取り込みの後に v0.4 で古い根を開いて閉じただけなら (DB と退避のファイルは変わるが、ジャーナルは同じ)、処分でき、
+/// 忘れるが実行される。
+///
+/// verifies: 03 §10.2 (手順 (0): 開いただけの古い根), 04 §7.1, AC-FR-220-2 (開いただけなら処分できる)
+#[tokio::test(flavor = "multi_thread")]
+async fn gv15_old_root_only_opened_by_v04_is_disposed() {
+    run_case("governance.toml", "GV15").await;
+}
+
+/// 取り込みの後に v0.4 で古い根に会話を足していても、増えた行の数を重ねて確かめれば処分でき、忘れるが実行される
+/// (忘れるが止まり続けない)。
+///
+/// verifies: 03 §10.2 (手順 (0): 重ねた確認), 04 §7.1, AC-FR-220-2 (確かめた後に処分して忘れられる)
+#[tokio::test(flavor = "multi_thread")]
+async fn gv16_old_root_with_added_lines_is_disposed_after_confirmation() {
+    run_case("governance.toml", "GV16").await;
+}
+
+/// 取り込みの後に古い根の DB が壊れていても、確かめた後に処分でき、忘れるが実行される (忘れるが止まり続けない)。
+///
+/// verifies: 03 §10.2 (古い根の読み方), 04 §7.1, AC-FR-220-2 (壊れた古い根)
+#[tokio::test(flavor = "multi_thread")]
+async fn gv17_broken_old_root_is_disposed_after_confirmation() {
+    run_case("governance.toml", "GV17").await;
 }
 
 /// 忘れるの途中 (ジャーナルの組を書き終えた後の各点) で止めても、起動と job の後に、忘れた値が置き場所のどこにも

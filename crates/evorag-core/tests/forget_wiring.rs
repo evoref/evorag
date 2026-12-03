@@ -743,7 +743,8 @@ async fn a_mismatched_turn_is_kept_out_of_recall_and_export() {
         tampered
     );
     // 書き出しから除く。
-    let out = root.join("export");
+    let outside = TempDir::new("forget-mismatch-out");
+    let out = outside.path().join("export");
     export_to(&root, &out).expect("exported");
     let ids = exported_ids(&out.join("turn.jsonl"));
     assert!(!ids.is_empty());
@@ -879,12 +880,15 @@ async fn export_picks_the_redaction_marker_by_the_prompt_language() {
             Some("ja")
         );
     }
+    let outside = TempDir::new("forget-export-marker-out");
     let export_as = |language: Option<&str>| {
         match language {
             Some(l) => evorag_store::testutil::raw_set_meta(&root, meta::PROMPT_LANGUAGE, l),
             None => evorag_store::testutil::raw_remove_meta(&root, meta::PROMPT_LANGUAGE),
         }
-        let out: PathBuf = root.join(format!("export-{}", language.unwrap_or("none")));
+        let out: PathBuf = outside
+            .path()
+            .join(format!("export-{}", language.unwrap_or("none")));
         export_to(&root, &out)
             .map(|()| exported_ids(&out.join("turn.jsonl")).contains(&turn.to_string()))
     };

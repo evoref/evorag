@@ -18,6 +18,7 @@ pub mod location;
 pub mod lock;
 pub mod meta;
 pub mod migrate;
+mod old_root_files;
 pub mod recopy;
 pub mod relations;
 mod repair;

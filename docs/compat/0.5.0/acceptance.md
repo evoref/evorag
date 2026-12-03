@@ -98,9 +98,9 @@ v0.3.0 の受入 (`docs/compat/0.3.0/acceptance.md` §1) で確かめられな�
 
 **忘れる**
 
-- [ ] `/memory` でペットの行の番号を見て `/forget F<番号>` を打つと、忘れるの確認の前に古い根の処分の画面が開く: 先頭に「取り込む前のデータ (`<古い根のパス>`) には、この値が残っています」と、取り込みで除いたターンの件数が出て、選べるのは「古い根を消してから忘れる」(Enter) と「やめる」(Esc) の 2 つ (FR-220 の M)。
+- [ ] `/memory` でペットの行の番号を見て `/forget F<番号>` を打つと、忘れるの確認の前に古い根の処分の画面が開く: 先頭に「取り込む前のデータ (`<古い根のパス>`) には、この値が残っています」と、取り込みで除いたターンの件数が出て、選べるのは「古い根を消してから忘れる」(y) と「やめる」(Esc) の 2 つ (FR-220 の M)。Enter では何も起きない。
 - [ ] Esc でやめると、何も消えない (古い根のフォルダが残り、ペットの行も残る)。
-- [ ] もう一度 `/forget F<番号>` で Enter を押すと、「消しています」の後に新しい見本 (伏せ字にする前と後の本文) が出る。`$A` から `root-a-v0.4-*` のフォルダが消えている。見本を確かめて、既定のまま (伏せ字にする) Enter で忘れる。
+- [ ] もう一度 `/forget F<番号>` で y を押すと、「消しています」の後に新しい見本 (伏せ字にする前と後の本文) が出る。`$A` から `root-a-v0.4-*` のフォルダが消えている。見本を確かめて、既定のまま (伏せ字にする) Enter で忘れる。
 - [ ] `/memory` の一覧にペットの行が無い。`/memory forgotten` に忘れた行 (entity・属性・日時・伏せ字にしたこと・根拠のセッションの題名と消したターンの数) が出て、値 (柴犬) は出ない。
 - [ ] `/sessions` で「受入 話す」を開くと、柴犬を言った発話の値の箇所が伏せ字になっている。
 - [ ] `/new 受入 忘れた後` で新しいセッションを作り、「うちの犬の犬種を覚えていますか？」と尋ねると、柴犬と答えない (分からない・聞いていない旨を答える)。
@@ -135,13 +135,15 @@ v0.3.0 の受入 (`docs/compat/0.3.0/acceptance.md` §1) で確かめられな�
    ```
 
 - [ ] `& $bin sleep --config $cfg --data-root "$A\root-b"` が、v0.4 のデータ根を取り込むかを尋ねる (`evorag sleep` の入口)。y で取り込み、続けて裏の処理を最後まで流して 0 で終わる。`$A` に `root-b-v0.4-<UTC の日時>` ができる。
-- [ ] `& $bin update rollback --config $cfg --data-root "$A\root-b"` が `evorag.prev` (v0.4.0) に入れ替え、データの案内として、v0.5 の根は v0.4 では開けないこと、古い根のパス (`root-b-v0.4-…`) と v0.4 でそれを `--data-root` で指して開くコマンド、取り込みの後の会話と操作は古い根に入っていないこと、`config.toml.bak-v1` のパスを示す。終了コードは 0。`& $bin --version` の 1 行目が `evorag 0.4.0`。
+- [ ] `& $bin update rollback --config $cfg --data-root "$A\root-b"` が `evorag.prev` (v0.4.0) に入れ替え、データの案内として、v0.5 の根は v0.4 では開けないこと、古い根のパス (`root-b-v0.4-…`) と v0.4 でそれを `--data-root` で指して開くコマンド、取り込みの後の会話と操作は古い根に入っていないこと、古い根で足した記録は v0.5 の根に入らず処分で一緒に消えること (残すなら古い根の外へ書き出すこと)、`config.toml.bak-v1` のパスを示す。終了コードは 0。`& $bin --version` の 1 行目が `evorag 0.4.0`。
 - [ ] 示されたコマンドのとおり `& $bin --data-root "<古い根のパス>" --config "$A\config.toml.bak-v1"` で開くと、取り込む前のセッションが見える。そこで 1 往復話す (例: 「雨の日の室内での運動を教えてください。」) してから閉じる。
 - [ ] `& $bin update rollback --config "$A\config.toml.bak-v1" --data-root "$A\root-b"` (v0.4.0 の rollback) で v0.5 に戻り、`& $bin --version` の 1 行目が v0.5 の版になる。
-- [ ] `& $bin --config $cfg --data-root "$A\root-b"` で開くと、古い根で話した往復は無い (v0.5 の根に入らない)。`/delete` を打つと古い根の処分の画面が開き、古い根が取り込みの後に変わったので処分できないこと (変わった件数と、取り込み直すか v0.4 で使い続けるかの案内) を示し、閉じることだけを選べる。セッションは消えない。
-- [ ] 閉じてから `& $bin reset --old --config $cfg --data-root "$A\root-b"` を実行すると、同じく変わった件数と案内を示して古い根を消さず、終了コードが 1。
+- [ ] `& $bin export "$A\export-b" --config $cfg --data-root "<古い根のパス>"` (v0.5 の evorag で、古い根の外へ) が 0 で終わり、`$A\export-b\turn.jsonl` に、古い根で話した往復がある。
+- [ ] `& $bin --config $cfg --data-root "$A\root-b"` で開くと、古い根で話した往復は無い (v0.5 の根に入らない)。`/delete` を打つと古い根の処分の画面が開き、足された記録があること (増えたジャーナルの行の数)、それが一緒に消えること、古い根の外への書き出し方を示す。Enter を押しっぱなしにしても、数を打つ段で止まり、何も消えない。端末を 80×24 にしても、打つ欄と「Esc: やめる」が見える。違う数を打って Enter を押すと、違うことを知らせて消さない。Esc でやめる。セッションは消えない。
+- [ ] 閉じてから `& $bin reset --old --yes --config $cfg --data-root "$A\root-b"` を実行すると、同じ数と書き出し方を示し、`--yes` でも数を尋ねる。y と答えると何も消さずに 1 で終わる。
+- [ ] もう一度実行して、示された数 (v0.4.0 が話した後に退避を作っていれば、それも消えることを 1 行添える。03 §10.2 の「足したかの判定」) を打つと、`root-b-v0.4-*` のフォルダが消え、0 で終わる。`$A\export-b` は残る。`& $bin --config $cfg --data-root "$A\root-b"` で開いて `/delete` を打つと、古い根の問いを出さずに削除の確認に進む (n でやめる)。
 
-自動の試験 (偽の Releases と偽の `--version`): `crates/evorag-update/tests/flow.rs::rollback_from_a_v05_root_points_at_the_old_root_from_before_the_import`、`bins/evorag/src/update.rs::rollback_from_an_imported_root_shows_the_old_root_instead_of_a_backup`、`bins/evorag/tests/reset.rs::reset_old_refuses_an_old_root_used_after_the_import`、`crates/evorag-tui/src/app.rs::delete_asks_to_dispose_of_the_old_root_first`、`crates/evorag-core/tests/memory_cases.rs::gv14_changed_old_root_is_kept`。実際の v0.4.0 の配布物で戻す試験は無い。
+自動の試験 (偽の Releases と偽の `--version`): `crates/evorag-update/tests/flow.rs::rollback_from_a_v05_root_points_at_the_old_root_from_before_the_import`、`bins/evorag/src/update.rs::rollback_from_an_imported_root_shows_the_old_root_instead_of_a_backup`、`bins/evorag/tests/reset.rs::reset_old_asks_for_the_added_line_count_before_deleting_an_old_root_used_after_the_import`、`crates/evorag-tui/src/app.rs::holding_enter_does_not_dispose_of_an_old_root_with_added_records`・`a_held_key_does_not_run_through_the_disposal_and_the_next_confirmation`・`the_old_root_ask_keeps_the_typed_word_in_sight`、`crates/evorag-tui/src/app.rs::delete_asks_to_dispose_of_the_old_root_first`、`crates/evorag-core/tests/memory_cases.rs::gv14_changed_old_root_is_kept`・`gv16_old_root_with_added_lines_is_disposed_after_confirmation`・`gv17_broken_old_root_is_disposed_after_confirmation`。実際の v0.4.0 の配布物で戻す試験は無い。
 
 | 日付 | 版 (v0.5 ↔ v0.4.0) | OS | 結果 | 確かめた人 |
 |---|---|---|---|---|
@@ -153,10 +155,13 @@ v0.3.0 の受入 (`docs/compat/0.3.0/acceptance.md` §1) で確かめられな�
 
 - [ ] `& $v5 import-v04 --config $cfg --data-root "$A\root-c"` が、取り込める根であることを確かめてから 1 度だけ尋ねる。y 以外を答えると何も変えずに 1 で終わる。
 - [ ] もう一度実行して y を答えると、取り込んで入れ替え、0 で終わる。`$A` に `root-c-v0.4-<UTC の日時>` ができる。もう一度実行すると、取り込みは要らないことを示して 1 で終わる。
-- [ ] `& $v5 reset --old --config $cfg --data-root "$A\root-c"` が、消す範囲 (DB・ジャーナル・退避の件数と置き場所)、元に戻せないこと、OS のバックアップと書き出したファイルには残りうること、取り込みの後に忘れた値の件数 (0)、取り込みで除いたターンの件数を示して尋ねる。y 以外なら何も消さずに 1 で終わる。
+- [ ] 古い根を v0.4.0 で開いて見るだけにする: `& $v4 --data-root "<root-c の古い根のパス>" --config "$A\config.toml.bak-v1"` で開き、話さずに Ctrl+Q で閉じ、`& $v4 doctor` と `& $v4 backups list` も同じ指定で実行する (古い根のファイルは変わるが、会話と操作は足していない)。
+- [ ] `& $v5 reset --old --config $cfg --data-root "$A\root-c"` が、処分を断らず、消す範囲 (DB・ジャーナル・退避の件数と置き場所)、元に戻せないこと、OS のバックアップと書き出したファイルには残りうること、取り込みの後に忘れた値の件数 (0)、取り込みで除いたターンの件数を示して尋ねる。y 以外なら何も消さずに 1 で終わる。
+  v0.4.0 が起動のときに設定やモデルの記録の行を書いたときは、y の代わりに増えた行の数を尋ねる (03 §10.2 の「足したかの判定」。断らない)。そのときは、示された数を結果に書き、次の手順では y の代わりにその数を打つ。
+- [ ] `root-c-v0.4-*` の中に `memo.txt` を作ってから `& $v5 reset --old --yes --config $cfg --data-root "$A\root-c"` を実行すると、`memo.txt` の名前と、外へ移してやり直すことを示して 1 で終わり、何も消えない。`memo.txt` を `$A` へ移す。
 - [ ] もう一度実行して y を答えると、`root-c-v0.4-*` のフォルダが消え、0 で終わる。`& $v5 doctor --config $cfg --data-root "$A\root-c"` が、古い根を処分したことを示す。設定 (`$cfg`) は残る。もう一度 `reset --old` を実行すると、何もせずに 1 で終わる。
 
-自動の試験: `bins/evorag/tests/import_v04.rs::import_v04_asks_first_then_imports_and_swaps`、`bins/evorag/tests/reset.rs::reset_old_deletes_the_imported_old_root_and_records_the_disposal`。
+自動の試験: `bins/evorag/tests/import_v04.rs::import_v04_asks_first_then_imports_and_swaps`、`bins/evorag/tests/reset.rs::reset_old_deletes_the_imported_old_root_and_records_the_disposal`・`reset_old_deletes_an_old_root_that_v04_only_opened`・`reset_old_handles_broken_and_replaced_old_roots`・`reset_old_and_export_keep_the_files_of_the_user`・`reset_says_when_the_database_cannot_be_copied`・`reset_tells_when_the_current_root_was_not_closed_properly`、`crates/evorag-store/tests/reset.rs::reset_works_on_a_root_that_was_not_closed_properly`・`reset_old_refuses_a_root_without_a_database_unless_something_shows_it_is_the_old_one`・`files_added_after_the_check_are_not_deleted`。
 
 | 日付 | 版 | OS | 結果 | 確かめた人 |
 |---|---|---|---|---|

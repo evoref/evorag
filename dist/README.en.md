@@ -364,19 +364,34 @@ v0.5 rebuilds how evorag remembers things ([4.4](#44-background-work-and-work-do
 
 **Disposing of the old root (evorag reset --old)**
 
-- The old root still holds values forgotten and conversations of sessions deleted after the import. So before the first `/forget` and `/delete` after the import, you are asked to delete the old root. The choices are "delete the old root, then forget (delete)" (Enter) and "cancel" (Esc).
+- The old root still holds values forgotten and conversations of sessions deleted after the import. So before the first `/forget` and `/delete` after the import, you are asked to delete the old root. The choices are "delete the old root, then forget (delete)" (y) and "cancel" (Esc).
 - When you no longer need it, `evorag reset --old` deletes the old root and its backups (including those in `storage.backup_dir`). It shows what will be deleted and how many values were forgotten after the import, and asks first (`--yes` skips the question). What is deleted cannot be restored, and even if you go back to v0.4, those conversations can no longer be opened.
 - `evorag doctor` shows whether the old root is still kept or has been deleted.
 
 **If you keep using the old root after the import**
 
 - Conversations and actions in the old root opened with v0.4 after the import do not reach the v0.5 data root (and conversations in v0.5 do not reach the old root).
-- If the old root has been used after the import, `evorag reset --old` and the disposal on the screen refuse to delete it, so that those conversations are not lost, and suggest importing it again or keeping on using it with v0.4.
+- If you only opened and looked at the old root with v0.4 (including `doctor`, `backups list` and `export`), the old root can be disposed of as usual.
+- If you added records (conversations, actions, settings and so on) to the old root with v0.4, `evorag reset --old` and the disposal on the screen show how many lines were added and that they are deleted together with the old root, and delete it only when you type that number (`--yes` does not skip this). Just starting v0.4 can also add lines for settings or models. If there are backups newer than the import, it shows that they are deleted too. If the lines cannot be counted (a backup is newer than the old root itself or cannot be read, the old root was replaced with a copy from before the import, and so on), type `discard` instead of the number. If you went back to an earlier copy of the root and kept using it, records held only in a backup may not be in the number.
+- If the database of the old root is missing or damaged, you can dispose of it by typing `discard` only when the ID in the databases of the backups inside it or in `broken/`, or the conversations in its journal, show that it is the old root. It may hold conversations that are not in the current data root. It cannot be exported, and opening it with v0.4 makes a root with a new ID. To keep it, copy the whole folder elsewhere (the backups inside it may be restorable in that copy with `evorag restore` of v0.4).
+- If the old root holds anything that evorag did not make (files you put there, or an export written into it), the disposal is refused and the names are shown, so that they are not deleted with it. Move them out of the old root and try again. Files added while the confirmation waits are not deleted either.
+- The databases in the backups inside the old root (`backups/`) and in `broken/` are deleted together with it, even if they belong to another data root. If some belong to another data root or cannot be read, the confirmation shows how many. Copy the ones you need elsewhere first.
+- If you move the old root elsewhere or delete it by hand and try again, it can be recorded as disposed of because it is not found. **The backups of the old root in `storage.backup_dir` are then deleted too.** To keep them, copy them from there to another place first. evorag shows how many there are and where, and asks about them separately (with `--yes` it only shows them; if one is newer than the import or cannot be read, it deletes nothing until you type `discard`).
+- If the place of the old root is a link, it is not disposed of. Deleting the link does not delete the data it points to.
+- If the old root cannot be disposed of, the reason and what to do next are shown. If another program has it open, close that program. If a database that was not closed properly cannot be copied, make more free space than the size of the database in the temporary folder (`TMP`, `TMPDIR`). If a different data root is there, opening it with v0.4 does not change that, so check what it holds. If that does not help and you have checked that you do not need that root, delete its folder by hand (or move it elsewhere if you need it) and try again; the disposal is then recorded and you can continue.
+- To keep those records, export them to **a folder outside the old root** before the disposal. You can do this with the v0.5 evorag. You cannot export into a data root (the export would be deleted together with the root).
+
+  ```powershell
+  evorag export "D:\evorag-old-export" --data-root "<old root>"
+  ```
+
+  If the export is refused, open and close the old root once with the v0.4 evorag, then export again. `evorag update rollback` goes back to the v0.4 evorag (see "Going back to v0.4" below).
+- To keep using the old root instead, discard the v0.5 root and import again (conversations held in v0.5 after the import are lost): delete the v0.5 data root with `evorag reset`, rename the old root folder back to its original name (the name before `-v0.4-<date>`), then run `evorag import-v04`. Do not use `evorag import-v04 --from <old root>` for this; it creates another new root in the place of the old root.
 
 **Going back to v0.4 (evorag update rollback)**
 
 - v0.4 cannot open a v0.5 data root, and since there was no in-place migration, there is no backup taken before a migration either. When you go back to v0.4 with `evorag update rollback`, it shows the path of the old root if it is still kept, and the command to open it with v0.4 (`evorag --data-root "<old root>"`).
-- Conversations and actions after the import are not in the old root. If you keep using the old root, it has to be imported again when you go back to v0.5.
+- Conversations and actions after the import are not in the old root. Conversations and actions you add to the old root do not reach the v0.5 data root when you go back to v0.5, and they are deleted when you dispose of the old root with v0.5 (see "If you keep using the old root after the import" above).
 - If the old root has been disposed of, v0.4 cannot open the conversations of that data root (they can be used with v0.5; go back to it with `evorag update apply`).
 - v0.4 cannot read a version 2 configuration (below). The rollback also shows the path of the copy of the configuration before it was rewritten (`config.toml.bak-v1`); with v0.4, point `--config` at it.
 

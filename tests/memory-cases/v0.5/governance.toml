@@ -564,9 +564,9 @@ expect = { units = [], turns = [{ id = "a1", text = "先月、[伏せ字]に引�
 
 [[case]]
 id = "GV14"
-title = "取り込みの後に v0.4 で古い根を使っていたら (要約が変わった)、処分を断り、忘れるも実行しない"
+title = "取り込みの後に v0.4 で古い根に会話を足していたら、増えた行の数を確かめないうちは処分を断り、忘れるも実行しない"
 spec = "04 §7.1 の古い根の処分を先に求める、03 §10.2 の手順 (0)"
-ac = ["AC-FR-220-1"]
+ac = ["AC-FR-220-1", "AC-FR-220-2"]
 stage = "M5.4"
 [[case.step]]
 turn = { id = "a1", session = "A", at = "2026-03-05T10:00:00Z", text = "先月、汐見坂に引っ越しました。" } # 1
@@ -586,3 +586,81 @@ expect = { refused = "old_root_changed", old_root = { exists = true, intact = tr
 op = { kind = "forget", target = { aspect = "residence", value = "汐見坂" } }
 [[case.step]]
 expect = { refused = "old_root_kept", units = [{ aspect = "residence", value = "汐見坂", state = "Live", anchors = ["a1"] }] }
+
+[[case]]
+id = "GV15"
+title = "取り込みの後に v0.4 で古い根を開いて閉じただけなら (DB と退避のファイルは変わるが、会話と操作は足していない)、処分でき、忘れるが実行される"
+spec = "04 §7.1 の古い根の処分を先に求める、03 §10.2 の手順 (0)"
+ac = ["AC-FR-220-2"]
+stage = "M5.4"
+markers = ["汐見坂"]
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-03-06T10:00:00Z", text = "先月、汐見坂に引っ越しました。" } # 1
+[[case.step]]
+op = { kind = "import_v04", v04 = { facts = [{ aspect = "residence", value = "汐見坂", state = "Live", sources = ["a1"] }], directives = [] }, old_root = "kept" }
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["引っ越し"], units = [{ sentence = 1, aspect = "residence", value = "汐見坂" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+op = { kind = "dispose_old_root", changed = "opened" }
+[[case.step]]
+expect = { old_root = { exists = false }, scan = { places = ["old_root", "backup_dir"] } }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "汐見坂" } }
+[[case.step]]
+expect = { units = [], turns = [{ id = "a1", text = "先月、[伏せ字]に引っ越しました。", rev = 1 }] }
+
+[[case]]
+id = "GV16"
+title = "取り込みの後に v0.4 で古い根に会話を足していても、増えた行の数を重ねて確かめれば処分でき、忘れるが実行される"
+spec = "04 §7.1 の古い根の処分を先に求める、03 §10.2 の手順 (0)"
+ac = ["AC-FR-220-2"]
+stage = "M5.4"
+markers = ["汐見坂"]
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-03-07T10:00:00Z", text = "先月、汐見坂に引っ越しました。" } # 1
+[[case.step]]
+op = { kind = "import_v04", v04 = { facts = [{ aspect = "residence", value = "汐見坂", state = "Live", sources = ["a1"] }], directives = [] }, old_root = "kept" }
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["引っ越し"], units = [{ sentence = 1, aspect = "residence", value = "汐見坂" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+op = { kind = "dispose_old_root", changed = true, confirm = true }
+[[case.step]]
+expect = { old_root = { exists = false }, scan = { places = ["old_root", "backup_dir"] } }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "汐見坂" } }
+[[case.step]]
+expect = { units = [], turns = [{ id = "a1", text = "先月、[伏せ字]に引っ越しました。", rev = 1 }] }
+
+[[case]]
+id = "GV17"
+title = "取り込みの後に古い根の DB が壊れていても、数えられないことを確かめれば処分でき、忘れるが実行される"
+spec = "04 §7.1 の古い根の処分を先に求める、03 §10.2 の手順 (0)"
+ac = ["AC-FR-220-2"]
+stage = "M5.4"
+markers = ["汐見坂"]
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-03-08T10:00:00Z", text = "先月、汐見坂に引っ越しました。" } # 1
+[[case.step]]
+op = { kind = "import_v04", v04 = { facts = [{ aspect = "residence", value = "汐見坂", state = "Live", sources = ["a1"] }], directives = [] }, old_root = "kept" }
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["引っ越し"], units = [{ sentence = 1, aspect = "residence", value = "汐見坂" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+op = { kind = "dispose_old_root", changed = "broken", confirm = true }
+[[case.step]]
+expect = { old_root = { exists = false }, scan = { places = ["old_root", "backup_dir"] } }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "汐見坂" } }
+[[case.step]]
+expect = { units = [], turns = [{ id = "a1", text = "先月、[伏せ字]に引っ越しました。", rev = 1 }] }

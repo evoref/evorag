@@ -209,8 +209,12 @@ fn leftover(dir: &Path, target: &Path) -> Result<Option<Leftover>, ImportError> 
         MetaRead::Readable { meta, .. } => meta,
         // ほかが DB を開いている: 壊れたとせずに触れない (2)。
         MetaRead::InUse => return Err(ImportError::LeftoverInUse(dir.to_path_buf())),
+        // 写しを作れない (空きが無いなど): 壊れたとせずに触れない。
+        MetaRead::CannotCopy(reason) => {
+            return Err(ImportError::Io(std::io::Error::other(reason)));
+        }
         // 写しを修復しても読めない。
-        MetaRead::NeedsRepair | MetaRead::Unreadable => {
+        MetaRead::NeedsRepair | MetaRead::Unreadable | MetaRead::Crashed => {
             return Err(ImportError::DamagedLeftover(dir.to_path_buf()));
         }
     };

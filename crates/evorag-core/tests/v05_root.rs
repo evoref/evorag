@@ -625,7 +625,55 @@ async fn the_old_root_is_shown_refuses_forgets_and_is_disposed() {
     };
     assert_eq!(error.key, MessageKey::DeleteOldRootKept);
 
-    core.command(Command::DisposeOldRoot { missing_ok: false });
+    // 示した後に古い根が変われば、足した記録でなくても、消さずに新しい様子を返す (03 §10.2 の「確かめた後の変化」)。
+    let seen = notice.seen.clone().expect("the state was checked");
+    let dispose = |seen| Command::DisposeOldRoot {
+        seen,
+        missing_ok: false,
+        discard_added: None,
+    };
+    let reserve = old.join("reserve.space");
+    std::fs::write(&reserve, b"x").expect("change a file");
+    core.command(dispose(seen.clone()));
+    let ev = until(&mut rx, |e| {
+        matches!(
+            e,
+            Event::OldRootDisposed { .. } | Event::OldRootRejected { .. }
+        )
+    })
+    .await;
+    let Event::OldRootRejected {
+        error,
+        state: OldRootState::Kept(now),
+    } = ev
+    else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(error.key, MessageKey::ResetStateChanged);
+    assert!(old.join("evorag.redb").is_file());
+    let now = now.seen.expect("checked again");
+    assert_ne!(now, seen);
+    // 見つからない古い根は、中身の無い消しかけがあっても、確かめずに処分したと記録しない。
+    let away = old.with_file_name("away");
+    std::fs::rename(&old, &away).expect("move it away");
+    let left = old.with_file_name(format!(
+        "{}.deleting-20261127T000000000Z",
+        old.file_name().expect("a name").to_string_lossy()
+    ));
+    std::fs::create_dir(&left).expect("an empty leftover");
+    core.command(dispose(now.clone()));
+    let Event::OldRootRejected {
+        error,
+        state: OldRootState::Kept(missing),
+    } = until(&mut rx, |e| matches!(e, Event::OldRootRejected { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(error.key, MessageKey::ResetAskOldMissing);
+    assert_eq!(missing.status, OldRootStatus::Missing);
+    std::fs::remove_dir_all(&left).expect("remove the leftover");
+    std::fs::rename(&away, &old).expect("put it back");
+    core.command(dispose(now));
     let ev = until(&mut rx, |e| {
         matches!(
             e,
@@ -643,6 +691,160 @@ async fn the_old_root_is_shown_refuses_forgets_and_is_disposed() {
     };
     core.shutdown().await;
     assert_eq!(state, OldRootState::Disposed);
+}
+
+/// 古い根が別の根に替わっていれば、処分を断る理由と次にすることを状態に入れ (忘れるの画面が開いたままになる)、フォルダを
+/// 手で消した後は、見つからない古い根として処分を記録できる (忘れるが止まり続けない)。
+///
+/// verifies: AC-FR-220-2 (コアの層: 断る理由と次にすること), 03 §10.2 (古い根の読み方)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_old_root_is_blocked_until_it_is_removed_by_hand() {
+    use evorag_types::api::{OldRootState, OldRootStatus};
+    let (_tmp, root, lock) = imported_fixture("v05-old-root-replaced");
+    let (core, mut rx, _) = Core::start_locked(
+        config(&root, RootFormat::V05),
+        Arc::new(cassette(0)),
+        Some(lock),
+    )
+    .await
+    .expect("start");
+    core.settle().await;
+    let mut old: Option<PathBuf> = None;
+    let mut hash = None;
+    for step in ["kept", "replaced", "removed"] {
+        match (step, &old) {
+            ("replaced", Some(p)) => {
+                evorag_store::testutil::raw_set_meta(p, "data_root.id", "another");
+            }
+            ("removed", Some(p)) => {
+                std::fs::remove_dir_all(p).expect("remove by hand");
+            }
+            _ => {}
+        }
+        core.command(Command::ShowOldRoot);
+        let Event::OldRootInfo {
+            state: OldRootState::Kept(notice),
+        } = until(&mut rx, |e| matches!(e, Event::OldRootInfo { .. })).await
+        else {
+            panic!("the old root is kept ({step})");
+        };
+        let keys: Vec<MessageKey> = notice.reasons.iter().map(|m| m.key).collect();
+        let want = match step {
+            "kept" => (OldRootStatus::Disposable, vec![]),
+            "replaced" => (
+                OldRootStatus::Blocked,
+                vec![
+                    MessageKey::ResetIdMismatch,
+                    MessageKey::ResetOldNextByHand,
+                    MessageKey::ResetOldNextMissing,
+                ],
+            ),
+            _ => (OldRootStatus::Missing, vec![]),
+        };
+        assert_eq!((notice.status, keys), want, "{step}");
+        hash = notice.seen;
+        if step == "kept" {
+            old = Some(PathBuf::from(&notice.path));
+        }
+    }
+    core.command(Command::DisposeOldRoot {
+        seen: hash.expect("the missing root was checked"),
+        missing_ok: true,
+        discard_added: None,
+    });
+    let ev = until(&mut rx, |e| {
+        matches!(
+            e,
+            Event::OldRootDisposed { .. } | Event::OldRootRejected { .. }
+        )
+    })
+    .await;
+    core.shutdown().await;
+    assert!(matches!(ev, Event::OldRootDisposed { .. }), "{ev:?}");
+}
+
+/// DB の壊れた古い根は、ジャーナルの会話が今の根にあるときだけ、数えられないものとして処分できる。手がかりを失えば、
+/// 処分を断って、v0.4 で開かずにフォルダごと写すことを示す。手がかりが戻れば、確かめた様子で処分できる。
+///
+/// verifies: AC-FR-220-2 (コアの層: DB の無い古い根を会話で見分ける), 03 §10.2 (古い根の読み方)
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_root_without_a_database_is_recognized_by_its_conversations() {
+    use evorag_types::api::{OldRootLines, OldRootState, OldRootStatus};
+    let (tmp, root, lock) = imported_fixture("v05-old-root-broken");
+    let (core, mut rx, _) = Core::start_locked(
+        config(&root, RootFormat::V05),
+        Arc::new(cassette(0)),
+        Some(lock),
+    )
+    .await
+    .expect("start");
+    core.settle().await;
+    let mut old: Option<PathBuf> = None;
+    let mut hash = None;
+    let mut seen = Vec::new();
+    for step in ["kept", "broken", "no journal", "journal"] {
+        if let Some(old) = &old {
+            let journal = old.join(evorag_store::JOURNAL_DIR);
+            let aside = tmp.path().join("journal-aside");
+            match step {
+                "broken" => {
+                    // 中の退避の ID は手がかりになるので、会話だけにする。
+                    let _ = std::fs::remove_dir_all(old.join("backups"));
+                    std::fs::write(old.join(evorag_store::DB_FILE), b"not a database")
+                        .expect("damage");
+                }
+                "no journal" => std::fs::rename(&journal, &aside).expect("move the journal"),
+                _ => std::fs::rename(&aside, &journal).expect("move it back"),
+            }
+        }
+        core.command(Command::ShowOldRoot);
+        let Event::OldRootInfo {
+            state: OldRootState::Kept(notice),
+        } = until(&mut rx, |e| matches!(e, Event::OldRootInfo { .. })).await
+        else {
+            panic!("the old root is kept ({step})");
+        };
+        let keys: Vec<MessageKey> = notice.reasons.iter().map(|m| m.key).collect();
+        old.get_or_insert_with(|| PathBuf::from(&notice.path));
+        hash = notice.seen;
+        seen.push((notice.status, keys));
+    }
+    let added = match seen[1].0 {
+        OldRootStatus::Changed { added } => added,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(added.lines, OldRootLines::NoDatabase);
+    assert_eq!(
+        seen,
+        [
+            (OldRootStatus::Disposable, vec![]),
+            (OldRootStatus::Changed { added }, vec![]),
+            (
+                OldRootStatus::Blocked,
+                vec![
+                    MessageKey::ResetOldUnconfirmed,
+                    MessageKey::ResetOldNextNoDatabase,
+                    MessageKey::ResetOldNextMissing
+                ]
+            ),
+            (OldRootStatus::Changed { added }, vec![]),
+        ]
+    );
+    core.command(Command::DisposeOldRoot {
+        seen: hash.expect("the root was checked"),
+        missing_ok: false,
+        discard_added: Some(added),
+    });
+    let ev = until(&mut rx, |e| {
+        matches!(
+            e,
+            Event::OldRootDisposed { .. } | Event::OldRootRejected { .. }
+        )
+    })
+    .await;
+    core.shutdown().await;
+    assert!(matches!(ev, Event::OldRootDisposed { .. }), "{ev:?}");
+    assert!(!old.expect("a path").exists());
 }
 
 /// 読むだけで開いた v0.5 の根の報告 (`doctor` と同じ求め方、03 §10)。
