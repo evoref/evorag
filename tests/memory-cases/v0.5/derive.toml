@@ -1232,3 +1232,56 @@ op = { kind = "derive" }
 expect = { units = [
   { aspect = "hobby", value = "chess", state = "Live", anchors = ["a1"] },
 ], counts = { mood_from_correction = 0, polarity = 2, applied = 0, not_correction = 1 }, not_live = ["self/hobby=tennis", "self/age=31"] }
+
+[[case]]
+id = "DR33"
+title = "訂正の発話は、許しの付かない候補が置き換えたときも、型が 2 つの文にまたがるときも、置き換えられた古い値の根拠になる (英語と日本語)"
+spec = "04 §5.3 の「終えた発言の根拠」"
+stage = "M5.3"
+note = "2 件の候補のうち old のある方が先に置き換えるので、訂正の許しは使われず no_effect と数える。根拠の文は FG63 と単位の試験で確かめる"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-09-08T10:00:00Z", text = "My name is Ken." } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-09-09T10:00:00Z", text = "My name is Kenji, not Ken." } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["introduction"], units = [
+  { sentence = 1, aspect = "name", value = "Ken" },
+  { sentence = 2, aspect = "name", value = "Kenji", old = "Ken" },
+  { sentence = 2, aspect = "name", value = "Kenji" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-09-10T10:00:00Z", text = "趣味は将棋です。" } # 1
+[[case.step]]
+turn = { id = "b3", session = "B", at = "2026-09-11T10:00:00Z", text = "趣味は将棋じゃなくて囲碁です。" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1", "b3"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["趣味"], units = [
+  { sentence = 1, aspect = "hobby", value = "将棋" },
+  { sentence = 2, aspect = "hobby", value = "囲碁" },
+  { sentence = 2, aspect = "hobby", value = "囲碁", old = "将棋" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "c1", session = "C", at = "2026-09-12T10:00:00Z", text = "私は霧ヶ丘に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "c3", session = "C", at = "2026-09-13T10:00:00Z", text = "白樺台です。霧ヶ丘ではありません。" } # 2, 3。訂正の候補 1
+[[case.step]]
+segment = { name = "S3", pairs = ["c1", "c3"] }
+[[case.step]]
+ledger = { name = "L3", seg = "S3", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "霧ヶ丘" },
+  { sentence = 2, aspect = "residence", value = "白樺台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "name", value = "Ken", state = "Superseded", by = "Kenji", anchors = ["a1", "a3"] },
+  { aspect = "name", value = "Kenji", state = "Live", anchors = ["a3"] },
+  { aspect = "hobby", value = "将棋", state = "Superseded", by = "囲碁", anchors = ["b1", "b3"] },
+  { aspect = "hobby", value = "囲碁", state = "Live", anchors = ["b3"] },
+  { aspect = "residence", value = "霧ヶ丘", state = "Superseded", by = "白樺台", anchors = ["c1", "c3"] },
+  { aspect = "residence", value = "白樺台", state = "Live", anchors = ["c3"] },
+], counts = { applied = 1, no_effect = 2 } }

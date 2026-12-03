@@ -1623,3 +1623,164 @@ expect = { units = [], turns = [
   { id = "a1", text = "誕生日は[伏せ字]です。", rev = 1 },
   { id = "b1", text = "誕生日は [伏せ字]だよ。", rev = 1 },
 ] }
+
+[[case]]
+id = "FG61"
+title = "同じ新しい値の 2 つの候補のうち訂正の許しの付かない方が置き換えても、古い値だけを忘れると訂正の発話の古い値も伏せる (英語)"
+spec = "04 §5.3 の「終えた発言の根拠」、§7.1"
+ac = ["AC-FR-317-1", "AC-FR-318-1"]
+stage = "M5.4"
+lang = "en"
+modes = ["redact", "keep"]
+note = "2026-12-03 に見つけた抜け。古い値だけを忘れるために、戻すで今の値にしてから忘れる (履歴の行には /forget を当てられない)。伏せ字にしないときに Toma の単位が消えるのは、[非表示] の範囲を持つ発話では訂正の型を見ないので、関門 3b (polarity) が落とすため (04 §5.2)"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-10-06T10:00:00Z", text = "My name is Ken." } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-10-06T10:01:00Z", text = "My name is Toma, not Ken." } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["introduction"], units = [
+  { sentence = 1, aspect = "name", value = "Ken" },
+  { sentence = 2, aspect = "name", value = "Toma" },
+  { sentence = 2, aspect = "name", value = "Toma", old = "Ken" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "name", value = "Ken", state = "Superseded", by = "Toma", anchors = ["a1", "a3"] },
+  { aspect = "name", value = "Toma", state = "Live", anchors = ["a3"] },
+] }
+[[case.step]]
+op = { kind = "revert", target = { aspect = "name", value = "Ken" } }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "name", value = "Ken" } }
+[[case.step]]
+expect = { mode = "redact", units = [
+  { aspect = "name", value = "Toma", state = "Superseded", by = "(none)", anchors = ["a3"] },
+], profile = [] }
+[[case.step]]
+expect = { mode = "redact", turns = [
+  { id = "a1", text = "My name is [redacted].", rev = 1 },
+  { id = "a3", text = "My name is Toma, not [redacted].", rev = 1 },
+] }
+[[case.step]]
+expect = { mode = "keep", units = [], recall = [
+  { turn = "a3", text = "My name is Toma, not [hidden]." },
+] }
+
+[[case]]
+id = "FG62"
+title = "同じ新しい値の 2 つの候補のうち訂正の許しの付かない方が置き換えても、古い値だけを忘れると訂正の発話の古い値も伏せる (日本語)"
+spec = "04 §5.3 の「終えた発言の根拠」、§7.1"
+ac = ["AC-FR-317-1", "AC-FR-318-1"]
+stage = "M5.4"
+modes = ["redact", "keep"]
+note = "2026-12-03 に見つけた抜け。古い値だけを忘れるために、戻すで今の値にしてから忘れる (履歴の行には /forget を当てられない)"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-10-07T10:00:00Z", text = "私は霧ヶ丘に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-10-07T10:01:00Z", text = "私は霧ヶ丘じゃなくて白樺台に住んでいます。" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "霧ヶ丘" },
+  { sentence = 2, aspect = "residence", value = "白樺台", old = "霧ヶ丘" },
+  { sentence = 2, aspect = "residence", value = "白樺台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧ヶ丘", state = "Superseded", by = "白樺台", anchors = ["a1", "a3"] },
+  { aspect = "residence", value = "白樺台", state = "Live", anchors = ["a3"] },
+] }
+[[case.step]]
+op = { kind = "revert", target = { aspect = "residence", value = "霧ヶ丘" } }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "霧ヶ丘" } }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "白樺台", state = "Superseded", by = "(none)", anchors = ["a3"] },
+], profile = [] }
+[[case.step]]
+expect = { mode = "redact", turns = [
+  { id = "a1", text = "私は[伏せ字]に住んでいます。", rev = 1 },
+  { id = "a3", text = "私は[伏せ字]じゃなくて白樺台に住んでいます。", rev = 1 },
+] }
+[[case.step]]
+expect = { mode = "keep", recall = [
+  { turn = "a3", text = "私は[非表示]じゃなくて白樺台に住んでいます。" },
+] }
+
+[[case]]
+id = "FG63"
+title = "型が 2 つの文にまたがる訂正でも、private は古い値だけを伏せて新しい値の文を残し、忘れると訂正の発話の古い値も伏せる (日本語と英語)"
+spec = "04 §5.3 の「終えた発言の根拠」、§7.1、§7.5 の想起での private"
+ac = ["AC-FR-317-1", "AC-FR-318-1"]
+stage = "M5.4"
+modes = ["redact", "keep"]
+note = "2026-12-03 に見つけた抜け。英語の型は文の区切りをまたがないが、文番号の文は空白の無い ! で切れる"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-10-08T10:00:00Z", text = "私は霧ヶ丘に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-10-08T10:01:00Z", text = "霧ヶ丘ではありません。白樺台に住んでいます。" } # 2, 3。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "霧ヶ丘" },
+  { sentence = 3, aspect = "residence", value = "白樺台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-10-09T10:00:00Z", text = "I play chess." } # 1
+[[case.step]]
+turn = { id = "b3", session = "B", at = "2026-10-09T10:01:00Z", text = "It's tennis!not chess." } # 2, 3。訂正の候補 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1", "b3"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["hobby"], units = [
+  { sentence = 1, aspect = "hobby", value = "chess" },
+  { sentence = 2, aspect = "hobby", value = "tennis" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧ヶ丘", state = "Superseded", by = "白樺台", anchors = ["a1", "a3"] },
+  { aspect = "residence", value = "白樺台", state = "Live", anchors = ["a3"] },
+  { aspect = "hobby", value = "chess", state = "Superseded", by = "tennis", anchors = ["b1", "b3"] },
+  { aspect = "hobby", value = "tennis", state = "Live", anchors = ["b3"] },
+] }
+[[case.step]]
+op = { kind = "revert", target = { aspect = "residence", value = "霧ヶ丘" } }
+[[case.step]]
+op = { kind = "private", name = "P1", target = { aspect = "residence", value = "霧ヶ丘" } }
+[[case.step]]
+expect = { recall = [
+  { turn = "a3", text = "[非表示]ではありません。白樺台に住んでいます。" },
+] }
+[[case.step]]
+op = { kind = "private_off", target = { aspect = "residence", value = "霧ヶ丘" } }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "霧ヶ丘" } }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "hobby", value = "tennis" }, history = true }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "白樺台", state = "Superseded", by = "(none)", anchors = ["a3"] },
+], profile = [] }
+[[case.step]]
+expect = { mode = "redact", turns = [
+  { id = "a1", text = "私は[伏せ字]に住んでいます。", rev = 1 },
+  { id = "a3", text = "[伏せ字]ではありません。白樺台に住んでいます。", rev = 1 },
+  { id = "b1", text = "I play [伏せ字].", rev = 1 },
+  { id = "b3", text = "It's [伏せ字]!not [伏せ字].", rev = 1 },
+] }
+[[case.step]]
+expect = { mode = "keep", recall = [
+  { turn = "a3", text = "[非表示]ではありません。白樺台に住んでいます。" },
+  { turn = "b3", text = "It's [非表示]!not [非表示]." },
+] }

@@ -13,7 +13,7 @@ use super::{Cand, Inputs, Speaker};
 use crate::apply::ValueKeys;
 use crate::b3::{About, Passed, Recorded, SELF, correction_context, quoted};
 use crate::corrections::{fixed_regions, hole_is_value, trim_separators};
-use crate::ledger::{ByteRange, CorrInput, LedgerVerdict};
+use crate::ledger::{ByteRange, CorrInput, LedgerVerdict, SentenceSpan};
 use crate::value_key::normalize_v1;
 
 /// 訂正の関門と単位への効き方で数える理由 (04 §6 の括弧の中の名前と、効き方の結果)。並びは当てる順。
@@ -94,6 +94,8 @@ pub(super) struct Prepared {
     pub new_range: ByteRange,
     /// 古い値 (`{old}` の穴の全体の保存した本文の部分文字列)。
     pub old: Recorded,
+    /// 古い値が掛かる、台帳の文番号の文の範囲 (古い値の根拠の文、04 §5.3 の「終えた発言の根拠」)。
+    pub old_sentence: ByteRange,
     /// 穴が主題の語句で始まるときの、その後ろの古い値と主題の語句 (04 §6 の「主題の語句」。畳みは穴の全体を先に
     /// 試す)。
     pub old_topic: Option<Topic>,
@@ -147,13 +149,27 @@ fn to_range(r: ByteRange) -> Range<usize> {
     usize::try_from(r.start).unwrap_or(usize::MAX)..usize::try_from(r.end).unwrap_or(usize::MAX)
 }
 
-/// 畳みの前の関門 (1・2・3・3x・5 と `forgotten`) を当てる (04 §6)。`corr` は判定の `id` で引いた候補、`cands` は
-/// 同じ台帳の、関門を通った単位の候補 (畳みの候補の番号と組。入力の順)、`dropped` は同じ台帳の、関門 1〜7 を通った
-/// (手がかりを待つ候補を含む) が関門 8 で捨てた候補。通れば `Ok(Some)`、古い値の穴の無い型は `Ok(None)` (単位を
+/// 台帳の文番号の文 `sentences` のうち、訂正 `corr` のターンの範囲 `at` が掛かるものをつないだ範囲 (無ければ `at`)。
+fn sentence_of(sentences: &[SentenceSpan], corr: &CorrInput, at: ByteRange) -> ByteRange {
+    sentences
+        .iter()
+        .filter(|s| {
+            s.turn == corr.turn && s.rev == corr.rev && s.start < at.end && at.start < s.end
+        })
+        .fold(at, |a, s| ByteRange {
+            start: a.start.min(s.start),
+            end: a.end.max(s.end),
+        })
+}
+
+/// 畳みの前の関門 (1・2・3・3x・5 と `forgotten`) を当てる (04 §6)。`corr` は判定の `id` で引いた候補、`sentences` は
+/// 同じ台帳の文番号の文、`cands` は同じ台帳の、関門を通った単位の候補 (畳みの候補の番号と組。入力の順)、`dropped` は
+/// 同じ台帳の、関門 1〜7 を通った (手がかりを待つ候補を含む) が関門 8 で捨てた候補。通れば `Ok(Some)`、古い値の穴の無い型は `Ok(None)` (単位を
 /// 変えない訂正)、外れれば最初に外れた理由。新しい値の候補が関門 8 で捨てた候補にしか無ければ `forgotten`。
 pub(super) fn prepare(
     inputs: &Inputs<'_>,
     corr: &CorrInput,
+    sentences: &[SentenceSpan],
     verdict: LedgerVerdict,
     cands: &[(usize, &Cand)],
     dropped: &[&Cand],
@@ -309,6 +325,7 @@ pub(super) fn prepare(
         turn: corr.turn,
         rev: corr.rev,
         new_range,
+        old_sentence: sentence_of(sentences, corr, old.range),
         old,
         old_topic,
         cands: directed.iter().map(|(i, _)| *i).collect(),

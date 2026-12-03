@@ -320,7 +320,7 @@ enum Old<'t> {
 struct Authorized {
     /// 置き換える今の値の単位。
     target: Id,
-    /// 訂正の発話の中で古い値に一致した範囲 (置き換えた単位の根拠、種類 `corrected`)。
+    /// 訂正の発話の中で古い値に一致した範囲 (置き換えられた単位の根拠、種類 `corrected`)。
     old: Anchor,
 }
 
@@ -563,7 +563,28 @@ impl<'f> Folder<'f> {
         u.count_from = None;
     }
 
+    /// 単位 `i` を、位置 `at` で `Superseded` にする。ターン `at` の候補の単位 `by` が置き換えたなら、そのターンの
+    /// 訂正の許しの相手だった単位に、訂正の古い値の範囲を根拠 (`corrected`) として足す (許しの付いた候補が置き換えたかは
+    /// 問わない。04 §5.3 の「終えた発言の根拠」)。
     fn supersede(&mut self, i: usize, by: Option<Id>, at: Id) {
+        if by.is_some() {
+            let target = self.units[i].id;
+            let olds: Vec<Anchor> = self
+                .authorized
+                .values()
+                .filter(|a| a.target == target && a.old.turn == at)
+                .map(|a| a.old.clone())
+                .collect();
+            for anchor in olds {
+                self.push_anchor(
+                    i,
+                    FoldAnchor {
+                        anchor,
+                        long: false,
+                    },
+                );
+            }
+        }
         let u = &mut self.units[i];
         u.state = Some(UnitState::Superseded);
         u.against = None;
@@ -601,27 +622,19 @@ impl<'f> Folder<'f> {
         }
     }
 
-    /// 今の値 `o` を、候補 `ci` の単位 `n` で置き換える。許し `auth` があれば、訂正の古い値の範囲を `o` の根拠
-    /// (`corrected`) に足し、許しを使ったとして数える。
+    /// 今の値 `o` を、候補 `ci` の単位 `n` で置き換える。許し `auth` があれば、許しを使ったとして数える。
     fn replace(&mut self, ci: usize, o: usize, n: usize, at: Id, auth: Option<&Authorized>) {
         self.make_live(Some(o), n, at);
-        self.used_auth(ci, o, auth);
+        if auth.is_some() {
+            self.used_auth(ci);
+        }
         self.note(FoldNote::Replaced);
     }
 
-    /// 許しで今の値 `o` を置き換えたとき (04 §5.3 の「終えた発言の根拠」)。
-    fn used_auth(&mut self, ci: usize, o: usize, auth: Option<&Authorized>) {
-        if let Some(a) = auth {
-            self.push_anchor(
-                o,
-                FoldAnchor {
-                    anchor: a.old.clone(),
-                    long: false,
-                },
-            );
-            self.authorized.remove(&ci);
-            self.count_correction(CorrectionReason::Applied);
-        }
+    /// 候補 `ci` の許しを、置き換えに使ったとして数える。
+    fn used_auth(&mut self, ci: usize) {
+        self.authorized.remove(&ci);
+        self.count_correction(CorrectionReason::Applied);
     }
 
     /// 単値の属性で、`Contested` の値 `i` が言い直されていれば今の値にする (04 §5.3)。
@@ -933,9 +946,9 @@ impl<'f> Folder<'f> {
         let auth = if c.long {
             None
         } else {
-            self.authorized.get(&ci).cloned().and_then(|a| {
+            self.authorized.get(&ci).and_then(|a| {
                 let t = *self.by_id.get(&a.target)?;
-                live_other(self, t).then_some((t, a))
+                live_other(self, t).then_some(t)
             })
         };
         if let Some(s) = existing
@@ -943,10 +956,10 @@ impl<'f> Folder<'f> {
         {
             self.add_anchor(s, c, AnchorKind::Said);
             self.units[s].tense = UnitTense::Current;
-            if let Some((t, a)) = auth {
+            if let Some(t) = auth {
                 let by = self.units[s].id;
                 self.supersede(t, Some(by), at);
-                self.used_auth(ci, t, Some(&a));
+                self.used_auth(ci);
                 self.note(FoldNote::Replaced);
             } else {
                 self.note(FoldNote::Merged);
@@ -966,10 +979,7 @@ impl<'f> Folder<'f> {
                 .collect();
             (hits.len() == 1).then(|| hits[0])
         };
-        let target = match auth {
-            Some((t, a)) => Some((t, Some(a))),
-            None => by_old().map(|t| (t, None)),
-        };
+        let target = auth.or_else(by_old);
         let n = if let Some(s) = existing {
             self.add_anchor(s, c, AnchorKind::Said);
             self.units[s].tense = UnitTense::Current;
@@ -979,12 +989,14 @@ impl<'f> Folder<'f> {
         } else {
             self.push(c, UnitTense::Current, Some(UnitState::Live))
         };
-        if let Some((t, a)) = target
+        if let Some(t) = target
             && t != n
         {
             let by = self.units[n].id;
             self.supersede(t, Some(by), at);
-            self.used_auth(ci, t, a.as_ref());
+            if auth.is_some() {
+                self.used_auth(ci);
+            }
             self.note(FoldNote::Replaced);
         }
     }
@@ -1088,14 +1100,13 @@ impl<'f> Folder<'f> {
                     }
             })
             .ok_or(CorrectionReason::NoEffect)?;
-        let c = &cands[ci];
         let anchor = Anchor {
             turn: p.turn,
             rev: p.rev,
             start: old.range.start,
             end: old.range.end,
-            s_start: c.passed.sentence.start,
-            s_end: c.passed.sentence.end,
+            s_start: p.old_sentence.start,
+            s_end: p.old_sentence.end,
             kind: AnchorKind::Corrected,
             when: None,
         };

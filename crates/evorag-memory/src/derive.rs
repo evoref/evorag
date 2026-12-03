@@ -559,7 +559,14 @@ pub fn derive(inputs: &Inputs<'_>, cache: &mut GateCache) -> Derived {
                     .or_default() += 1;
                 continue;
             };
-            match correct::prepare(inputs, corr, v.verdict, &ledger_cands, &dropped) {
+            match correct::prepare(
+                inputs,
+                corr,
+                &body.sentences,
+                v.verdict,
+                &ledger_cands,
+                &dropped,
+            ) {
                 Ok(Some(mut p)) => {
                     let context = contexts
                         .entry(p.turn)
