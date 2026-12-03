@@ -106,7 +106,9 @@ impl TempCopyDir {
 impl Drop for TempCopyDir {
     fn drop(&mut self) {
         drop(self.marker.take());
-        let _ = std::fs::remove_dir_all(&self.path);
+        // ほかのプロセス (ウイルス対策のソフトや、同時に片付けている evorag) が一瞬掴んでいても、会話を含む写しを次の
+        // 起動まで残さないように、短く試し直す。
+        let _ = crate::import_v04::remove_dir_retry(&self.path);
     }
 }
 
@@ -672,5 +674,31 @@ mod tests {
             remove_leftovers_in(&base.path().join("absent")),
             Cleanup::default()
         );
+    }
+
+    /// 写しのファイルをほかが一瞬掴んでいても (Windows の共有の違反)、落とすときに試し直して消す。
+    #[cfg(windows)]
+    #[test]
+    fn dropping_a_copy_waits_for_a_file_held_for_a_moment() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let base = crate::testutil::TempDir::new("temp-copy-held");
+        let root = crate::testutil::TempDir::new("temp-copy-held-root");
+        let dir = TempCopyDir::create_in(base.path(), CopyKind::Deep, root.path()).expect("a copy");
+        let path = dir.path().to_path_buf();
+        let file = path.join("evorag.redb");
+        std::fs::write(&file, b"x").expect("write");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .expect("hold the file");
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        drop(dir);
+        holder.join().expect("the holder");
+        assert!(!path.exists());
     }
 }
