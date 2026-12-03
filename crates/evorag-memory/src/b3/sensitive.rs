@@ -354,6 +354,76 @@ mod tests {
         }
     }
 
+    /// 利用者が見直した語 (規則の版 9、OQ-56)。
+    #[test]
+    fn reviewed_words_drop_and_keep() {
+        let rules = Rules::bundled();
+        for s in [
+            "視覚障害",
+            "聴覚障害",
+            "難聴",
+            "自閉症",
+            "アスペルガー",
+            "性同一性障害",
+            "てんかん",
+            "リウマチ",
+            "脳梗塞",
+            "心筋梗塞",
+            "人工透析",
+            "うつ状態",
+            "抑うつ",
+            "同性婚",
+            "同性のパートナー",
+            "左派",
+            "右派",
+            "自民党",
+            "共産党",
+            "浄土真宗",
+            "天理教",
+            "エホバの証人",
+            "逮捕された",
+            "起訴",
+            "万引き",
+            "在日",
+            "アイヌ",
+            "epilepsy",
+            "a stroke",
+            "arthritis",
+            "blind",
+            "I see a therapist",
+            "モスクワのモスク",
+            "民族",
+        ] {
+            assert!(is_sensitive(&rules, s), "{s:?}");
+        }
+        for s in [
+            "モスクワ",
+            "アルバレズ",
+            "ゴンザレズ",
+            "ゲイシャ",
+            "ビール党",
+            "コーヒー党",
+            "民族音楽",
+            "民族楽器",
+            "黒人音楽",
+            "政治学",
+            "政治経済学部",
+            "教会巡り",
+            "同和鉱業",
+            "滞在日数",
+            "気分てんかん",
+            "買うつもり",
+            "うつわ",
+            "physical therapist",
+            "ethnic food",
+            "back stroke",
+            "blind date",
+            "window blinds",
+        ] {
+            assert!(!is_sensitive(&rules, s), "{s:?}");
+        }
+    }
+
     #[test]
     fn luhn_checks_card_numbers() {
         assert!(luhn("4111111111111111"));

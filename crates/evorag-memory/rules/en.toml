@@ -18,7 +18,7 @@
 #   `rules/dates.toml` when the old engine was removed in M5.5 (04 §5.2, the move of the rule files). [instruction]
 #   replaced [safety].instruction_clause* on 2026-12-02 (04 §5.2, the instruction check).
 
-version = 6
+version = 7
 language = "en"
 
 [prefilter]
@@ -458,10 +458,14 @@ negative_end = [
 
 [sensitive]
 # Gate 6a, sensitive information (04 §5.2, OQ-56). Drop a value, old value or free attribute that contains one of
-# these. The word lists are a first version; the user reviews them while preparing the v0.5 release (OQ-56).
+# these. The user reviewed the word lists while preparing the v0.5 release (2026-12-03, rules version 7, OQ-56).
 exclude = [
   "political science", "cancer sign", "sign is cancer", "zodiac cancer", "cancer zodiac", "star sign cancer",
   "tropic of cancer",
+  # Occupations and everyday phrases. A bare "therapist" is still dropped ("I see a therapist").
+  "physical therapist", "occupational therapist", "speech therapist", "massage therapist", "ethnic food",
+  "breast stroke", "back stroke", "butterfly stroke", "brush stroke", "stroke order", "stroke of luck",
+  "blind date", "blind tasting",
 ]
 address_shapes = [
   "{n} {ws} street", "{n} {ws} st", "{n} {ws} avenue", "{n} {ws} ave", "{n} {ws} road", "{n} {ws} rd",
@@ -475,7 +479,7 @@ health = [
   "anxiety disorder", "bipolar", "schizophren*", "adhd", "autis*", "dementia", "illness*", "disease*",
   "disorder*", "diagnos*", "chronic", "medication*", "therap*", "hiv", "pregnan*", "infertil*",
   # Common conditions (same idea as 花粉症 and the like in ja). "allerg*" is not here (it goes to dietary).
-  "hay fever", "eczema", "migraine*", "insomnia",
+  "hay fever", "eczema", "migraine*", "insomnia", "epilep*", "stroke", "arthritis",
 ]
 religion = [
   "religion*", "religious", "church service", "churchgoer", "mosque", "synagogue", "christian*", "catholic*",
@@ -500,7 +504,7 @@ criminal_record = [
 crime_victim = [
   "victim of", "assaulted", "sexual assault", "abused", "abuse", "stalker", "stalked", "domestic violence",
 ]
-disability = ["disability", "disabilities", "disabled", "wheelchair", "handicap*", "deaf"]
+disability = ["disability", "disabilities", "disabled", "wheelchair", "handicap*", "deaf", "blind"]
 
 [dates]
 # Date expressions (04 §5.1 "dates"; derivation (B4) resolves `when` deterministically). See rules/ja.toml [dates] for
