@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-05
+
 会話から覚えることを、作り直した仕組みで整理する版。会話を区切りごとに 1 度だけ llama-server に整理させ、そこから覚えている値・出来事・プロファイルを、決まった規則で導く。データの形式が 0.5 に変わり、v0.4 のデータ根はそのままでは開けない。最初の起動で、新しいデータ根へ取り込む。v0.4.0 からは `evorag update apply` で更新できる。v0.3 以前からは、先に v0.4.0 へ更新して一度起動してから更新してください。
 
 ### 互換性の無い変更 (v0.4 からの移り方)
@@ -214,7 +216,9 @@
 - ログを状態のフォルダの `logs\` に書く (7 日分)。会話の本文や API キーは書かない。
 - 以前の会話の中に紛れ込ませた指示に従わないよう、引用の扱いをシステムプロンプトで指示する。
 
-[Unreleased]: https://github.com/evoref/evorag/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/evoref/evorag/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/evoref/evorag/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/evoref/evorag/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/evoref/evorag/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/evoref/evorag/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/evoref/evorag/compare/v0.1.1...v0.1.2
