@@ -104,7 +104,8 @@ fn tuning() -> RecallTuning {
 }
 
 /// 想起の作りの版 (観測値の `versions`、05 §3.6)。選び方・窓・予算を変えたら上げる。
-pub(crate) const RECALL_VERSION: &str = "0.4.0";
+/// 0.5.0: 検索の鍵を、ノートと事実から区切りと単位に替えた。
+pub(crate) const RECALL_VERSION: &str = "0.5.0";
 
 /// 索引の置き場所 (05 §2.3)。v0.2 はチャンクを単位にした `chunk-lex/`。
 pub fn index_dir(data_root: &std::path::Path) -> std::path::PathBuf {
