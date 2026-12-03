@@ -290,13 +290,35 @@ message_keys! {
     UiOldRootDisposable => "ui.old_root.disposable",
     /// 前の処分が途中で止まっている (`*.deleting-*`)。
     UiOldRootResume => "ui.old_root.resume",
+    /// 取り込みの後に v0.4 で記録を足した (消すと一緒に消える、03 §10.2 の「足した古い根」)。引数: `added`
+    /// (`reset.added_lines` か `reset.added_uncountable` の文言)。
+    UiOldRootChanged => "ui.old_root.changed",
+    /// 足した記録も消すことを確かめる段に進む、Enter の選択。引数: `word` (次に打つ語)。
+    UiOldRootChoiceChanged => "ui.old_root.choice_changed",
+    /// 見つからない古い根の、外の退避も消すことを確かめる段に進む、Enter の選択。引数: `word` (次に打つ語)。
+    UiOldRootChoiceMissing => "ui.old_root.choice_missing",
+    /// 見つからない古い根の重ねた確かめ。引数: `word`。
+    UiOldRootConfirmMissing => "ui.old_root.confirm_missing",
+    /// 古い根の今の様子を照会している (まだ処分を送れない)。
+    UiOldRootChecking => "ui.old_root.checking",
+    /// 重ねた確かめ (語を打って Enter で、足した記録も含めて消す)。引数: `word`。
+    UiOldRootConfirmChanged => "ui.old_root.confirm_changed",
+    /// 打った語が違うので消していない。引数: `word`。
+    UiOldRootTypedMismatch => "ui.old_root.typed_mismatch",
     UiOldRootChoiceForget => "ui.old_root.choice_forget",
+    /// 処分できないときに、もう一度確かめる (照会し直す) Enter の選択。
+    UiOldRootChoiceRetry => "ui.old_root.choice_retry",
+    /// 本文が窓に入りきらないときに、読み進めるキー。
+    UiOldRootScroll => "ui.old_root.scroll",
+    /// 処分を送ったのと同じキーが続いたので、次の確認で受けていない (07 §3 の「処分を送ったキー」)。
+    UiKeyHeld => "ui.key_held",
     UiOldRootChoiceDelete => "ui.old_root.choice_delete",
     UiOldRootChoiceCancel => "ui.old_root.choice_cancel",
-    UiOldRootChoiceClose => "ui.old_root.choice_close",
     UiOldRootDisposing => "ui.old_root.disposing",
     /// 引数: `n` (一緒に消した古い根の退避の数)。
     UiOldRootDisposed => "ui.old_root.disposed",
+    /// 古い根が見つからず、外の退避を消して処分を記録した。引数: `n` (消した退避の数)。
+    UiOldRootDisposedMissing => "ui.old_root.disposed_missing",
     /// 処分の後に、忘れるの見本を求め直した。
     UiOldRootThenForget => "ui.old_root.then_forget",
     /// 確認の画面を閉じたが、処分は続いている。
@@ -532,6 +554,8 @@ message_keys! {
     CliExportSkipped => "cli.export_skipped",
     /// 引数: `path`。
     CliExportNotEmpty => "cli.export_not_empty",
+    /// 出力先がデータ根の中にある (03 §11)。引数: `path`・`root`。
+    CliExportInsideDataRoot => "cli.export_inside_data_root",
     /// 取り込んでいないジャーナルの行があるので書き出さない (03 §11)。引数: `count`。
     CliExportRefusedJournal => "cli.export_refused_journal",
     /// 当て直しの済んでいない忘れるがあるので書き出さない (03 §11)。
@@ -1023,10 +1047,21 @@ message_keys! {
     ResetAskOldRoot => "reset.ask_old_root",
     /// `reset --old` の確認: 古い根がもう無い (外の退避を消して処分を記録するだけ)。引数: `path`。
     ResetAskOldMissing => "reset.ask_old_missing",
+    /// `reset --old` の確認: 古い根が無いまま続けると消す外の退避。引数: `dir`・`count`・`paths` (始めの 10 個)。画面でも
+    /// 使う。
+    ResetAskOldOutside => "reset.ask_old_outside",
+    /// `reset --old` の 2 つ目の問い: 古い根が無いまま、外の退避も消すか。引数: `count`。
+    ResetAskOldOutsideConfirm => "reset.ask_old_outside_confirm",
+    /// 古い根が無く、外の退避に取り込みより新しいものか読めないものがある。画面でも使う。
+    ResetAskOldOutsideNewer => "reset.ask_old_outside_newer",
     /// `reset` の確認: 前の reset の消しかけのフォルダの続きも消す。引数: `path`。
     ResetAskLeftover => "reset.ask_leftover",
     /// `reset` の確認: `storage.backup_dir` の中の、対象の根の退避も消す。引数: `dir`・`count`。
     ResetAskBackups => "reset.ask_backups",
+    /// `reset --old` の確認: 古い根の中の DB (退避と `broken/`) は、別の根のものも一緒に消える (03 §10.2 の「中の退避」)。
+    /// 引数: `count`・`others`。画面でも使う。
+    ResetAskOldInside => "reset.ask_old_inside",
+    ResetAskOldNewerBackups => "reset.ask_old_newer_backups",
     /// `reset` の確認: `storage.backup_dir` の中に、写しを修復しても読めない退避がある (どの根のものか分からないので
     /// 消さない、03 §10.2)。引数: `count`・`paths`。
     ResetAskUnreadableBackups => "reset.ask_unreadable_backups",
@@ -1034,6 +1069,65 @@ message_keys! {
     ResetUnreadableBackups => "reset.unreadable_backups",
     /// `reset --old` の確認: 取り込みの後に忘れた値が古い根に残っていること。引数: `forgets`・`excluded`。
     ResetAskOldForgets => "reset.ask_old_forgets",
+    /// `reset --old` の確認: 取り込みの後に v0.4 で記録を足した (消すと一緒に消える、03 §10.2 の「足した古い根」)。
+    /// 引数: `added` (`reset.added_lines` か `reset.added_uncountable` の文言)。
+    ResetAskOldChanged => "reset.ask_old_changed",
+    /// `reset --old` の確認: DB が無いか壊れていて、中の手がかりで古い根と確かめたもの (書き出せないので、フォルダごと
+    /// 写すことを示す、03 §10.2 の「足した古い根」)。画面でも使う。
+    ResetAskOldNoDatabase => "reset.ask_old_no_database",
+    /// `reset --old` の重ねた確認: 語を打たせる (`--yes` でも省かない)。引数: `word`。
+    ResetAskOldChangedConfirm => "reset.ask_old_changed_confirm",
+    /// 足した様子: 増えた行の数。引数: `lines`。
+    ResetAddedLines => "reset.added_lines",
+    /// 足した様子: 古い根の連番が減っていて、数えられない。
+    ResetAddedUncountable => "reset.added_uncountable",
+    /// 足した様子: 古い根の DB が無い・壊れていて、数えられない。
+    ResetAddedNoDatabase => "reset.added_no_database",
+    /// 足した様子: 古い根のジャーナルが無い・読めないので、数えられない。
+    ResetAddedNoJournal => "reset.added_no_journal",
+    /// 足した様子: 取り込みより新しい退避があり、数えられない。
+    ResetAddedNewerBackup => "reset.added_newer_backup",
+    /// 足した様子: 古い根が見つからず、外の退避に取り込みより新しいものか読めないものがある。
+    ResetAddedMissingRoot => "reset.added_missing_root",
+    /// 古い根の DB をほかが開いている・権限が無い (2)。引数: `path`。
+    ResetDbInUse => "reset.db_in_use",
+    /// DB を読むための写しを作れない (壊れたとはみなさない)。引数: `path`・`detail`。
+    ResetDbNotCopied => "reset.db_not_copied",
+    ResetDbUnreadable => "reset.db_unreadable",
+    /// 古い根の中に、evorag の作らないものがある。引数: `path`・`count`・`names`。
+    ResetOldForeign => "reset.old_foreign",
+    /// DB が無いか壊れていて、古い根だと示す手がかりも無い。引数: `path`。
+    ResetOldUnconfirmed => "reset.old_unconfirmed",
+    /// 確かめた後にファイルが足された・変わった。引数: `path`・`names`。
+    ResetChangedAfterCheck => "reset.changed_after_check",
+    /// 今の根が正しく閉じていないか壊れていて、`--old` を続けられない。引数: `root`。
+    ResetCurrentUnclean => "reset.current_unclean",
+    /// `reset` の確認: 今の根が正しく閉じていない。引数: `path`。
+    ResetAskUnclean => "reset.ask_unclean",
+    /// 古い根を処分できないときに、次にすること: ほかのプログラムを閉じてやり直す。引数: `path`。
+    ResetOldNext => "reset.old_next",
+    /// 次にすること: 一時のフォルダに空きを作る。引数: `path`。
+    ResetOldNextCopy => "reset.old_next_copy",
+    /// 次にすること: evorag の作らないものを外へ移す。引数: `path`。
+    ResetOldNextForeign => "reset.old_next_foreign",
+    /// 次にすること: 中身を確かめて手で消すか移す (別の根・マウントポイント・消しかけに見えないフォルダ)。引数: `path`。
+    ResetOldNextByHand => "reset.old_next_by_hand",
+    /// 次にすること: DB が無いか壊れている (v0.4 で開かず、残すならフォルダごと写す)。引数: `path`。
+    ResetOldNextNoDatabase => "reset.old_next_no_database",
+    /// 次にすること: 古い根がリンク。引数: `path`。
+    ResetOldNextLink => "reset.old_next_link",
+    /// 次にすること: 古い根の中の退避の置き場所の中身を移してから、設定を直す。引数: `path`・`dir`。
+    ResetOldNextMoveBackups => "reset.old_next_move_backups",
+    /// 次にすること: 重なるものがあるので、手で消さない。引数: `path`。
+    ResetOldNextOverlap => "reset.old_next_overlap",
+    /// 次にすること: 確かめた後に変わったので、確かめ直す。引数: `path`。
+    ResetOldNextAgain => "reset.old_next_again",
+    /// 次にすることの続き: 手で消せば、古い根が見つからないものとして続けられる。
+    ResetOldNextMissing => "reset.old_next_missing",
+    /// 次にすることの続き: 手で消しても、ほかに残るものがある。引数: `paths`。
+    ResetOldNextRest => "reset.old_next_rest",
+    /// 次にすることの続き: 見つからないものとして続けると、外の退避も消える。引数: `dir`。
+    ResetOldNextBackups => "reset.old_next_backups",
     /// `reset` の確認: 取り込みの前の古い根が残っている (一緒に消すことを勧める)。引数: `path`。
     ResetAskKeptOld => "reset.ask_kept_old",
     /// `reset` の確認: 消しかけの続きだけでなく、今のデータ根も消すこと。引数: `path`。
@@ -1050,6 +1144,10 @@ message_keys! {
     ResetDone => "reset.done",
     /// 古い根を消して処分を記録した。引数: `path`・`backups`。
     ResetDoneOld => "reset.done_old",
+    /// 古い根が見つからず、外の退避を消して処分を記録した。引数: `path`・`backups`。
+    ResetDoneOldMissing => "reset.done_old_missing",
+    /// 画面に示した古い根の様子と、処分の直前に調べたものが違う。
+    ResetStateChanged => "reset.state_changed",
     /// 消せないものが残った。引数: `paths`・`command`。
     ResetLeft => "reset.left",
     /// データ根でない。引数: `path`。
@@ -1064,12 +1162,15 @@ message_keys! {
     ResetOverlaps => "reset.overlaps",
     /// 対象がリンク。引数: `path`。
     ResetLink => "reset.link",
+    /// 古い根がリンク。引数: `path`・`to` (リンクの先)。
+    ResetOldLink => "reset.old_link",
     /// 対象がマウントポイント。引数: `path`。
     ResetMountPoint => "reset.mount_point",
-    /// 古い根が取り込みの後に使われた (手順の (0))。引数: `path`・`lines`。
+    /// 取り込みの後に古い根へ足した記録を消すことが、確かめられていない (手順の (0))。引数: `path`。
     ResetOldChanged => "reset.old_changed",
     /// 消しかけに見えないフォルダがある。引数: `path`。
     ResetUnknownLeftover => "reset.unknown_leftover",
+    ResetUnknownLeftoverNext => "reset.unknown_leftover_next",
     /// 改名の隙にほかのプロセスが開いた (2)。引数: `detail`。
     ResetRenameGap => "reset.rename_gap",
     /// 改名できなかった。引数: `detail`。
@@ -1084,6 +1185,8 @@ message_keys! {
     ResetOldParentMissing => "reset.old_parent_missing",
     /// 対象の中の退避の置き場所に、ほかの根の退避がある。引数: `path`・`dir`・`backup`。
     ResetBackupDirInside => "reset.backup_dir_inside",
+    /// 古い根の中の `backups` のほかの場所に、`storage.backup_dir` がある。引数: `path`・`dir`。
+    ResetBackupDirInsideOld => "reset.backup_dir_inside_old",
     /// 古い根を消したが、処分を記録できなかった。引数: `detail`。
     ResetMarkFailed => "reset.mark_failed",
     /// `doctor`: 今の根の reset の消しかけのフォルダが残っている。引数: `path`・`root`。

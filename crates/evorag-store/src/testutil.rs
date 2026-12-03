@@ -45,6 +45,12 @@ pub fn raw_hold_db(data_root: &Path) -> HeldDb {
     }
 }
 
+/// フォルダに、根 `id` の消しかけの印を書く (`reset` の改名の後に止まったフォルダを模す。03 §10.2。試験だけ)。
+pub fn raw_mark_deleting(dir: &Path, id: &str) {
+    let body = format!("{{\"v\":1,\"data_root_id\":\"{id}\"}}");
+    std::fs::write(dir.join(crate::reset::DELETING_MARK), body).expect("write the mark");
+}
+
 /// 表の 1 つも無い DB を作る (DB を作った後・最初のコミットの前に止まった根を模す。試験だけ)。
 pub fn raw_create_empty_db(data_root: &Path) {
     drop(redb::Database::create(data_root.join(crate::DB_FILE)).expect("create db"));

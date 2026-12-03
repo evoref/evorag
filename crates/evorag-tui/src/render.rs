@@ -44,6 +44,55 @@ fn hhmm(ms: i64) -> String {
     evorag_core::localtime::hhmm(ms)
 }
 
+/// 古い根の処分を求める窓: 本文 `body` を `scroll` 行飛ばして示し、`footer` (打つ欄と選択肢) を下端に固定する (07 §3)。
+/// 窓が低くて両方が入らないときは、下端の側を残す。
+fn old_root_dialog(
+    f: &mut Frame,
+    app: &App,
+    r: Rect,
+    title: MessageKey,
+    body: &str,
+    footer: &[String],
+    scroll: usize,
+) {
+    let (w, h) = (
+        usize::from(r.width.saturating_sub(2)),
+        usize::from(r.height.saturating_sub(2)),
+    );
+    let mut footer: Vec<String> = footer.iter().flat_map(|l| wrap(l, w)).collect();
+    footer.drain(..footer.len().saturating_sub(h));
+    let body = wrap(body, w);
+    // 本文と下端の欄の間に 1 行空ける (入りきらなければ、そこに読み進めるキーを示す)。
+    let rows = h.saturating_sub(footer.len() + 1);
+    let max = body.len().saturating_sub(rows);
+    app.ask_max_scroll.set(max);
+    let mut lines: Vec<Line> = body
+        .into_iter()
+        .skip(scroll.min(max))
+        .take(rows)
+        .map(Line::raw)
+        .collect();
+    if footer.len() < h {
+        lines.resize(rows, Line::raw(""));
+        lines.push(if max > 0 {
+            let hint = app.catalog.key(MessageKey::UiOldRootScroll);
+            Line::styled(hint, Style::new().add_modifier(Modifier::DIM))
+        } else {
+            Line::raw("")
+        });
+    }
+    lines.extend(footer.into_iter().map(Line::raw));
+    f.render_widget(Clear, r);
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::new()
+                .borders(Borders::ALL)
+                .title(format!(" {} ", app.catalog.key(title))),
+        ),
+        r,
+    );
+}
+
 fn header<'a>(app: &App, role: Role, time: Option<i64>, mark: Option<MessageKey>) -> Line<'a> {
     let who = match role {
         Role::User => app.catalog.key(MessageKey::UiYou),
@@ -540,32 +589,43 @@ pub fn draw(app: &App, f: &mut Frame) {
                 area.width.saturating_sub(4).min(100),
                 area.height.saturating_sub(2),
             );
-            f.render_widget(Clear, r);
-            f.render_widget(
-                Paragraph::new(app.forget_text(fc))
-                    .wrap(Wrap { trim: false })
-                    .scroll((u16::try_from(fc.scroll).unwrap_or(u16::MAX), 0))
-                    .block(
-                        Block::new()
-                            .borders(Borders::ALL)
-                            .title(format!(" {} ", app.catalog.key(MessageKey::UiForgetTitle))),
-                    ),
-                r,
-            );
+            if fc.old_root.is_some() {
+                old_root_dialog(
+                    f,
+                    app,
+                    r,
+                    MessageKey::UiForgetTitle,
+                    &app.forget_body(fc),
+                    &app.forget_footer(fc),
+                    fc.scroll,
+                );
+            } else {
+                f.render_widget(Clear, r);
+                f.render_widget(
+                    Paragraph::new(app.forget_text(fc))
+                        .wrap(Wrap { trim: false })
+                        .scroll((u16::try_from(fc.scroll).unwrap_or(u16::MAX), 0))
+                        .block(
+                            Block::new()
+                                .borders(Borders::ALL)
+                                .title(format!(" {} ", app.catalog.key(MessageKey::UiForgetTitle))),
+                        ),
+                    r,
+                );
+            }
         }
         Mode::ConfirmDeleteOldRoot(ask) => {
             // `/delete` の前に古い根の処分を求める (04 §7.1、07 §3)。
-            let r = centered(area, 78, 18);
-            f.render_widget(Clear, r);
-            f.render_widget(
-                Paragraph::new(app.old_root_text(ask))
-                    .wrap(Wrap { trim: false })
-                    .block(
-                        Block::new()
-                            .borders(Borders::ALL)
-                            .title(format!(" {} ", app.catalog.key(MessageKey::UiOldRootTitle))),
-                    ),
+            let r = centered(area, 78, area.height.saturating_sub(2).min(22));
+            old_root_dialog(
+                f,
+                app,
                 r,
+                MessageKey::UiOldRootTitle,
+                &app.old_root_body(ask, crate::old_root::OldRootThen::Delete)
+                    .join("\n"),
+                &app.old_root_footer(ask, crate::old_root::OldRootThen::Delete),
+                ask.scroll,
             );
         }
         Mode::ConfirmBroken { n } => {

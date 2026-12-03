@@ -42,6 +42,8 @@ pub enum Key {
     /// 出典の番号を選ぶ (07 §2.5)。
     Tab,
     Paste(String),
+    /// キーを離した (知らせの届く端末だけ。処分を送ったキーの見分けに使う、07 §3)。
+    Released(Box<Key>),
 }
 
 /// 画面からコアへ。
@@ -367,6 +369,10 @@ pub struct App {
     pub(crate) pending_broken: Option<usize>,
     /// `/delete` の前に古い根の状態を照会し、答えを待っている (答えで削除の確認か処分の問いを開く、04 §7.1)。
     pub(crate) delete_check: bool,
+    /// 古い根の処分を送ったキー。離すかほかのキーを押すまで、続けて開く確認では受けない (07 §3)。
+    pub(crate) sent_with: Option<Key>,
+    /// 古い根の問いの本文を読み進められる行の数 (描くたびに、窓の大きさから決める)。
+    pub(crate) ask_max_scroll: std::cell::Cell<usize>,
     /// イベントを受けて送る命令 (古い根の照会・処分の後の見本の求め直し)。`on_event` が返す。
     pub(crate) outbox: Vec<Action>,
 }
@@ -391,6 +397,8 @@ impl App {
             forget_pending: false,
             pending_broken: None,
             delete_check: false,
+            sent_with: None,
+            ask_max_scroll: std::cell::Cell::new(0),
             outbox: Vec::new(),
         }
     }
@@ -1590,17 +1598,57 @@ impl App {
     /// 1 回の読み取りの挿入として入力欄に入れる (長い一度の入力の見分け、04 §5.2)。束の中の Enter を改行にするのは
     /// 呼び手 ([`crate::run::fold_paste_burst`])。
     pub fn on_keys(&mut self, keys: Vec<Key>) -> Vec<Action> {
+        self.on_keys_held(keys, &[])
+    }
+
+    /// [`App::on_keys`] と同じ。`held` は、同じ位置のキーが押しっぱなしの繰り返しか (短ければ、残りは繰り返しで
+    /// ない)。確認の画面では、Enter と文字の繰り返しを捨てる (確かめずに次の段へ進まないため、07 §3。矢印などで読み
+    /// 進める操作は受ける)。画面は束の途中でも替わるので、キーごとに見る。
+    pub fn on_keys_held(&mut self, keys: Vec<Key>, held: &[bool]) -> Vec<Action> {
         self.reading = keys.iter().filter(|k| matches!(k, Key::Char(_))).count() >= 2;
         let mut actions = Vec::new();
-        for k in keys {
+        // 1 回の読み取りに文字と一緒に届いた Enter は、貼り付けの改行でありうるので、確かめの語を送らない。
+        let with_text = keys.iter().any(|k| matches!(k, Key::Char(_)));
+        for (i, k) in keys.into_iter().enumerate() {
+            if with_text && matches!(k, Key::Enter { .. }) && self.typing_old_root_word() {
+                continue;
+            }
+            if held.get(i) == Some(&true)
+                && self.confirming()
+                && matches!(k, Key::Enter { .. } | Key::Char(_))
+            {
+                continue;
+            }
             actions.extend(self.on_key(k));
         }
         self.reading = false;
         actions
     }
 
+    /// 確認の画面を開いているか (押しっぱなしの繰り返しを捨てる画面、07 §3)。
+    pub(crate) fn confirming(&self) -> bool {
+        matches!(
+            self.mode,
+            Mode::ConfirmDelete
+                | Mode::ConfirmDeleteOldRoot(_)
+                | Mode::ConfirmPrivate { .. }
+                | Mode::ConfirmPrivateOff { .. }
+                | Mode::ConfirmForget(_)
+                | Mode::ConfirmBroken { .. }
+        )
+    }
+
     /// キーを受ける。
     pub fn on_key(&mut self, key: Key) -> Vec<Action> {
+        if let Key::Released(k) = &key {
+            if self.sent_with.as_ref() == Some(&**k) {
+                self.sent_with = None;
+            }
+            return Vec::new();
+        }
+        if self.drops_sent_key(&key) {
+            return Vec::new();
+        }
         if key != Key::CtrlC {
             self.ctrl_c_armed = false;
         }
@@ -1662,9 +1710,10 @@ impl App {
             }
             Mode::ConfirmDelete => {
                 self.mode = Mode::Chat;
-                match key {
-                    Key::Char('y' | 'Y') => vec![Action::Command(Command::DeleteSession)],
-                    _ => Vec::new(),
+                if crate::old_root::is_yes(&key) {
+                    vec![Action::Command(Command::DeleteSession)]
+                } else {
+                    Vec::new()
                 }
             }
             Mode::Sessions { list, selected } => match key {
@@ -1822,6 +1871,8 @@ impl App {
             }
         }
         match key {
+            // `on_key` の頭で扱う。
+            Key::Released(_) => Vec::new(),
             Key::Tab => {
                 self.next_pick();
                 Vec::new()
@@ -2716,7 +2767,7 @@ mod tests {
     // 単位の一覧と単位への操作 (04 §7.1・§7.4〜§7.6、07 §3)。
 
     use evorag_types::api::{
-        ForgottenRef, OldRootNotice, OldRootStatus, PrivateHistoryValue, PrivateInfo,
+        ForgottenRef, OldRootLines, OldRootNotice, OldRootStatus, PrivateHistoryValue, PrivateInfo,
         UnitHistoryRow,
     };
 
@@ -2909,6 +2960,11 @@ mod tests {
             excluded_turns: 2,
             status,
             unreadable_backups: Vec::new(),
+            reasons: Vec::new(),
+            seen: Some(evorag_types::api::OldRootHash::new("seen".into())),
+            backup_dir: None,
+            outside_backups: Vec::new(),
+            inside: evorag_types::api::OldRootInside::default(),
         }
     }
 
@@ -3698,7 +3754,7 @@ mod tests {
         // 見本が古くなっていた: 新しい見本に置き換えて、もう一度 Enter を待つ。
         a.on_event(Event::UnitForgetRejected {
             error: evorag_types::Message::new(MessageKey::ForgetOutdated),
-            preview: Some(forget_preview(target.clone(), defaults, "h3")),
+            preview: Some(Box::new(forget_preview(target.clone(), defaults, "h3"))),
             list: None,
         });
         assert!(!confirm(&a).sending);
@@ -3860,11 +3916,568 @@ mod tests {
         assert!(a.notices.last().unwrap().contains("応答を生成している間"));
     }
 
+    /// 取り込みの後に足した古い根 (`lines` は増えた行の数。`None` は連番が減って数えられない)。
+    fn changed(lines: Option<u64>) -> OldRootStatus {
+        uncountable(lines.map_or(OldRootLines::WentBack, OldRootLines::Count))
+    }
+
+    fn uncountable(lines: OldRootLines) -> OldRootStatus {
+        OldRootStatus::Changed {
+            added: evorag_types::api::OldRootAdded {
+                lines,
+                last_seq: 100,
+                unfinished: false,
+            },
+        }
+    }
+
+    fn dispose(missing_ok: bool) -> Vec<Action> {
+        vec![Action::Command(Command::DisposeOldRoot {
+            seen: evorag_types::api::OldRootHash::new("seen".into()),
+            missing_ok,
+            discard_added: None,
+        })]
+    }
+
+    /// 端末が離した知らせを届けたとき。
+    fn release(a: &mut App, key: Key) {
+        assert!(a.on_key(Key::Released(Box::new(key))).is_empty());
+    }
+
+    /// 幅 `w`・高さ `h` の端末に描いた画面 (全角の 2 桁目の空白を除く)。
+    fn drawn_at(a: &App, w: u16, h: u16) -> String {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use unicode_width::UnicodeWidthStr;
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::render::draw(a, f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..h {
+            let mut x = 0;
+            while x < w {
+                let s = buf[(x, y)].symbol();
+                out.push_str(s);
+                x += u16::try_from(s.width().max(1)).unwrap();
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// 80×24 の端末で、長いパスと読めない退避があっても、打つ語を示す行・打つ欄・「Esc: やめる」が窓の下端に見える。
+    /// 本文は矢印で終わりまで読み進められ、戻せる。`/forget` の古い根の問いも同じ。
+    ///
+    /// verifies: AC-FR-220-2 (画面の層: 打つ欄が見える), 07 §3 (窓の下端に固定)
+    #[test]
+    fn the_old_root_ask_keeps_the_typed_word_in_sight() {
+        let mut kept = old_root(changed(Some(13)));
+        kept.path = format!("C:/{}", "とても長いフォルダの名前/".repeat(20));
+        kept.unreadable_backups = (0..5)
+            .map(|i| format!("E:/{}/daily/2026110{i}", "backups".repeat(12)))
+            .collect();
+        let last = "要らなければ、中身を確かめてから手で消してください。";
+        let check = |a: &mut App, label: &str| {
+            strokes(a, "\n1");
+            let squeeze = |s: String| s.replace(['\n', '│', ' '], "");
+            for at_end in [false, true] {
+                let screen = drawn_at(a, 80, 24);
+                let text = squeeze(screen.clone());
+                assert!(text.contains("13と打ってEnter"), "{label}\n{screen}");
+                assert!(screen.contains("  > 1_"), "{label}\n{screen}");
+                assert!(text.contains("Esc:やめる"), "{label}\n{screen}");
+                assert!(text.contains("読み進める"), "{label}\n{screen}");
+                assert_eq!(text.contains("取り込む前のデータ(C:/"), !at_end, "{screen}");
+                if !at_end {
+                    for _ in 0..500 {
+                        a.on_key(Key::Down);
+                    }
+                }
+            }
+            squeeze(drawn_at(a, 80, 24))
+        };
+        let mut a = app();
+        a.session = Some(session());
+        run(&mut a, "/delete");
+        a.on_event(Event::OldRootInfo {
+            state: OldRootState::Kept(kept.clone()),
+        });
+        let end = check(&mut a, "/delete");
+        assert!(end.contains(&last.replace(' ', "")), "{end}");
+        // 終わりを越えて押しても、1 度で戻り始める。
+        a.on_key(Key::Up);
+        assert_ne!(squeeze_screen(&a), end);
+        a.on_key(Key::Home);
+        assert!(squeeze_screen(&a).contains("取り込む前のデータ(C:/"));
+
+        let mut a = app();
+        a.on_event(Event::UnitsInfo {
+            list: sample_list(),
+        });
+        run(&mut a, "/forget F1");
+        let mut p = forget_preview(
+            ukey("residence", 'a', FactStatus::Live),
+            ForgetOptions::default(),
+            "h1",
+        );
+        p.old_root = Some(kept);
+        a.on_event(Event::UnitForgetPreviewInfo { preview: p });
+        check(&mut a, "/forget");
+    }
+
+    fn squeeze_screen(a: &App) -> String {
+        drawn_at(a, 80, 24).replace(['\n', '│', ' '], "")
+    }
+
+    /// 離した知らせの無い端末 (Unix の多く) の押しっぱなし: 処分を送ったキーは、ほかのキーを押すまで、続けて開く確認
+    /// では受けない。`/delete` の問いが開いた瞬間の Enter でも、何も消えない。
+    ///
+    /// verifies: AC-FR-220-2 (画面の層: 押しっぱなしで次の操作まで通らない), 07 §3 (処分を送ったキー)
+    #[test]
+    fn a_held_key_does_not_run_through_the_disposal_and_the_next_confirmation() {
+        let done = || Event::OldRootDisposed {
+            missing: false,
+            backups: 0,
+            unreadable: Vec::new(),
+        };
+        // /delete: 開いた瞬間の Enter では送らない。y の押しっぱなしは、削除の確認を通らない。
+        let mut a = app();
+        a.session = Some(session());
+        run(&mut a, "/delete");
+        a.on_event(Event::OldRootInfo {
+            state: OldRootState::Kept(old_root(OldRootStatus::Disposable)),
+        });
+        assert!(strokes(&mut a, "\n\n\n").is_empty());
+        assert_eq!(strokes(&mut a, "yyy"), dispose(false), "sent once");
+        assert_eq!(strokes(&mut a, "yY"), []);
+        a.on_event(done());
+        assert_eq!(a.mode, Mode::ConfirmDelete);
+        assert!(strokes(&mut a, "yyy").is_empty());
+        assert!(a.notices.last().unwrap().contains("同じキーが続いた"));
+        assert_eq!(a.mode, Mode::ConfirmDelete);
+        // ほかのキーでは閉じずに、その後の y を受ける。
+        assert!(a.on_key(Key::Down).is_empty());
+        assert_eq!(a.mode, Mode::ConfirmDelete);
+        assert_eq!(
+            strokes(&mut a, "y"),
+            vec![Action::Command(Command::DeleteSession)]
+        );
+
+        // /forget: 打った数を送った Enter の押しっぱなしは、忘れるを通らない。離せば受ける。
+        let enter = Key::Enter { newline: false };
+        let target = ukey("residence", 'a', FactStatus::Live);
+        for released in [false, true] {
+            let mut a = app();
+            a.on_event(Event::UnitsInfo {
+                list: sample_list(),
+            });
+            run(&mut a, "/forget F1");
+            let mut p = forget_preview(target.clone(), ForgetOptions::default(), "h1");
+            p.old_root = Some(old_root(changed(Some(7))));
+            a.on_event(Event::UnitForgetPreviewInfo { preview: p.clone() });
+            assert_eq!(strokes(&mut a, "\n7\n\n"), discard(changed(Some(7))));
+            // 処分している間は、語も受けない。
+            assert!(strokes(&mut a, "\n\n").is_empty());
+            a.on_event(done());
+            p.old_root = None;
+            a.on_event(Event::UnitForgetPreviewInfo { preview: p });
+            assert!(strokes(&mut a, "\n\n\n").is_empty());
+            if released {
+                // 別のキーを離した知らせでは受けない。
+                release(&mut a, Key::Char('7'));
+                assert!(strokes(&mut a, "\n").is_empty());
+                release(&mut a, enter.clone());
+            } else {
+                a.on_key(Key::Down);
+            }
+            assert!(
+                matches!(
+                    strokes(&mut a, "\n")[..],
+                    [Action::Command(Command::ForgetUnit { .. })]
+                ),
+                "released: {released}"
+            );
+        }
+    }
+
+    /// 打つ欄は、全角の数字・英字を半角にそろえ、ほかの文字と貼り付けは受けない。1 回の読み取りで文字と一緒に届いた
+    /// Enter (貼り付けの改行) では送らない。処分している間は入らない。
+    ///
+    /// verifies: AC-FR-220-2 (画面の層: 打つ欄), 03 §10.2 (足した古い根)
+    #[test]
+    fn the_typed_word_takes_full_width_letters_and_is_not_sent_by_a_paste() {
+        let mut a = app();
+        a.session = Some(session());
+        let open = |a: &mut App, status| {
+            a.mode = Mode::ConfirmDeleteOldRoot(crate::old_root::OldRootAsk::new(old_root(status)));
+            strokes(a, "\n");
+        };
+        let typed = |a: &App| match &a.mode {
+            Mode::ConfirmDeleteOldRoot(ask) => ask.typed.clone().unwrap_or_default(),
+            other => panic!("{other:?}"),
+        };
+        open(&mut a, changed(Some(13)));
+        strokes(&mut a, "１ -か３");
+        a.on_key(Key::Paste("99".into()));
+        assert_eq!(typed(&a), "13");
+        // 2 文字より少ない束でも、文字と一緒の Enter は送らない。
+        let enter = Key::Enter { newline: false };
+        a.on_key(Key::Backspace);
+        assert!(a.on_keys(vec![Key::Char('3'), enter.clone()]).is_empty());
+        assert_eq!(typed(&a), "13");
+        assert_eq!(a.on_keys(vec![enter]), discard(changed(Some(13))));
+        assert!(strokes(&mut a, "5").is_empty());
+        assert_eq!(typed(&a), "13", "nothing is typed while disposing");
+        a.sent_with = None;
+
+        open(&mut a, uncountable(OldRootLines::NoDatabase));
+        assert_eq!(
+            strokes(&mut a, "ｄiｓｃａｒｄ\n"),
+            discard(uncountable(OldRootLines::NoDatabase))
+        );
+        release(&mut a, Key::Enter { newline: false });
+        assert!(strokes(&mut a, "\n").is_empty(), "sent once");
+        a.mode = Mode::ConfirmDeleteOldRoot(crate::old_root::OldRootAsk::new(old_root(
+            OldRootStatus::Resume,
+        )));
+        assert_eq!(strokes(&mut a, "ｙ"), dispose(false));
+        // 離して押し直しても、処分している間はもう一度送らない。
+        release(&mut a, Key::Char('ｙ'));
+        assert!(strokes(&mut a, "y").is_empty());
+    }
+
+    /// 処分できない古い根: 理由と次にすることを示して問いを開いたままにし、Enter で照会し直す (y では何も送らない)。
+    /// フォルダを手で消した後の照会で、見つからない問いに替わる。
+    ///
+    /// verifies: AC-FR-220-2 (画面の層: 処分できない理由と次にすること), 03 §10.2 (古い根の読み方)
+    #[test]
+    fn a_blocked_old_root_shows_why_and_can_be_checked_again() {
+        let mut a = app();
+        a.session = Some(session());
+        run(&mut a, "/delete");
+        let mut kept = old_root(OldRootStatus::Blocked);
+        kept.reasons = vec![
+            evorag_types::Message::new(MessageKey::ResetIdMismatch).arg("path", OLD_ROOT),
+            evorag_types::Message::new(MessageKey::ResetOldNextByHand).arg("path", OLD_ROOT),
+        ];
+        a.on_event(Event::OldRootInfo {
+            state: OldRootState::Kept(kept),
+        });
+        let Mode::ConfirmDeleteOldRoot(ask) = &a.mode else {
+            panic!("{:?}", a.mode)
+        };
+        let text = a.old_root_text(ask);
+        assert!(text.contains("別の根なので"), "{text}");
+        assert!(text.contains("v0.4 で開いても変わりません"), "{text}");
+        assert!(text.contains("手で消して"), "{text}");
+        assert!(text.contains("Enter: もう一度確かめる"), "{text}");
+        assert!(strokes(&mut a, "y").is_empty());
+        assert_eq!(
+            strokes(&mut a, "\n"),
+            vec![Action::Command(Command::ShowOldRoot)]
+        );
+        a.on_event(Event::OldRootInfo {
+            state: OldRootState::Kept(old_root(OldRootStatus::Missing)),
+        });
+        assert_eq!(strokes(&mut a, "y"), dispose(true));
+    }
+
+    /// DB の無い・壊れている古い根では、行き止まりの案内 (書き出し・v0.4 で開く) を出さずに、見分けた手がかり・フォルダ
+    /// ごと写すこと・今の根に無い会話を含むかもしれないことを示す。数えられる根では、書き出しを案内する。
+    ///
+    /// verifies: AC-FR-220-2 (画面の層: DB の無い古い根の案内), 03 §10.2 (足した古い根)
+    #[test]
+    fn an_old_root_without_a_database_gets_its_own_text() {
+        let mut a = app();
+        a.session = Some(session());
+        let mut text = |status: OldRootStatus| {
+            run(&mut a, "/delete");
+            a.on_event(Event::OldRootInfo {
+                state: OldRootState::Kept(old_root(status)),
+            });
+            let Mode::ConfirmDeleteOldRoot(ask) = &a.mode else {
+                panic!("{:?}", a.mode)
+            };
+            a.old_root_text(ask)
+        };
+        let t = text(uncountable(OldRootLines::NoDatabase));
+        assert!(t.contains("ジャーナルの会話で見分けました"), "{t}");
+        assert!(t.contains("フォルダごと別の場所へ写してください"), "{t}");
+        assert!(t.contains("今のデータ根に無い会話を含むかもしれず"), "{t}");
+        assert!(t.contains("evorag restore"), "{t}");
+        assert!(!t.contains("evorag export"), "{t}");
+        for other in [changed(Some(3)), uncountable(OldRootLines::NoJournal)] {
+            let t = text(other);
+            assert!(t.contains("evorag export"), "{t}");
+            assert!(!t.contains("見分けました"), "{t}");
+        }
+    }
+
+    /// 見つからない古い根: 一緒に消す外の退避があれば、パスと、残すなら先に写すことを示し、その数を打たせる (y だけでは
+    /// 送らない)。取り込みより新しい退避があれば `discard` を打たせる。終わりの文は「消した」と分ける。
+    ///
+    /// verifies: AC-FR-220-2 (画面の層: 移した根の退避を黙って消さない), 03 §10.2 (古い根が無いとき)
+    #[test]
+    fn a_missing_old_root_asks_for_the_number_of_its_backups() {
+        let mut a = app();
+        a.session = Some(session());
+        let missing_root = uncountable(OldRootLines::MissingRoot);
+        for (status, word) in [(OldRootStatus::Missing, "12"), (missing_root, "discard")] {
+            run(&mut a, "/delete");
+            let mut kept = old_root(status);
+            kept.backup_dir = Some("E:/backups".into());
+            kept.outside_backups = (0..12)
+                .map(|i| format!("E:/backups/daily/d{i:02}"))
+                .collect();
+            a.on_event(Event::OldRootInfo {
+                state: OldRootState::Kept(kept),
+            });
+            let Mode::ConfirmDeleteOldRoot(ask) = &a.mode else {
+                panic!("{:?}", a.mode)
+            };
+            let text = a.old_root_text(ask);
+            assert!(text.contains("見つかりません"), "{text}");
+            assert!(text.contains("退避 12 個も消します"), "{text}");
+            assert!(text.contains("d09, ...") && !text.contains("d10"), "{text}");
+            assert!(text.contains("先に退避を別の場所へ写して"), "{text}");
+            assert!(text.contains("リンクの先のデータは残っています"), "{text}");
+            assert_eq!(
+                text.contains("取り込みより新しい"),
+                word == "discard",
+                "{text}"
+            );
+            assert!(strokes(&mut a, "y\n\n").is_empty());
+            assert!(strokes(&mut a, "1\n").is_empty());
+            let discard_added = match status {
+                OldRootStatus::Changed { added } => Some(added),
+                _ => None,
+            };
+            assert_eq!(
+                strokes(&mut a, &format!("{word}\n")),
+                vec![Action::Command(Command::DisposeOldRoot {
+                    seen: evorag_types::api::OldRootHash::new("seen".into()),
+                    missing_ok: true,
+                    discard_added,
+                })]
+            );
+            a.on_event(Event::OldRootDisposed {
+                missing: true,
+                backups: 12,
+                unreadable: Vec::new(),
+            });
+            let told = a.notices.last().unwrap();
+            assert!(told.contains("見つからなかった"), "{told}");
+            a.sent_with = None;
+            a.mode = Mode::Chat;
+        }
+    }
+
+    /// 古い根の問いには、中の DB の数 (別の根のものを含めて消えること) と、外の退避の数を示す。
+    ///
+    /// verifies: AC-FR-220-2 (画面の層: 中の退避も消すことを示す), 03 §10.2 (中の退避)
+    #[test]
+    fn the_old_root_ask_shows_the_databases_inside_and_the_outside_backups() {
+        let mut a = app();
+        a.session = Some(session());
+        run(&mut a, "/delete");
+        let mut kept = old_root(OldRootStatus::Disposable);
+        kept.backup_dir = Some("E:/backups".into());
+        kept.outside_backups = vec!["E:/backups/daily/d1".into()];
+        kept.inside = evorag_types::api::OldRootInside {
+            count: 5,
+            others: 3,
+            newer: 2,
+        };
+        a.on_event(Event::OldRootInfo {
+            state: OldRootState::Kept(kept),
+        });
+        let Mode::ConfirmDeleteOldRoot(ask) = &a.mode else {
+            panic!("{:?}", a.mode)
+        };
+        let text = a.old_root_text(ask);
+        assert!(text.contains("データベースが 5 個"), "{text}");
+        assert!(text.contains("読めないもの 3 個"), "{text}");
+        assert!(text.contains("別のデータ根の退避でも"), "{text}");
+        assert!(text.contains("この根の退避 2 個も一緒に消えます"), "{text}");
+        assert!(text.contains("E:/backups の、この根の退避 1 個"), "{text}");
+        // この根のものだけなら、別のデータ根の注意は出さない。
+        let mut own = ask.clone();
+        own.notice.inside.others = 0;
+        assert!(!a.old_root_text(&own).contains("別のデータ根の退避でも"));
+        assert_eq!(strokes(&mut a, "y"), dispose(false));
+    }
+
+    /// 忘れるの見本の知らせは古い根を調べていないので、問いを開いたら照会し、答えが届くまで処分を送らない。
+    ///
+    /// verifies: AC-FR-220-2 (画面の層: 示したものだけを消す), 03 §10.2 (確かめた後の変化)
+    #[test]
+    fn the_forget_preview_asks_for_the_state_before_the_disposal() {
+        let mut a = app();
+        a.on_event(Event::UnitsInfo {
+            list: sample_list(),
+        });
+        run(&mut a, "/forget F1");
+        let target = ukey("residence", 'a', FactStatus::Live);
+        let mut p = forget_preview(target, ForgetOptions::default(), "h1");
+        let mut unchecked = old_root(OldRootStatus::Disposable);
+        unchecked.seen = None;
+        p.old_root = Some(unchecked);
+        let show = vec![Action::Command(Command::ShowOldRoot)];
+        let sent = a.on_event(Event::UnitForgetPreviewInfo { preview: p });
+        assert_eq!(sent, show);
+        assert_eq!(strokes(&mut a, "y"), Vec::new(), "the query is under way");
+        assert!(squeeze_screen(&a).contains("今の様子を調べています"));
+        a.on_event(Event::OldRootInfo {
+            state: OldRootState::Kept(old_root(OldRootStatus::Disposable)),
+        });
+        assert_eq!(strokes(&mut a, "y"), dispose(false));
+    }
+
+    /// 確認の画面は、どれも Enter と文字の繰り返しを捨てる (矢印は受ける)。
+    ///
+    /// verifies: 07 §3 (確認の画面のキーの繰り返し)
+    #[test]
+    fn every_confirmation_drops_held_keys() {
+        let modes = [
+            Mode::ConfirmBroken { n: 1 },
+            Mode::ConfirmDelete,
+            Mode::ConfirmDeleteOldRoot(crate::old_root::OldRootAsk::new(old_root(
+                OldRootStatus::Disposable,
+            ))),
+        ];
+        let mut a = app();
+        a.session = Some(session());
+        let check = |a: &mut App, mode: Mode| {
+            for key in [Key::Enter { newline: false }, Key::Char('y')] {
+                a.mode = mode.clone();
+                assert!(a.on_keys_held(vec![key], &[true]).is_empty(), "{mode:?}");
+                assert_eq!(a.mode, mode);
+            }
+        };
+        for mode in modes {
+            check(&mut a, mode);
+        }
+        a.on_event(Event::UnitsInfo {
+            list: sample_list(),
+        });
+        run(&mut a, "/private F1");
+        let private = a.mode.clone();
+        let Mode::ConfirmPrivate { target, .. } = private.clone() else {
+            panic!("{private:?}")
+        };
+        check(&mut a, private);
+        let off = Mode::ConfirmPrivateOff {
+            target: evorag_types::api::UnitRowRef::Value(target),
+            directives: Vec::new(),
+            label: String::new(),
+            others: Vec::new(),
+            history: Vec::new(),
+        };
+        check(&mut a, off);
+    }
+
+    /// 1 文字ずつ打つ (`\n` は Enter)。送ったものを返す。
+    fn strokes(a: &mut App, text: &str) -> Vec<Action> {
+        text.chars()
+            .flat_map(|c| {
+                a.on_key(match c {
+                    '\n' => Key::Enter { newline: false },
+                    c => Key::Char(c),
+                })
+            })
+            .collect()
+    }
+
+    /// `status` の古い根の処分を、確かめた様子を添えて送る命令。
+    fn discard(status: OldRootStatus) -> Vec<Action> {
+        let OldRootStatus::Changed { added } = status else {
+            panic!("{status:?}")
+        };
+        vec![Action::Command(Command::DisposeOldRoot {
+            seen: evorag_types::api::OldRootHash::new("seen".into()),
+            missing_ok: false,
+            discard_added: Some(added),
+        })]
+    }
+
+    /// 足した古い根の処分は、Enter の押しっぱなしでは送らない (打鍵として届いても)。確認の画面では、Enter と文字の
+    /// 繰り返しを捨て、読み進める矢印は受ける。画面を開いたのと同じ束の中の繰り返しも捨てる。数えられない古い根は
+    /// `discard` を打たせる。
+    ///
+    /// verifies: AC-FR-220-2 (画面の層: 押しっぱなしで消さない・数えられない古い根), 07 §3 (確認の画面のキーの繰り返し)
+    #[test]
+    fn holding_enter_does_not_dispose_of_an_old_root_with_added_records() {
+        let mut a = app();
+        a.session = Some(session());
+        run(&mut a, "/delete");
+        a.on_event(Event::OldRootInfo {
+            state: OldRootState::Kept(old_root(changed(None))),
+        });
+        // 打鍵として届く繰り返し (離した知らせの無い端末)。
+        assert!(strokes(&mut a, &"\n".repeat(50)).is_empty());
+        assert!(matches!(a.mode, Mode::ConfirmDeleteOldRoot(_)));
+        let Mode::ConfirmDeleteOldRoot(ask) = &a.mode else {
+            panic!("{:?}", a.mode)
+        };
+        let text = a.old_root_text(ask);
+        assert!(text.contains("数えられません"), "{text}");
+        assert!(text.contains("discard と打って"), "{text}");
+        assert!(strokes(&mut a, "0\n").is_empty());
+        assert!(a.notices.last().unwrap().contains("discard と違う"));
+        // 繰り返しの文字は入らない。
+        let typed = "discard".chars().map(Key::Char);
+        let (keys, held): (Vec<Key>, Vec<bool>) =
+            typed.flat_map(|k| [(k.clone(), false), (k, true)]).unzip();
+        assert!(a.on_keys_held(keys, &held).is_empty());
+        assert_eq!(strokes(&mut a, "\n"), discard(changed(None)));
+
+        // 処分が済んで削除の確認に替わる。y の繰り返しでは消さない。
+        a.on_event(Event::OldRootDisposed {
+            missing: false,
+            backups: 0,
+            unreadable: Vec::new(),
+        });
+        assert_eq!(a.mode, Mode::ConfirmDelete);
+        release(&mut a, Key::Enter { newline: false });
+        assert!(a.on_keys_held(vec![Key::Char('y')], &[true]).is_empty());
+        assert_eq!(a.mode, Mode::ConfirmDelete);
+        a.on_key(Key::Esc);
+
+        // 忘れるの確認: 矢印の繰り返しは受け、開いたのと同じ束の Enter の繰り返しは捨てる。
+        let mut list = sample_list();
+        list.old_root = OldRootState::Kept(old_root(OldRootStatus::Disposable));
+        a.on_event(Event::UnitsInfo { list });
+        a.mode = Mode::Chat;
+        a.input.set("/forget F1");
+        let enter = Key::Enter { newline: false };
+        let sent = a.on_keys_held(vec![enter.clone(), enter.clone()], &[false, true]);
+        assert!(
+            matches!(
+                sent[..],
+                [Action::Command(Command::PreviewUnitForget { .. })]
+            ),
+            "{sent:?}"
+        );
+        let mut p = forget_preview(
+            ukey("residence", 'a', FactStatus::Live),
+            ForgetOptions::default(),
+            "h1",
+        );
+        p.old_root = Some(old_root(OldRootStatus::Disposable));
+        a.on_event(Event::UnitForgetPreviewInfo { preview: p });
+        assert!(a.on_keys_held(vec![enter], &[true]).is_empty());
+        drawn_at(&a, 80, 12);
+        assert!(a.on_keys_held(vec![Key::Down], &[true]).is_empty());
+        assert_eq!(confirm(&a).scroll, 1);
+    }
+
     /// 古い根が残っているときは、忘れるの確認の画面の先頭で古い根に値が残ることと、除いたターンの数を示し、
     /// 「古い根を消してから忘れる」と「やめる」だけを選ばせる。見つからないときは言い替えて問い直してから
-    /// `missing_ok` で送り、処分が済んだら見本を求め直す。変わっていたときは処分を断り、取り込み直しを案内する。
+    /// `missing_ok` で送り、処分が済んだら見本を求め直す。取り込みの後に v0.4 で会話か操作を足していたときは、
+    /// 増えた行の数と一緒に消えることを示し、その数を打たせてから、確かめた様子を添えて処分を送る。
     ///
-    /// verifies: AC-FR-220-1 (画面の層: `/forget`)、04 §7.1 (古い根の処分を先に求める)、07 §3
+    /// verifies: AC-FR-220-1 (画面の層: `/forget`)、AC-FR-220-2 (画面の層: 足した古い根は重ねて確かめる)、
+    /// 04 §7.1 (古い根の処分を先に求める)、07 §3
     #[test]
     fn forget_asks_to_dispose_of_the_old_root_first() {
         let mut a = app();
@@ -3885,16 +4498,11 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("取り込みで除いたターン: 2 件"), "{text}");
-        assert!(text.contains("Enter: 古い根を消してから忘れる"), "{text}");
+        assert!(text.contains("y: 古い根を消してから忘れる"), "{text}");
         assert!(text.contains("Esc: やめる"), "{text}");
-        assert!(text.contains("Enter で古い根を消してから続ける"), "{text}");
-        // Enter は忘れずに、古い根の処分を送る (1 回だけ)。
-        assert_eq!(
-            a.on_key(Key::Enter { newline: false }),
-            vec![Action::Command(Command::DisposeOldRoot {
-                missing_ok: false
-            })]
-        );
+        // Enter では何も送らず、y は忘れずに、古い根の処分を送る (1 回だけ)。
+        assert!(strokes(&mut a, "\n").is_empty());
+        assert_eq!(strokes(&mut a, "yy"), dispose(false));
         assert!(a.on_key(Key::Enter { newline: false }).is_empty());
         assert!(a.forget_text(confirm(&a)).contains("古い根を消しています"));
 
@@ -3906,16 +4514,13 @@ mod tests {
         assert!(none.is_empty());
         let text = a.forget_text(confirm(&a));
         assert!(text.contains("見つかりません"), "{text}");
-        assert_eq!(
-            a.on_key(Key::Enter { newline: false }),
-            vec![Action::Command(Command::DisposeOldRoot {
-                missing_ok: true
-            })]
-        );
+        release(&mut a, Key::Char('y'));
+        assert_eq!(strokes(&mut a, "y"), dispose(true));
 
         // 処分が済んだ: 見本を求め直し、古い根の問いを外す。次の Enter で忘れる。
         assert_eq!(
             a.on_event(Event::OldRootDisposed {
+                missing: false,
                 backups: 1,
                 unreadable: Vec::new()
             }),
@@ -3950,24 +4555,51 @@ mod tests {
         );
         assert!(!confirm(&a).sending);
         assert!(!a.forget_pending);
-        // 取り込みの後に変わっていた: 処分を断り、取り込み直しを案内する。選べるのは閉じることだけ。
+        // 取り込みの後に v0.4 で足していた: 増えた行の数と、一緒に消えること・書き出し方・消さない読めない退避を
+        // 示す。Enter で数を打つ段に進み、空・違う数では送らず、合う数で確かめた様子を添えて送る。
+        let mut kept = old_root(changed(Some(13)));
+        kept.unreadable_backups = vec!["E:/backups/daily/20261101".into()];
         a.on_event(Event::OldRootInfo {
-            state: OldRootState::Kept(old_root(OldRootStatus::Changed { changed: 3 })),
+            state: OldRootState::Kept(kept),
         });
         let text = a.forget_text(confirm(&a));
-        assert!(text.contains("取り込み直してください"), "{text}");
-        assert!(text.contains("Esc: 閉じる"), "{text}");
-        assert!(!text.contains("Enter: 古い根を消して"), "{text}");
-        assert!(a.on_key(Key::Enter { newline: false }).is_empty());
-        assert!(a.notices.last().unwrap().contains("ジャーナルの行が 3 件"));
+        assert!(text.contains("ジャーナルの行が 13 件"), "{text}");
+        assert!(text.contains("古い根の外のフォルダ"), "{text}");
+        assert!(text.contains("E:/backups/daily/20261101"), "{text}");
+        assert!(!text.contains("取り込み直"), "{text}");
+        assert!(text.contains("次に 13 を打ちます"), "{text}");
+        assert!(!text.contains("y: 古い根を消してから忘れる"), "{text}");
+        assert!(strokes(&mut a, "\n\ny").is_empty());
+        a.on_key(Key::Backspace);
+        let text = a.forget_text(confirm(&a));
+        assert!(text.contains("13 と打って Enter"), "{text}");
+        assert!(strokes(&mut a, "1").is_empty());
+        assert!(a.forget_text(confirm(&a)).contains("  > 1_"));
+        assert!(strokes(&mut a, "\n").is_empty());
+        assert!(a.notices.last().unwrap().contains("13 と違う"));
+        strokes(&mut a, "14");
+        a.on_key(Key::Backspace);
+        assert_eq!(strokes(&mut a, "3\n"), discard(changed(Some(13))));
+        // 処分の直前に調べ直した様子が違った: 断られ、新しい数で確かめ直す (打った数も戻る)。
+        a.on_event(Event::OldRootRejected {
+            error: evorag_types::Message::new(MessageKey::ResetOldChanged).arg("path", OLD_ROOT),
+            state: OldRootState::Kept(old_root(changed(Some(14)))),
+        });
+        let text = a.forget_text(confirm(&a));
+        assert!(text.contains("ジャーナルの行が 14 件"), "{text}");
+        assert!(text.contains("次に 14 を打ちます"), "{text}");
+        release(&mut a, Key::Enter { newline: false });
+        assert!(strokes(&mut a, "\n13\n").is_empty());
         assert!(a.on_key(Key::Esc).is_empty());
         assert_eq!(a.mode, Mode::Chat);
     }
 
-    /// `/delete` は先に古い根の状態を照会し、残っていれば処分の問いを開く。Enter で処分し、済んだら削除の確認に
-    /// 進む (消すのは y の後だけ)。コアが古い根の残りで削除を断ったときも、照会して問いを開く。
+    /// `/delete` は先に古い根の状態を照会し、残っていれば処分の問いを開く。y で処分し、済んだら削除の確認に
+    /// 進む (消すのは y の後だけ)。取り込みの後に v0.4 で足した古い根は、増えた行の数を打たせる。コアが古い根の残りで
+    /// 削除を断ったときも、照会して問いを開く。
     ///
-    /// verifies: AC-FR-220-1 (画面の層: `/delete`)、04 §7.1 (古い根の処分を先に求める)、07 §3
+    /// verifies: AC-FR-220-1 (画面の層: `/delete`)、AC-FR-220-2 (画面の層: `/delete` の重ねた確かめ)、04 §7.1
+    /// (古い根の処分を先に求める)、07 §3
     #[test]
     fn delete_asks_to_dispose_of_the_old_root_first() {
         let mut a = app();
@@ -3991,12 +4623,27 @@ mod tests {
         );
         assert!(text.contains("取り込みで除いたターン: 2 件"), "{text}");
         assert!(
-            text.contains("Enter: 古い根を消してから、このセッションを消す"),
+            text.contains("y: 古い根を消してから、このセッションを消す"),
             "{text}"
         );
-        // 削除の y は、ここでは効かない。Esc でやめると何も送らない。
-        assert!(a.on_key(Key::Char('y')).is_empty());
+        // Enter は、ここでは効かない。Esc でやめると何も送らない。
+        assert!(strokes(&mut a, "\n").is_empty());
         assert!(matches!(a.mode, Mode::ConfirmDeleteOldRoot(_)));
+        assert!(a.on_key(Key::Esc).is_empty());
+        assert_eq!(a.mode, Mode::Chat);
+
+        // 取り込みの後に v0.4 で足していた: Enter で数を打つ段に進み、合う数で確かめた様子を送る。
+        run(&mut a, "/delete");
+        a.on_event(Event::OldRootInfo {
+            state: OldRootState::Kept(old_root(changed(Some(2)))),
+        });
+        assert!(strokes(&mut a, "\n").is_empty());
+        let Mode::ConfirmDeleteOldRoot(ask) = &a.mode else {
+            panic!("{:?}", a.mode)
+        };
+        let text = a.old_root_text(ask);
+        assert!(text.contains("2 と打って Enter"), "{text}");
+        assert_eq!(strokes(&mut a, "2\n"), discard(changed(Some(2))));
         assert!(a.on_key(Key::Esc).is_empty());
         assert_eq!(a.mode, Mode::Chat);
 
@@ -4004,14 +4651,11 @@ mod tests {
         a.on_event(Event::OldRootInfo {
             state: OldRootState::Kept(old_root(OldRootStatus::Resume)),
         });
-        assert_eq!(
-            a.on_key(Key::Enter { newline: false }),
-            vec![Action::Command(Command::DisposeOldRoot {
-                missing_ok: false
-            })]
-        );
+        assert_eq!(strokes(&mut a, "y"), dispose(false));
+        release(&mut a, Key::Char('y'));
         assert!(
             a.on_event(Event::OldRootDisposed {
+                missing: false,
                 backups: 0,
                 unreadable: Vec::new()
             })
@@ -4352,31 +4996,79 @@ mod tests {
         });
         assert_eq!(a.mode, Mode::ConfirmDelete);
         assert_english(&a, "delete");
-        // 削除の前の古い根の処分の問い (処分できる・続き・見つからない・変わっていた・処分中)。
+        // 削除の前の古い根の処分の問い (処分できる・続き・見つからない・足していた (重ねた確かめの前と後)・処分中)。
         let notice = |status| OldRootNotice {
             path: "D:/data-v0.4-20261101".into(),
             excluded_turns: 2,
             status,
             unreadable_backups: vec!["E:/backups/daily/20261101".into()],
+            seen: Some(evorag_types::api::OldRootHash::new("seen".into())),
+            backup_dir: Some("E:/backups".into()),
+            outside_backups: vec!["E:/backups/daily/20261102".into()],
+            inside: evorag_types::api::OldRootInside {
+                count: 3,
+                others: 1,
+                newer: 1,
+            },
+            reasons: vec![
+                Message::new(MessageKey::ResetOldForeign)
+                    .arg("path", "D:/x")
+                    .arg("count", "1")
+                    .arg("names", "memo.txt"),
+                Message::new(MessageKey::ResetDbNotCopied)
+                    .arg("path", "D:/x")
+                    .arg("detail", "disk full"),
+                Message::new(MessageKey::ResetChangedAfterCheck)
+                    .arg("path", "D:/x")
+                    .arg("names", "memo.txt"),
+                Message::new(MessageKey::ResetOldUnconfirmed).arg("path", "D:/x"),
+                Message::new(MessageKey::ResetDbInUse).arg("path", "D:/x"),
+                Message::new(MessageKey::ResetOldNext).arg("path", "D:/x"),
+                Message::new(MessageKey::ResetOldNextCopy).arg("path", "D:/x"),
+                Message::new(MessageKey::ResetOldNextForeign).arg("path", "D:/x"),
+                Message::new(MessageKey::ResetOldNextByHand).arg("path", "D:/x"),
+                Message::new(MessageKey::ResetOldNextNoDatabase).arg("path", "D:/x"),
+            ],
         };
-        for (status, disposing) in [
-            (OldRootStatus::Disposable, false),
-            (OldRootStatus::Resume, false),
-            (OldRootStatus::Missing, false),
-            (OldRootStatus::Changed { changed: 3 }, false),
-            (OldRootStatus::Disposable, true),
+        for (status, disposing, typed) in [
+            (OldRootStatus::Disposable, false, None),
+            (OldRootStatus::Resume, false, None),
+            (OldRootStatus::Missing, false, None),
+            (changed(Some(3)), false, None),
+            (changed(Some(3)), false, Some("2")),
+            (changed(None), false, None),
+            (changed(None), false, Some("disc")),
+            (uncountable(OldRootLines::NoDatabase), false, None),
+            (uncountable(OldRootLines::NoJournal), false, None),
+            (OldRootStatus::Blocked, false, None),
+            (OldRootStatus::Disposable, true, None),
         ] {
             a.mode = Mode::ConfirmDeleteOldRoot(crate::old_root::OldRootAsk {
                 notice: notice(status),
                 disposing,
+                typed: typed.map(str::to_owned),
+                scroll: 0,
             });
-            assert_english(&a, &format!("delete (old root {status:?}, {disposing})"));
+            assert_english(
+                &a,
+                &format!("delete (old root {status:?}, {disposing}, {typed:?})"),
+            );
         }
+        // 違う語を打った知らせ。
+        a.mode = Mode::ConfirmDeleteOldRoot(crate::old_root::OldRootAsk {
+            notice: notice(changed(Some(3))),
+            disposing: false,
+            typed: Some("2".into()),
+            scroll: 0,
+        });
+        assert!(a.on_key(Key::Enter { newline: false }).is_empty());
+        assert_english(&a, "delete (old root, another number)");
         a.mode = Mode::Chat;
         a.on_event(Event::Rejected {
             error: Message::new(MessageKey::DeleteOldRootKept),
         });
         a.on_event(Event::OldRootDisposed {
+            missing: false,
             backups: 1,
             unreadable: vec!["E:/backups/daily/20261101".into()],
         });
@@ -4494,6 +5186,11 @@ mod tests {
             excluded_turns: 2,
             status: OldRootStatus::Disposable,
             unreadable_backups: Vec::new(),
+            reasons: Vec::new(),
+            seen: Some(evorag_types::api::OldRootHash::new("seen".into())),
+            backup_dir: None,
+            outside_backups: Vec::new(),
+            inside: evorag_types::api::OldRootInside::default(),
         };
         list.pending_segments = 2;
         list.old_root = OldRootState::Kept(en_root.clone());
@@ -4641,7 +5338,7 @@ mod tests {
             OldRootStatus::Disposable,
             OldRootStatus::Resume,
             OldRootStatus::Missing,
-            OldRootStatus::Changed { changed: 3 },
+            changed(Some(3)),
         ] {
             if let Mode::ConfirmForget(fc) = &mut a.mode {
                 fc.old_root = Some(crate::old_root::OldRootAsk::new(OldRootNotice {
@@ -4651,8 +5348,9 @@ mod tests {
             }
             assert_english(&a, &format!("forget (old root {status:?})"));
         }
-        a.on_key(Key::Enter { newline: false });
+        strokes(&mut a, "\n3\n");
         a.on_event(Event::OldRootDisposed {
+            missing: false,
             backups: 1,
             unreadable: Vec::new(),
         });

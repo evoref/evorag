@@ -948,6 +948,99 @@ pub(crate) fn progress(root: &Path) -> io::Result<(u64, bool)> {
     Ok((p.max_seq, unreadable))
 }
 
+/// [`tail_state`] の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TailState {
+    /// 最も大きい連番 (行が無ければ 0)。
+    pub max_seq: u64,
+    /// 書きかけの末尾 (改行で終わらない行) か、書き直しの一時のファイルがある。
+    pub unfinished: bool,
+    /// 封筒の `updated_at` が `since` (ミリ秒) より後の、読める `put` の行の数。
+    pub newer: u64,
+}
+
+/// 古い根の処分の判定 (03 §10.2 の「足したかの判定」) のために、書き換えずに読む。チェックサムの合わない行は見ない
+/// (取り込みのときからある行を、足した行と数えないため。コミットした行は DB の連番で捕まえる)。
+///
+/// # Errors
+/// ジャーナルのフォルダが無い・フォルダの項目かファイルを読めないとき (空とはみなさない)。
+pub(crate) fn tail_state(root: &Path, since: Option<i64>) -> io::Result<TailState> {
+    let mut rewriting = false;
+    for e in std::fs::read_dir(root.join(JOURNAL_DIR))? {
+        rewriting |= e?.file_name().to_string_lossy().ends_with(TMP_SUFFIX);
+    }
+    let newer = std::cell::Cell::new(0u64);
+    // 本文は持たずに数えるだけにする。
+    let p = read_pass(root, &|op| {
+        if let LineOp::Put(e) = op
+            && since.is_some_and(|s| e.updated_at.as_millis() > s)
+        {
+            newer.set(newer.get() + 1);
+        }
+        false
+    })?;
+    Ok(TailState {
+        max_seq: p.max_seq,
+        unfinished: p.partial_bytes > 0 || rewriting,
+        newer: newer.get(),
+    })
+}
+
+/// 会話の記録の種類 ([`old_root_traces`] の手がかり。ID は時刻と乱数で作り、`import-v04` は変えずに写す)。
+const CONVERSATION_KINDS: [&str; 2] = ["session", "turn"];
+
+/// v0.5 の根だけが書く指示の種類 (03 §3.3)。
+const V05_DIRECTIVE_KIND: &str = "directive";
+
+/// `import-v04` で作った根だけが持つ `meta` のキーの頭 (03 §3.1.1)。
+const IMPORT_META_PREFIX: &str = "import.";
+
+/// [`old_root_traces`] の結果。
+#[derive(Debug, Default)]
+pub(crate) struct OldRootTraces {
+    /// v0.5 (か、より新しい版) が書いた跡がある。
+    pub v05: bool,
+    /// チェックサムの合わない行がある (v0.5 の跡が無いとは言い切れない)。
+    pub bad: bool,
+    /// `put` の行の会話の記録 (`session`・`turn`) の (種類, ID)。
+    pub conversation: BTreeSet<(String, Id)>,
+}
+
+/// DB の無い・壊れている古い根を、ジャーナルから見分ける手がかりを、書き換えずに集める (03 §10.2 の「古い根の読み方」)。
+/// チェックサムの合わない行と書きかけの末尾は見ない。ジャーナルのフォルダが無ければ、手がかりは無い。
+///
+/// # Errors
+/// フォルダ・ファイルを読めないとき。
+pub(crate) fn old_root_traces(root: &Path) -> io::Result<OldRootTraces> {
+    let v05: crate::version::Version = crate::store::FORMAT_V05
+        .parse()
+        .expect("FORMAT_V05 is a version");
+    let since_v05 = |s: &str| s.parse::<crate::version::Version>().is_ok_and(|v| v >= v05);
+    let found = std::cell::RefCell::new(OldRootTraces::default());
+    // 本文は持たずに、種類と ID だけを集める。
+    let p = read_pass(root, &|op| {
+        let mut t = found.borrow_mut();
+        match op {
+            LineOp::Put(e) => {
+                t.v05 |= e.kind == V05_DIRECTIVE_KIND || since_v05(&e.writer);
+                if CONVERSATION_KINDS.contains(&e.kind.as_str()) {
+                    t.conversation.insert((e.kind.clone(), e.id));
+                }
+            }
+            LineOp::Meta { key, value } => {
+                t.v05 |= key.starts_with(IMPORT_META_PREFIX)
+                    || (key == crate::meta::FORMAT_VERSION && since_v05(value));
+            }
+            LineOp::Delete { .. } => {}
+        }
+        false
+    })?;
+    let mut out = found.into_inner();
+    out.v05 |= p.newer > 0;
+    out.bad = p.bad > 0;
+    Ok(out)
+}
+
 /// 書き直しの一時のファイル (`*.jsonl.tmp`) が残っているか (次に書き込みで開いたときに片付ける、03 §6)。
 pub(crate) fn has_rewrite_leftover(root: &Path) -> io::Result<bool> {
     match std::fs::read_dir(root.join(JOURNAL_DIR)) {
@@ -1740,6 +1833,64 @@ mod tests {
         Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         let text = std::fs::read_to_string(path(&dir)).unwrap();
         assert!(!text.contains("残ってはいけない"));
+    }
+
+    /// 古い根の見分けで、v0.5 が書いた跡はどれか 1 つだけでも跡とする。v0.4 の行だけなら、跡は無い。
+    ///
+    /// verifies: AC-FR-220-2 (ストアの層: 別の根は消さない), 03 §10.2 (古い根の読み方の 2)
+    #[test]
+    fn each_trace_of_v05_is_enough_to_tell_the_old_root_apart() {
+        let dir = TempDir::new("journal-v05-traces");
+        let root = |name: &str, op: Option<LineOp>| {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            let (mut j, _) = Journal::open(&root, 0, mono(), Tail::Uncommitted).unwrap();
+            j.append(NOW, &[LineOp::Put(env(1, "a"))]).unwrap();
+            if let Some(op) = op {
+                j.append(NOW, &[op]).unwrap();
+            }
+            root
+        };
+        let traces = |root: &Path| old_root_traces(root).unwrap();
+        let plain = traces(&root("v0.4", None));
+        assert!(!plain.v05 && !plain.bad);
+        assert_eq!(plain.conversation.len(), 1);
+
+        let mut written_by = env(2, "b");
+        written_by.writer = "0.5.0".into();
+        let mut directive = env(2, "b");
+        directive.kind = "directive".into();
+        let m = |key: &str, value: &str| LineOp::Meta {
+            key: key.into(),
+            value: value.into(),
+        };
+        for (name, op) in [
+            ("writer", LineOp::Put(written_by)),
+            ("directive", LineOp::Put(directive)),
+            ("import", m("import.report", "{}")),
+            ("format", m(crate::meta::FORMAT_VERSION, "0.5")),
+        ] {
+            assert!(traces(&root(name, Some(op))).v05, "{name}");
+        }
+        let newer = root("newer", None);
+        let file = newer.join(JOURNAL_DIR).join(
+            path(&dir)
+                .file_name()
+                .expect("the name of the journal file"),
+        );
+        push_raw(
+            &file,
+            &seal(json!({"seq": 2, "op": "future", "env": {}}).to_string()),
+        );
+        let t = traces(&newer);
+        assert!(t.v05 && !t.bad, "newer");
+        let bad = root("bad", None);
+        push_raw(
+            &bad.join(JOURNAL_DIR).join(file.file_name().unwrap()),
+            b"{\"seq\":2,\"sum\":\"0000000000000000\"}\n",
+        );
+        let t = traces(&bad);
+        assert!(t.bad && !t.v05, "bad");
     }
 
     #[test]

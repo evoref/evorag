@@ -9,15 +9,17 @@
 //! 3. DB が無い・空・写しも読めないときは、ジャーナルの `format.version` の `meta` の行 (v0.5 の根が作るときに書く、
 //!    03 §6) で見分ける。
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use redb::ReadOnlyDatabase;
 
 use crate::fsutil;
 pub use crate::journal::JournalMark;
 use crate::meta;
-use crate::store::{DB_FILE, FORMAT_V05, read_meta_db_any};
+use crate::store::{DB_FILE, FORMAT_V05, StoreError, read_meta_db_any};
 use crate::temp_copy::{CopyKind, TempCopyDir};
 use crate::version::Version;
 
@@ -92,18 +94,13 @@ pub fn probe_root(root: &Path) -> std::io::Result<RootProbe> {
     let file = root.join(DB_FILE);
     let has_db = std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() > 0);
     if has_db {
-        if let Ok(ro) = ReadOnlyDatabase::open(&file) {
-            let m = read_meta_db_any(&ro);
-            // 閉じるときも書かない (読むだけの取っ手)。
-            let _ = ro.close();
-            if let Ok(m) = m
-                && !m.is_empty()
-            {
-                return Ok(RootProbe::Readable {
-                    meta: m,
-                    clean: true,
-                });
-            }
+        if let Attempt::Meta(m) = read_only_attempt(&file)
+            && !m.is_empty()
+        {
+            return Ok(RootProbe::Readable {
+                meta: m,
+                clean: true,
+            });
         }
         if let Some(m) = meta_of_repaired_copy(&file) {
             return Ok(RootProbe::Readable {
@@ -141,8 +138,46 @@ pub enum MetaRead {
     InUse,
     /// 読むだけでは開けない (修復が要る・壊れている)。[`Repair::No`] のときだけ返す。
     NeedsRepair,
-    /// 写しを修復しても読めない (壊れている)。
+    /// 読むだけでは開けず、写しを作れない・写しが壊れているとは言い切れない (一時のフォルダに空きが無い・書けないなど。
+    /// 中身は理由)。壊れたとはみなさない (03 §10.2 の「古い根の読み方」)。
+    CannotCopy(String),
+    /// 写し終えた写しを、redb が壊れていると判定した。
     Unreadable,
+    /// 写し終えた写しを読む redb が panic した (壊れた DB のバイト列で起きる。03 §10.2 の「古い根の読み方」)。
+    Crashed,
+}
+
+thread_local! {
+    /// このスレッドの panic を [`without_panic`] が受け止めている (hook を呼ばない)。
+    static CAUGHT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 壊れた DB を読む `f` の panic を受け止める (redb 4.6.0 は、壊れたページで `unreachable!` に当たる)。`f` の間だけ、この
+/// スレッドの panic を hook に渡さない (TUI の hook は端末を元に戻し、既定の hook は英語の文を出すため)。ほかの
+/// スレッドの panic は、元の hook に渡す。
+pub(crate) fn without_panic<T>(f: impl FnOnce() -> T) -> Option<T> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let prev = Arc::new(std::panic::take_hook());
+    let hook = prev.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        if !CAUGHT.get() {
+            hook(info);
+        }
+    }));
+    CAUGHT.set(true);
+    // `f` は読むだけの取っ手か一時の写しだけを触り、panic の後はどちらも捨てる。
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok();
+    CAUGHT.set(false);
+    drop(std::panic::take_hook());
+    if let Some(prev) = Arc::into_inner(prev) {
+        std::panic::set_hook(prev);
+    }
+    if out.is_none() {
+        // パスと DB の中身は出さない (NFR-502)。
+        tracing::warn!("redb panicked while reading a damaged database; the panic was caught");
+    }
+    out
 }
 
 /// [`Repair::Copy`] で、ほかが開いている DB を試し直す間の待ち (合わせて約 1 秒)。
@@ -176,7 +211,7 @@ fn db_in_use(e: &redb::DatabaseError) -> bool {
 }
 
 fn read_only_attempt(file: &Path) -> Attempt {
-    match ReadOnlyDatabase::open(file) {
+    without_panic(|| match ReadOnlyDatabase::open(file) {
         Ok(ro) => {
             let m = read_meta_db_any(&ro);
             // 閉じるときも書かない (読むだけの取っ手)。
@@ -185,7 +220,9 @@ fn read_only_attempt(file: &Path) -> Attempt {
         }
         Err(e) if db_in_use(&e) => Attempt::InUse,
         Err(_) => Attempt::Failed,
-    }
+    })
+    // 壊れているかは、写しで決める。
+    .unwrap_or(Attempt::Failed)
 }
 
 /// データ根 `root` の DB の `meta` を、DB に何も書かずに読む (03 §8 の見分け方の (1)・(2)。`import-v04` の止まった
@@ -203,7 +240,8 @@ pub fn read_meta_probed(root: &Path, repair: Repair) -> MetaRead {
         Ok(_) => return MetaRead::Unreadable,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return MetaRead::NoDatabase,
         Err(e) if io_in_use(&e) => return MetaRead::InUse,
-        Err(_) => return MetaRead::Unreadable,
+        // 調べられないだけなので、壊れたとはみなさない。
+        Err(e) => return MetaRead::CannotCopy(e.to_string()),
     }
     let waits: &[std::time::Duration] = match repair {
         Repair::No => &[],
@@ -234,19 +272,49 @@ pub fn read_meta_probed(root: &Path, repair: Repair) -> MetaRead {
                 clean: false,
             },
             Copied::InUse => MetaRead::InUse,
-            Copied::Failed => MetaRead::Unreadable,
+            Copied::Failed(reason) => MetaRead::CannotCopy(reason),
+            Copied::Damaged => MetaRead::Unreadable,
+            Copied::Crashed => MetaRead::Crashed,
         },
     }
 }
 
 /// [`repaired_copy`] の結果。
+#[derive(Debug)]
 enum Copied {
     /// 写しを修復して読めた (`meta` の表が無ければ空)。
     Meta(BTreeMap<String, String>),
     /// 写すときに、ほかが掴んでいた。
     InUse,
-    /// 写せない (空きが無いなど)・写しも開けない。
-    Failed,
+    /// 写せない (空きが無いなど)・写しが壊れているとは言い切れない (理由)。
+    Failed(String),
+    /// 写し終えた写しを、redb が壊れていると判定した。
+    Damaged,
+    /// 写し終えた写しを読む redb が panic した。
+    Crashed,
+}
+
+/// 写しを開く・読むときの redb の誤りが、写しの中身が壊れていることを示すか。空きが無い・掴まれているなどの I/O の
+/// 誤りと、知らない形式 (`UpgradeRequired`) は、壊れているとは言えない。
+fn says_damaged(e: &redb::Error) -> bool {
+    match e {
+        redb::Error::Corrupted(_) | redb::Error::RepairAborted => true,
+        // 頭の印が違う (`InvalidData`)・途中で終わる。
+        redb::Error::Io(io) => matches!(
+            io.kind(),
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+        ),
+        _ => false,
+    }
+}
+
+/// 写しの誤りを、壊れているものとそうでないものに分ける。
+fn copy_error(e: redb::Error) -> Copied {
+    if says_damaged(&e) {
+        Copied::Damaged
+    } else {
+        Copied::Failed(e.to_string())
+    }
 }
 
 /// DB のファイル `file` を、データ根の外の一時のフォルダ (所有者だけの権限、[`TempCopyDir`]) に写し、写しを書き込みで開いて修復して
@@ -255,27 +323,52 @@ fn repaired_copy(file: &Path) -> Copied {
     // 写しは会話を含むので、ほかの利用者が読めないフォルダに置く (残りの片付けは 03 §2.3)。
     // `file` の親 (データ根・退避のフォルダ) の中には置かない。
     let Some(root) = file.parent() else {
-        return Copied::Failed;
+        return Copied::Failed("the database has no folder".into());
     };
-    let Ok(scratch) = TempCopyDir::create(CopyKind::Probe, root) else {
-        return Copied::Failed;
+    let scratch = match TempCopyDir::create(CopyKind::Probe, root) {
+        Ok(dir) => dir,
+        Err(e) => return Copied::Failed(e.to_string()),
     };
     let copy = scratch.path().join(DB_FILE);
-    if fsutil::prepare_private_file(&copy).is_err() {
-        return Copied::Failed;
+    if let Err(e) = fsutil::prepare_private_file(&copy) {
+        return Copied::Failed(e.to_string());
     }
-    match fsutil::retry_transient(|| std::fs::copy(file, &copy)) {
-        Ok(_) => {}
-        Err(e) if io_in_use(&e) => return Copied::InUse,
-        Err(_) => return Copied::Failed,
+    // 元を開けないのは「ほかが開いている」、写しの側の失敗は「写せない」。
+    if let Err(e) = fsutil::retry_transient(|| std::fs::File::open(file)) {
+        return if io_in_use(&e) {
+            Copied::InUse
+        } else {
+            Copied::Failed(e.to_string())
+        };
     }
-    let Ok(db) = redb::Database::open(&copy) else {
-        return Copied::Failed;
-    };
-    let m = read_meta_db_any(&db);
-    drop(db);
+    let written = fsutil::retry_transient(|| std::fs::copy(file, &copy));
+    if let Err(failed) = copied_whole(written, std::fs::metadata(file).map(|m| m.len())) {
+        return failed;
+    }
+    let read = without_panic(|| {
+        let db = match redb::Database::open(&copy) {
+            Ok(db) => db,
+            Err(e) => return copy_error(e.into()),
+        };
+        match read_meta_db_any(&db) {
+            Ok(m) => Copied::Meta(m),
+            Err(StoreError::Db(e)) => copy_error(e),
+            Err(e) => Copied::Failed(e.to_string()),
+        }
+    });
     drop(scratch);
-    m.map_or(Copied::Failed, Copied::Meta)
+    read.unwrap_or(Copied::Crashed)
+}
+
+/// 写した大きさ `written` が、今の元の大きさ `size` と同じか (短い写しを、壊れた DB とみなさないため)。
+fn copied_whole(written: std::io::Result<u64>, size: std::io::Result<u64>) -> Result<(), Copied> {
+    match (written, size) {
+        (Ok(n), Ok(size)) if n == size => Ok(()),
+        // 元の一部をほかがロックしている (Windows)。
+        (Err(e), _) if fsutil::is_lock_error(&e) => Err(Copied::InUse),
+        (Err(e), _) | (_, Err(e)) => Err(Copied::Failed(e.to_string())),
+        (Ok(n), Ok(size)) => Err(Copied::Failed(format!("copied {n} of {size} bytes"))),
+    }
 }
 
 /// [`repaired_copy`] で読んだ `meta` (写せない・開けない・`meta` が空なら `None`)。
@@ -337,6 +430,81 @@ mod tests {
         std::fs::write(&file, b"not a database").unwrap();
         assert_eq!(read(Repair::No), MetaRead::NeedsRepair);
         assert_eq!(read(Repair::Copy), MetaRead::Unreadable);
+    }
+
+    /// 短い写しは、壊れた DB とせずに「写せない」とする。
+    ///
+    /// verifies: AC-FR-220-2 (ストアの層: 写せない DB を壊れたとみなさない), 03 §10.2 (古い根の読み方)
+    #[test]
+    fn a_short_copy_is_not_a_damaged_database() {
+        assert!(copied_whole(Ok(8192), Ok(8192)).is_ok());
+        for (n, size) in [(4096, 8192), (8192, 4096), (0, 8192)] {
+            let r = copied_whole(Ok(n), Ok(size));
+            assert!(matches!(r, Err(Copied::Failed(_))), "{n} of {size}: {r:?}");
+        }
+        let full = || std::io::Error::from(std::io::ErrorKind::StorageFull);
+        assert!(matches!(
+            copied_whole(Err(full()), Ok(1)),
+            Err(Copied::Failed(_))
+        ));
+        assert!(matches!(
+            copied_whole(Ok(1), Err(full())),
+            Err(Copied::Failed(_))
+        ));
+    }
+
+    /// 「壊れている」は、redb がそう判定した誤りだけ。I/O の誤りと知らない形式は、壊れているとしない。
+    ///
+    /// verifies: AC-FR-220-2 (ストアの層: 写せない DB を壊れたとみなさない), 03 §10.2 (古い根の読み方)
+    #[test]
+    fn only_corruption_counts_as_damage() {
+        use std::io::ErrorKind;
+        let io = |k: ErrorKind| redb::Error::Io(k.into());
+        for e in [
+            redb::Error::Corrupted("a page".into()),
+            redb::Error::RepairAborted,
+            io(ErrorKind::InvalidData),
+            io(ErrorKind::UnexpectedEof),
+        ] {
+            assert!(matches!(copy_error(e), Copied::Damaged));
+        }
+        for e in [
+            redb::Error::UpgradeRequired(9),
+            redb::Error::DatabaseAlreadyOpen,
+            io(ErrorKind::StorageFull),
+            io(ErrorKind::PermissionDenied),
+        ] {
+            assert!(matches!(copy_error(e), Copied::Failed(_)));
+        }
+    }
+
+    /// 受け止めた panic は hook に渡さず、後の panic とほかのスレッドの panic は元の hook に渡す。
+    ///
+    /// verifies: AC-FR-220-2 (ストアの層: 壊れた DB で止まらない), 03 §10.2 (古い根の読み方)
+    #[test]
+    fn a_caught_panic_does_not_reach_the_hook() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // ほかの試験の panic を数えないように、自分の文だけを数える。
+        static SEEN: AtomicUsize = AtomicUsize::new(0);
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|info| {
+            if info.payload().downcast_ref::<&str>() == Some(&"probe-panic-test") {
+                SEEN.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        let caught = without_panic(|| -> u8 { panic!("probe-panic-test") });
+        let quiet = SEEN.load(Ordering::SeqCst);
+        let other = without_panic(|| {
+            std::thread::spawn(|| panic!("probe-panic-test"))
+                .join()
+                .is_err()
+        });
+        let heard = SEEN.load(Ordering::SeqCst);
+        let after = std::panic::catch_unwind(|| panic!("probe-panic-test"));
+        let last = SEEN.load(Ordering::SeqCst);
+        std::panic::set_hook(prev);
+        assert_eq!((caught, other, after.is_err()), (None, Some(true), true));
+        assert_eq!((quiet, heard, last), (0, 1, 2));
     }
 
     #[test]

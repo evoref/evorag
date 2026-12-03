@@ -26,6 +26,7 @@ use crate::key::{self, OwnedPart};
 use crate::lock::{DataRootLock, LOCK_FILE, LockError, PID_FILE};
 use crate::meta;
 use crate::migrate::FormatPlan;
+use crate::old_root_files::at_path;
 use crate::store::{
     DB_FILE, LINKS, LOOKUP, META, OpenError, OpenOptions, RECORDS, Store, StoreError,
     read_meta_db_any, split_record_key,
@@ -578,10 +579,10 @@ fn walk(
     hashes: Hashes,
     out: &mut BTreeMap<String, FileEntry>,
 ) -> io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
+    for entry in std::fs::read_dir(dir).map_err(|e| at_path(dir, e))? {
+        let entry = entry.map_err(|e| at_path(dir, e))?;
         let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path)?;
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| at_path(&path, e))?;
         let rel = rel_path(base, &path);
         if dir == base && SNAPSHOT_SKIP.contains(&rel.as_str()) {
             continue;
@@ -647,7 +648,7 @@ fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
 }
 
 /// 64 桁の小文字の 16 進。
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     bytes.iter().fold(String::new(), |mut s, b| {
         write!(s, "{b:02x}").expect("writing to a String cannot fail");

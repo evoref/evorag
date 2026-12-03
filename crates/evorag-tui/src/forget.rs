@@ -143,6 +143,19 @@ impl App {
         let mut out = Vec::new();
         // 本文の行の数を超えて送らない (描画の側でも窓の高さに合わせて止める)。
         let max_scroll = self.forget_text(&f).lines().count().saturating_sub(1);
+        // 古い根が残っている間は忘れずに、先に処分を求める (04 §7.1)。
+        let max_scroll = if f.old_root.is_some() {
+            self.ask_max_scroll.get()
+        } else {
+            max_scroll
+        };
+        if !f.sending
+            && let Some(ask) = f.old_root.as_mut()
+            && let Some(sent) = self.old_root_press(ask, &key)
+        {
+            self.mode = Mode::ConfirmForget(f);
+            return sent;
+        }
         match key {
             Key::Esc => {
                 self.mode = Mode::Chat;
@@ -170,14 +183,6 @@ impl App {
                 Choice::ALL[f.row].toggle(&mut f.options);
                 f.preview = None;
                 out.push(f.preview_command());
-            }
-            Key::Enter { newline: false } if !f.sending && f.old_root.is_some() => {
-                // 古い根が残っている間は忘れずに、先に処分を求める (04 §7.1)。
-                if let Some(ask) = f.old_root.as_mut()
-                    && let Some(a) = self.old_root_enter(ask)
-                {
-                    out.push(a);
-                }
             }
             Key::Enter { newline: false } if !f.sending => {
                 match f.preview.as_ref().map(|p| &p.plan) {
@@ -238,7 +243,13 @@ impl App {
                 {
                     // 見本の知らせで古い根の問いを開く。問いを開いた後の状態 (見つからないなど) は、そのまま使う。
                     match (&preview.old_root, &f.old_root) {
-                        (Some(n), None) => f.old_root = Some(OldRootAsk::new(n.clone())),
+                        (Some(n), None) => {
+                            f.old_root = Some(OldRootAsk::new(n.clone()));
+                            // 見本の知らせは古い根を調べていないので、処分を求める前に照会する。
+                            if n.seen.is_none() {
+                                self.outbox.push(Action::Command(Command::ShowOldRoot));
+                            }
+                        }
                         (None, Some(a)) if !a.disposing => f.old_root = None,
                         _ => {}
                     }
@@ -266,9 +277,12 @@ impl App {
                     && f.target == p.target
                 {
                     f.options = p.options;
-                    f.preview = Some(p.clone());
+                    f.preview = Some(p.as_ref().clone());
                     if f.old_root.is_none() {
                         f.old_root = p.old_root.clone().map(OldRootAsk::new);
+                        if f.old_root.as_ref().is_some_and(|a| a.notice.seen.is_none()) {
+                            self.outbox.push(Action::Command(Command::ShowOldRoot));
+                        }
                     }
                     f.sending = false;
                     return true;
@@ -390,13 +404,30 @@ impl App {
         })
     }
 
-    /// 確認の画面の本文 (07 §3)。
+    /// 確認の画面の文 (07 §3。古い根の問いの下端の欄を含む)。
     pub fn forget_text(&self, f: &ForgetConfirm) -> String {
+        let mut text = self.forget_body(f);
+        for l in self.forget_footer(f) {
+            text.push('\n');
+            text.push_str(&l);
+        }
+        text
+    }
+
+    /// 古い根の問いの、窓の下端に固定する行 (問いが無ければ空)。
+    pub fn forget_footer(&self, f: &ForgetConfirm) -> Vec<String> {
+        f.old_root.as_ref().map_or_else(Vec::new, |ask| {
+            self.old_root_footer(ask, OldRootThen::Forget)
+        })
+    }
+
+    /// 確認の画面の本文 (下端の欄を除く。矢印で読み進める)。
+    pub fn forget_body(&self, f: &ForgetConfirm) -> String {
         let c = &self.catalog;
         let mut lines = Vec::new();
         // 古い根が残っていれば、画面の先頭で処分を求める (07 §3 の `/forget` の「古い根」)。
         if let Some(ask) = &f.old_root {
-            lines.extend(self.old_root_lines(ask, OldRootThen::Forget));
+            lines.extend(self.old_root_body(ask, OldRootThen::Forget));
             lines.push(String::new());
         }
         lines.push(c.with(MessageKey::UiForgetTarget, &[("label", &f.label)]));

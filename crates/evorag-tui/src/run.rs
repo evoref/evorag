@@ -24,6 +24,48 @@ use crate::draft::Draft;
 use crate::render;
 use evorag_types::MessageKey;
 
+/// 押しっぱなしの繰り返しの見分け (確認の画面で捨てる、07 §3)。
+#[derive(Debug, Default)]
+struct Held {
+    /// 最後に押して、まだ離した知らせの無いキー。
+    down: Option<KeyCode>,
+    /// 離した知らせが必ず届く端末 (Windows)。
+    releases: bool,
+}
+
+impl Held {
+    /// この OS の端末の見分け。
+    fn native() -> Self {
+        Self {
+            down: None,
+            releases: cfg!(windows),
+        }
+    }
+
+    /// 届いた `ev` が繰り返しか。端末が繰り返しと知らせるもの ([`KeyEventKind::Repeat`]) のほかに、離した知らせが必ず
+    /// 届く端末 (Windows) では、離した知らせの無いまま同じキーがまた押されたものも繰り返しとみなす
+    /// (crossterm は Windows の繰り返しを新しい打鍵 (`Press`) として渡すため)。
+    fn seen(&mut self, ev: &TermEvent) -> bool {
+        let TermEvent::Key(k) = ev else {
+            return false;
+        };
+        match k.kind {
+            KeyEventKind::Release => {
+                if self.down == Some(k.code) {
+                    self.down = None;
+                }
+                false
+            }
+            KeyEventKind::Repeat => true,
+            KeyEventKind::Press => {
+                let held = self.releases && self.down == Some(k.code);
+                self.down = Some(k.code);
+                held
+            }
+        }
+    }
+}
+
 fn key_of(ev: TermEvent) -> Option<Key> {
     match ev {
         TermEvent::Paste(s) => Some(Key::Paste(s)),
@@ -60,6 +102,37 @@ fn key_of(ev: TermEvent) -> Option<Key> {
         }
         _ => None,
     }
+}
+
+/// 離した Enter と文字 (処分を送ったキーの見分けに使う、07 §3)。
+fn released(ev: &TermEvent) -> Option<Key> {
+    match ev {
+        TermEvent::Key(k) if k.kind == KeyEventKind::Release => match k.code {
+            KeyCode::Enter => Some(Key::Enter { newline: false }),
+            KeyCode::Char(c) => Some(Key::Char(c)),
+            _ => None,
+        },
+        _ => None,
+    }
+    .map(|k| Key::Released(Box::new(k)))
+}
+
+/// 1 回の読み取りで届いた束を画面に渡す。送るものと、打鍵があったか (離した知らせだけでないか) を返す。
+fn feed(app: &mut App, held: &mut Held, batch: Vec<TermEvent>) -> (Vec<Action>, bool) {
+    let mut keys = Vec::new();
+    let mut repeats = Vec::new();
+    for ev in batch {
+        let repeat = held.seen(&ev);
+        let key = released(&ev).or_else(|| key_of(ev));
+        if let Some(k) = key {
+            keys.push(k);
+            repeats.push(repeat);
+        }
+    }
+    let typed = keys.iter().any(|k| !matches!(k, Key::Released(_)));
+    fold_paste_burst(&mut keys);
+    // 束は 1 回の読み取り (長い一度の入力の見分け、07 §2.1)。
+    (app.on_keys_held(keys, &repeats), typed)
 }
 
 /// 一度にまとめて届いたキーに文字が 2 つ以上あれば貼り付けとみなし、その中の Enter を改行にする
@@ -138,6 +211,7 @@ fn event_loop(
 ) -> io::Result<()> {
     let mut last_save = Instant::now();
     let mut idle = crate::app::IdleWatch::new(Instant::now());
+    let mut held = Held::native();
     loop {
         // 下書きを 5 秒ごとに保存する (04 §3)。
         if last_save.elapsed() >= Duration::from_secs(5) {
@@ -165,17 +239,15 @@ fn event_loop(
         // トークンの受信から描画までを短く保つ (NFR-104 の 50 ms)。
         if event::poll(Duration::from_millis(16))? {
             // たまった分をまとめて読んでから処理する (貼り付けの見分けに使う。07 §2.1)。
-            let mut keys: Vec<Key> = key_of(event::read()?).into_iter().collect();
+            let mut batch = vec![event::read()?];
             while event::poll(Duration::ZERO)? {
-                keys.extend(key_of(event::read()?));
+                batch.push(event::read()?);
             }
+            let (actions, typed) = feed(app, &mut held, batch);
             // キー入力は裏の処理を止める (04 §4、FR-301)。
-            if !keys.is_empty() {
+            if typed {
                 core.touch();
             }
-            fold_paste_burst(&mut keys);
-            // 束は 1 回の読み取り (長い一度の入力の見分け、07 §2.1)。
-            let actions = app.on_keys(keys);
             if perform(term, core, app, draft.as_deref_mut(), actions) {
                 return Ok(());
             }
@@ -234,6 +306,85 @@ mod tests {
                 c => Key::Char(c),
             })
             .collect()
+    }
+
+    /// 押しっぱなしの繰り返し: 端末が知らせるものは常に、離した知らせの届く端末 (Windows) では、離さずに続いた同じ
+    /// キーも繰り返しとみなす。離して押し直したものと別のキーは繰り返しでない。
+    ///
+    /// verifies: 07 §3 (確認の画面のキーの繰り返し)
+    #[test]
+    fn held_keys_are_told_from_typed_ones() {
+        use ratatui::crossterm::event::KeyEvent;
+        let ev =
+            |code, kind| TermEvent::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind));
+        let (enter, one) = (KeyCode::Enter, KeyCode::Char('1'));
+        let (press, repeat, release) = (
+            KeyEventKind::Press,
+            KeyEventKind::Repeat,
+            KeyEventKind::Release,
+        );
+        let script = [
+            (enter, press, false, false),
+            (enter, press, true, false), // 離さずに続いた (Windows の押しっぱなし)
+            (enter, repeat, true, true),
+            (enter, release, false, false),
+            (enter, press, false, false), // 押し直した
+            (one, press, false, false),
+            (enter, release, false, false), // 重なった打鍵の、前のキーを離した
+            (one, press, true, false),
+            (one, release, false, false),
+            (one, press, false, false),
+        ];
+        let held = |releases| Held {
+            down: None,
+            releases,
+        };
+        let (mut windows, mut other) = (held(true), held(false));
+        assert_eq!(Held::native().releases, cfg!(windows));
+        for (i, (code, kind, on_windows, elsewhere)) in script.into_iter().enumerate() {
+            let e = ev(code, kind);
+            assert_eq!(windows.seen(&e), on_windows, "{i}");
+            assert_eq!(other.seen(&e), elsewhere, "{i}");
+        }
+    }
+
+    /// 届いた束を画面に渡す配線: 繰り返しは確認の画面で捨て、離した知らせは処分を送ったキーの見分けに届き、打鍵とは
+    /// 数えない。
+    ///
+    /// verifies: 07 §3 (確認の画面のキーの繰り返し・処分を送ったキー)
+    #[test]
+    fn a_batch_hands_repeats_and_releases_to_the_screen() {
+        use ratatui::crossterm::event::KeyEvent;
+        let ev =
+            |code, kind| TermEvent::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind));
+        let y = KeyCode::Char('y');
+        let mut app = App::new(
+            crate::catalog::Catalog::load("ja"),
+            crate::app::Status::default(),
+        );
+        let mut held = Held {
+            down: None,
+            releases: true,
+        };
+        app.mode = crate::app::Mode::ConfirmDelete;
+        let (sent, typed) = feed(&mut app, &mut held, vec![ev(y, KeyEventKind::Repeat)]);
+        assert!(sent.is_empty() && typed);
+        assert_eq!(app.mode, crate::app::Mode::ConfirmDelete);
+        // 処分を送った y が続いている間は受けず、離して押し直せば受ける。
+        app.sent_with = Some(Key::Char('y'));
+        let (sent, _) = feed(&mut app, &mut held, vec![ev(y, KeyEventKind::Press)]);
+        assert!(sent.is_empty());
+        let (sent, typed) = feed(&mut app, &mut held, vec![ev(y, KeyEventKind::Release)]);
+        assert!(sent.is_empty() && !typed);
+        assert_eq!(app.sent_with, None);
+        let (sent, _) = feed(&mut app, &mut held, vec![ev(y, KeyEventKind::Press)]);
+        assert!(
+            matches!(
+                sent[..],
+                [Action::Command(evorag_types::api::Command::DeleteSession)]
+            ),
+            "{sent:?}"
+        );
     }
 
     #[test]

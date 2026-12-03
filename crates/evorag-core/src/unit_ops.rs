@@ -24,9 +24,10 @@ use evorag_store::reset::ImportSource;
 use evorag_store::{LookupRange, Read, ReadTxn, WriteOp, WriteRequest, meta};
 use evorag_types::api::{
     Event, FactGroupKey, FactStatus, FactSubject, ForgetOptions as ApiForgetOptions,
-    ForgetPlanHash, ForgetSample, ForgottenAspect, ForgottenRef, ForgottenUnit, OldRootNotice,
-    OldRootState, OldRootStatus, PrivateCause, PrivateScope as ApiScope, UnitForgetPreview,
-    UnitForgetWarning, UnitHistory, UnitList, UnitOp, UnitRef, UnitRow, UnitRowRef, UnitsNote,
+    ForgetPlanHash, ForgetSample, ForgottenAspect, ForgottenRef, ForgottenUnit, OldRootInside,
+    OldRootNotice, OldRootState, OldRootStatus, PrivateCause, PrivateScope as ApiScope,
+    UnitForgetPreview, UnitForgetWarning, UnitHistory, UnitList, UnitOp, UnitRef, UnitRow,
+    UnitRowRef, UnitsNote,
 };
 use evorag_types::{Id, Message, MessageKey};
 
@@ -195,8 +196,13 @@ pub(crate) fn old_root(r: &ReadTxn<'_>) -> OldRootState {
         path: source.path.display().to_string(),
         excluded_turns,
         status: OldRootStatus::Disposable,
-        // 退避の置き場所は、処分の前の確かめ (`old_root.rs`) が見る。
+        // 古い根と退避の置き場所は、処分の前の確かめ (`old_root.rs`) が見る。
         unreadable_backups: Vec::new(),
+        reasons: Vec::new(),
+        seen: None,
+        backup_dir: None,
+        outside_backups: Vec::new(),
+        inside: OldRootInside::default(),
     })
 }
 
@@ -316,7 +322,7 @@ enum Planned {
     /// 足す指示の書き込み。
     Write(Vec<WriteOp>),
     /// 指した行が変わった (同じ読み取りで作った新しい一覧を返す)。
-    Outdated(Option<UnitList>),
+    Outdated(Option<Box<UnitList>>),
     /// 忘れた単位の一覧で指した行が変わった。
     OutdatedForgotten,
     /// 操作の前提が合わない (private でない行への `/private off` など)。
@@ -387,7 +393,7 @@ async fn execute(inner: &Arc<Inner>, req: OpRequest) {
         Ok(Planned::Write(ops)) => ops,
         Ok(Planned::Outdated(list)) => {
             drop((facts, index));
-            rejected(inner, MessageKey::FactsOutdated, list);
+            rejected(inner, MessageKey::FactsOutdated, list.map(|l| *l));
             return;
         }
         Ok(Planned::OutdatedForgotten) => {
@@ -479,10 +485,10 @@ fn plan(inner: &Inner, req: &OpRequest) -> Result<Planned, String> {
     }
     // 導出が今の入力で済んでいなければ、行を照合できない (一覧を出し直させる)。
     if !crate::ledgers::derive::units_current(inner, &r) {
-        return Ok(Planned::Outdated(current_list(inner, &r)));
+        return Ok(Planned::Outdated(current_list(inner, &r).map(Box::new)));
     }
     let (units, set, key) = materials(inner, &r).ok_or("the units could not be read")?;
-    let outdated = || Ok(Planned::Outdated(current_list(inner, &r)));
+    let outdated = || Ok(Planned::Outdated(current_list(inner, &r).map(Box::new)));
     let bodies = match req {
         OpRequest::Private { target, scope } => {
             let Some(u) = find_unit(&units, target) else {
@@ -590,7 +596,7 @@ fn forget_rejected(
         inner,
         Event::UnitForgetRejected {
             error: Message::new(key),
-            preview,
+            preview: preview.map(Box::new),
             list,
         },
     );
@@ -850,7 +856,7 @@ pub(crate) fn forget(
                 crate::forget_ops::erase_slots(&worker).await;
             }
             Forgot::Rejected { key, preview, list } => {
-                forget_rejected(&worker, key, preview.map(|p| *p), list)
+                forget_rejected(&worker, key, preview.map(|p| *p), list.map(|l| *l))
             }
             Forgot::Failed(detail) => crate::emit(
                 &worker,
@@ -879,7 +885,7 @@ enum Forgot {
     Rejected {
         key: MessageKey,
         preview: Option<Box<UnitForgetPreview>>,
-        list: Option<UnitList>,
+        list: Option<Box<UnitList>>,
     },
     Failed(String),
 }
@@ -952,7 +958,7 @@ async fn execute_forget(
                     return Ok(Err(Forgot::Rejected {
                         key: MessageKey::FactsOutdated,
                         preview: None,
-                        list: current_list(&worker, &r),
+                        list: current_list(&worker, &r).map(Box::new),
                     }));
                 }
                 crate::ledgers::forget::Outcome::NotAValue => {

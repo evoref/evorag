@@ -85,6 +85,17 @@ pub fn run(c: &Catalog, data_root: &Path, config_file: &Path, out: &Path, now_ms
             );
             return ExitCode::from(1);
         }
+        Err(ExportError::InsideDataRoot { out, root }) => {
+            return crate::fail(
+                c,
+                1,
+                MessageKey::CliExportInsideDataRoot,
+                &[
+                    ("path", &out.display().to_string()),
+                    ("root", &root.display().to_string()),
+                ],
+            );
+        }
         Err(ExportError::Open(evorag_store::OpenError::Lock(
             evorag_store::lock::LockError::InUse { pid },
         ))) => {

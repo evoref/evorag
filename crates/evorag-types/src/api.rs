@@ -93,8 +93,15 @@ pub enum Command {
     /// 取り込んだ古い根の状態を照会する (`/delete` の前の確認、04 §7.1)。答えは [`Event::OldRootInfo`]。
     ShowOldRoot,
     /// 古い根を処分する (03 §10.2 と同じ関数、07 §3)。`missing_ok` は、古い根が見つからないことを利用者が確かめた
-    /// とき。答えは [`Event::OldRootDisposed`] か [`Event::OldRootRejected`]。
-    DisposeOldRoot { missing_ok: bool },
+    /// とき。`discard_added` は、取り込みの後に古い根へ足した記録 ([`OldRootStatus::Changed`]) も消すことを
+    /// 利用者が重ねて確かめたときの、確かめた様子 (処分の直前に調べ直したものと違えば断る)。`seen` は、利用者に示した
+    /// もののハッシュ ([`OldRootNotice::seen`]。違えば断って、新しい様子を返す)。答えは [`Event::OldRootDisposed`] か
+    /// [`Event::OldRootRejected`]。
+    DisposeOldRoot {
+        seen: OldRootHash,
+        missing_ok: bool,
+        discard_added: Option<OldRootAdded>,
+    },
     /// 裏の処理を前景で、待機の時間を待たずに残りが無くなるまで流す (`evorag sleep`、07 §5・04 §4 の「手動の
     /// 実行」)。手順・冪等・失敗の扱いは裏の処理と同じ。`memory.sleep_time` と電池の設定には縛られない (尋ねるのは
     /// 画面の側)。進み具合は [`Event::SleepProgress`]、終えたら [`Event::SleepFinished`] が届く。流している間は、
@@ -205,6 +212,21 @@ impl Default for ForgetOptions {
 pub struct ForgetPlanHash(String);
 
 impl ForgetPlanHash {
+    pub fn new(hex: String) -> Self {
+        Self(hex)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// 利用者に示した、処分で消すもの (古い根と消しかけのファイルの一覧・外の退避) のハッシュ (03 §10.2 の「確かめた後の
+/// 変化」)。処分の命令に添える。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OldRootHash(String);
+
+impl OldRootHash {
     pub fn new(hex: String) -> Self {
         Self(hex)
     }
@@ -488,6 +510,27 @@ pub struct OldRootNotice {
     pub status: OldRootStatus,
     /// 退避の置き場所の、写しを修復しても読めない退避のパス (処分しても消さない。03 §10.2)。
     pub unreadable_backups: Vec<String>,
+    /// [`OldRootStatus::Blocked`] の理由と、次にすること (ほかの状態では空)。
+    pub reasons: Vec<Message>,
+    /// 示したもののハッシュ ([`Command::DisposeOldRoot`] に添える)。調べていない知らせ (忘れるの見本のもの) と、処分
+    /// できないときは `None` (処分を送れない)。
+    pub seen: Option<OldRootHash>,
+    /// 設定 `storage.backup_dir` (外の退避の置き場所)。
+    pub backup_dir: Option<String>,
+    /// 外の退避の置き場所の、一緒に消す古い根の退避のパス。
+    pub outside_backups: Vec<String>,
+    /// 古い根と消しかけの中の DB (退避と `broken/`)。
+    pub inside: OldRootInside,
+}
+
+/// 古い根と消しかけの中の DB (退避と `broken/`) の数。どの根のものでも、一緒に消える (03 §10.2 の「中の退避」)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OldRootInside {
+    pub count: u32,
+    /// そのうち、別の ID のものか ID を読めないもの。
+    pub others: u32,
+    /// 古い根と同じ ID の退避 (外の置き場所のものを含む) のうち、取り込みより新しいもの。
+    pub newer: u32,
 }
 
 /// 古い根を処分できるか。
@@ -497,10 +540,65 @@ pub enum OldRootStatus {
     Disposable,
     /// 途中で止まった処分 (`*.deleting-*`) の続き。
     Resume,
-    /// 取り込みの後に v0.4 で使った (要約が変わった)。処分を断り、取り込み直しを案内する。
-    Changed { changed: usize },
+    /// 取り込みの後に v0.4 で記録 (会話・操作・設定など) を足した (03 §10.2 の手順の (0))。その記録は今の根に
+    /// 入っていないので、処分で消えることを示し、重ねて確かめてから処分する ([`Command::DisposeOldRoot`] の
+    /// `discard_added`)。開いただけ (ジャーナルが同じ) なら [`Self::Disposable`]。
+    Changed { added: OldRootAdded },
     /// 古い根が見つからない (処分の確認を言い替えて求め直す)。
     Missing,
+    /// 処分できない (別の根・ほかのプログラムが開いているなど)。理由と次にすることは [`OldRootNotice::reasons`]。
+    /// 画面は問いを開いたまま、照会し直せるようにする (03 §10.2 の「古い根の読み方」)。
+    Blocked,
+}
+
+/// 取り込みの後に古い根へ足した記録の数 (03 §10.2 の「足したかの判定」)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OldRootLines {
+    /// 増えたジャーナルの行の数 (書きかけの末尾の行と書き直しの一時のファイルは、合わせて 1 と数える)。
+    Count(u64),
+    /// 古い根の DB の連番が取り込みのときより減っていて、数えられない。
+    WentBack,
+    /// 古い根の DB が無い・壊れていて、数えられない。
+    NoDatabase,
+    /// 古い根のジャーナルが無い・読めないので、数えられない。
+    NoJournal,
+    /// 古い根そのものより新しい (か読めない) 古い根の退避があり、そこにだけある記録を数えられない。
+    NewerBackup,
+    /// 古い根が見つからず、一緒に消す外の退避に、取り込みより新しいものか読めないものがある。
+    MissingRoot,
+}
+
+/// 取り込みの後に古い根へ足した記録の様子 (03 §10.2 の「足したかの判定」)。処分の確かめに添え、処分の直前に調べ直した
+/// ものと組で比べる (同じ数のまま中身が変わったものを、確かめずに消さないため)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OldRootAdded {
+    pub lines: OldRootLines,
+    /// 古い根の最も大きい連番 (DB の `journal.last_seq` とジャーナルのファイルの大きい方。読めない方は見ない)。
+    pub last_seq: u64,
+    /// 書きかけの末尾の行か、書き直しの一時のファイルがある。
+    pub unfinished: bool,
+}
+
+impl OldRootAdded {
+    /// 足した記録も消すことを確かめるときに打たせる語 (増えた行の数。数えられなければ `discard`)。CLI と画面で同じ。
+    #[must_use]
+    pub fn confirm_word(&self) -> String {
+        match self.lines {
+            OldRootLines::Count(n) => n.to_string(),
+            OldRootLines::WentBack
+            | OldRootLines::NoDatabase
+            | OldRootLines::NoJournal
+            | OldRootLines::NewerBackup
+            | OldRootLines::MissingRoot => "discard".to_owned(),
+        }
+    }
+
+    /// 打った `typed` が [`OldRootAdded::confirm_word`] か (前後の空白を除き、全角の英数字を半角にそろえて比べる)。
+    #[must_use]
+    pub fn confirmed_by(&self, typed: &str) -> bool {
+        let typed: String = typed.trim().chars().map(crate::half_width).collect();
+        typed == self.confirm_word()
+    }
 }
 
 /// 単位の一覧 (`/memory`、04 §7.1)。データ根の全体のもの。
@@ -1033,14 +1131,16 @@ pub enum Event {
     /// いたときは新しい一覧を持つ。
     UnitForgetRejected {
         error: Message,
-        preview: Option<UnitForgetPreview>,
+        preview: Option<Box<UnitForgetPreview>>,
         list: Option<UnitList>,
     },
     /// 取り込んだ古い根の状態 (`ShowOldRoot` の答え)。
     OldRootInfo { state: OldRootState },
-    /// 古い根を処分した (`DisposeOldRoot` の答え)。`backups` は一緒に消した古い根の退避の数。`unreadable` は、
+    /// 古い根を処分した (`DisposeOldRoot` の答え)。`missing` は、古い根も消しかけも見つからなかった (フォルダは消して
+    /// いない)。`backups` は一緒に消した古い根の退避の数。`unreadable` は、
     /// 退避の置き場所の、写しを修復しても読めない (どの根のものか分からないので消さなかった) 退避のパス (03 §10.2)。
     OldRootDisposed {
+        missing: bool,
         backups: usize,
         unreadable: Vec<String>,
     },

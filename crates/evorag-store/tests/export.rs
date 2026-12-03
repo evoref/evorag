@@ -181,6 +181,72 @@ fn every_record_is_written_once_as_an_envelope() {
     drop(store);
 }
 
+/// 書き出し先がデータ根の中なら、何も作らずに断る: 書き出す根そのもの・その中の深い所・ほかのデータ根 (DB が無くても)・
+/// `..` を挟んだ形・リンクの先。データ根の隣や、データ根でないフォルダには書き出せる。
+///
+/// verifies: 03 §11 (データ根の中への書き出し), AC-FR-220-2 (ストアの層: 古い根の中への書き出し)
+#[test]
+fn an_export_into_a_data_root_is_refused() {
+    let dir = TempDir::new("export-inside");
+    let root = dir.path().join("root");
+    let other = dir.path().join("other");
+    let broken = dir.path().join("broken");
+    for r in [&root, &other, &broken] {
+        drop(open(r));
+    }
+    std::fs::remove_file(broken.join(evorag_store::DB_FILE)).unwrap();
+    // DB だけのフォルダ (ジャーナルを失った根・退避)。
+    let only_db = dir.path().join("only-db");
+    std::fs::create_dir(&only_db).unwrap();
+    std::fs::copy(
+        other.join(evorag_store::DB_FILE),
+        only_db.join(evorag_store::DB_FILE),
+    )
+    .unwrap();
+    let mut refused = vec![
+        root.clone(),
+        root.join("export"),
+        root.join("backups").join("a").join("b"),
+        other.join("export"),
+        broken.join("export"),
+        only_db.join("export"),
+        dir.path().join("root").join("..").join("other").join("x"),
+    ];
+    let link = dir.path().join("link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    #[cfg(windows)]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&other)
+        .output();
+    if link.exists() {
+        refused.push(link.join("export"));
+    }
+    for out in refused {
+        let existed = out.exists();
+        let err = export_plain(&root, &out, 1, &[]).expect_err("inside a data root");
+        assert!(
+            matches!(err, ExportError::InsideDataRoot { .. }),
+            "{}: {err}",
+            out.display()
+        );
+        assert_eq!(out.exists(), existed, "{}", out.display());
+    }
+    // まだ無いフォルダの後ろの `..` (Unix では、作るとデータ根の中へ戻りうる)。Windows では先に解かれる。
+    let out = dir.path().join("new").join("..").join("root").join("x");
+    export_plain(&root, &out, 1, &[]).expect_err("it would come back into the root");
+    assert!(!root.join("x").exists());
+
+    for out in [
+        dir.path().join("out"),
+        dir.path().join("plain").join("deep"),
+    ] {
+        export_plain(&root, &out, 1, &[]).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    }
+}
+
 /// verifies: AC-FR-209-1 (作り直せる種類は書き出さない、03 §11)
 #[test]
 fn excluded_kinds_are_not_written() {
