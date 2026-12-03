@@ -81,6 +81,7 @@ const CASES: &[(&str, &str)] = &[
     ("derive.toml", "DR30"),
     ("derive.toml", "DR31"),
     ("derive.toml", "DR32"),
+    ("derive.toml", "DR33"),
     ("governance.toml", "GV10"),
     ("governance.toml", "GV11"),
     ("governance.toml", "GV12"),

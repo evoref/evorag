@@ -26,7 +26,8 @@ use derive_support::{
 use evorag_memory::b3::{Reason, Rules};
 use evorag_memory::derive::{CorrectionReason, Derived, FoldNote, GateCache};
 use evorag_memory::{
-    DirectiveBody, DirectiveOp, PrivateScope, TurnSpan, UnitLayer, UnitState, ValueKeys, aspect_key,
+    Anchor, AnchorKind, DirectiveBody, DirectiveOp, PrivateScope, TurnSpan, UnitLayer, UnitState,
+    ValueKeys, aspect_key,
 };
 use evorag_types::Id;
 use serde_json::json;
@@ -91,7 +92,7 @@ fn piece(r: &mut Rng) -> Piece {
     let h = (*r.pick(&HOBBIES)).to_owned();
     let said = |e, a, f, v: &str| vec![(e, a, f, v.to_owned())];
     let res = "residence";
-    match r.below(20) {
+    match r.below(22) {
         0 => Piece {
             text: format!("私は{p}に住んでいます。"),
             units: vec![unit(res, &p)],
@@ -217,6 +218,18 @@ fn piece(r: &mut Rng) -> Piece {
             text: format!("私は{p}に住んでいます。"),
             units: vec![unit(res, &format!("{q}丘"))],
             said: Vec::new(),
+        },
+        19 => Piece {
+            // 同じ新しい値の、`old` の有る候補と無い候補 (許しの付かない方が先に置き換えうる)。
+            text: format!("私は{p}じゃなくて{q}に住んでいます。"),
+            units: vec![unit(res, &q), with(unit(res, &q), "old", &p)],
+            said: said("self", res, false, &q),
+        },
+        20 => Piece {
+            // 2 つの文にまたがる訂正の型。
+            text: format!("{q}です。{p}ではありません。"),
+            units: vec![unit(res, &q)],
+            said: said("self", res, false, &q),
         },
         _ => Piece {
             // 言い換えの多い単値の属性の言い直し (言い直しの数の条件)。
@@ -406,6 +419,14 @@ fn cold(rules: &Rules<'_>, w: &World) -> Derived {
     w.derive_with(rules, &mut GateCache::new())
 }
 
+/// 訂正の古い値の根拠。
+fn corrected(d: &Derived) -> impl Iterator<Item = &Anchor> {
+    d.units
+        .iter()
+        .flat_map(|u| &u.body.anchors)
+        .filter(|a| a.kind == AnchorKind::Corrected)
+}
+
 /// 作った世界が、性質の試験の相手として広く当たっていること (関門を通る候補・訂正・指示・状態の別)。
 #[test]
 fn the_generator_covers_the_rules() {
@@ -416,6 +437,18 @@ fn the_generator_covers_the_rules() {
         let c = &d.counts;
         let flags = [
             ("applied", c.correction(CorrectionReason::Applied) > 0),
+            (
+                "corrected_by_a_twin",
+                c.correction(CorrectionReason::Applied) == 0 && corrected(&d).next().is_some(),
+            ),
+            (
+                "corrected_in_another_sentence",
+                corrected(&d).any(|a| {
+                    d.units.iter().flat_map(|u| &u.body.anchors).any(|s| {
+                        s.kind == AnchorKind::Said && s.turn == a.turn && s.end <= a.s_start
+                    })
+                }),
+            ),
             ("ended", c.folded(FoldNote::Ended) > 0),
             ("adopted", c.folded(FoldNote::Adopted) > 0),
             ("replaced", c.folded(FoldNote::Replaced) > 0),
@@ -454,6 +487,8 @@ fn the_generator_covers_the_rules() {
     if cases() >= 50 {
         let want: BTreeSet<&str> = [
             "applied",
+            "corrected_by_a_twin",
+            "corrected_in_another_sentence",
             "ended",
             "adopted",
             "replaced",

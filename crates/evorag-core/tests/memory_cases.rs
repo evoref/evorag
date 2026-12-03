@@ -5056,6 +5056,30 @@ async fn fg60_a_value_spelled_with_spaces_is_forgotten_too() {
     run_case("forget.toml", "FG60").await;
 }
 
+/// 訂正の許しの付かない候補が置き換えても、古い値だけを忘れると訂正の発話の古い値も伏せる (英語)。
+///
+/// verifies: AC-FR-317-1, AC-FR-318-1, 04 §5.3 (終えた発言の根拠)
+#[tokio::test(flavor = "multi_thread")]
+async fn fg61_the_old_value_of_a_correction_with_twin_candidates_is_forgotten() {
+    run_case("forget.toml", "FG61").await;
+}
+
+/// FG61 の日本語のもの (候補の順も逆)。
+///
+/// verifies: AC-FR-317-1, AC-FR-318-1, 04 §5.3 (終えた発言の根拠)
+#[tokio::test(flavor = "multi_thread")]
+async fn fg62_the_old_value_of_a_japanese_correction_with_twin_candidates_is_forgotten() {
+    run_case("forget.toml", "FG62").await;
+}
+
+/// 型が 2 つの文にまたがる訂正でも、private と忘れるが、訂正の発話の古い値に届き、新しい値の文は残る。
+///
+/// verifies: AC-FR-317-1, AC-FR-318-1, 04 §5.3 (終えた発言の根拠), 04 §7.5 (想起での private)
+#[tokio::test(flavor = "multi_thread")]
+async fn fg63_the_old_value_in_its_own_sentence_is_hidden_and_forgotten() {
+    run_case("forget.toml", "FG63").await;
+}
+
 /// 台帳を作った後に private にした値が、台帳を作り直さずに検索の鍵・プロファイル・添える往復から除かれ、
 /// `/private off` の後の最初の応答の要求で、検索の鍵とプロファイルが前と同じに戻る。private の値を含む区切りの鍵は
 /// 索引に入らない。

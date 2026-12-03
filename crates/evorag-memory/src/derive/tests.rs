@@ -1734,3 +1734,336 @@ fn the_mood_of_a_correction_changes_only_for_allowed_forms() {
     assert!(stale.is_empty(), "remove `accept`: {stale:#?}");
     assert_eq!((file.probe.len(), applied), (153, 17));
 }
+
+// ---- 訂正の古い値の根拠 (04 §5.3 の「終えた発言の根拠」) ----
+
+/// 最初の発話 `before` の値 `known` の後に、判定が `accept` の訂正 `text` (候補 `units`)。訂正の発話も返す。
+fn corrected(before: &str, known: &Value, text: &str, units: &[Value]) -> (World, Id) {
+    let mut w = World::default();
+    let a = w.say(before);
+    w.ledger(&[a], std::slice::from_ref(known));
+    let b = w.say(text);
+    w.ledger_with(&[b], units, &[(1, "accept")]);
+    (w, b)
+}
+
+/// 値 (`aspect`=`value`) を忘れた後の、ターン `turn` の本文 (伏せ字にしないときは、`[非表示]` の範囲も `[伏せ字]` で
+/// 示す)。
+fn after_forget(
+    w: &World,
+    (aspect, value): (&str, &str),
+    (redact, history): (bool, bool),
+    turn: Id,
+) -> String {
+    use crate::govern::{ForgetOptions, ForgetWorld, Planned, TurnView, plan_forget};
+    let d = w.derive();
+    let turns: BTreeMap<Id, TurnView<'_>> = w
+        .turns
+        .iter()
+        .map(|(id, t)| {
+            let view = TurnView {
+                id: *id,
+                reply_to: None,
+                rev: 0,
+                text: Some(&t.text),
+            };
+            (*id, view)
+        })
+        .collect();
+    let rules = Rules::bundled();
+    let resolve = |s: &str| rules.resolve_entity(s);
+    let world = ForgetWorld {
+        key: &KEY,
+        marker: "[伏せ字]",
+        before: &d,
+        directives: &w.directives,
+        ledgers: &w.ledgers,
+        turns: &turns,
+        resolve: &resolve,
+    };
+    let options = ForgetOptions {
+        redact,
+        history,
+        echo: true,
+    };
+    let id = id_at(T0 + 900_000_000, 9);
+    let plan = match plan_forget(&world, find(&d, aspect, value), options, id).expect("a plan") {
+        Planned::Ready(p) => p,
+        other => panic!("{other:?}"),
+    };
+    if let Some(t) = plan.turns.iter().find(|t| t.id == turn) {
+        return t.text.clone();
+    }
+    let hidden: Vec<Range<usize>> = plan
+        .directive
+        .hidden
+        .iter()
+        .filter(|s| s.turn == turn)
+        .map(|s| s.start as usize..s.end as usize)
+        .collect();
+    crate::mask::apply_ranges(&w.turns[&turn].text, &hidden, "[伏せ字]")
+}
+
+/// 値を private にしたときに、想起で添えるターン `turn` の本文。
+fn after_private(w: &World, (aspect, value): (&str, &str), turn: Id) -> String {
+    use crate::mask::{Masker, PrivateUnit, TurnText};
+    let d = w.derive();
+    let unit = PrivateUnit::new(value, &find(&d, aspect, value).body.anchors);
+    let exchange = [TurnText {
+        id: turn,
+        rev: 0,
+        text: &w.turns[&turn].text,
+    }];
+    Masker::default()
+        .mask_with(&exchange, "[伏せ字]", &[unit])
+        .remove(0)
+}
+
+/// `corrected` の根拠の (値の範囲の本文, 根拠の文の本文)。
+fn corrected_anchors(w: &World, aspect: &str, value: &str) -> Vec<(String, String)> {
+    find(&w.derive(), aspect, value)
+        .body
+        .anchors
+        .iter()
+        .filter(|a| a.kind == AnchorKind::Corrected)
+        .map(|a| {
+            let at = |s: u32, e: u32| w.turns[&a.turn].text[s as usize..e as usize].to_owned();
+            (at(a.start, a.end), at(a.s_start, a.s_end))
+        })
+        .collect()
+}
+
+/// private・今の値を履歴ごと忘れる・古い値だけを忘れる (戻すで今の値にしてから) のどれでも、訂正の発話の古い値が
+/// 伏せられ、ほかは残る。`want` は、古い値だけを伏せた本文。`w` は、戻すを足して返す。
+fn assert_hidden(mut w: World, aspect: &str, old: &str, new: &str, turn: Id, want: &str) {
+    assert_eq!(after_private(&w, (aspect, old), turn), want, "private");
+    let both = want.replace(new, "[伏せ字]");
+    for redact in [true, false] {
+        let got = after_forget(&w, (aspect, new), (redact, true), turn);
+        assert_eq!(got, both, "with the history, redact {redact}");
+    }
+    w.directive(dict_directive(DirectiveOp::Revert, aspect, old));
+    assert_eq!(state(&w.derive(), aspect, old), Some(UnitState::Live));
+    for redact in [true, false] {
+        let got = after_forget(&w, (aspect, old), (redact, false), turn);
+        assert_eq!(got, want, "only the old value, redact {redact}");
+    }
+}
+
+/// B2 が同じ新しい値を、`old` のある候補とない候補の 2 件で返し、許しの付かない方が先に今の値を置き換えても、
+/// 置き換えられた単位に訂正の古い値の根拠が付く (単値と多値の属性、英語と日本語、候補の順に依らない)。
+///
+/// verifies: AC-FR-318-1, 04 §5.3 (終えた発言の根拠)
+#[test]
+fn the_old_value_is_anchored_when_a_twin_candidate_replaces_it() {
+    for (before, aspect, old, text, new, want) in [
+        (
+            "My name is Ken.",
+            "name",
+            "Ken",
+            "My name is Kenji, not Ken.",
+            "Kenji",
+            "My name is Kenji, not [伏せ字].",
+        ),
+        (
+            "私は霧島台に住んでいます。",
+            "residence",
+            "霧島台",
+            "私は霧島台じゃなくて港北台に住んでいます。",
+            "港北台",
+            "私は[伏せ字]じゃなくて港北台に住んでいます。",
+        ),
+        (
+            "My hobby is chess.",
+            "hobby",
+            "chess",
+            "My hobby is tennis, not chess.",
+            "tennis",
+            "My hobby is tennis, not [伏せ字].",
+        ),
+        (
+            "趣味は将棋です。",
+            "hobby",
+            "将棋",
+            "趣味は将棋じゃなくて囲碁です。",
+            "囲碁",
+            "趣味は[伏せ字]じゃなくて囲碁です。",
+        ),
+    ] {
+        let twins = [u(1, aspect, new), with(u(1, aspect, new), "old", old)];
+        let (w, b) = corrected(before, &u(1, aspect, old), text, &twins);
+        let d = w.derive();
+        let gone = find(&d, aspect, old);
+        assert_eq!(gone.body.state, Some(UnitState::Superseded), "{text}");
+        assert_eq!(gone.body.by, Some(find(&d, aspect, new).id), "{text}");
+        assert_eq!(d.counts.correction(CorrectionReason::NoEffect), 1, "{text}");
+        assert_eq!(
+            corrected_anchors(&w, aspect, old),
+            [(old.to_owned(), text.to_owned())],
+            "{text}"
+        );
+        assert!(corrected_anchors(&w, aspect, new).is_empty(), "{text}");
+
+        // 許しの付いた候補だけのふつうの訂正と、単位 (状態・根拠・時制・private) が同じ。
+        let (plain, _) = corrected(before, &u(1, aspect, old), text, &twins[..1]);
+        let plain = plain.derive();
+        assert_eq!(plain.counts.correction(CorrectionReason::Applied), 1);
+        assert_eq!(d.units, plain.units, "{text}");
+
+        let swapped = [twins[1].clone(), twins[0].clone()];
+        let (x, _) = corrected(before, &u(1, aspect, old), text, &swapped);
+        assert_eq!(x.derive(), d, "{text}");
+        assert_hidden(w, aspect, old, new, b, want);
+    }
+}
+
+/// 型が 2 つの文にまたがる訂正の古い値の根拠の文は、古い値の文。
+///
+/// verifies: AC-FR-318-1, 04 §5.3 (終えた発言の根拠)
+#[test]
+fn the_anchor_of_the_old_value_names_its_own_sentence() {
+    let known = u(1, "residence", "霧島台");
+    for (text, s, want) in [
+        (
+            "霧島台ではありません。港北台です。",
+            2,
+            "[伏せ字]ではありません。港北台です。",
+        ),
+        (
+            "港北台です。霧島台ではありません。",
+            1,
+            "港北台です。[伏せ字]ではありません。",
+        ),
+    ] {
+        let units = [u(s, "residence", "港北台")];
+        let (w, b) = corrected("私は霧島台に住んでいます。", &known, text, &units);
+        assert_eq!(
+            corrected_anchors(&w, "residence", "霧島台"),
+            [("霧島台".to_owned(), "霧島台ではありません。".to_owned())],
+            "{:#?}",
+            w.derive().counts
+        );
+        assert_hidden(w, "residence", "霧島台", "港北台", b, want);
+    }
+
+    // 英語の型は文の区切りをまたがないが、文番号の文は空白の無い `!` でも切れる。
+    let text = "It's Boulder!not Denver.";
+    let (w, b) = corrected(
+        "I live in Denver.",
+        &u(1, "residence", "Denver"),
+        text,
+        &[u(1, "residence", "Boulder")],
+    );
+    assert_eq!(
+        corrected_anchors(&w, "residence", "Denver"),
+        [("Denver".to_owned(), "not Denver.".to_owned())]
+    );
+    let want = "It's Boulder!not [伏せ字].";
+    assert_hidden(w, "residence", "Denver", "Boulder", b, want);
+
+    // 新しい値の文は伏せない (新しい値が古い値の綴りを含んでいても)。
+    let (mut w, b) = corrected(
+        "私は大阪に住んでいます。",
+        &u(1, "residence", "大阪"),
+        "大阪ではありません。東大阪です。",
+        &[u(2, "residence", "東大阪")],
+    );
+    w.directive(dict_directive(DirectiveOp::Revert, "residence", "大阪"));
+    for redact in [true, false] {
+        assert_eq!(
+            after_forget(&w, ("residence", "大阪"), (redact, false), b),
+            "[伏せ字]ではありません。東大阪です。"
+        );
+    }
+}
+
+/// 台帳に古い値の文が無ければ、根拠の文は古い値の範囲だけ。
+///
+/// verifies: 04 §5.3 (終えた発言の根拠)
+#[test]
+fn without_its_sentence_the_anchor_is_the_old_value_alone() {
+    let text = "霧島台ではありません。港北台です。";
+    let (mut w, b) = corrected(
+        "私は霧島台に住んでいます。",
+        &u(1, "residence", "霧島台"),
+        text,
+        &[u(2, "residence", "港北台")],
+    );
+    let body = &mut w.ledgers.last_mut().expect("a ledger").1;
+    body.sentences.retain(|s| s.s != 1);
+    assert_eq!(
+        corrected_anchors(&w, "residence", "霧島台"),
+        [("霧島台".to_owned(), "霧島台".to_owned())]
+    );
+    let want = "[伏せ字]ではありません。港北台です。";
+    assert_hidden(w, "residence", "霧島台", "港北台", b, want);
+}
+
+/// 許しを使わず、今の値も置き換わらなければ、今の値のまま残った単位に根拠を足さない (後で別のターンで置き換わっても)。
+///
+/// verifies: 04 §5.3 (終えた発言の根拠)
+#[test]
+fn a_correction_that_replaces_nothing_adds_no_anchor() {
+    let text = "My name is Kenji, not Ken.";
+    let (mut w, b) = corrected(
+        "My name is Ken.",
+        &u(1, "name", "Ken"),
+        text,
+        &[u(1, "name", "Kenji")],
+    );
+    w.turns
+        .get_mut(&b)
+        .expect("the turn")
+        .long
+        .push(0..text.len());
+    let d = w.derive();
+    assert_eq!(state(&d, "name", "Ken"), Some(UnitState::Live));
+    assert_eq!(state(&d, "name", "Kenji"), Some(UnitState::Contested));
+    assert!(corrected_anchors(&w, "name", "Ken").is_empty());
+
+    let c = w.say("My name is Kenta.");
+    w.ledger(&[c], &[u(1, "name", "Kenta")]);
+    assert_eq!(
+        state(&w.derive(), "name", "Ken"),
+        Some(UnitState::Superseded)
+    );
+    assert!(corrected_anchors(&w, "name", "Ken").is_empty());
+}
+
+/// 同じターンで、訂正の相手でない値を置き換えた候補は、その値に訂正の根拠を足さない。
+///
+/// verifies: 04 §5.3 (終えた発言の根拠)
+#[test]
+fn only_the_target_of_the_correction_is_anchored() {
+    let mut w = World::default();
+    let a = w.say("My hobbies are chess and shogi.");
+    w.ledger(&[a], &[u(1, "hobby", "chess"), u(1, "hobby", "shogi")]);
+    let text = "Instead of shogi, my hobby is tennis, not chess.";
+    let b = w.say(text);
+    let units = [
+        u(1, "hobby", "tennis"),
+        with(u(1, "hobby", "tennis"), "old", "shogi"),
+    ];
+    w.ledger_with(&[b], &units, &[(1, "accept")]);
+    assert_eq!(
+        state(&w.derive(), "hobby", "shogi"),
+        Some(UnitState::Superseded)
+    );
+    assert!(corrected_anchors(&w, "hobby", "shogi").is_empty());
+}
+
+/// 根拠の文は、訂正のターンの文だけから選ぶ (同じ台帳の、位置の重なるほかのターンの文は使わない)。
+///
+/// verifies: 04 §5.3 (終えた発言の根拠)
+#[test]
+fn the_sentence_of_the_old_value_is_of_its_own_turn() {
+    let mut w = World::default();
+    let a = w.say("私は今も霧島台に住んでいます。");
+    let b = w.say("霧島台ではありません。港北台です。");
+    let units = [u(1, "residence", "霧島台"), u(3, "residence", "港北台")];
+    w.ledger_with(&[a, b], &units, &[(1, "accept")]);
+    assert_eq!(
+        corrected_anchors(&w, "residence", "霧島台"),
+        [("霧島台".to_owned(), "霧島台ではありません。".to_owned())]
+    );
+}
