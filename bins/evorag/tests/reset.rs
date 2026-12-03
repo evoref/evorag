@@ -956,6 +956,9 @@ fn reset_refuses_while_an_import_is_unfinished() {
     let out = evorag(tmp.path(), &["reset", "--old", "--yes"], "");
     let t = text(&out);
     assert_eq!(out.status.code(), Some(1), "{t}");
-    assert!(t.contains("照合を終えていない"), "{t}");
+    assert!(
+        t.contains("照合を終えた記録 (import.report) が無い") && !t.contains("evorag import-v04"),
+        "{t}"
+    );
     assert!(old.join(DB_FILE).is_file());
 }

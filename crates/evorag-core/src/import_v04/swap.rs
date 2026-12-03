@@ -11,6 +11,8 @@
 //! | `N` に evorag と OS の作らないものがある・形式が 0.5 でない | ロックも取らずに触れない ([`ImportError::Leftover`]) |
 //! | `N` のロックが取れない・`N` の DB をほかが開いている | 触れない (ほかが使っている。終了コード 2) |
 //! | `N` の DB を外の写しを修復しても読めない・照合の結果があるのにジャーナルが無い | 触れない ([`ImportError::DamagedLeftover`]) |
+//! | `N` の DB に `import.report` が無いが、ジャーナルに `import.report` の行があり、その後へ進んでいる | 触れない ([`ImportError::NewRootUsed`]) |
+//! | `N` に照合の結果が無く、ジャーナルの `import.report` の行も無いが、壊れた行がある (`P` がある) | 触れない ([`ImportError::NewRootUnclear`]) |
 //! | `N` の DB が無い・空・表が無い・`import.source` があり `import.report` が無い (作りかけ) | `P` があれば `N` を消す (`import-v04` はやり直す)。`P` が無ければ触れない (2) |
 //! | `N` に `import.report` があり、`P` が古い根 (1 つ目の改名の前) | 比べて合えば 2 つの改名、合わなければ `N` を消してやり直す |
 //! | `N` に `import.report` があり、`P` が無く `R` がある (改名の間) | 比べて合えば 2 つ目の改名、合わなければ `R` を `P` に戻し、`N` を消してやり直す |
@@ -27,7 +29,8 @@
 use std::path::{Path, PathBuf};
 
 use evorag_store::import_v04::{
-    FileSnapshot, import_dir, is_os_file, journal_progress, remove_dir_retry, renamed_old_root,
+    FileSnapshot, import_dir, is_os_file, journal_progress, journaled_report, remove_dir_retry,
+    renamed_old_root,
 };
 use evorag_store::lock::{DataRootLock, LOCK_FILE};
 use evorag_store::root_probe::{MetaRead, Repair, read_meta_probed};
@@ -194,7 +197,19 @@ fn leftover(dir: &Path, target: &Path) -> Result<Option<Leftover>, ImportError> 
     }
     let lock = DataRootLock::acquire(dir)?;
     let unfinished = |lock| {
+        // DB に照合の結果が無くても、ジャーナルに結果の行があって、その後へ進んでいれば、照合の後に使った根 (DB を
+        // 失った) なので消さない。
+        let report = journaled_report(dir)?;
+        if let Some(report) = &report {
+            ensure_unused(dir, report_seq(report), None)?;
+        }
         if std::fs::symlink_metadata(target).is_ok() {
+            // 結果の行が壊れているのかもしれないので、使ったか分からない。
+            if report.is_none() && journal_progress(dir)?.damaged {
+                return Err(ImportError::NewRootUnclear {
+                    new_root: dir.to_path_buf(),
+                });
+            }
             Ok(Some(Leftover::Unfinished(lock)))
         } else {
             Err(ImportError::OriginalMissing {
@@ -234,9 +249,7 @@ fn leftover(dir: &Path, target: &Path) -> Result<Option<Leftover>, ImportError> 
     if checking || !dir.join(JOURNAL_DIR).is_dir() {
         return Err(ImportError::DamagedLeftover(dir.to_path_buf()));
     }
-    let verified_seq = serde_json::from_str::<serde_json::Value>(report)
-        .ok()
-        .and_then(|v| v.get("journal_last_seq")?.as_u64());
+    let verified_seq = report_seq(report);
     let db_seq = m.get(meta::JOURNAL_LAST_SEQ).and_then(|s| s.parse().ok());
     Ok(Some(Leftover::Verified {
         lock,
@@ -246,9 +259,17 @@ fn leftover(dir: &Path, target: &Path) -> Result<Option<Leftover>, ImportError> 
     }))
 }
 
-/// ロック `lock` を持っているフォルダ `dir` を消す。DB を最初に消し (途中で止まっても、照合を終えた根に見える
-/// 残りを作らないため)、ロックのファイルのほかを消してからロックを放し、残りを消す (消している間に、ほかのプロセスが
-/// 開かないように)。
+/// `import.report` の値の、照合を終えた時点の `journal.last_seq` (読めなければ `None`)。
+fn report_seq(report: &str) -> Option<u64> {
+    serde_json::from_str::<serde_json::Value>(report)
+        .ok()?
+        .get("journal_last_seq")?
+        .as_u64()
+}
+
+/// ロック `lock` を持っているフォルダ `dir` を消す。途中で止まっても、照合を終えた根に見える残りを作らないように、DB を
+/// 最初に、ジャーナルを次に消す (ジャーナルだけの残りも、照合の結果の行から、照合を終えた根として作り直せるため)。
+/// ロックのファイルのほかを消してからロックを放し、残りを消す (消している間に、ほかのプロセスが開かないように)。
 pub(super) fn remove_locked(lock: DataRootLock, dir: &Path) -> Result<(), ImportError> {
     let cannot = |error| ImportError::CannotRemove {
         left: dir.to_path_buf(),
@@ -268,6 +289,7 @@ pub(super) fn remove_locked(lock: DataRootLock, dir: &Path) -> Result<(), Import
         })
     };
     remove(&dir.join(DB_FILE), false).map_err(cannot)?;
+    remove(&dir.join(JOURNAL_DIR), true).map_err(cannot)?;
     let entries = std::fs::read_dir(dir).map_err(cannot)?;
     for e in entries {
         let e = e.map_err(cannot)?;

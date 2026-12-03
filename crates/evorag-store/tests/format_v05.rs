@@ -7,7 +7,7 @@ use std::sync::Arc;
 use evorag_store::export::{ExportOptions, NoChecks, export};
 use evorag_store::key::OwnedPart;
 use evorag_store::migrate::FormatPlan;
-use evorag_store::testutil::{TempDir, raw_set_meta};
+use evorag_store::testutil::{TempDir, raw_remove_meta, raw_remove_record, raw_set_meta};
 use evorag_store::{
     DB_FILE, Envelope, FORMAT_V05, JOURNAL_DIR, JournalCut, KindSpec, LookupRange, OpenError,
     OpenOptions, OpenReport, Read, RecordIds, Store, StoreError, WriteError, WriteOp, WriteRequest,
@@ -362,6 +362,43 @@ fn a_torn_group_at_the_end_of_the_journal_is_dropped_and_not_applied() {
     let (store, report) = open_v05(dir.path());
     assert_eq!(report.journal_torn_groups, 0);
     assert!(has(&store, "sample", a) && !has(&store, "sample", kept));
+}
+
+/// DB を作った後・ジャーナルを取り込む前に止まった根 (`journal.last_seq` が 0) は、失った DB のコミットを知らないので、末尾の
+/// 組がそろわなくても、書きかけとして捨てずに読める行を当てる。書かずに調べるとき (`doctor`) も同じに数える。
+/// verifies: 03 §6 (DB を失った根の末尾の組)
+#[test]
+fn a_group_at_the_end_is_kept_when_the_database_never_read_the_journal() {
+    let dir = TempDir::new("v05-tail-unknown");
+    let (store, _) = open_v05(dir.path());
+    let ids: Vec<Id> = (0..2).map(|_| store.ids().next_id()).collect();
+    write_all(
+        &store,
+        vec![WriteRequest::conversation(vec![
+            WriteOp::Put(record(&store, "sample", ids[0], "組の 1")),
+            WriteOp::Put(turn(&store, ids[1], "組の 2", 0)),
+            WriteOp::GroupJournalLines,
+        ])],
+    );
+    drop(store);
+    let mut lines = journal_lines(dir.path());
+    assert!(lines.pop().unwrap().contains("\"grp\""));
+    write_journal_lines(dir.path(), &lines);
+    raw_remove_record(dir.path(), "sample", ids[0]);
+    raw_remove_record(dir.path(), "turn", ids[1]);
+    raw_set_meta(dir.path(), meta::JOURNAL_LAST_SEQ, "0");
+
+    let summary = evorag_store::inspect::inspect(dir.path(), vec![SAMPLE, UNIT, LEDGER], None)
+        .map(|r| r.journal)
+        .unwrap();
+    assert_eq!((summary.torn_groups, summary.incomplete_groups), (0, 1));
+    let (store, report) = open_v05(dir.path());
+    assert_eq!(
+        (report.journal_torn_groups, report.journal_incomplete_groups),
+        (0, 1)
+    );
+    assert!(has(&store, "sample", ids[0]));
+    assert_eq!(journal_lines(dir.path()), lines);
 }
 
 /// 行の欠けた組は、読める行を当てて数える (DB を失って作り直すとき)。
@@ -1231,8 +1268,9 @@ fn a_quarantined_unit_is_not_backed_up() {
 }
 
 /// 取り込みの `meta` のキー (03 §3.1.1): `import.source` は一度だけ書き、`import.old_root`・`import.v04_ended` は
-/// 上書きしてよく (処分した印は `kept` に戻さない)、どれもジャーナルにも書く。`import.report` はジャーナルに書かない。
-/// ジャーナルだけから作り直すと、上書きしてよいキーは連番の最も大きい行の値になる。
+/// 上書きしてよく (処分した印は `kept` に戻さない)、`import.report` は一度だけ書き、どれもジャーナルにも書く。
+/// ジャーナルだけから作り直すと、上書きしてよいキーは連番の最も大きい行の値になり、照合を終えた根として通常の開き方で
+/// 開ける (照合の結果の行が無ければ、作りかけの取り込みとして断る)。
 #[test]
 fn import_meta_keys_are_journaled_and_replayed_latest_first() {
     let dir = TempDir::new("v05-import-meta");
@@ -1288,33 +1326,66 @@ fn import_meta_keys_are_journaled_and_replayed_latest_first() {
         Some("disposed:1")
     );
     let lines = journal_lines(&root);
-    assert_eq!(lines.len(), 5, "{lines:#?}");
-    assert!(lines.iter().all(|l| !l.contains(meta::IMPORT_REPORT)));
+    assert_eq!(lines.len(), 6, "{lines:#?}");
+    assert!(lines[5].contains(meta::IMPORT_REPORT), "{lines:#?}");
     let file = journal_file(&root);
     drop(store);
 
     // ジャーナルだけから作り直す。
-    let rebuilt = dir.path().join("rebuilt");
-    std::fs::create_dir_all(rebuilt.join(JOURNAL_DIR)).unwrap();
-    std::fs::copy(
-        &file,
-        rebuilt.join(JOURNAL_DIR).join(file.file_name().unwrap()),
-    )
-    .unwrap();
+    let journal_only = |name: &str, lines: &[String]| {
+        let root = dir.path().join(name);
+        std::fs::create_dir_all(root.join(JOURNAL_DIR)).unwrap();
+        std::fs::copy(
+            &file,
+            root.join(JOURNAL_DIR).join(file.file_name().unwrap()),
+        )
+        .unwrap();
+        write_journal_lines(&root, lines);
+        root
+    };
     // `import.source` があって `import.report` が無い根は、作りかけの取り込みとして通常の開き方では開かない
-    // (03 §12.4)。取り込みの照合の入口では開ける。
-    let refused = Store::open_with(
-        options(&rebuilt, vec![SAMPLE, UNIT, LEDGER, TURN], 5),
-        FormatPlan::v05(),
+    // (03 §12.4)。開き直しても同じ。取り込みの照合の入口では開ける。
+    let unverified = journal_only("unverified", &lines[..5]);
+    for _ in 0..2 {
+        let refused = Store::open_with(
+            options(&unverified, vec![SAMPLE, UNIT, LEDGER, TURN], 5),
+            FormatPlan::v05(),
+        );
+        assert!(matches!(refused, Err(OpenError::UnfinishedImport)));
+    }
+    assert_eq!(
+        journal_lines(&unverified),
+        lines[..5],
+        "a refused root gets no line"
     );
-    assert!(matches!(refused, Err(OpenError::UnfinishedImport)));
-    let lock = evorag_store::lock::DataRootLock::acquire(&rebuilt).unwrap();
+    // DB を作った後・ジャーナルを取り込む前に止まった DB (`import.source` も無く、`journal.last_seq` が 0) でも、最初に
+    // 開いたときから断る (断る前に会話を受け付けない)。
+    raw_remove_meta(&unverified, meta::IMPORT_SOURCE);
+    raw_set_meta(&unverified, meta::JOURNAL_LAST_SEQ, "0");
+    for _ in 0..2 {
+        let refused = Store::open_with(
+            options(&unverified, vec![SAMPLE, UNIT, LEDGER, TURN], 5),
+            FormatPlan::v05(),
+        );
+        assert!(
+            matches!(refused, Err(OpenError::UnfinishedImport)),
+            "{:?}",
+            refused.err()
+        );
+    }
+    assert_eq!(journal_lines(&unverified), lines[..5]);
+    let lock = evorag_store::lock::DataRootLock::acquire(&unverified).unwrap();
     let (store, _) = Store::open_for_import(
-        options(&rebuilt, vec![SAMPLE, UNIT, LEDGER, TURN], 5),
+        options(&unverified, vec![SAMPLE, UNIT, LEDGER, TURN], 5),
         FormatPlan::v05(),
         lock,
     )
     .unwrap();
+    assert_eq!(meta_of(&store, meta::IMPORT_REPORT), None);
+    drop(store);
+    // 照合の結果の行があれば、通常の開き方で開ける。
+    let rebuilt = journal_only("rebuilt", &lines);
+    let (store, _) = open_v05(&rebuilt);
     assert_eq!(
         meta_of(&store, meta::IMPORT_SOURCE).as_deref(),
         Some("{\"v\":1}")
@@ -1327,7 +1398,141 @@ fn import_meta_keys_are_journaled_and_replayed_latest_first() {
         meta_of(&store, meta::IMPORT_V04_ENDED).as_deref(),
         Some("{\"done\":true,\"values\":[]}")
     );
-    assert_eq!(meta_of(&store, meta::IMPORT_REPORT), None);
+    assert_eq!(meta_of(&store, meta::IMPORT_REPORT).as_deref(), Some("{}"));
+    assert_eq!(journal_lines(&rebuilt), lines, "no line is written again");
+}
+
+/// 照合の結果が DB にだけある取り込みの根 (行を書かなかった開発中の版で取り込んだ・行が壊れた) には、書き込みで開いた
+/// ときに行を 1 度だけ足す (03 §3.1.1)。その後に DB を失っても、ジャーナルから作り直して開ける。
+#[test]
+fn a_report_only_in_the_database_is_added_to_the_journal_on_open() {
+    let dir = TempDir::new("v05-report-backfill");
+    let root = dir.path().join("root");
+    let (store, _) = open_v05(&root);
+    let (writer, handle) = Writer::new(store.clone()).unwrap();
+    let t = std::thread::spawn(move || writer.run());
+    for (key, value) in [
+        (meta::IMPORT_SOURCE, "{\"v\":1}"),
+        (meta::IMPORT_REPORT, "{\"v\":1,\"journal_last_seq\":3}"),
+    ] {
+        handle
+            .submit_wait(WriteRequest::conversation(vec![WriteOp::SetMetaOnce {
+                key: key.into(),
+                value: value.into(),
+            }]))
+            .unwrap();
+    }
+    handle.shutdown();
+    t.join().unwrap();
+    drop(store);
+    // 最後の行 (照合の結果) を失ったジャーナル。
+    let mut lines = journal_lines(&root);
+    let last = lines.pop().unwrap();
+    assert!(last.contains(meta::IMPORT_REPORT), "{last}");
+    write_journal_lines(&root, &lines);
+
+    for _ in 0..2 {
+        drop(open_v05(&root));
+        let reports = journal_lines(&root)
+            .iter()
+            .filter(|l| l.contains(meta::IMPORT_REPORT))
+            .count();
+        assert_eq!(reports, 1);
+    }
+    std::fs::remove_file(root.join(DB_FILE)).unwrap();
+    let (store, report) = open_v05(&root);
+    assert!(report.created);
+    assert_eq!(
+        meta_of(&store, meta::IMPORT_REPORT).as_deref(),
+        Some("{\"v\":1,\"journal_last_seq\":3}")
+    );
+}
+
+/// DB の無い根をジャーナルから作り直すと、取り込んだ行に忘れるの指示があるときだけ、`forget.recheck` を立てる (失った DB に
+/// あった、忘れるの退避の写し直しの job を取り戻すため、03 §3.1.1)。DB を作った後・行を取り込む前に落ちていても同じ。
+/// 新しい根と、忘れるの指示の無い根には立てない (llama-server に届くまで `export` を断らせない)。
+#[test]
+fn a_database_rebuilt_from_the_journal_sets_the_forget_recheck_flag() {
+    #[derive(Serialize)]
+    struct Op {
+        op: &'static str,
+    }
+    #[derive(Serialize)]
+    struct NoOp {
+        other: u8,
+    }
+    const DIRECTIVES: [&str; 2] = ["directive", "fact_directive"];
+    let dir = TempDir::new("v05-rebuild-recheck");
+    let cases = [
+        ("none", None, None),
+        ("private", Some(("directive", Some("private"))), None),
+        ("forget", Some(("directive", Some("forget"))), Some("1")),
+        (
+            "old-forget",
+            Some(("fact_directive", Some("forget"))),
+            Some("1"),
+        ),
+        ("unreadable", Some(("directive", None)), Some("1")),
+    ];
+    for (name, directive, want) in cases {
+        let root = dir.path().join(name);
+        let open = || {
+            let mut kinds = vec![SAMPLE, UNIT, LEDGER, TURN];
+            kinds.extend(DIRECTIVES.map(|kind| KindSpec {
+                journaled: true,
+                create_when_newer_present: true,
+                ..KindSpec::new(kind, 1)
+            }));
+            let (store, report) =
+                Store::open_with(options(&root, kinds, 5), FormatPlan::v05()).unwrap();
+            (Arc::new(store), report)
+        };
+        let (store, _) = open();
+        let mut ops = vec![WriteOp::Put(record(
+            &store,
+            "sample",
+            store.ids().next_id(),
+            "架空",
+        ))];
+        if let Some((kind, op)) = directive {
+            let mut e = Envelope::new(store.ids().next_id(), kind, 1, store.clock().now(), "");
+            match op {
+                Some(op) => e.set_body(&Op { op }).unwrap(),
+                None => e.set_body(&NoOp { other: 1 }).unwrap(),
+            }
+            ops.push(WriteOp::Put(e));
+        }
+        write_all(&store, vec![WriteRequest::conversation(ops)]);
+        assert_eq!(meta_of(&store, meta::FORGET_RECHECK), None, "{name}");
+        drop(store);
+        let (store, _) = open();
+        assert_eq!(meta_of(&store, meta::FORGET_RECHECK), None, "{name}");
+        drop(store);
+
+        // DB を作った後・行を取り込む前に落ちた根 (行を 1 つも取り込んでいない DB)。
+        raw_set_meta(&root, meta::JOURNAL_LAST_SEQ, "0");
+        let (store, report) = open();
+        assert!(!report.created && report.journal_replayed > 0);
+        assert_eq!(
+            meta_of(&store, meta::FORGET_RECHECK).as_deref(),
+            want,
+            "{name}"
+        );
+        drop(store);
+
+        // `fact_directive` は v0.4 の根だけが書くので、DB が無ければ v0.4 の根として断る。
+        if name == "old-forget" {
+            continue;
+        }
+        std::fs::remove_file(root.join(DB_FILE)).unwrap();
+        let (store, report) = open();
+        assert!(report.created && report.journal_replayed > 0);
+        assert_eq!(
+            meta_of(&store, meta::FORGET_RECHECK).as_deref(),
+            want,
+            "{name}"
+        );
+    }
 }
 
 /// `import-v04` の新しい根は、`import.source` を `format.version`・`data_root.id` と同じ最初のコミットに書く (DB を

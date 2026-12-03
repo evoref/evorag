@@ -21,15 +21,16 @@ use sha2::{Digest, Sha256};
 use crate::envelope::Envelope;
 use crate::export::ExportView;
 use crate::fsutil;
-use crate::journal::{self, JOURNAL_DIR};
+use crate::journal::{self, JOURNAL_DIR, JournalMark, LineOp};
 use crate::key::{self, OwnedPart};
 use crate::lock::{DataRootLock, LOCK_FILE, LockError, PID_FILE};
 use crate::meta;
 use crate::migrate::FormatPlan;
 use crate::old_root_files::at_path;
+use crate::root_probe::{RootProbe, older_than_v05, probe_root};
 use crate::store::{
-    DB_FILE, LINKS, LOOKUP, META, OpenError, OpenOptions, RECORDS, Store, StoreError,
-    read_meta_db_any, split_record_key,
+    DB_FILE, Durability, FORMAT_V05, LINKS, LOOKUP, META, OpenError, OpenOptions, RECORDS, Store,
+    StoreError, WriteToken, read_meta_db_any, split_record_key,
 };
 use crate::version::Version;
 
@@ -43,12 +44,15 @@ const V04_WRITER_MIN: &str = "0.4.0";
 const V04_WRITER_END: &str = "0.5.0";
 
 /// ジャーナルにも `meta` の行として書く、新しい根の `meta` のキー (照合の (3) で、ジャーナルから作り直した DB と比べる)。
-pub const JOURNALED_META: [&str; 5] = [
+///
+/// `import.report` は照合の後に書くので、比べるときはどちらにも無い。
+pub const JOURNALED_META: [&str; 6] = [
     meta::PROMPT_LANGUAGE,
     meta::FORGET_KEY,
     meta::IMPORT_SOURCE,
     meta::IMPORT_OLD_ROOT,
     meta::IMPORT_V04_ENDED,
+    meta::IMPORT_REPORT,
 ];
 
 /// 古い根 `old_root` から作る新しい根のパス (同じ親のフォルダの `<名前>.v05-import`)。名前を持たないパス (ドライブの
@@ -90,7 +94,7 @@ pub enum Refusal {
         format: String,
         max_writer: Option<String>,
     },
-    /// v0.4 より新しい形式の根 (もう取り込んだ根など)。
+    /// v0.4 より新しい形式の根 (もう取り込んだ根など。DB が無い・壊れている・修復が要る根を含む)。
     #[error("the data root is already in format {format}")]
     NewerFormat { format: String },
     /// (2) 忘れるの当て直しが残っている (`forget.recheck` が立っている、または DB の本文が当て直しの前)。
@@ -232,6 +236,20 @@ fn unreadable(e: impl std::fmt::Display) -> OldRootError {
     })
 }
 
+/// DB が無い・読むだけでは開けない `root` が v0.5 以上の根なら、その断り。DB を失った・正しく閉じていない今のデータ根を、
+/// v0.4 で開く・直すように案内しないため (v0.4 の根か分からないときは `None`)。見分けは、開く前と同じ
+/// ([`probe_root`])。何も書かない。
+fn newer_root(root: &Path) -> Option<Refusal> {
+    let format = match probe_root(root).ok()? {
+        RootProbe::Readable { meta, .. } => meta.get(meta::FORMAT_VERSION)?.clone(),
+        RootProbe::NoDatabase {
+            journal: JournalMark::V05,
+        } => FORMAT_V05.to_owned(),
+        RootProbe::NoDatabase { .. } => return None,
+    };
+    (!older_than_v05(&format)).then_some(Refusal::NewerFormat { format })
+}
+
 /// 読むだけで開いた v0.4 のデータ根 (03 §12.4 の「読み方」)。落とすと DB を閉じてからロックを外す。
 pub struct OldRoot {
     db: Option<ReadOnlyDatabase>,
@@ -266,10 +284,11 @@ impl OldRoot {
         // 移行の途中で止まった根は、本体の DB が無いこともあるので、データ根かを見る前に調べる。
         let left = crate::migrate::leftover(root);
         if left.is_none() && !root.join(DB_FILE).is_file() {
-            return Err(Refusal::NotDataRoot {
-                path: root.to_path_buf(),
-            }
-            .into());
+            return Err(newer_root(root)
+                .unwrap_or_else(|| Refusal::NotDataRoot {
+                    path: root.to_path_buf(),
+                })
+                .into());
         }
         let lock = DataRootLock::acquire(root)?;
         if let Some(left) = left.or_else(|| crate::migrate::leftover(root)) {
@@ -282,15 +301,18 @@ impl OldRoot {
         let db = match ReadOnlyDatabase::open(root.join(DB_FILE)) {
             Ok(db) => db,
             Err(redb::DatabaseError::RepairAborted) => {
-                return Err(Refusal::Unfinished {
-                    what: "the database needs repair".into(),
-                }
-                .into());
+                return Err(newer_root(root)
+                    .unwrap_or_else(|| Refusal::Unfinished {
+                        what: "the database needs repair".into(),
+                    })
+                    .into());
             }
             Err(redb::DatabaseError::DatabaseAlreadyOpen) => {
                 return Err(LockError::InUse { pid: None }.into());
             }
-            Err(e) => return Err(unreadable(e)),
+            Err(e) => {
+                return Err(newer_root(root).map_or_else(|| unreadable(e), OldRootError::Refused));
+            }
         };
         let meta = read_meta_db_any(&db).map_err(unreadable)?;
         check_versions(&meta)?;
@@ -455,6 +477,8 @@ pub struct JournalProgress {
     /// 読めない行 (チェックサムの合わない行・連番の分からない行・書きかけの末尾) か、書き直しの一時のファイル
     /// (`*.jsonl.tmp`) がある (照合の後に書いたものとみなす)。
     pub unreadable: bool,
+    /// そのうち、改行で終わるのに読めない行がある (途中で止まった書き込みは、改行で終わらない末尾しか残さない)。
+    pub damaged: bool,
 }
 
 /// 新しい根 `root` のジャーナルを、書き換えずに読む (03 §12.4 の「止まった後の扱い」の (e)・(f): 照合を終えた新しい根を
@@ -464,11 +488,59 @@ pub struct JournalProgress {
 /// # Errors
 /// ジャーナルのフォルダ・ファイルを読めないとき。
 pub fn journal_progress(root: &Path) -> io::Result<JournalProgress> {
-    let (max_seq, unreadable) = journal::progress(root)?;
-    Ok(JournalProgress {
-        max_seq,
-        unreadable,
-    })
+    journal::progress(root)
+}
+
+/// 新しい根 `root` のジャーナルの `import.report` の行の値 (無ければ `None`)。書き換えずに読む。DB に照合の結果が無い
+/// 新しい根を消す前に、照合の後に書いていないことを確かめるため (03 §12.4 の「止まった後の扱い」の (d))。
+///
+/// # Errors
+/// ジャーナルのフォルダ・ファイルを読めないとき。
+pub fn journaled_report(root: &Path) -> io::Result<Option<String>> {
+    Ok(journal::scan_metas(root)?
+        .into_iter()
+        .rfind(|(k, _)| k == meta::IMPORT_REPORT)
+        .map(|(_, v)| v))
+}
+
+/// 根 `root` のジャーナルに、`import.source` があって、読める `import.report` の行が無いか (DB が無ければ、作り直しても
+/// 作りかけの取り込みの根として開けない、03 §12.4 の「書き方」)。書き換えずに読む。ジャーナルを読めなければ偽。
+#[must_use]
+pub fn unfinished_import_in_journal(root: &Path) -> bool {
+    let metas = journal::scan_metas(root).unwrap_or_default();
+    let has = |key: &str| metas.iter().any(|(k, _)| k == key);
+    has(meta::IMPORT_SOURCE) && !has(meta::IMPORT_REPORT)
+}
+
+impl Store {
+    /// 取り込みの照合の結果 (`import.report`) を、ジャーナルの `meta` の行 → DB のコミットの順に書く (03 §3.1.1・§6 の
+    /// 「順序」)。`report` は、その行の連番 (= 書いた後の `journal.last_seq`) から値を作る。
+    ///
+    /// # Errors
+    /// ジャーナルか DB に書けないとき、もう違う値があるとき。
+    pub fn write_import_report(
+        &self,
+        token: &WriteToken,
+        report: impl FnOnce(u64) -> String,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.write(token, Durability::Immediate)?;
+        let mut guard = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+        let journal = guard
+            .as_mut()
+            .ok_or_else(|| StoreError::Journal("the journal is not open".into()))?;
+        let value = report(journal.next_seq());
+        tx.set_meta_once(meta::IMPORT_REPORT, &value)?;
+        let line = LineOp::Meta {
+            key: meta::IMPORT_REPORT.to_owned(),
+            value,
+        };
+        let seq = journal
+            .append(self.clock().now(), std::slice::from_ref(&line))
+            .map_err(|e| StoreError::Journal(e.to_string()))?;
+        drop(guard);
+        tx.set_journal_seq(seq)?;
+        tx.commit()
+    }
 }
 
 /// データ根の 1 つのファイルの要約 (照合の (4))。

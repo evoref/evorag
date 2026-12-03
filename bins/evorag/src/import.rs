@@ -14,8 +14,11 @@ use std::sync::Arc;
 use evorag_core::import_v04::{
     Finished, ImportError, ImportOptions, Plan, Resumed, import_and_swap, resume_on_startup,
 };
-use evorag_store::import_v04::{NextStep, Refusal, import_dir};
+use evorag_store::import_v04::{
+    IMPORT_DIR_SUFFIX, NextStep, Refusal, import_dir, journal_progress,
+};
 use evorag_store::lock::{DataRootLock, LockError};
+use evorag_store::restore::{BackupOf, restores_into};
 use evorag_store::root_rename::RenameRootError;
 use evorag_tui::catalog::Catalog;
 use evorag_types::{Clock, MessageKey, UuidV7Gen};
@@ -96,6 +99,36 @@ pub(crate) fn needs_v04_open(
     ExitCode::from(2)
 }
 
+/// 取り込みの照合の結果 (`import.report`) が無いので開かない根 `data_root` の案内 (03 §12.4 の「書き方」)。止まった
+/// 取り込みの新しい根 (`.v05-import`) だけに `import-v04` を勧め、ふだん使うデータ根では、フォルダを残して退避から戻す。
+pub(crate) fn unfinished_import_text(catalog: &Catalog, data_root: &Path) -> String {
+    let path = data_root.display().to_string();
+    let original = data_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(IMPORT_DIR_SUFFIX))
+        .filter(|n| !n.is_empty());
+    match original {
+        Some(name) => catalog.with(
+            MessageKey::CliUnfinishedNewRoot,
+            &[
+                ("path", &path),
+                (
+                    "original",
+                    &data_root.with_file_name(name).display().to_string(),
+                ),
+            ],
+        ),
+        None => catalog.with(MessageKey::CliUnfinishedImport, &[("path", &path)]),
+    }
+}
+
+/// [`unfinished_import_text`] を示して、終了コード 2 を返す (データ根が使えない、07 §5)。何も消していない。
+pub(crate) fn unfinished_import(catalog: &Catalog, data_root: &Path) -> ExitCode {
+    eprintln!("{}", unfinished_import_text(catalog, data_root));
+    ExitCode::from(2)
+}
+
 /// データ根が v0.4 以前の根 (か、そうとみなす根) なら、何も書かずに案内した終了コード 2 を返す (データ根に書く
 /// コマンドのうち、ストアを開かずに書くもの: `restore`・`backups purge`)。見分けはストアが書き込みで開く前と同じ
 /// ([`evorag_store::root_probe::probe_root`]。修復の要る DB は、データ根の外の写しを直して読む)。見分けられない
@@ -146,8 +179,9 @@ pub(crate) fn check_restore(
     if let Some(code) = refuse_v04_root(catalog, data_root) {
         return Some(code);
     }
-    let format = backup_format(backup)?;
-    evorag_store::root_probe::older_than_v05(&format).then(|| {
+    if let Some(format) =
+        backup_format(backup).filter(|f| evorag_store::root_probe::older_than_v05(f))
+    {
         eprintln!(
             "{}",
             catalog.with(
@@ -158,8 +192,40 @@ pub(crate) fn check_restore(
                 ]
             )
         );
-        ExitCode::from(1)
-    })
+        return Some(ExitCode::from(1));
+    }
+    (!confirm_restore(catalog, data_root, backup)).then(|| ExitCode::from(1))
+}
+
+/// 退避 `backup` を、ほかのデータ根の会話と混ぜずに `data_root` へ戻せるか (03 §7.1 の「退避と根の ID」)。ほかの根の退避と
+/// 分かれば断り、確かめられなければ尋ねる。何も変えない。
+pub(crate) fn confirm_restore(catalog: &Catalog, data_root: &Path, backup: &Path) -> bool {
+    let text = |key: MessageKey| {
+        catalog.with(
+            key,
+            &[
+                ("backup", &backup.display().to_string()),
+                ("path", &data_root.display().to_string()),
+            ],
+        )
+    };
+    match restores_into(data_root, backup) {
+        BackupOf::ThisRoot => true,
+        BackupOf::AnotherRoot => {
+            eprintln!("{}", text(MessageKey::CliRestoreOtherRoot));
+            false
+        }
+        BackupOf::Unproven => {
+            let mut question = text(MessageKey::CliRestoreUnproven);
+            if journal_progress(data_root).is_ok_and(|p| p.damaged) {
+                question = format!(
+                    "{}\n{question}",
+                    text(MessageKey::CliRestoreUnprovenDamaged)
+                );
+            }
+            crate::ask_yes(&question)
+        }
+    }
 }
 
 /// TUI の起動で v0.4 の根 (形式の版 `format`) を開こうとしたときに、取り込むかを尋ねる (03 §12.4 の「きっかけ」)。y
@@ -420,6 +486,10 @@ fn describe(catalog: &Catalog, root: &Path, e: &ImportError) -> Vec<String> {
         }
         ImportError::NewRootUsed { new_root } => one(
             MessageKey::ImportV04NewRootUsed,
+            &[("new", &path(new_root))],
+        ),
+        ImportError::NewRootUnclear { new_root } => one(
+            MessageKey::ImportV04NewRootUnclear,
             &[("new", &path(new_root))],
         ),
         ImportError::ForeignSource(p) => {

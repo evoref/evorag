@@ -693,6 +693,87 @@ async fn the_old_root_is_shown_refuses_forgets_and_is_disposed() {
     assert_eq!(state, OldRootState::Disposed);
 }
 
+/// DB を失い、ターンの行の壊れたジャーナルから作り直した根: 照会は、古い根にだけある会話の数を「足された」様子に入れて返す。確かめ
+/// た様子を添えない処分は断り、添えれば消す (`evorag reset --old` と同じ関数)。
+///
+/// verifies: AC-FR-220-2 (コアの層: 古い根にだけある会話), 03 §10.2 (古い根にだけある会話)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_old_root_is_not_disposed_silently_when_it_alone_has_a_conversation() {
+    use evorag_types::api::{OldRootLines, OldRootState, OldRootStatus};
+    let (_tmp, root, lock) = imported_fixture("v05-old-root-only-here");
+    drop(lock);
+    let journal = std::fs::read_dir(root.join("journal"))
+        .expect("the journal")
+        .map(|e| e.expect("an entry").path())
+        .next()
+        .expect("a file");
+    let mut left = 5;
+    let damaged: String = std::fs::read_to_string(&journal)
+        .expect("read")
+        .lines()
+        .map(|l| {
+            let turn = l.contains("\"op\":\"put\"") && l.contains("\"kind\":\"turn\"");
+            let hit = turn && left > 0;
+            left -= i32::from(hit);
+            let l = if hit {
+                l.replace("\"kind\":\"turn\"", "\"kind\":\"tuRn\"")
+            } else {
+                l.to_owned()
+            };
+            l + "\n"
+        })
+        .collect();
+    assert_eq!(left, 0);
+    std::fs::write(&journal, damaged).expect("damage");
+    std::fs::remove_file(root.join(evorag_store::DB_FILE)).expect("lose the database");
+
+    let (core, mut rx, _) = Core::start(config(&root, RootFormat::V05), Arc::new(cassette(0)))
+        .await
+        .expect("rebuild and start");
+    core.settle().await;
+    core.command(Command::ShowOldRoot);
+    let Event::OldRootInfo {
+        state: OldRootState::Kept(notice),
+    } = until(&mut rx, |e| matches!(e, Event::OldRootInfo { .. })).await
+    else {
+        panic!("the old root is kept")
+    };
+    let OldRootStatus::Changed { added } = notice.status else {
+        panic!("{:?}", notice.status)
+    };
+    assert_eq!(
+        (added.lines, added.only_here, added.confirm_word().as_str()),
+        (OldRootLines::Count(0), 5, "5")
+    );
+    let old = PathBuf::from(&notice.path);
+    let seen = notice.seen.clone().expect("the state was checked");
+    for discard_added in [None, Some(added)] {
+        core.command(Command::DisposeOldRoot {
+            seen: seen.clone(),
+            missing_ok: false,
+            discard_added,
+        });
+        let ev = until(&mut rx, |e| {
+            matches!(
+                e,
+                Event::OldRootDisposed { .. } | Event::OldRootRejected { .. }
+            )
+        })
+        .await;
+        if discard_added.is_none() {
+            let Event::OldRootRejected { error, .. } = ev else {
+                panic!("{ev:?}")
+            };
+            assert_eq!(error.key, MessageKey::ResetOldChanged);
+            assert!(old.join("evorag.redb").is_file());
+        } else {
+            assert!(matches!(ev, Event::OldRootDisposed { .. }), "{ev:?}");
+            assert!(!old.exists());
+        }
+    }
+    core.shutdown().await;
+}
+
 /// 古い根が別の根に替わっていれば、処分を断る理由と次にすることを状態に入れ (忘れるの画面が開いたままになる)、フォルダを
 /// 手で消した後は、見つからない古い根として処分を記録できる (忘れるが止まり続けない)。
 ///
@@ -911,4 +992,189 @@ async fn unmatched_imported_privates_are_counted_for_doctor_and_memory() {
         root_report(&fresh).imported_privates,
         Some(ImportedPrivates::NotImported)
     );
+}
+
+/// ジャーナルに書く種類の記録 (種類と ID → 封筒)。
+fn journaled(store: &Store) -> BTreeMap<(&'static str, Id), evorag_store::Envelope> {
+    let r = store.read().expect("read");
+    let mut out = BTreeMap::new();
+    for kind in [
+        evorag_memory::KIND_SESSION,
+        KIND_TURN,
+        "signal",
+        "recall_feedback",
+        "setting",
+        "model_binding",
+        evorag_memory::KIND_DIRECTIVE,
+    ] {
+        r.for_each(kind, |x| {
+            if let Read::Ok(e) = x {
+                out.insert((kind, e.id), e);
+            }
+            true
+        })
+        .expect("for each");
+    }
+    out
+}
+
+/// 利用者の操作 (private) を、取り込みの後の根に書く。
+fn mark_private(root: &Path) {
+    let store = Arc::new(open_v05(root));
+    let (writer, handle) = evorag_store::Writer::new(store.clone()).expect("a writer");
+    let thread = std::thread::spawn(move || writer.run());
+    let clock: Arc<ManualClock> = Arc::new(ManualClock::new(Timestamp::from_millis(NOW)));
+    let ids = UuidV7Gen::with_seed(clock.clone(), 21);
+    let w = evorag_memory::Writes {
+        clock: &*clock,
+        ids: &ids,
+    };
+    let mut body = evorag_memory::DirectiveBody::new(evorag_memory::DirectiveOp::Private);
+    body.entity = Some("self".into());
+    body.aspect = Some("hobby".into());
+    body.vks = vec!["00".repeat(32)];
+    let (_, ops) = w.directive(&body).expect("a directive");
+    handle
+        .submit_wait(evorag_store::WriteRequest::conversation(ops))
+        .expect("write");
+    handle.shutdown();
+    thread.join().expect("the writer");
+}
+
+/// 取り込んで使ってきた根は、DB を失っても (ファイルが無い・壊れている、退避も無い)、ジャーナルから作り直して、通常の
+/// 起動・寝かせ・`repair` で開ける。取り込んだ記録と指示、取り込みの後の会話と操作は残らず戻り、忘れる・private は
+/// 伏せ続け、取り込みの記録 (`import.*`) と `doctor` の報告も戻る。何度開き直しても同じ。
+///
+/// verifies: 03 §8 (DB のファイルの破損), 03 §3.1.1 (`import.report` をジャーナルにも書く), 03 §12.4 (書き方)
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imported_root_that_lost_its_database_is_rebuilt_from_the_journal() {
+    const IMPORT_META: [&str; 4] = [
+        meta::IMPORT_SOURCE,
+        meta::IMPORT_REPORT,
+        meta::IMPORT_OLD_ROOT,
+        meta::FORGET_KEY,
+    ];
+    let (tmp, root, lock) = imported_fixture("v05-lost-db");
+    let (core, mut rx, _) = Core::start_locked(
+        config(&root, RootFormat::V05),
+        Arc::new(cassette(1)),
+        Some(lock),
+    )
+    .await
+    .expect("start the imported root");
+    core.settle().await;
+    core.settle_background().await;
+    new_session(&core, &mut rx, "取り込みの後の話").await;
+    say(&core, &mut rx, "週末は川沿いを走っています。").await;
+    core.shutdown().await;
+    mark_private(&root);
+    let (before, metas) = {
+        let store = open_v05(&root);
+        (
+            journaled(&store),
+            IMPORT_META.map(|k| store.meta(k).expect("meta")),
+        )
+    };
+    assert!(metas.iter().all(Option::is_some), "{metas:?}");
+    assert!(before.len() > 40, "{}", before.len());
+    let _ = std::fs::remove_dir_all(root.join("backups"));
+
+    for (case, broken, repair) in [
+        ("missing, start", false, false),
+        ("missing, repair", false, true),
+        ("broken, start", true, false),
+        ("broken, repair", true, true),
+    ] {
+        let lost = tmp.path().join(case.replace(", ", "-"));
+        copy_dir(&root, &lost);
+        let db = lost.join(evorag_store::DB_FILE);
+        let repair_run = || {
+            let clock = Arc::new(ManualClock::new(Timestamp::from_millis(NOW)));
+            evorag_core::repair::run(evorag_core::repair::RepairOptions {
+                data_root: lost.clone(),
+                root_format: RootFormat::V05,
+                evorag_version: "0.5.0".into(),
+                config_file: None,
+                prompt_language: PromptLanguage::Ja,
+                clock: clock.clone(),
+                ids: Arc::new(UuidV7Gen::with_seed(clock, 13)),
+            })
+        };
+        if broken {
+            // 壊れたファイルは、消さずに `broken/` へ移して知らせる。次は DB の無い根として開く。
+            std::fs::write(&db, vec![7u8; 40_000]).expect("damage the database");
+            if repair {
+                let e = repair_run().expect_err("the broken file is moved aside");
+                assert!(format!("{e:?}").contains("Broken"), "{case}: {e:?}");
+            } else {
+                let e = Core::start(config(&lost, RootFormat::V05), Arc::new(cassette(0)))
+                    .await
+                    .err()
+                    .expect("the broken file is moved aside");
+                assert!(
+                    matches!(e, StartError::Store(OpenError::Broken { .. })),
+                    "{case}: {e:?}"
+                );
+            }
+            assert!(lost.join("broken").is_dir(), "{case}");
+        } else {
+            std::fs::remove_file(&db).expect("lose the database");
+        }
+        if repair {
+            repair_run().unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        }
+        // 通常の起動と寝かせ (`evorag sleep` も同じ開き方) を、2 回。
+        for round in 0..2 {
+            let (core, mut rx, _) =
+                Core::start(config(&lost, RootFormat::V05), Arc::new(cassette(0)))
+                    .await
+                    .unwrap_or_else(|e| panic!("{case}, round {round}: {e:?}"));
+            core.settle().await;
+            core.command(Command::Sleep);
+            until(&mut rx, |e| matches!(e, Event::SleepFinished { .. })).await;
+            core.settle_background().await;
+            let titles: Vec<String> = core.sessions(20).into_iter().map(|s| s.title).collect();
+            assert!(
+                titles.iter().any(|t| t == "取り込みの後の話"),
+                "{case}: {titles:?}"
+            );
+            core.shutdown().await;
+        }
+
+        let report = root_report(&lost);
+        assert!(report.imported_privates.is_some(), "{case}: {report:?}");
+        let store = open_v05(&lost);
+        assert_eq!(
+            IMPORT_META.map(|k| store.meta(k).expect("meta")),
+            metas,
+            "{case}"
+        );
+        let after = journaled(&store);
+        for (id, e) in &before {
+            assert_eq!(after.get(id), Some(e), "{case}: {id:?}");
+        }
+        // 忘れるの `[非表示]` と、取り込んだ private は、戻した根でも伏せる。
+        let r = store.read().expect("read");
+        let masker = evorag_memory::Masker::load(&r, redaction_marker("ja")).expect("a masker");
+        for (turn, value) in [
+            (HIDDEN_TURN, "将棋"),
+            ("01a1dc91-6ac0-7000-81df-da7a5eb236f8", "えび"),
+        ] {
+            let turn: Id = turn.parse().expect("an id");
+            let Some(Read::Ok(env)) = r.get(KIND_TURN, turn).expect("get") else {
+                panic!("{case}: the turn is back");
+            };
+            let body: TurnBody = env.body_as().expect("a turn");
+            assert!(body.text.contains(value), "{case}: {}", body.text);
+            let masked = masker.mask(
+                &[evorag_memory::TurnText {
+                    id: turn,
+                    rev: turn_rev(&env),
+                    text: &body.text,
+                }],
+                "[非表示]",
+            );
+            assert!(!masked[0].contains(value), "{case}: {masked:?}");
+        }
+    }
 }

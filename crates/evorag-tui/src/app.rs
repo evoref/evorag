@@ -3927,6 +3927,7 @@ mod tests {
                 lines,
                 last_seq: 100,
                 unfinished: false,
+                only_here: 0,
             },
         }
     }
@@ -4023,6 +4024,42 @@ mod tests {
         p.old_root = Some(kept);
         a.on_event(Event::UnitForgetPreviewInfo { preview: p });
         check(&mut a, "/forget");
+    }
+
+    /// 古い根にだけある会話: 足された行が無ければ「足された」とは言わずに件数を示し、その数を打たせる。両方あれば内訳を示し、
+    /// 合わせた数を打たせる。`y` や行の数では送らない。
+    ///
+    /// verifies: AC-FR-220-2 (画面の層: 古い根にだけある会話), 03 §10.2 (古い根にだけある会話)
+    #[test]
+    fn the_conversation_that_is_only_in_the_old_root_is_shown_and_typed() {
+        for (lines, word) in [(0, "20"), (13, "33")] {
+            let OldRootStatus::Changed { mut added } = changed(Some(lines)) else {
+                unreachable!()
+            };
+            added.only_here = 20;
+            let status = OldRootStatus::Changed { added };
+            let mut a = app();
+            a.session = Some(session());
+            run(&mut a, "/delete");
+            a.on_event(Event::OldRootInfo {
+                state: OldRootState::Kept(old_root(status)),
+            });
+            let body = drawn_at(&a, 200, 60).replace(['\n', '│', ' '], "");
+            assert!(
+                body.contains("古い根にだけある会話と操作の記録(セッション・ターンと、忘れる・privateなどの指示)が20件"),
+                "{body}"
+            );
+            assert_eq!(body.contains("v0.4で足された記録"), lines > 0, "{body}");
+            assert_eq!(body.contains("合わせた33"), lines > 0, "{body}");
+            assert!(strokes(&mut a, "y").is_empty());
+            release(&mut a, Key::Char('y'));
+            let mut wrong = strokes(&mut a, "\n13\n");
+            wrong.extend(strokes(&mut a, "\u{8}"));
+            assert!(wrong.is_empty(), "{wrong:?}");
+            let mut a = app();
+            a.mode = Mode::ConfirmDeleteOldRoot(crate::old_root::OldRootAsk::new(old_root(status)));
+            assert_eq!(strokes(&mut a, &format!("\n{word}\n")), discard(status));
+        }
     }
 
     fn squeeze_screen(a: &App) -> String {

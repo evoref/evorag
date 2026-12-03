@@ -389,10 +389,18 @@ pub enum Tail {
 }
 
 impl Tail {
-    /// DB の `meta` (DB が無ければ `None`) から決める (03 §6)。
+    /// DB の `meta` (DB が無ければ `None`) から決める (03 §6)。`journal.last_seq` が無いか 0 の DB は、作ってからジャーナルを
+    /// 取り込む前に止まったもので、失った DB のコミットを知らない (開くときと同じ判定)。
     pub(crate) fn of(meta: Option<&BTreeMap<String, String>>) -> Self {
         match meta {
-            Some(m) if !m.contains_key(crate::meta::JOURNAL_TAIL_UNKNOWN) => Tail::Uncommitted,
+            Some(m) if m.contains_key(crate::meta::JOURNAL_TAIL_UNKNOWN) => Tail::Unknown,
+            Some(m)
+                if m.get(crate::meta::JOURNAL_LAST_SEQ)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .is_some_and(|s| s > 0) =>
+            {
+                Tail::Uncommitted
+            }
             _ => Tail::Unknown,
         }
     }
@@ -937,15 +945,16 @@ pub(crate) fn scan_deleted(root: &Path) -> io::Result<BTreeMap<Id, String>> {
         .collect())
 }
 
-/// 書き換えずに、ジャーナルの連番の最大 (新しい版の行を含む) と、読めない行 (チェックサムの合わない行・連番の
-/// 分からない行・書きかけの末尾) か書き直しの一時のファイルがあるかを返す (`import-v04` が、照合を終えた新しい根を
-/// 消す前に、照合の後に書いていないことを確かめる、03 §12.4 の (e)・(f))。
-pub(crate) fn progress(root: &Path) -> io::Result<(u64, bool)> {
+/// 書き換えずに、ジャーナルの様子を読む (`import-v04` が、新しい根を消す前に、照合の後に書いていないことを確かめる、
+/// 03 §12.4 の (d)〜(f))。
+pub(crate) fn progress(root: &Path) -> io::Result<crate::import_v04::JournalProgress> {
     let p = read_pass(root, &|_| false)?;
-    let unreadable = p.partial_bytes > 0
-        || p.rows.iter().any(|r| r.bad || r.seq.is_none())
-        || has_rewrite_leftover(root)?;
-    Ok((p.max_seq, unreadable))
+    let damaged = p.rows.iter().any(|r| r.bad || r.seq.is_none());
+    Ok(crate::import_v04::JournalProgress {
+        max_seq: p.max_seq,
+        unreadable: damaged || p.partial_bytes > 0 || has_rewrite_leftover(root)?,
+        damaged,
+    })
 }
 
 /// [`tail_state`] の結果。
@@ -987,13 +996,39 @@ pub(crate) fn tail_state(root: &Path, since: Option<i64>) -> io::Result<TailStat
 }
 
 /// 会話の記録の種類 ([`old_root_traces`] の手がかり。ID は時刻と乱数で作り、`import-v04` は変えずに写す)。
-const CONVERSATION_KINDS: [&str; 2] = ["session", "turn"];
+pub(crate) const CONVERSATION_KINDS: [&str; 2] = ["session", "turn"];
+
+/// v0.4 の根の、会話と利用者の明示の操作の記録の種類 (03 §10.2 の「古い根にだけある会話」)。`import-v04` は ID を変えずに
+/// 写す。
+pub(crate) const OLD_ROOT_KINDS: [&str; 3] = ["session", "turn", FACT_DIRECTIVE_KIND];
+
+/// v0.4 の根だけが持つ指示の種類。`import-v04` が同じ ID の [`V05_DIRECTIVE_KIND`] に写す (03 §12.4)。
+pub(crate) const FACT_DIRECTIVE_KIND: &str = "fact_directive";
 
 /// v0.5 の根だけが書く指示の種類 (03 §3.3)。
-const V05_DIRECTIVE_KIND: &str = "directive";
+pub(crate) const V05_DIRECTIVE_KIND: &str = "directive";
 
 /// `import-v04` で作った根だけが持つ `meta` のキーの頭 (03 §3.1.1)。
 const IMPORT_META_PREFIX: &str = "import.";
+
+/// 古い根の [`OLD_ROOT_KINDS`] の記録の `put` の行のうち、封筒の `updated_at` が `since` (ミリ秒) より後のものの (種類, ID)。書き換えずに、本文を
+/// 持たずに集める (03 §10.2 の「古い根にだけある会話」)。読めない行は見ない。
+///
+/// # Errors
+/// フォルダ・ファイルを読めないとき。
+pub(crate) fn old_root_put_since(root: &Path, since: i64) -> io::Result<BTreeSet<(String, Id)>> {
+    let found = std::cell::RefCell::new(BTreeSet::new());
+    read_pass(root, &|op| {
+        if let LineOp::Put(e) = op
+            && OLD_ROOT_KINDS.contains(&e.kind.as_str())
+            && e.updated_at.as_millis() > since
+        {
+            found.borrow_mut().insert((e.kind.clone(), e.id));
+        }
+        false
+    })?;
+    Ok(found.into_inner())
+}
 
 /// [`old_root_traces`] の結果。
 #[derive(Debug, Default)]
@@ -1298,6 +1333,11 @@ impl Journal {
         }
         scan.deleted = deleted;
         Ok((journal, scan))
+    }
+
+    /// 次に追記する行の連番。
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.next_seq
     }
 
     /// 行を追記して書き切る。最後の行の連番を返す。失敗したらファイルを追記の前の長さに戻し、

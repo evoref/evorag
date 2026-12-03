@@ -8,12 +8,14 @@ use std::sync::Arc;
 use evorag_store::import_v04::FileSnapshot;
 use evorag_store::lock::{DataRootLock, LOCK_FILE};
 use evorag_store::reset::{
-    DELETING_MARK, Done, HasAnyRecord, ImportSource, LeftoverOf, NextStep, Prepared, RecordIds,
-    ResetError, ResetOptions, RunHooks, Target, deleting_leftovers, has_any_record, read_records,
+    DELETING_MARK, Done, HasAnyRecord, ImportSource, LackedRecords, LeftoverOf, NextStep, Prepared,
+    RecordIds, ResetError, ResetOptions, RunHooks, Target, deleting_leftovers, excluded_records,
+    has_any_record, lacked_records, read_records,
 };
 use evorag_store::root_rename::read_meta;
 use evorag_store::testutil::{
-    TempDir, raw_hold_db, raw_mark_deleting, raw_put_envelope, raw_remove_meta, raw_set_meta,
+    TempDir, raw_corrupt_record, raw_hold_db, raw_mark_deleting, raw_put_envelope, raw_remove_meta,
+    raw_remove_record, raw_set_meta,
 };
 use evorag_store::{
     DB_FILE, Envelope, JOURNAL_DIR, KindSpec, OpenOptions, Store, WriteOp, WriteRequest, Writer,
@@ -359,6 +361,8 @@ fn an_interrupted_reset_is_finished_by_the_next_one() {
     assert!(mine.join("memo.txt").is_file());
 }
 
+type Lacks = Box<dyn Fn(&RecordIds) -> std::io::Result<RecordIds>>;
+
 /// 古い根の試験の場所: `<一時>/data` (今の根) と、`<一時>/data-v0.4-<日時>` (取り込み元の古い根)。外の退避は
 /// `<一時>/shared` に共有する。
 struct Imported {
@@ -370,6 +374,10 @@ struct Imported {
     current_id: String,
     /// 今の根にその会話の記録があるか。
     has: Box<dyn Fn(&RecordIds) -> bool>,
+    /// 今の根に無い会話の記録 (既定は、すべてある)。
+    lacks: Lacks,
+    /// 取り込みで除いた記録。
+    excluded: RecordIds,
 }
 
 fn imported(label: &str) -> Imported {
@@ -395,6 +403,8 @@ fn imported(label: &str) -> Imported {
     let root = current.clone();
     Imported {
         has: Box::new(move |wanted| has_any_record(&root, wanted)),
+        lacks: Box::new(|_| Ok(RecordIds::new())),
+        excluded: RecordIds::new(),
         tmp,
         current,
         old,
@@ -442,6 +452,8 @@ impl Imported {
                 current_root: &self.current,
                 source: &self.source,
                 current_has: HasAnyRecord(&*self.has),
+                current_lacks: LackedRecords(&*self.lacks),
+                excluded: &self.excluded,
                 discard_added: Some(discard_added),
             },
             ..self.opts()
@@ -454,6 +466,8 @@ impl Imported {
                 current_root: &self.current,
                 source: &self.source,
                 current_has: HasAnyRecord(&*self.has),
+                current_lacks: LackedRecords(&*self.lacks),
+                excluded: &self.excluded,
                 discard_added: None,
             },
             backup_dir: Some(&self.shared),
@@ -526,6 +540,7 @@ fn reset_old_deletes_added_records_only_as_confirmed() {
             lines: OldRootLines::Count(3),
             last_seq: t.source.journal_last_seq + 3,
             unfinished: false,
+            only_here: 0,
         }
     );
     assert_eq!(unreadable_backups, std::slice::from_ref(&broken));
@@ -540,6 +555,7 @@ fn reset_old_deletes_added_records_only_as_confirmed() {
         },
         OldRootAdded {
             unfinished: true,
+            only_here: 0,
             ..added
         },
     ] {
@@ -574,6 +590,7 @@ fn reset_old_counts_journal_lines_that_were_not_committed() {
             lines: OldRootLines::Count(1),
             last_seq: at_import + 1,
             unfinished: false,
+            only_here: 0,
         }
     );
 
@@ -711,6 +728,8 @@ fn reset_old_refuses_other_roots_the_current_root_and_its_ancestors() {
                 current_root: &t.current,
                 source,
                 current_has: HasAnyRecord(&*t.has),
+                current_lacks: LackedRecords(&*t.lacks),
+                excluded: &t.excluded,
                 discard_added: None,
             },
             backup_dir: Some(&t.shared),
@@ -901,6 +920,8 @@ fn reset_old_refuses_when_the_folder_of_the_old_root_is_missing() {
             current_root: &t.current,
             source: &source,
             current_has: HasAnyRecord(&*t.has),
+            current_lacks: LackedRecords(&*t.lacks),
+            excluded: &t.excluded,
             discard_added: None,
         },
         backup_dir: Some(&t.shared),
@@ -1616,6 +1637,7 @@ const NO_DATABASE: OldRootAdded = OldRootAdded {
     lines: OldRootLines::NoDatabase,
     last_seq: 0,
     unfinished: false,
+    only_here: 0,
 };
 
 /// 古い根と示せないので、確かめの語を求めずに (語があっても) 断る。フォルダ `root` には何も書かない。
@@ -1897,6 +1919,8 @@ fn copy_fails_child() {
                 current_root: &root,
                 source: &source,
                 current_has: HasAnyRecord(&|_| true),
+                current_lacks: LackedRecords(&|_| Ok(RecordIds::new())),
+                excluded: &RecordIds::new(),
                 discard_added,
             },
             backup_dir: Some(&shared),
@@ -2320,7 +2344,11 @@ fn a_database_that_crashes_redb_is_handled_without_a_panic() {
         let p = prepare(&t.opts()).unwrap_or_else(|e| panic!("page {page}: {e}"));
         unreadable += p.unreadable_backups().len();
     }
-    assert!(unreadable >= asked, "{unreadable}");
+    // 古い根は、`meta` を読めても会話の記録を読めなければ、数えられないものとして確かめる (退避は `meta` だけで見分ける)。
+    assert!(
+        0 < unreadable && unreadable < asked,
+        "unreadable {unreadable}, asked {asked}"
+    );
 }
 
 /// 消しかけとみなすのは、印か、ID の合う DB を持つものだけ。名前の日時は、暦にあるものだけ。中に v0.5 の DB があれば断る。
@@ -2865,4 +2893,182 @@ fn a_linked_old_root_is_refused_with_its_target() {
     };
     assert!(to.ends_with("real-old"), "{}", to.display());
     assert_eq!(err.next_step(), Some(NextStep::Link));
+}
+
+/// 取り込みの前に `n` 件のターンを古い根に書き、先頭の `copied` 件だけが今の根にある取り込み (今の根を本当に読む)。
+fn imported_with_turns(label: &str, n: usize, copied: usize) -> (Imported, Vec<Envelope>) {
+    let mut t = imported(label);
+    open_and_put(&t.old, NOW - 5_000, n, drop);
+    t.import_again();
+    let turns = read_records(&t.old, "turn").unwrap();
+    assert_eq!(turns.len(), n);
+    for e in &turns[..copied] {
+        raw_put_envelope(&t.current, e);
+    }
+    let root = t.current.clone();
+    t.lacks = Box::new(move |wanted| lacked_records(&root, wanted));
+    (t, turns)
+}
+
+/// 古い根にだけある会話だけがあるときの様子。
+fn only_here(n: u32) -> OldRootAdded {
+    OldRootAdded {
+        lines: OldRootLines::Count(0),
+        last_seq: 0,
+        unfinished: false,
+        only_here: n,
+    }
+}
+
+/// 今の根に無い会話が古い根にあれば、その数を確かめるまで消さない (今の根が DB を失い、欠けたジャーナルから作り直された)。
+/// 今の根にある・取り込みで除いた・今の根で消した会話は数えず、今の根で壊れている記録は数える。正しく閉じていない古い
+/// 根でも同じ。取り込みの後に足した会話は、増えた行だけで数える。
+///
+/// verifies: AC-FR-220-2 (ストアの層: 古い根にだけある会話), 03 §10.2 (古い根にだけある会話)
+#[test]
+fn reset_old_counts_the_conversation_that_is_only_in_the_old_root() {
+    let (t, _) = imported_with_turns("reset-only-none", 3, 3);
+    let (done, _) = t.run(prepare(&t.opts()).expect("nothing is missing"));
+    assert!(done.left.is_empty() && !t.old.exists());
+
+    for unclean in [false, true] {
+        let (t, _) = imported_with_turns("reset-only-here", 5, 3);
+        if unclean {
+            crash_in(&t.old, false);
+        }
+        let added = t.added();
+        assert_eq!(added, only_here(2), "unclean {unclean}");
+        assert_eq!(added.confirm_word(), "2");
+        for other in [only_here(1), only_here(3)] {
+            prepare(&t.confirmed(other)).expect_err("not what was confirmed");
+        }
+        assert!(t.old.join(DB_FILE).is_file());
+        let p = prepare(&t.confirmed(added)).expect("as confirmed");
+        let (done, marks) = t.run(p);
+        assert!(done.left.is_empty(), "{done:?}");
+        assert_eq!((marks.len(), t.old.exists()), (1, false));
+    }
+
+    // 取り込みで除いた記録。
+    let (mut t, turns) = imported_with_turns("reset-only-excluded", 5, 3);
+    let report = format!(
+        "{{\"v\":1,\"excluded\":[{{\"kind\":\"turn\",\"id\":\"{}\",\"reason\":\"broken\"}}]}}",
+        turns[3].id
+    );
+    t.excluded = excluded_records(&report);
+    assert_eq!(t.added(), only_here(1));
+
+    // 今の根で消した会話 (ジャーナルの削除の行) と、今の根で壊れている会話。
+    let (t, turns) = imported_with_turns("reset-only-deleted", 5, 5);
+    open_and_put(&t.current, NOW - 1_000, 0, drop);
+    delete_turn(&t.current, &turns[0]);
+    drop(prepare(&t.opts()).expect("deleted by the user"));
+    raw_corrupt_record(&t.current, "turn", turns[1].id);
+    assert_eq!(t.added(), only_here(1));
+
+    // 取り込みの後に足した 3 件は、増えた行としてだけ数える。打つ数は合わせたもの。
+    let (t, _) = imported_with_turns("reset-only-both", 5, 3);
+    open_and_put(&t.old, NOW + 1, 3, drop);
+    let added = t.added();
+    assert_eq!(
+        (added.lines, added.only_here, added.confirm_word().as_str()),
+        (OldRootLines::Count(3), 2, "5")
+    );
+    let (done, _) = t.run(prepare(&t.confirmed(added)).expect("as confirmed"));
+    assert!(done.left.is_empty() && !t.old.exists());
+}
+
+/// 根 `root` のターンを書き手で消す (ジャーナルに削除の行が残る)。
+fn delete_turn(root: &Path, e: &Envelope) {
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(NOW)));
+    let (store, _) = Store::open(OpenOptions {
+        data_root: root.to_path_buf(),
+        evorag_version: "0.4.0".into(),
+        kinds: vec![TURN],
+        clock: clock.clone(),
+        ids: Arc::new(UuidV7Gen::with_seed(clock, 77)),
+        config_file: None,
+    })
+    .expect("open the data root");
+    let store = Arc::new(store);
+    let (writer, handle) = Writer::new(store).expect("a writer");
+    let thread = std::thread::spawn(move || writer.run());
+    handle
+        .submit_wait(WriteRequest::conversation(vec![WriteOp::Delete {
+            kind: "turn".into(),
+            id: e.id,
+        }]))
+        .expect("delete a turn");
+    handle.shutdown();
+    thread.join().expect("the writer stops");
+}
+
+/// 今の根の会話を読めなければ、無いとも有るともみなさず、確かめた様子を渡しても消さない。
+///
+/// verifies: AC-FR-220-2 (ストアの層: 数えられないものを 0 とみなさない), 03 §10.2 (古い根にだけある会話)
+#[test]
+fn reset_old_stops_when_the_current_conversation_cannot_be_read() {
+    let (mut t, _) = imported_with_turns("reset-only-unreadable", 2, 0);
+    t.lacks = Box::new(|_| Err(std::io::Error::other("cannot read")));
+    for opts in [
+        t.opts(),
+        t.confirmed(only_here(2)),
+        t.confirmed(only_here(0)),
+    ] {
+        let err = prepare(&opts).expect_err("not counted");
+        assert!(matches!(err, ResetError::Io(_)), "{err:?}");
+    }
+    assert!(t.old.join(DB_FILE).is_file());
+}
+
+/// 消す直前の調べ直し: 今の根を開いた後に、確かめたときより会話が失われていれば断る。同じなら続ける。
+///
+/// verifies: AC-FR-220-2 (ストアの層: 確かめた後の変化), 03 §10.2 (古い根にだけある会話)
+#[test]
+fn reset_old_rechecks_the_current_root_before_deleting() {
+    let (t, turns) = imported_with_turns("reset-only-recheck", 4, 3);
+    let p = prepare(&t.confirmed(only_here(1))).expect("as confirmed");
+    let open = || {
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(NOW)));
+        Store::open(OpenOptions {
+            data_root: t.current.clone(),
+            evorag_version: "0.4.0".into(),
+            kinds: vec![TURN],
+            clock: clock.clone(),
+            ids: Arc::new(UuidV7Gen::with_seed(clock, 78)),
+            config_file: None,
+        })
+        .expect("open the data root")
+        .0
+    };
+    p.recheck_current(&open()).expect("as confirmed");
+    raw_remove_record(&t.current, "turn", turns[0].id);
+    let err = p.recheck_current(&open()).expect_err("one more is lost");
+    assert!(
+        matches!(&err, ResetError::OldRootChanged { added, .. } if added.only_here == 2),
+        "{err:?}"
+    );
+    assert!(t.old.join(DB_FILE).is_file());
+}
+
+/// v0.4 の指示 (`fact_directive`) は、同じ ID の `directive` が今の根にあれば、写したものとして数えない。取り込みで除いたもの・
+/// 取り込みの後に足したもの (増えた行で数える) も除く。
+///
+/// verifies: AC-FR-220-2 (ストアの層: 古い根にだけある操作), 03 §10.2 (古い根にだけある会話)
+#[test]
+fn reset_old_counts_the_directives_that_are_only_in_the_old_root() {
+    let (mut t, turns) = imported_with_turns("reset-only-directives", 4, 4);
+    for (i, e) in turns[..3].iter().enumerate() {
+        let mut d = e.clone();
+        d.kind = "fact_directive".into();
+        raw_put_envelope(&t.old, &d);
+        if i == 0 {
+            d.kind = "directive".into();
+            raw_put_envelope(&t.current, &d);
+        }
+    }
+    assert_eq!(t.added(), only_here(2));
+    t.excluded
+        .insert(("fact_directive".to_owned(), turns[1].id));
+    assert_eq!(t.added(), only_here(1));
 }

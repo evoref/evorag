@@ -708,6 +708,9 @@ pub fn run(
         Err(evorag_store::OpenError::NeedsV04Open { format }) => {
             return crate::import::needs_v04_open(c, data_root, format.as_deref());
         }
+        Err(evorag_store::OpenError::UnfinishedImport) => {
+            return crate::import::unfinished_import(c, data_root);
+        }
         Err(e) => {
             say(
                 MessageKey::CliDataRootUnusable,

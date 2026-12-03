@@ -37,6 +37,27 @@ impl Catalog {
             OldRootLines::MissingRoot => self.key(MessageKey::ResetAddedMissingRoot),
         }
     }
+
+    /// 今の根に無く、古い根にだけある会話の記録の数の文言 (無ければ空。増えた行もあれば、打つ数の内訳も。CLI と画面で同じ)。
+    #[must_use]
+    pub fn old_root_only_here(&self, added: &OldRootAdded) -> Vec<String> {
+        if added.only_here == 0 {
+            return Vec::new();
+        }
+        let n = added.only_here.to_string();
+        let mut out = vec![self.with(MessageKey::ResetAskOldOnlyHere, &[("n", &n)])];
+        if let OldRootLines::Count(lines @ 1..) = added.lines {
+            out.push(self.with(
+                MessageKey::ResetAskOldTotal,
+                &[
+                    ("lines", &lines.to_string()),
+                    ("only_here", &n),
+                    ("total", &added.confirm_word()),
+                ],
+            ));
+        }
+        out
+    }
 }
 
 /// 処分を求める問いの状態。
@@ -148,6 +169,10 @@ impl App {
                 &[("n", &n.excluded_turns.to_string())],
             ),
         ];
+        let only_here = match n.status {
+            OldRootStatus::Changed { added } if !ask.unchecked() => c.old_root_only_here(&added),
+            _ => Vec::new(),
+        };
         lines.push(match n.status {
             _ if ask.unchecked() => c.key(MessageKey::UiOldRootDisposable),
             OldRootStatus::Disposable => c.key(MessageKey::UiOldRootDisposable),
@@ -160,6 +185,10 @@ impl App {
             OldRootStatus::Changed { added } if added.lines == OldRootLines::MissingRoot => {
                 c.with(MessageKey::ResetAskOldMissing, &[("path", &n.path)])
             }
+            // 足した行が無く、古い根にだけある会話だけ (下で足す)。
+            OldRootStatus::Changed { added } if added.lines == OldRootLines::Count(0) => {
+                c.key(MessageKey::UiOldRootDisposable)
+            }
             OldRootStatus::Changed { added } => c.with(
                 MessageKey::UiOldRootChanged,
                 &[("added", &c.old_root_added(&added))],
@@ -169,6 +198,7 @@ impl App {
                 reasons.join("\n")
             }
         });
+        lines.extend(only_here);
         // 中の退避は、別の根のものでも一緒に消える (03 §10.2 の「中の退避」)。
         if n.inside.others > 0 {
             lines.push(c.with(

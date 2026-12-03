@@ -2,8 +2,9 @@
 //!
 //! 今のデータ根 (`--old` では、`import-v04` の後の古い根) を丸ごと消す。消す範囲と、元に戻せないことを示して
 //! 確かめてから消す (`--yes` で省く)。`--old` で、取り込みの後に古い根へ v0.4 で記録を足していれば、
-//! 増えた行の数 (数えられなければ `discard`) を打たせて重ねて確かめる (`--yes` でも省かない、03 §10.2)。手順は
-//! `evorag_store::reset` (TUI の処分の操作と同じ関数)。
+//! 増えた行の数 (数えられなければ `discard`) を打たせて重ねて確かめる。今の根に無い会話が古い根にだけあるときも、その
+//! 件数を (両方なら合わせた数を) 打たせる。どちらも `--yes` でも省かない (03 §10.2)。手順は `evorag_store::reset`
+//! (TUI の処分の操作と同じ関数)。
 //!
 //! 終了コード: 0 消し終えた。1 確認で y 以外を答えた・対象が条件に合わない・消せないファイルが残った。2 ロックが
 //! 取れない (改名の隙にほかのプロセスが開いたときを含む)。
@@ -17,10 +18,13 @@ use evorag_memory::{DirectiveBody, DirectiveOp, KIND_DIRECTIVE};
 use evorag_store::lock::{DataRootLock, LockError};
 use evorag_store::migrate::FormatPlan;
 use evorag_store::reset::{
-    Done, HasAnyRecord, ImportSource, LeftoverOf, MarkError, Prepared, ResetError, ResetOptions,
-    Target, deleting_leftovers, has_any_record, prepare, read_records, shown_names,
+    Done, HasAnyRecord, ImportSource, LackedRecords, LeftoverOf, MarkError, Prepared, ResetError,
+    ResetOptions, Target, deleting_leftovers, excluded_records, has_any_record, lacked_records,
+    prepare, read_records, shown_names,
 };
-use evorag_store::root_probe::{MetaRead, Repair, read_meta_probed};
+use evorag_store::root_probe::{
+    JournalMark, MetaRead, Repair, RootProbe, probe_root, read_meta_probed,
+};
 use evorag_store::root_rename::RenameRootError;
 use evorag_store::{DB_FILE, OpenOptions, Store, WriteOp, WriteRequest, Writer, meta};
 use evorag_tui::catalog::Catalog;
@@ -147,9 +151,24 @@ fn run_old(catalog: &Catalog, places: &Places<'_>, yes: bool, clock: Arc<dyn Clo
             &[("root", &path(root))],
         )
     };
+    let current_unclean = || {
+        crate::fail(
+            catalog,
+            1,
+            MessageKey::ResetCurrentUnclean,
+            &[("root", &path(root))],
+        )
+    };
+    // DB を失った v0.5 の根 (ジャーナルに印がある) を、取り込みで作った根でないとは示さない (03 §10.2)。
+    let no_database = || match probe_root(root) {
+        Ok(RootProbe::NoDatabase {
+            journal: JournalMark::V05,
+        }) => current_unclean(),
+        _ => not_imported(),
+    };
     // DB の無いフォルダには、ロックのファイルも作らない。
     if !root.join(DB_FILE).is_file() {
-        return not_imported();
+        return no_database();
     }
     let lock = match DataRootLock::acquire(root) {
         Ok(l) => l,
@@ -166,7 +185,7 @@ fn run_old(catalog: &Catalog, places: &Places<'_>, yes: bool, clock: Arc<dyn Clo
     // 正しく閉じていない今の根はその場で修復せず、取り込みで作った根でないともみなさない (03 §10.2)。
     let m = match read_meta_probed(root, Repair::No) {
         MetaRead::Readable { meta, .. } => meta,
-        MetaRead::NoDatabase => return not_imported(),
+        MetaRead::NoDatabase => return no_database(),
         MetaRead::InUse => {
             return failed(
                 catalog,
@@ -179,14 +198,7 @@ fn run_old(catalog: &Catalog, places: &Places<'_>, yes: bool, clock: Arc<dyn Clo
         MetaRead::NeedsRepair
         | MetaRead::Unreadable
         | MetaRead::Crashed
-        | MetaRead::CannotCopy(_) => {
-            return crate::fail(
-                catalog,
-                1,
-                MessageKey::ResetCurrentUnclean,
-                &[("root", &path(root))],
-            );
-        }
+        | MetaRead::CannotCopy(_) => return current_unclean(),
     };
     let Some(source) = m
         .get(meta::IMPORT_SOURCE)
@@ -200,15 +212,16 @@ fn run_old(catalog: &Catalog, places: &Places<'_>, yes: bool, clock: Arc<dyn Clo
         return crate::fail(catalog, 1, MessageKey::ResetAlreadyDisposed, &[]);
     }
     // 照合を終えていない取り込みの根 (`import.source` があって `import.report` が無い) を正として、古い根を消さない。
-    if !m.contains_key(meta::IMPORT_REPORT) {
+    let Some(report) = m.get(meta::IMPORT_REPORT) else {
         return crate::fail(
             catalog,
             1,
             MessageKey::ResetImportUnfinished,
             &[("root", &path(root))],
         );
-    }
-    let excluded = m.get(meta::IMPORT_REPORT).map_or(0, |r| excluded_turns(r));
+    };
+    let excluded = excluded_turns(report);
+    let excluded_ids = excluded_records(report);
     let unreadable = || failed(catalog, &unreadable_root(root), OLD);
     // 数えられないのを 0 件とみなさない。
     let Ok(forgets) = forgets_after_import(root) else {
@@ -217,11 +230,14 @@ fn run_old(catalog: &Catalog, places: &Places<'_>, yes: bool, clock: Arc<dyn Clo
     let old_root = source.old_root(root);
     let now_ms = clock.now().as_millis();
     let has = |wanted: &_| has_any_record(root, wanted);
+    let lacks = |wanted: &_| lacked_records(root, wanted);
     let opts = |discard_added: Option<OldRootAdded>| ResetOptions {
         target: Target::Old {
             current_root: root,
             source: &source,
             current_has: HasAnyRecord(&has),
+            current_lacks: LackedRecords(&lacks),
+            excluded: &excluded_ids,
             discard_added,
         },
         backup_dir: places.backup_dir,
@@ -261,17 +277,20 @@ fn run_old(catalog: &Catalog, places: &Places<'_>, yes: bool, clock: Arc<dyn Clo
                     )))
         }
         Some(added) => {
-            lines.push(match added.lines {
-                OldRootLines::NoDatabase => catalog.key(MessageKey::ResetAskOldNoDatabase),
-                OldRootLines::MissingRoot => catalog.key(MessageKey::ResetAskOldOutsideNewer),
+            lines.extend(match added.lines {
+                // 古い根にだけある会話だけ (下で足す)。
+                OldRootLines::Count(0) => None,
+                OldRootLines::NoDatabase => Some(catalog.key(MessageKey::ResetAskOldNoDatabase)),
+                OldRootLines::MissingRoot => Some(catalog.key(MessageKey::ResetAskOldOutsideNewer)),
                 OldRootLines::Count(_)
                 | OldRootLines::WentBack
                 | OldRootLines::NoJournal
-                | OldRootLines::NewerBackup => catalog.with(
+                | OldRootLines::NewerBackup => Some(catalog.with(
                     MessageKey::ResetAskOldChanged,
                     &[("added", &catalog.old_root_added(&added))],
-                ),
+                )),
             });
+            lines.extend(catalog.old_root_only_here(&added));
             confirm_added(catalog, lines, &added)
         }
     };
@@ -282,6 +301,10 @@ fn run_old(catalog: &Catalog, places: &Places<'_>, yes: bool, clock: Arc<dyn Clo
     let Ok(store) = without_panic(|| open_current(root, lock, clock)) else {
         return unreadable();
     };
+    // 開くとジャーナルを取り込むので、確かめた数より失われていないかを調べ直す (03 §10.2 の「古い根にだけある会話」)。
+    if let Err(e) = prepared.recheck_current(&store) {
+        return failed_old(catalog, &e, &old_root, places);
+    }
     let target = prepared.target().to_path_buf();
     let mut store = Some(store);
     let mut mark = |value: &str| -> Result<(), MarkError> {

@@ -10,16 +10,20 @@
 //!    03 §6) で見分ける。
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use redb::ReadOnlyDatabase;
+use evorag_types::Id;
+use redb::{ReadOnlyDatabase, ReadableDatabase};
 
 use crate::fsutil;
 pub use crate::journal::JournalMark;
+use crate::journal::OLD_ROOT_KINDS;
 use crate::meta;
-use crate::store::{DB_FILE, FORMAT_V05, StoreError, read_meta_db_any};
+use crate::store::{
+    DB_FILE, FORMAT_V05, RECORDS, StoreError, db, kind_prefix, read_meta_rtx, split_record_key,
+};
 use crate::temp_copy::{CopyKind, TempCopyDir};
 use crate::version::Version;
 
@@ -94,7 +98,7 @@ pub fn probe_root(root: &Path) -> std::io::Result<RootProbe> {
     let file = root.join(DB_FILE);
     let has_db = std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() > 0);
     if has_db {
-        if let Attempt::Meta(m) = read_only_attempt(&file)
+        if let Attempt::Read(m) = read_only_attempt(&file, &read_meta_rtx)
             && !m.is_empty()
         {
             return Ok(RootProbe::Readable {
@@ -102,7 +106,9 @@ pub fn probe_root(root: &Path) -> std::io::Result<RootProbe> {
                 clean: true,
             });
         }
-        if let Some(m) = meta_of_repaired_copy(&file) {
+        if let Copied::Read(m) = repaired_copy(&file, &read_meta_rtx)
+            && !m.is_empty()
+        {
             return Ok(RootProbe::Readable {
                 meta: m,
                 clean: false,
@@ -188,9 +194,12 @@ const IN_USE_WAITS: [std::time::Duration; 4] = [
     std::time::Duration::from_millis(400),
 ];
 
+/// DB から読む関数 (読むだけの取っ手と、修復した写しの両方で使う)。
+type ReadFn<'a, T> = dyn Fn(&redb::ReadTransaction) -> Result<T, StoreError> + 'a;
+
 /// 読むだけで開いたときの、1 回の試みの結果。
-enum Attempt {
-    Meta(BTreeMap<String, String>),
+enum Attempt<T> {
+    Read(T),
     InUse,
     Failed,
 }
@@ -210,13 +219,13 @@ fn db_in_use(e: &redb::DatabaseError) -> bool {
     }
 }
 
-fn read_only_attempt(file: &Path) -> Attempt {
+fn read_only_attempt<T>(file: &Path, read: &ReadFn<'_, T>) -> Attempt<T> {
     without_panic(|| match ReadOnlyDatabase::open(file) {
         Ok(ro) => {
-            let m = read_meta_db_any(&ro);
+            let m = ro.begin_read().map_err(db).and_then(|rtx| read(&rtx));
             // 閉じるときも書かない (読むだけの取っ手)。
             let _ = ro.close();
-            m.map_or(Attempt::Failed, Attempt::Meta)
+            m.map_or(Attempt::Failed, Attempt::Read)
         }
         Err(e) if db_in_use(&e) => Attempt::InUse,
         Err(_) => Attempt::Failed,
@@ -233,15 +242,49 @@ fn read_only_attempt(file: &Path) -> Attempt {
 /// 外の一時のフォルダ (所有者だけの権限) に写して写しを修復して読み、写しを消す。
 #[must_use]
 pub fn read_meta_probed(root: &Path, repair: Repair) -> MetaRead {
-    let file = root.join(DB_FILE);
-    match std::fs::metadata(&file) {
-        Ok(m) if m.is_file() && m.len() == 0 => return MetaRead::NoDatabase,
+    read_meta_file_probed(&root.join(DB_FILE), repair)
+}
+
+/// [`read_meta_probed`] の、DB のファイル `file` を名前に関わらず読むもの (`evorag restore` に渡された退避のファイル)。
+pub(crate) fn read_meta_file_probed(file: &Path, repair: Repair) -> MetaRead {
+    match read_probed(file, repair, &read_meta_rtx) {
+        Probed::NoFile => MetaRead::NoDatabase,
+        Probed::Read { value, .. } if value.is_empty() => MetaRead::NoDatabase,
+        Probed::Read { value: meta, clean } => MetaRead::Readable { meta, clean },
+        Probed::InUse => MetaRead::InUse,
+        Probed::NeedsRepair => MetaRead::NeedsRepair,
+        Probed::CannotCopy(reason) => MetaRead::CannotCopy(reason),
+        Probed::Unreadable => MetaRead::Unreadable,
+        Probed::Crashed => MetaRead::Crashed,
+    }
+}
+
+/// [`read_probed`] の結果 (変種は [`MetaRead`] と同じ)。
+#[derive(Debug)]
+enum Probed<T> {
+    /// DB のファイルが無い・空。
+    NoFile,
+    Read {
+        value: T,
+        clean: bool,
+    },
+    InUse,
+    NeedsRepair,
+    CannotCopy(String),
+    Unreadable,
+    Crashed,
+}
+
+/// DB のファイル `file` から、何も書かずに `read` で読む ([`read_meta_probed`] の (1)・(2))。
+fn read_probed<T>(file: &Path, repair: Repair, read: &ReadFn<'_, T>) -> Probed<T> {
+    match std::fs::metadata(file) {
+        Ok(m) if m.is_file() && m.len() == 0 => return Probed::NoFile,
         Ok(m) if m.is_file() => {}
-        Ok(_) => return MetaRead::Unreadable,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return MetaRead::NoDatabase,
-        Err(e) if io_in_use(&e) => return MetaRead::InUse,
+        Ok(_) => return Probed::Unreadable,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Probed::NoFile,
+        Err(e) if io_in_use(&e) => return Probed::InUse,
         // 調べられないだけなので、壊れたとはみなさない。
-        Err(e) => return MetaRead::CannotCopy(e.to_string()),
+        Err(e) => return Probed::CannotCopy(e.to_string()),
     }
     let waits: &[std::time::Duration] = match repair {
         Repair::No => &[],
@@ -249,7 +292,7 @@ pub fn read_meta_probed(root: &Path, repair: Repair) -> MetaRead {
     };
     let mut waits = waits.iter();
     let attempt = loop {
-        match read_only_attempt(&file) {
+        match read_only_attempt(file, read) {
             Attempt::InUse => match waits.next() {
                 Some(w) => std::thread::sleep(*w),
                 None => break Attempt::InUse,
@@ -258,32 +301,72 @@ pub fn read_meta_probed(root: &Path, repair: Repair) -> MetaRead {
         }
     };
     match attempt {
-        Attempt::Meta(m) if m.is_empty() => MetaRead::NoDatabase,
-        Attempt::Meta(m) => MetaRead::Readable {
-            meta: m,
-            clean: true,
-        },
-        Attempt::InUse => MetaRead::InUse,
-        Attempt::Failed if repair == Repair::No => MetaRead::NeedsRepair,
-        Attempt::Failed => match repaired_copy(&file) {
-            Copied::Meta(m) if m.is_empty() => MetaRead::NoDatabase,
-            Copied::Meta(m) => MetaRead::Readable {
-                meta: m,
+        Attempt::Read(value) => Probed::Read { value, clean: true },
+        Attempt::InUse => Probed::InUse,
+        Attempt::Failed if repair == Repair::No => Probed::NeedsRepair,
+        Attempt::Failed => match repaired_copy(file, read) {
+            Copied::Read(value) => Probed::Read {
+                value,
                 clean: false,
             },
-            Copied::InUse => MetaRead::InUse,
-            Copied::Failed(reason) => MetaRead::CannotCopy(reason),
-            Copied::Damaged => MetaRead::Unreadable,
-            Copied::Crashed => MetaRead::Crashed,
+            Copied::InUse => Probed::InUse,
+            Copied::Failed(reason) => Probed::CannotCopy(reason),
+            Copied::Damaged => Probed::Unreadable,
+            Copied::Crashed => Probed::Crashed,
         },
+    }
+}
+
+/// [`old_root_ids`] の結果。
+#[derive(Debug)]
+pub(crate) enum IdsRead {
+    Ids(BTreeSet<(String, Id)>),
+    /// ほかが DB を開いている (短く試し直した後)。
+    InUse,
+    /// 写しを作れない・写しが壊れているとは言い切れない (理由)。
+    CannotCopy(String),
+    /// DB が無い・記録の表が壊れている。
+    Damaged,
+}
+
+/// 古い根 `root` の DB の会話と利用者の操作の記録 ([`OLD_ROOT_KINDS`]) の (種類, ID) を、DB に何も書かずに集める (キーだけを使う。
+/// 修復が要れば、[`read_meta_probed`] と同じく外の写しから読む)。呼ぶ側はデータ根のロックを持っていること。
+pub(crate) fn old_root_ids(root: &Path) -> IdsRead {
+    let read = |rtx: &redb::ReadTransaction| {
+        let mut out = BTreeSet::new();
+        let table = match rtx.open_table(RECORDS) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(out),
+            Err(e) => return Err(db(e)),
+        };
+        for kind in OLD_ROOT_KINDS {
+            let start = kind_prefix(kind);
+            for item in table.range(start.as_slice()..).map_err(db)? {
+                let (k, _) = item.map_err(db)?;
+                if !k.value().starts_with(&start) {
+                    break;
+                }
+                out.extend(split_record_key(k.value()));
+            }
+        }
+        Ok(out)
+    };
+    match read_probed(&root.join(DB_FILE), Repair::Copy, &read) {
+        Probed::Read { value, .. } => IdsRead::Ids(value),
+        Probed::InUse => IdsRead::InUse,
+        Probed::CannotCopy(reason) => IdsRead::CannotCopy(reason),
+        // `Repair::Copy` では `NeedsRepair` は返らない。
+        Probed::NoFile | Probed::NeedsRepair | Probed::Unreadable | Probed::Crashed => {
+            IdsRead::Damaged
+        }
     }
 }
 
 /// [`repaired_copy`] の結果。
 #[derive(Debug)]
-enum Copied {
-    /// 写しを修復して読めた (`meta` の表が無ければ空)。
-    Meta(BTreeMap<String, String>),
+enum Copied<T> {
+    /// 写しを修復して読めた。
+    Read(T),
     /// 写すときに、ほかが掴んでいた。
     InUse,
     /// 写せない (空きが無いなど)・写しが壊れているとは言い切れない (理由)。
@@ -309,7 +392,7 @@ fn says_damaged(e: &redb::Error) -> bool {
 }
 
 /// 写しの誤りを、壊れているものとそうでないものに分ける。
-fn copy_error(e: redb::Error) -> Copied {
+fn copy_error<T>(e: redb::Error) -> Copied<T> {
     if says_damaged(&e) {
         Copied::Damaged
     } else {
@@ -318,8 +401,8 @@ fn copy_error(e: redb::Error) -> Copied {
 }
 
 /// DB のファイル `file` を、データ根の外の一時のフォルダ (所有者だけの権限、[`TempCopyDir`]) に写し、写しを書き込みで開いて修復して
-/// から `meta` を読む。写しは読んだら消す。
-fn repaired_copy(file: &Path) -> Copied {
+/// から `read` で読む。写しは読んだら消す。
+fn repaired_copy<T>(file: &Path, read: &ReadFn<'_, T>) -> Copied<T> {
     // 写しは会話を含むので、ほかの利用者が読めないフォルダに置く (残りの片付けは 03 §2.3)。
     // `file` の親 (データ根・退避のフォルダ) の中には置かない。
     let Some(root) = file.parent() else {
@@ -345,37 +428,32 @@ fn repaired_copy(file: &Path) -> Copied {
     if let Err(failed) = copied_whole(written, std::fs::metadata(file).map(|m| m.len())) {
         return failed;
     }
-    let read = without_panic(|| {
-        let db = match redb::Database::open(&copy) {
-            Ok(db) => db,
+    let out = without_panic(|| {
+        let copied = match redb::Database::open(&copy) {
+            Ok(copied) => copied,
             Err(e) => return copy_error(e.into()),
         };
-        match read_meta_db_any(&db) {
-            Ok(m) => Copied::Meta(m),
+        match copied.begin_read().map_err(db).and_then(|rtx| read(&rtx)) {
+            Ok(v) => Copied::Read(v),
             Err(StoreError::Db(e)) => copy_error(e),
             Err(e) => Copied::Failed(e.to_string()),
         }
     });
     drop(scratch);
-    read.unwrap_or(Copied::Crashed)
+    out.unwrap_or(Copied::Crashed)
 }
 
 /// 写した大きさ `written` が、今の元の大きさ `size` と同じか (短い写しを、壊れた DB とみなさないため)。
-fn copied_whole(written: std::io::Result<u64>, size: std::io::Result<u64>) -> Result<(), Copied> {
+fn copied_whole<T>(
+    written: std::io::Result<u64>,
+    size: std::io::Result<u64>,
+) -> Result<(), Copied<T>> {
     match (written, size) {
         (Ok(n), Ok(size)) if n == size => Ok(()),
         // 元の一部をほかがロックしている (Windows)。
         (Err(e), _) if fsutil::is_lock_error(&e) => Err(Copied::InUse),
         (Err(e), _) | (_, Err(e)) => Err(Copied::Failed(e.to_string())),
         (Ok(n), Ok(size)) => Err(Copied::Failed(format!("copied {n} of {size} bytes"))),
-    }
-}
-
-/// [`repaired_copy`] で読んだ `meta` (写せない・開けない・`meta` が空なら `None`)。
-fn meta_of_repaired_copy(file: &Path) -> Option<BTreeMap<String, String>> {
-    match repaired_copy(file) {
-        Copied::Meta(m) if !m.is_empty() => Some(m),
-        _ => None,
     }
 }
 
@@ -437,18 +515,18 @@ mod tests {
     /// verifies: AC-FR-220-2 (ストアの層: 写せない DB を壊れたとみなさない), 03 §10.2 (古い根の読み方)
     #[test]
     fn a_short_copy_is_not_a_damaged_database() {
-        assert!(copied_whole(Ok(8192), Ok(8192)).is_ok());
+        assert!(copied_whole::<()>(Ok(8192), Ok(8192)).is_ok());
         for (n, size) in [(4096, 8192), (8192, 4096), (0, 8192)] {
-            let r = copied_whole(Ok(n), Ok(size));
+            let r = copied_whole::<()>(Ok(n), Ok(size));
             assert!(matches!(r, Err(Copied::Failed(_))), "{n} of {size}: {r:?}");
         }
         let full = || std::io::Error::from(std::io::ErrorKind::StorageFull);
         assert!(matches!(
-            copied_whole(Err(full()), Ok(1)),
+            copied_whole::<()>(Err(full()), Ok(1)),
             Err(Copied::Failed(_))
         ));
         assert!(matches!(
-            copied_whole(Ok(1), Err(full())),
+            copied_whole::<()>(Ok(1), Err(full())),
             Err(Copied::Failed(_))
         ));
     }
@@ -466,7 +544,7 @@ mod tests {
             io(ErrorKind::InvalidData),
             io(ErrorKind::UnexpectedEof),
         ] {
-            assert!(matches!(copy_error(e), Copied::Damaged));
+            assert!(matches!(copy_error::<()>(e), Copied::Damaged));
         }
         for e in [
             redb::Error::UpgradeRequired(9),
@@ -474,7 +552,7 @@ mod tests {
             io(ErrorKind::StorageFull),
             io(ErrorKind::PermissionDenied),
         ] {
-            assert!(matches!(copy_error(e), Copied::Failed(_)));
+            assert!(matches!(copy_error::<()>(e), Copied::Failed(_)));
         }
     }
 

@@ -11,8 +11,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use evorag_store::reset::{
-    HasAnyRecord, ImportSource, NextStep, Prepared, RecordIds, ResetError, ResetOptions, Target,
-    prepare, shown_names,
+    HasAnyRecord, ImportSource, LackedRecords, NextStep, Prepared, RecordIds, ResetError,
+    ResetOptions, Target, excluded_records, lacked_in_store, prepare, shown_names,
 };
 use evorag_store::root_rename::RenameRootError;
 use evorag_store::{WriteOp, WriteRequest, meta};
@@ -175,7 +175,10 @@ fn prepared(
     if !matches!(crate::unit_ops::old_root(&r), OldRootState::Kept(_)) {
         return Ok(None);
     }
+    let report = r.meta(meta::IMPORT_REPORT).ok().flatten();
+    let excluded = excluded_records(&report.unwrap_or_default());
     drop(r);
+    let lacks = |wanted: &RecordIds| lacked_in_store(&inner.store, wanted);
     let has = |wanted: &RecordIds| {
         inner.store.read().is_ok_and(|r| {
             wanted
@@ -189,6 +192,8 @@ fn prepared(
             current_root: inner.store.data_root(),
             source: &source,
             current_has: HasAnyRecord(&has),
+            current_lacks: LackedRecords(&lacks),
+            excluded: &excluded,
             discard_added,
         },
         backup_dir: inner.backup_dir.as_deref(),

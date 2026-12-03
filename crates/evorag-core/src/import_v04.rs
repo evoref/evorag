@@ -30,8 +30,8 @@ use evorag_store::location::Verdict;
 use evorag_store::lock::{DataRootLock, LockError};
 use evorag_store::root_rename::RenameRootError;
 use evorag_store::{
-    Durability, Envelope, OpenError, OpenOptions, Read, Store, StoreError, WriteError, WriteOp,
-    WriteRequest, Writer, WriterHandle, fsutil, meta,
+    Envelope, OpenError, OpenOptions, Read, Store, StoreError, WriteError, WriteOp, WriteRequest,
+    Writer, WriterHandle, fsutil, meta,
 };
 use evorag_types::{Clock, Id, IdGen, UuidV7Gen};
 
@@ -142,6 +142,10 @@ pub enum ImportError {
     /// 変わっている。どちらも消さずに止める (終了コード 1)。
     #[error("{} was written after the import, and the old data root changed too", new_root.display())]
     NewRootUsed { new_root: PathBuf },
+    /// 照合の結果が無い `new_root` のジャーナルに壊れた行があり、照合の後に使った根かを確かめられない。何も消さずに止める
+    /// (終了コード 1)。
+    #[error("the journal of {} is damaged, so it is unknown whether it was used", new_root.display())]
+    NewRootUnclear { new_root: PathBuf },
     /// `new_root` の `import.source` の改名の後の古い根の名前が、この根のもの (`<名前>-v0.4-…`) でない (終了コード 1)。
     #[error("the import source recorded in {} does not belong to this data root", .0.display())]
     ForeignSource(PathBuf),
@@ -241,7 +245,8 @@ pub struct ImportReport {
     pub v04_ended: usize,
     /// 除いた記録 (種類と ID の順)。
     pub excluded: Vec<Excluded>,
-    /// 照合を終えた時点の新しい根の `journal.last_seq` (照合の後に新しい根へ書いたかを見分ける、03 §12.4)。
+    /// 照合を終えた時点の新しい根の `journal.last_seq` (この記録のジャーナルの行の連番。照合の後に新しい根へ書いたかを
+    /// 見分ける、03 §12.4)。
     pub journal_last_seq: u64,
 }
 
@@ -928,20 +933,19 @@ fn verify(
     if !problems.is_empty() {
         return Err(ImportError::Mismatch(problems));
     }
-    let report = ImportReport {
+    let mut report = ImportReport {
         kinds,
         directives,
         directives_without_at: copied.directives_without_at,
         v04_ended: copied.v04_ended,
         excluded: copied.excluded.clone(),
-        journal_last_seq: store
-            .meta(meta::JOURNAL_LAST_SEQ)?
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0),
+        // 照合の結果の行の連番 (書くときに決まる)。
+        journal_last_seq: 0,
     };
     let token = store.take_write_token().ok_or(StoreError::TokenTaken)?;
-    let mut tx = store.write(&token, Durability::Immediate)?;
-    tx.set_meta_once(meta::IMPORT_REPORT, &report.to_json())?;
-    tx.commit()?;
+    store.write_import_report(&token, |seq| {
+        report.journal_last_seq = seq;
+        report.to_json()
+    })?;
     Ok((report, store))
 }
