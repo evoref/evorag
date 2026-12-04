@@ -267,9 +267,12 @@ fn write_manifest(out: &Path, input: &ManifestInput) -> Result<Sha256Digest, Str
         release["notes"] = notes.clone().into();
     }
     release["artifacts"] = artifacts.into();
-    // 移行の情報 (03 §3.1.1・§12)。
-    release["db_format"] = evorag_store::FORMAT_VERSION.into();
-    release["db_min_write"] = evorag_store::FORMAT_MIN.into();
+    // 移行の情報 (12 §5.3、03 §3.1.1・§12.4)。この版がデータ根に書く形式 (`--version` の `db format:`)
+    // と、移行した後の `format.min_write`。v0.5 からは新しい根の形式で、v0.4 までの形式の定数
+    // (`FORMAT_VERSION`・`FORMAT_MIN`) ではない。
+    let plan = evorag_store::migrate::FormatPlan::v05();
+    release["db_format"] = plan.version.into();
+    release["db_min_write"] = plan.min_write.into();
     // 対応する llama-server の build 番号の下限 (06 §10)。決めたらリリースノートと合わせて書く。
     release["llama_server_min_build"] = serde_json::Value::Null;
     let release_text = serde_json::to_string_pretty(&release).map_err(|e| e.to_string())? + "\n";
@@ -817,7 +820,9 @@ mod tests {
         assert_eq!(release["date"], "2026-11-12");
         assert_eq!(release["upgrade_from"], "0.1.0");
         assert_eq!(release["notes"], "要点");
-        assert_eq!(release["db_min_write"], evorag_store::FORMAT_MIN);
+        // この版が書く形式は、`--version` の `db format:` と同じ (v0.5 の根の形式、12 §5.3)。
+        assert_eq!(release["db_format"], evorag_store::FORMAT_V05);
+        assert_eq!(release["db_min_write"], evorag_store::FORMAT_V05);
         let targets: Vec<&str> = release["artifacts"]
             .as_array()
             .unwrap()
