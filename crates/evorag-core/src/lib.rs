@@ -999,6 +999,48 @@ impl Core {
         pending_cleanup(&self.inner).len() + forget
     }
 
+    /// 試験のため: 済んでいない整理の job と、裏の処理の手順の様子 (試験の失敗の知らせに載せる。待ち合わせ
+    /// ([`Core::settle_background`]) は待たせている手順を残りに数えないので、整理の手順が失敗して待たされたのか、
+    /// 待ち合わせの後に job が足されたのかを見分ける)。
+    #[doc(hidden)]
+    pub fn cleanup_report(&self) -> String {
+        use std::sync::atomic::Ordering;
+        let jobs: Vec<String> = pending_cleanup(&self.inner)
+            .iter()
+            .map(|j| {
+                let kind = if j.backups {
+                    "indexes+backups"
+                } else {
+                    "indexes"
+                };
+                format!("{kind} ({} ids)", j.ids.len())
+            })
+            .collect();
+        let backup_jobs = self
+            .inner
+            .store
+            .read()
+            .map_or(0, |r| forgets::pending_backup_jobs(&r));
+        let now = std::time::Instant::now();
+        let backoff: Vec<String> = self
+            .inner
+            .backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, until)| **until > now)
+            .map(|(step, until)| format!("{step:?} for {:?}", *until - now))
+            .collect();
+        format!(
+            "cleanup jobs {jobs:?}, forget backup jobs {backup_jobs}, cleanup flag {}, backing off {backoff:?}, \
+             pending steps {:?}, working {}, startup done {}",
+            cleanup_needed(&self.inner),
+            sleep::pending_steps(&self.inner),
+            self.inner.working.load(Ordering::SeqCst),
+            self.inner.startup_done.load(Ordering::SeqCst),
+        )
+    }
+
     /// 忘れるの状態 (忘れるの指示と合わないターン、ジャーナルの書き直しの残り、04 §7.2)。状態の行に示す。
     pub fn forget_status(&self) -> ForgetStatus {
         forgets::status(&self.inner)

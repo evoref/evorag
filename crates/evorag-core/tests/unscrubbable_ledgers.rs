@@ -27,6 +27,15 @@ use tokio::sync::mpsc::UnboundedReceiver;
 const NOW: i64 = 1_795_000_000_000;
 const MIN: i64 = 60_000;
 
+/// warn 以上のログを試験の出力に出す (落ちたときに、整理の手順が何で失敗したかを残す。nextest は落ちた試験の
+/// 出力だけを示す)。2 回目からの呼び出しは何もしない。
+fn show_warnings() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_test_writer()
+        .try_init();
+}
+
 fn chat_key() -> String {
     let meta = evorag_llm::ModelMeta {
         n_params: Some(1),
@@ -624,6 +633,7 @@ fn write_forget(root: &Path, at: i64, later: Id) {
 /// verifies: 04 §7.2 (掃除できない台帳), 03 §7.3 (退避の写しの台帳), 03 §4.2 の規則 6 (新しい版の記録の削除), AC-FR-318-3
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forget_deletes_unscrubbable_ledgers_that_hold_the_value() {
+    show_warnings();
     let dir = TempDir::new("unscrubbable-forget");
     let root = dir.path().to_path_buf();
     seeded_root(&root).await;
@@ -635,8 +645,10 @@ async fn a_forget_deletes_unscrubbable_ledgers_that_hold_the_value() {
     forget_through_core(&core, &mut rx, "汐見坂", false).await;
     run_background(&core).await;
     let pending = core.pending_cleanup_jobs();
+    // 1 度だけ CI で 1 件残った (08 §6 の v0.5.0 の行)。次に落ちたら原因を見分けられるように、様子を載せる。
+    let report = core.cleanup_report();
     core.shutdown().await;
-    assert_eq!(pending, 0, "the cleanup jobs are done");
+    assert_eq!(pending, 0, "the cleanup jobs are done: {report}");
     assert_purged(&root, &p, NOW + 3 * MIN);
 }
 
