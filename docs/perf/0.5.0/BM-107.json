@@ -1,0 +1,215 @@
+{
+  "id": "BM-107",
+  "evorag": "0.5.0",
+  "date": "2026-12-04",
+  "setup": "chat+embed+rerank",
+  "models": {
+    "chat": {
+      "model_file": "Qwen3.5-9B-Q4_K_M.gguf",
+      "model_name": "Qwen3.5-9B-Q4_K_M.gguf",
+      "model_fp": "04e555181c24",
+      "build_info": "b1-5d17261",
+      "n_ctx": 16384
+    },
+    "embed": {
+      "model_file": "qwen3-embedding-8b-q4_k_m.gguf",
+      "model_name": "qwen3-embedding-8b-q4_k_m.gguf",
+      "model_fp": "0c044acef127",
+      "build_info": "b1-5d17261",
+      "n_ctx": 8192
+    },
+    "rerank": {
+      "model_file": "bge-reranker-v2-m3-q8_0.gguf",
+      "model_name": "bge-reranker-v2-m3-q8_0.gguf",
+      "model_fp": "cb952a6c3a57",
+      "build_info": "b1-5d17261",
+      "n_ctx": 8192
+    }
+  },
+  "method": "synthetic English history of about 2k tokens; each kind asked ROUNDS times in the same session; TTFT from the start of the response path to the first content token (obs.prefetch.ttft_ms)",
+  "by_kind": {
+    "none": {
+      "rounds": 5,
+      "observed_kinds": {
+        "none": 5
+      },
+      "ttft_p50_s": 1.791,
+      "ttft_p95_s": 4.489,
+      "processed_p50": 308.0,
+      "quote_tokens_mean": 213.2
+    },
+    "a": {
+      "rounds": 5,
+      "observed_kinds": {
+        "a": 5
+      },
+      "ttft_p50_s": 0.343,
+      "ttft_p95_s": 0.371,
+      "processed_p50": 52.0,
+      "quote_tokens_mean": 172.4
+    },
+    "b": {
+      "rounds": 5,
+      "observed_kinds": {
+        "b": 3,
+        "c": 2
+      },
+      "ttft_p50_s": 0.385,
+      "ttft_p95_s": 2.948,
+      "processed_p50": 55.0,
+      "quote_tokens_mean": 218.0
+    },
+    "c": {
+      "rounds": 5,
+      "observed_kinds": {
+        "c": 5
+      },
+      "ttft_p50_s": 1.386,
+      "ttft_p95_s": 1.527,
+      "processed_p50": 312.0,
+      "quote_tokens_mean": 179.4
+    }
+  },
+  "rows": [
+    {
+      "asked_as": "none",
+      "kind": "none",
+      "ttft_ms": 4489,
+      "processed": 1352,
+      "quote_tokens": 202
+    },
+    {
+      "asked_as": "none",
+      "kind": "none",
+      "ttft_ms": 1700,
+      "processed": 307,
+      "quote_tokens": 195
+    },
+    {
+      "asked_as": "none",
+      "kind": "none",
+      "ttft_ms": 1791,
+      "processed": 308,
+      "quote_tokens": 190
+    },
+    {
+      "asked_as": "none",
+      "kind": "none",
+      "ttft_ms": 1555,
+      "processed": 250,
+      "quote_tokens": 139
+    },
+    {
+      "asked_as": "none",
+      "kind": "none",
+      "ttft_ms": 1959,
+      "processed": 456,
+      "quote_tokens": 340
+    },
+    {
+      "asked_as": "a",
+      "kind": "a",
+      "ttft_ms": 315,
+      "processed": 55,
+      "quote_tokens": 190
+    },
+    {
+      "asked_as": "a",
+      "kind": "a",
+      "ttft_ms": 343,
+      "processed": 52,
+      "quote_tokens": 202
+    },
+    {
+      "asked_as": "a",
+      "kind": "a",
+      "ttft_ms": 371,
+      "processed": 53,
+      "quote_tokens": 141
+    },
+    {
+      "asked_as": "a",
+      "kind": "a",
+      "ttft_ms": 333,
+      "processed": 51,
+      "quote_tokens": 190
+    },
+    {
+      "asked_as": "a",
+      "kind": "a",
+      "ttft_ms": 346,
+      "processed": 50,
+      "quote_tokens": 139
+    },
+    {
+      "asked_as": "b",
+      "kind": "c",
+      "ttft_ms": 2948,
+      "processed": 429,
+      "quote_tokens": 311
+    },
+    {
+      "asked_as": "b",
+      "kind": "b",
+      "ttft_ms": 365,
+      "processed": 55,
+      "quote_tokens": 190
+    },
+    {
+      "asked_as": "b",
+      "kind": "b",
+      "ttft_ms": 385,
+      "processed": 52,
+      "quote_tokens": 203
+    },
+    {
+      "asked_as": "b",
+      "kind": "c",
+      "ttft_ms": 2387,
+      "processed": 318,
+      "quote_tokens": 196
+    },
+    {
+      "asked_as": "b",
+      "kind": "b",
+      "ttft_ms": 374,
+      "processed": 51,
+      "quote_tokens": 190
+    },
+    {
+      "asked_as": "c",
+      "kind": "c",
+      "ttft_ms": 1473,
+      "processed": 253,
+      "quote_tokens": 138
+    },
+    {
+      "asked_as": "c",
+      "kind": "c",
+      "ttft_ms": 1527,
+      "processed": 312,
+      "quote_tokens": 196
+    },
+    {
+      "asked_as": "c",
+      "kind": "c",
+      "ttft_ms": 1386,
+      "processed": 282,
+      "quote_tokens": 164
+    },
+    {
+      "asked_as": "c",
+      "kind": "c",
+      "ttft_ms": 1378,
+      "processed": 322,
+      "quote_tokens": 203
+    },
+    {
+      "asked_as": "c",
+      "kind": "c",
+      "ttft_ms": 1189,
+      "processed": 312,
+      "quote_tokens": 196
+    }
+  ]
+}

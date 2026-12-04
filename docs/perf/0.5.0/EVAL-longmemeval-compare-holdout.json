@@ -1,0 +1,113 @@
+{
+  "id": "EVAL-longmemeval-compare",
+  "test": "McNemar exact (binomial) on per-question correctness",
+  "base": [
+    "EVAL-longmemeval-holdout-A.json",
+    "EVAL-longmemeval-holdout-B.json"
+  ],
+  "new": [
+    "EVAL-longmemeval-holdout-A.json",
+    "EVAL-longmemeval-holdout-B.json"
+  ],
+  "all": {
+    "questions": 164,
+    "base_correct": 108,
+    "new_correct": 110,
+    "only_base": 11,
+    "only_new": 13,
+    "p_two_sided": 0.8388197422027588,
+    "p_improved": 0.4194098711013794,
+    "base_mean_token_recall": 0.7537276916850089,
+    "new_mean_token_recall": 0.7582718264120702
+  },
+  "solvable": {
+    "questions": 154,
+    "base_correct": 107,
+    "new_correct": 109,
+    "only_base": 11,
+    "only_new": 13,
+    "p_two_sided": 0.8388197422027588,
+    "p_improved": 0.4194098711013794,
+    "base_mean_token_recall": 0.7588744588744589,
+    "new_mean_token_recall": 0.7610389610389611
+  },
+  "per_type": {
+    "abstention": {
+      "questions": 10,
+      "base_correct": 7,
+      "new_correct": 6,
+      "only_base": 2,
+      "only_new": 1,
+      "p_two_sided": 1.0,
+      "p_improved": 0.875,
+      "base_mean_token_recall": 0.7,
+      "new_mean_token_recall": 0.6
+    },
+    "knowledge-update": {
+      "questions": 25,
+      "base_correct": 18,
+      "new_correct": 18,
+      "only_base": 2,
+      "only_new": 2,
+      "p_two_sided": 1.0,
+      "p_improved": 0.6875,
+      "base_mean_token_recall": 0.772,
+      "new_mean_token_recall": 0.772
+    },
+    "multi-session": {
+      "questions": 42,
+      "base_correct": 18,
+      "new_correct": 20,
+      "only_base": 4,
+      "only_new": 6,
+      "p_two_sided": 0.75390625,
+      "p_improved": 0.376953125,
+      "base_mean_token_recall": 0.5279220779220779,
+      "new_mean_token_recall": 0.5644300144300145
+    },
+    "single-session-assistant": {
+      "questions": 20,
+      "base_correct": 15,
+      "new_correct": 15,
+      "only_base": 1,
+      "only_new": 1,
+      "p_two_sided": 1.0,
+      "p_improved": 0.75,
+      "base_mean_token_recall": 0.9324862637362639,
+      "new_mean_token_recall": 0.8789148351648353
+    },
+    "single-session-user": {
+      "questions": 23,
+      "base_correct": 21,
+      "new_correct": 21,
+      "only_base": 0,
+      "only_new": 0,
+      "p_two_sided": 1.0,
+      "p_improved": 1.0,
+      "base_mean_token_recall": 0.9347826086956522,
+      "new_mean_token_recall": 0.9347826086956522
+    },
+    "temporal-reasoning": {
+      "questions": 44,
+      "base_correct": 29,
+      "new_correct": 30,
+      "only_base": 2,
+      "only_new": 3,
+      "p_two_sided": 1.0,
+      "p_improved": 0.5,
+      "base_mean_token_recall": 0.7952020202020204,
+      "new_mean_token_recall": 0.8243686868686869
+    }
+  },
+  "abstention_fired": {
+    "questions": 10,
+    "base": 9,
+    "new": 9
+  },
+  "ttft_seconds": {
+    "base_p50": 0.3171184,
+    "new_p50": 0.3677945,
+    "base_p95": 0.5016095,
+    "new_p95": 0.8324886
+  }
+}
