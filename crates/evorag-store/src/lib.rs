@@ -8,7 +8,9 @@ pub mod envelope;
 pub mod export;
 pub mod forget;
 pub mod fsutil;
+pub mod import_v04;
 pub mod inspect;
+pub mod integrity;
 mod journal;
 mod json;
 pub mod key;
@@ -16,11 +18,16 @@ pub mod location;
 pub mod lock;
 pub mod meta;
 pub mod migrate;
+mod old_root_files;
 pub mod recopy;
 pub mod relations;
 mod repair;
+pub mod reset;
 pub mod restore;
+pub mod root_probe;
+pub mod root_rename;
 mod store;
+pub mod temp_copy;
 #[doc(hidden)]
 pub mod testutil;
 pub mod version;
@@ -29,15 +36,15 @@ mod winacl;
 pub mod writer;
 
 pub use compact::{CompactStop, Compaction};
-pub use envelope::{BodyError, BodyPatch, DecodeError, Envelope};
+pub use envelope::{BodyError, BodyPatch, DecodeError, Envelope, RawValue};
 pub use journal::{JOURNAL_DIR, JournalCut, RevSpan, RewriteError, RewriteFault, RewriteReport};
 pub use json::{envelope_from_json, envelope_to_json};
 pub use relations::{LookupEntry, LookupRange};
 pub use repair::Repaired;
 pub use store::{
-    Census, DB_FILE, DeriveFn, Durability, FORMAT_MIN, FORMAT_VERSION, KIND_QUARANTINE, KindCount,
-    KindSpec, OpenError, OpenOptions, OpenReport, PendingDeletes, RESERVE_FILE, Read,
-    ReadOnlyReason, ReadTxn, Store, StoreError, WriteToken, WriteTxn,
+    Census, DB_FILE, DeriveFn, Durability, FORMAT_MIN, FORMAT_V05, FORMAT_VERSION, KIND_QUARANTINE,
+    KindCount, KindSpec, OpenError, OpenOptions, OpenReport, PendingDeletes, RESERVE_FILE, Read,
+    ReadOnlyReason, ReadTxn, RecordIds, Store, StoreError, WriteToken, WriteTxn,
 };
 pub use writer::{
     Priority, Reply, WriteError, WriteOp, WriteOutcome, WriteRequest, Writer, WriterHandle,

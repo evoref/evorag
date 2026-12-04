@@ -67,6 +67,7 @@ fn rr_key() -> String {
 fn config(root: &Path, rerank: Option<Arc<ReplayClient>>) -> CoreConfig {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_650_000_000)));
     CoreConfig {
+        root_format: evorag_core::RootFormat::V05,
         data_root: root.to_path_buf(),
         config_file: None,
         evorag_version: "0.0.6".into(),
@@ -82,6 +83,7 @@ fn config(root: &Path, rerank: Option<Arc<ReplayClient>>) -> CoreConfig {
         ignored_config: Vec::new(),
         embed: None,
         rerank: rerank.map(|r| r as Arc<dyn LlmClient>),
+        memory: Default::default(),
         aux_request_extra: Default::default(),
         probe_models: false,
         sleep: evorag_core::SleepConfig::immediate(),
@@ -97,6 +99,7 @@ fn prepare(root: &Path, threshold: Option<(bool, f64, f64)>, rerank6_ms: Option<
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_640_000_000)));
     let m = DataRootModels::open(
         root,
+        evorag_core::RootFormat::V05,
         "0.0.6",
         clock.clone(),
         Arc::new(UuidV7Gen::with_seed(clock, 3)),
@@ -151,7 +154,10 @@ async fn session(core: &Core, rx: &mut UnboundedReceiver<Event>, title: &str) {
 }
 
 async fn say(core: &Core, rx: &mut UnboundedReceiver<Event>, text: &str) -> TurnView {
-    core.command(Command::Send { text: text.into() });
+    core.command(Command::Send {
+        text: text.into(),
+        long_inputs: Vec::new(),
+    });
     let ev = until(rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
     core.settle().await;
     let Some(Event::ResponseFinished { turn, .. }) = ev.last() else {
@@ -162,14 +168,17 @@ async fn say(core: &Core, rx: &mut UnboundedReceiver<Event>, text: &str) -> Turn
 
 fn turn_body(root: &Path, id: Id) -> TurnBody {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
-    let (store, _) = evorag_store::Store::open(evorag_store::OpenOptions {
-        data_root: root.to_path_buf(),
-        evorag_version: "0.0.6".into(),
-        kinds: evorag_memory::kinds(),
-        clock: clock.clone(),
-        ids: Arc::new(UuidV7Gen::with_seed(clock, 1)),
-        config_file: None,
-    })
+    let (store, _) = evorag_store::Store::open_with(
+        evorag_store::OpenOptions {
+            data_root: root.to_path_buf(),
+            evorag_version: "0.0.6".into(),
+            kinds: evorag_memory::kinds_v05(),
+            clock: clock.clone(),
+            ids: Arc::new(UuidV7Gen::with_seed(clock, 1)),
+            config_file: None,
+        },
+        evorag_store::migrate::FormatPlan::v05(),
+    )
     .unwrap();
     let rtx = store.read().unwrap();
     match rtx.get(KIND_TURN, id).unwrap() {
@@ -313,4 +322,179 @@ fn user_side(messages: &[evorag_llm::ChatMessage]) -> String {
     } else {
         messages[n - 1].content.clone()
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 速さの値を測り直す条件 (06 §3.3、OQ-57 の 7)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// 応答のモデルの model_key (`chat` の再生のサーバ)。
+fn chat_key() -> String {
+    let meta = evorag_llm::ModelMeta {
+        n_params: Some(1),
+        size: Some(2),
+        n_vocab: Some(3),
+        n_ctx_train: None,
+    };
+    evorag_llm::model_key("/m/chat.gguf", &meta, "test")
+}
+
+/// 起動の前に、応答のモデルの点検の結果を書いておく (起動の後の点検が chat を点検しないように)。
+fn prepare_chat_probe(root: &Path) {
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_640_000_000)));
+    let m = DataRootModels::open(
+        root,
+        evorag_core::RootFormat::V05,
+        "0.0.6",
+        clock.clone(),
+        Arc::new(UuidV7Gen::with_seed(clock, 4)),
+    )
+    .unwrap();
+    m.save_probe(&ModelProbeBody {
+        role: "chat".into(),
+        model_key: chat_key(),
+        build_info: "b1-test".into(),
+        structured_ok: Some(true),
+        thinking_off: Some(true),
+        ..ModelProbeBody::default()
+    })
+    .unwrap();
+}
+
+/// 起動の後の点検を流す構成。
+fn probing_config(root: &Path, rerank: Arc<dyn LlmClient>) -> CoreConfig {
+    let mut cfg = config(root, None);
+    cfg.rerank = Some(rerank);
+    cfg.probe_models = true;
+    cfg
+}
+
+/// リランクに `delay` かかるリランカー (GPU から CPU へ移したときのように、点検で測る時間が締切を超える)。
+struct SlowRerank(Arc<ReplayClient>, Duration);
+
+impl LlmClient for SlowRerank {
+    fn health(&self) -> evorag_llm::BoxFuture<'_, Result<(), evorag_llm::LlmError>> {
+        self.0.health()
+    }
+    fn server_info(
+        &self,
+    ) -> evorag_llm::BoxFuture<'_, Result<evorag_llm::ServerInfo, evorag_llm::LlmError>> {
+        self.0.server_info()
+    }
+    fn count_tokens<'a>(
+        &'a self,
+        text: &'a str,
+    ) -> evorag_llm::BoxFuture<'a, Result<usize, evorag_llm::LlmError>> {
+        self.0.count_tokens(text)
+    }
+    fn chat(
+        &self,
+        req: evorag_llm::ChatRequest,
+    ) -> evorag_llm::BoxFuture<'_, Result<Box<dyn evorag_llm::ChatStream>, evorag_llm::LlmError>>
+    {
+        self.0.chat(req)
+    }
+    fn rerank<'a>(
+        &'a self,
+        query: &'a str,
+        documents: &'a [String],
+    ) -> evorag_llm::BoxFuture<'a, Result<Vec<f32>, evorag_llm::LlmError>> {
+        Box::pin(async move {
+            tokio::time::sleep(self.1).await;
+            self.0.rerank(query, documents).await
+        })
+    }
+}
+
+/// 点検で速さで使えない (`rerank_slow`) と記録したリランカーは、起動の後の点検で 1 度だけ測り直し、締切に収まれば
+/// そのプロセスの次の要求からリランクに使う (GPU に移した後も古い遅さの記録で使わないままにしない)。
+///
+/// verifies: AC-FR-514-1 (06 §3.3 の例外: 速さで使えない結果は起動のたびに 1 度測り直す), 06 §3.3 (速さの値を測り直す条件: 測り直して締切に収まれば、そのプロセスの次の要求から使う), AC-FR-402-1
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_reranker_is_measured_again_at_startup_and_used_once_fast() {
+    let (sp, sc) = (score(PLANT), score(CAR));
+    let dir = TempDir::new("rerank-slow-remeasured");
+    prepare(dir.path(), Some((true, sp - 0.5, sc - 1.0)), Some(5000));
+    prepare_chat_probe(dir.path());
+    let rr = reranker();
+    let llm = chat(3);
+    let (core, mut rx, _) = Core::start(
+        probing_config(dir.path(), rr.clone()),
+        Arc::new(llm.clone()),
+    )
+    .await
+    .unwrap();
+    core.settle().await;
+    core.settle_probe().await;
+    assert_eq!(rr.aux_calls().1, 1, "measured again once");
+    let p = core.probe_result("rerank").expect("the new result");
+    assert!(p.rerank6_ms.is_some_and(|ms| ms < 400), "{p:?}");
+    // 同じプロセスの次の要求から使う。
+    session(&core, &mut rx, "観葉植物").await;
+    let plant = say(&core, &mut rx, PLANT).await.reply_to.unwrap();
+    session(&core, &mut rx, "車").await;
+    say(&core, &mut rx, CAR).await;
+    session(&core, &mut rx, "今日").await;
+    let answer = say(&core, &mut rx, ASK).await;
+    core.shutdown().await;
+    let body = turn_body(dir.path(), answer.id);
+    assert!(body.attached.contains(&plant));
+    let obs = body.obs.unwrap();
+    assert_eq!(obs.degraded, ["no_embed"]);
+    assert_eq!(obs.reranker.as_deref(), Some(rr_key().as_str()));
+}
+
+/// 測り直しても遅いままなら、そのプロセスでは測り直さない (起動のたびに 1 度だけ)。次の起動では、もう 1 度測り直す。
+/// 速い記録は、起動のたびには測り直さない (遅くなったときは応答の経路の締切が要求ごとに縮退させる)。
+///
+/// verifies: AC-FR-514-1 (点検は起動のたびには流れない。例外の速さで使えない結果は起動のたびに 1 度), 06 §3.3 (速さの値を測り直す条件: 速い記録のまま遅くなったときは測り直さない)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_result_is_measured_once_per_startup_and_a_fast_one_is_kept() {
+    let dir = TempDir::new("rerank-slow-once");
+    prepare(dir.path(), Some((true, -100.0, -200.0)), Some(5000));
+    prepare_chat_probe(dir.path());
+    for round in 0..2 {
+        let rr = reranker();
+        let slow = Arc::new(SlowRerank(rr.clone(), Duration::from_millis(1_000)));
+        let (core, _rx, _) = Core::start(probing_config(dir.path(), slow), Arc::new(chat(0)))
+            .await
+            .unwrap();
+        core.settle().await;
+        core.settle_probe().await;
+        assert_eq!(rr.aux_calls().1, 1, "round {round}: measured again once");
+        let p = core.probe_result("rerank").expect("a result");
+        assert!(
+            p.rerank6_ms.is_some_and(|ms| ms >= 1_000),
+            "still slow: {p:?}"
+        );
+        // 待たせている手順を解き、裏の処理を何回か見直させても、もう測らない。
+        core.retry_background_now();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        core.settle_probe().await;
+        assert_eq!(
+            rr.aux_calls().1,
+            1,
+            "round {round}: not again in the process"
+        );
+        core.shutdown().await;
+    }
+
+    // 速い記録は、起動のたびには測り直さない。
+    let dir = TempDir::new("rerank-fast-kept");
+    prepare(dir.path(), Some((true, -100.0, -200.0)), Some(120));
+    prepare_chat_probe(dir.path());
+    let rr = reranker();
+    let slow = Arc::new(SlowRerank(rr.clone(), Duration::from_millis(1_000)));
+    let (core, _rx, _) = Core::start(probing_config(dir.path(), slow), Arc::new(chat(0)))
+        .await
+        .unwrap();
+    core.settle().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    core.settle_probe().await;
+    assert_eq!(rr.aux_calls().1, 0, "a fast result is not measured again");
+    assert_eq!(
+        core.probe_result("rerank").and_then(|p| p.rerank6_ms),
+        Some(120)
+    );
+    core.shutdown().await;
 }

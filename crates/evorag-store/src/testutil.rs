@@ -33,6 +33,29 @@ impl Drop for TempDir {
     }
 }
 
+/// 開いたままの DB (試験で「ほかのプロセスが DB を開いている」状態を作るため)。落とすと閉じる。
+pub struct HeldDb {
+    _db: redb::Database,
+}
+
+/// データ根の DB を書き込みで開いたまま持つ (ロックのファイルは取らない。試験だけ)。
+pub fn raw_hold_db(data_root: &Path) -> HeldDb {
+    HeldDb {
+        _db: redb::Database::open(data_root.join(crate::DB_FILE)).expect("open db"),
+    }
+}
+
+/// フォルダに、根 `id` の消しかけの印を書く (`reset` の改名の後に止まったフォルダを模す。03 §10.2。試験だけ)。
+pub fn raw_mark_deleting(dir: &Path, id: &str) {
+    let body = format!("{{\"v\":1,\"data_root_id\":\"{id}\"}}");
+    std::fs::write(dir.join(crate::reset::DELETING_MARK), body).expect("write the mark");
+}
+
+/// 表の 1 つも無い DB を作る (DB を作った後・最初のコミットの前に止まった根を模す。試験だけ)。
+pub fn raw_create_empty_db(data_root: &Path) {
+    drop(redb::Database::create(data_root.join(crate::DB_FILE)).expect("create db"));
+}
+
 /// 閉じた DB の記録を 1 件、直接消す (試験で「ジャーナルにだけある状態」を作るため)。
 pub fn raw_remove_record(data_root: &Path, kind: &str, id: evorag_types::Id) {
     let db = redb::Database::create(data_root.join(crate::DB_FILE)).expect("open db");
@@ -63,6 +86,74 @@ pub fn raw_remove_meta(data_root: &Path, key: &str) {
     {
         let mut t = tx.open_table(crate::store::META).expect("meta");
         t.remove(key.as_bytes()).expect("remove");
+    }
+    tx.commit().expect("commit");
+}
+
+/// 閉じた DB に封筒を直接書く (チェックサムは正しく付ける。ジャーナルにも関係にも書かない。試験で、書き手を
+/// 通さずに記録を変えた根を作るため)。
+pub fn raw_put_envelope(data_root: &Path, env: &crate::Envelope) {
+    let db = redb::Database::create(data_root.join(crate::DB_FILE)).expect("open db");
+    let tx = db.begin_write().expect("begin");
+    {
+        let mut t = tx.open_table(crate::store::RECORDS).expect("records");
+        let k = crate::store::record_key(&env.kind, env.id);
+        t.insert(k.as_slice(), env.encode(&k).as_slice())
+            .expect("insert");
+    }
+    tx.commit().expect("commit");
+}
+
+/// 閉じた DB に封筒を、配置の byte を `layout` に替えて直接書く (試験で、封筒を読めない記録 (知らない配置の新しい
+/// 版の記録) を作るため)。
+pub fn raw_put_envelope_layout(data_root: &Path, env: &crate::Envelope, layout: u8) {
+    let db = redb::Database::create(data_root.join(crate::DB_FILE)).expect("open db");
+    let tx = db.begin_write().expect("begin");
+    {
+        let mut t = tx.open_table(crate::store::RECORDS).expect("records");
+        let k = crate::store::record_key(&env.kind, env.id);
+        let mut v = env.encode(&k);
+        v[0] = layout;
+        t.insert(k.as_slice(), v.as_slice()).expect("insert");
+    }
+    tx.commit().expect("commit");
+}
+
+/// 閉じた DB に関係 (順向きと逆向きの行) を直接書く (試験だけ)。
+pub fn raw_put_link(data_root: &Path, from: evorag_types::Id, rel: &str, to: evorag_types::Id) {
+    let key = |a, r: &str, b| {
+        let mut k = crate::key::KeyBuf::new();
+        k.id(a).str(r).id(b);
+        k.into_bytes()
+    };
+    let db = redb::Database::create(data_root.join(crate::DB_FILE)).expect("open db");
+    let tx = db.begin_write().expect("begin");
+    {
+        let mut t = tx.open_table(crate::store::LINKS).expect("links");
+        let reverse = format!("{}{rel}", crate::relations::REVERSE);
+        t.insert(key(from, rel, to).as_slice(), [].as_slice())
+            .expect("insert");
+        t.insert(key(to, &reverse, from).as_slice(), [].as_slice())
+            .expect("insert");
+    }
+    tx.commit().expect("commit");
+}
+
+/// 閉じた DB に副索引の項目 (文字列の値) を直接書く (試験だけ)。
+pub fn raw_put_lookup(
+    data_root: &Path,
+    kind: &str,
+    field: &str,
+    value: &str,
+    id: evorag_types::Id,
+) {
+    let mut k = crate::key::KeyBuf::new();
+    k.str(kind).str(field).str(value).id(id);
+    let db = redb::Database::create(data_root.join(crate::DB_FILE)).expect("open db");
+    let tx = db.begin_write().expect("begin");
+    {
+        let mut t = tx.open_table(crate::store::LOOKUP).expect("lookup");
+        t.insert(k.as_bytes(), [].as_slice()).expect("insert");
     }
     tx.commit().expect("commit");
 }

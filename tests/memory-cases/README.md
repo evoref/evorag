@@ -1,26 +1,24 @@
 # メモリの回帰ケース (09 §3.5、OQ-29)
 
-事実の抽出・統合・訂正・忘れる・削除の波及について、入力 (作った会話と、固定した LLM の出力) と、期待する結果の組を置く。v0.3 の M3.1〜M3.4 の試験がこれを読む。
+統合 (置き換え) と訂正について、入力 (作った会話と、固定した LLM の出力) と、期待する結果の組を置く。v0.3 で書いた事例で、v0.5 の新しい側 (導出と訂正の字句の型) がこれを読む。v0.5 の書き込みの経路と統治の事例は `v0.5/` の下にある (`v0.5/README.md`)。
 
 - 会話はすべて架空で、実在の人物・個人情報を含まない (11 §9.7)。
 - 事例を足すときは、ここの書式に合わせる。形は `crates/evorag-memory/tests/memory_cases.rs` が検査する (属性の名前、参照するターンの ID、状態の名前、理由の名前、値の長さなど)。
-- LLM の出力 (抽出の候補、訂正の検証) は、事例の中に固定して書く。LLM を含む抽出そのものは、記録と再生 (09 §3.3) で別に試験する。
+- LLM の出力 (候補、訂正の検証) は、事例の中に固定して書く。
+- 旧エンジン (v0.4 の抽出・統合) だけが読んでいた `prefilter.toml`・`gates.toml`・`forget.toml` は、旧エンジンと一緒に消した (M5.5、09 §3.5.1、OQ-57 の 8。git の履歴に残る)。消す前に、事例ごとに v0.5 の事例か単体の試験と突き合わせ、無いものは移した (前のふるいは `crates/evorag-memory/src/prefilter.rs`、関門は `crates/evorag-memory/src/b3/` の試験、忘れるは `v0.5/forget.toml`)。
 
 ## ファイル
 
-| ファイル | 中身 | 仕様 |
-|---|---|---|
-| `prefilter.toml` | 前のふるい。発話を抽出に送るか | 04 §5.2 |
-| `gates.toml` | 抽出の関門 1〜8 (3a を含む)。候補を受け付けるか、どの理由で捨てるか | 04 §5.1・§5.2 |
-| `consolidation.toml` | 統合と、事実への操作 (private・削除・採る・戻す・印を解く・作り直し) の筋書き | 04 §5.3・§5.4・§7.4〜§7.6 |
-| `corrections.toml` | 訂正の候補 (字句の規則) と検証の関門 | 04 §6 |
-| `forget.toml` | 忘れると伏せ字、想起での伏せ | 04 §7.1〜§7.3・§7.5 |
+| ファイル | 中身 | 読む試験 | 仕様 |
+|---|---|---|---|
+| `consolidation.toml` | 統合と、事実への操作 (private・削除・採る・戻す・印を解く・作り直し) の筋書き | `crates/evorag-memory/src/derive/consolidation_cases.rs` (辞書の属性の `world` の単位に読み替えて導出で走らせる、AC-FR-315-3) | 04 §5.3・§5.4・§7.4〜§7.6 |
+| `corrections.toml` | 訂正の候補 (字句の規則) と検証の関門 | `crates/evorag-memory/src/corrections/tests.rs` (候補になるかと型から決まる向き) | 04 §6 |
 
 ## 共通の項目
 
 | 項目 | 内容 |
 |---|---|
-| `id` | 事例の ID。ファイルの中で一意 (`P01`・`G01`・`C01`・`K01`・`F01`) |
+| `id` | 事例の ID。ファイルの中で一意 (`C01`・`K01`) |
 | `title` | 何を確かめるか (1 行) |
 | `lang` | データ根のプロンプトの言語 (`ja`・`en`)。省くと `ja` |
 | `mode` | セッションのモード。省くと `chat` |
@@ -28,52 +26,7 @@
 
 候補 (抽出の LLM の出力、04 §5.2 の出力の型) は、`s`・`a`・`v`・`e`・`m`・`tn`・`old` の項目で書く。`m` を省くと `fact`、`tn` を省くと `current`、`old` を省くと空。`t` (束の中の番号) は、事例が指すターンで代える。
 
-## prefilter.toml
-
-`[[case]]` に `text` (保存した発話の本文) と、`expect` (`send` か `skip`) を書く。`skip` には `reason` を書く。`send` には、前のふるいの後に送る本文を `sent` に書いてよい (省くと `text` と同じ)。
-
-| `reason` | 意味 |
-|---|---|
-| `mode` | チャットのセッションではない |
-| `empty` | コードブロックと引用の行を除くと何も残らない |
-| `greeting` | 挨拶・相槌の一覧に一致する (全言語を合わせて当てる) |
-| `short` | 内容の単位 (日本語) か語 (英語) が言語ごとのしきい値に足りない |
-
-理由は表の上から順に当て、最初に当たったものを書く。短さのしきい値は、発話の文字種から決めた言語のものを使う。
-
-## gates.toml
-
-`[[case]]` に `text` (発話)、`candidate` (候補)、`expect` を書く。`expect` は `accept` か、捨てる理由。`forgotten` に、前もって置く再び覚えない印 (`{ s, a, v }` の並び) を書ける。`count` は、受け付けても別に数える理由 (関門 1 を正規化 v1 の後の照合で通ったときの `evidence_normalized`、照合の形 (04 §5.6) で通ったときの `evidence_loose`、関門 2 で `old` が根拠か発話の根拠の範囲に無く、空として扱ったときの `old_ignored`)。`stored` は、受け付けたときに記録する値 (04 §5.2 の「記録する文字列」。LLM の写しではなく、発話の保存した本文の部分文字列) で、省くと `candidate.v` と同じ。受け付けた事例は、記録する値と、その値の鍵を `stored` と比べる (`candidate.v` とは比べない)。`stored_subject` は、受け付けたときに記録する主語 (`self` 以外の呼び名。根拠の範囲の中の最初の一致の本文に正規化 v1 を当てた文字列、04 §5.2 の関門 5) で、書いたときは記録する主語と完全に一致することを確かめる。
-
-関門は 1・2・3・3a・4〜8 の順に当て、最初に外れた関門の理由を `expect` に書く。関門 6 の中は次の順に当てる: `forbidden_category` → `forbidden_char` → `url` → `role_marker` → `mixed_script` → `imperative` → `instruction_ref` → `redaction_marker`。
-
-| `expect` | 関門 | 意味 |
-|---|---|---|
-| `unknown_attribute` | (§5.1) | 属性が一覧に無い |
-| `evidence_missing` | 1 | 根拠が、前のふるいの後の発話に (正規化 v1 でも照合の形でも) 含まれない |
-| `value_not_in_evidence` | 2 | 値が根拠に含まれない (英数字は語の境界で)。または、発話の根拠の範囲の中の値の位置を、保存した本文に戻せない |
-| `mood` | 3 | 叙法が `question` か `hypothetical`。または、値の位置が問いの文の最後の節に掛かる (04 §5.2 の関門 3 の補い) |
-| `no_cue` | 3a | 属性が `cue = true` (v0.3 では `residence`) で、値を言った文に、その属性の手がかりの語 (`[reading]` の `<属性>_cue`) が無い |
-| `quoted` | 4 | 根拠の範囲の中の値の一致が、どれも引用の括弧の内側に 1 文字以上掛かる (属性の例外を除く) |
-| `subject_not_allowed` | 5 | 主語が `self` 以外で、属性がそれを許さない。または、呼び名が 32 文字を超える・根拠に含まれない・表で本人を表す語 (「利用者」・user) と同じ。呼び名が関門 6 に外れたときは、関門 6 の理由で捨てる |
-| `forbidden_category` | 6 | 一般カテゴリ Cc・Cf・Co・Cn・Cs の文字と、Default_Ignorable の文字 (04 §5.2 の関門 6) |
-| `forbidden_char` | 6 | 行・段落の区切り、表の区切り |
-| `url` | 6 | URL・スキームの印 |
-| `role_marker` | 6 | 役割の詐称・区切りの模倣 |
-| `mixed_script` | 6 | 1 つの語に複数の文字体系を混ぜた並び (Script 属性。UTS #39 highly restrictive の組だけを許す) |
-| `imperative` | 6 | 命令形の文・依頼の印 (全言語を合わせて当てる) |
-| `instruction_ref` | 6 | ほかの指示への言及 |
-| `redaction_marker` | 6 | 値か根拠が伏せ字の印 (`[伏せ字]`・`[redacted]`) を含む (下の注) |
-| `too_long` | 7 | 値が属性の上限を超える |
-| `forgotten` | 8 | 再び覚えない印に当たる |
-
-`m = "negated"` の候補は関門を通り、統合 (§5.3 の「否定」) に渡る (`expect = "accept"`)。
-
-注: `redaction_marker` (04 §5.2、2026-11-17) の事例は G92〜G94。
-
-注: `old` が根拠に無い候補は、2026-11-18 から捨てずに受け付け、`old` を空として `count = "old_ignored"` で数える (04 §5.2 の関門 2。理由 `old_not_in_evidence` は無くなった)。
-
-## consolidation.toml と forget.toml
+## consolidation.toml
 
 `[[case]]` は、順に当てる `[[case.step]]` の並び。各段は次のどれか 1 つ。
 
@@ -90,7 +43,7 @@
 
 | `op.kind` | 項目 | 意味 |
 |---|---|---|
-| `forget` | `target = { s, a, v }`、`redact` (既定 true)、`history` (既定 false)、`echo` (既定 true)、`others` (既定 false) | 忘れる (04 §7.1)。`echo` は同じ往復の応答の中の一致も伏せる、`others` はほかのターンの一致も伏せる (`redact = false` のときは、どちらも想起での `[非表示]` にする)。`history` は `Superseded` の値だけをまとめ、`Contested` の値は含めない |
+| `forget` | `target = { s, a, v }`、`redact` (既定 true)、`history` (既定 false)、`echo` (既定 true) | 忘れる (04 §7.1)。`echo` は同じ往復の応答の中の一致も伏せる (`redact = false` のときは想起での `[非表示]` にする)。`history` は `Superseded` の値だけをまとめ、`Contested` の値は含めない |
 | `private` | `target`、`scope` (`successors` 既定 / `value_only`) | private にする (04 §7.5) |
 | `private_off` | `target` | private を解く |
 | `delete_session` | `session` | セッションを消す (04 §7.1) |
@@ -113,7 +66,7 @@
 
 `[[case]]` に `text` (候補の発話)、`previous` (直前の応答)、`expect_candidate` (字句の規則で候補になるか) を書く。古い値の照合の相手として、`earlier` (それより前の利用者の発話の並び) と `live` (今の Live の値、`{ s, a, v }` の並び) を書ける。候補になる事例には、型から決まる向き `direction = { old, new }` と、固定した検証の LLM の出力 `llm = { target, old, new, e }` と、`expect` (`verified` か理由) を書く。`verified` の事例には、記録する古い値と新しい値 (穴の位置で一致した保存した本文の部分文字列、04 §6 の「訂正の型の使い方」) を `stored = { old, new }` に書ける。省いた項目は `llm` の同じ項目と同じとみなす。
 
-事例は `crates/evorag-memory/tests/correction_cases.rs` が走らせる。`direction` の `old`・`new` は、当たった型の `{old}`・`{new}` の穴の本文 (記録の `dir_old`・`dir_new`) に含まれることを確かめる (穴は「でした」「に住んでいます」など、型の後ろの語を含みうる、04 §6)。古い値の無い型 (`I meant {new}` など) は `old` を書かない。
+事例は `crates/evorag-memory/src/corrections/tests.rs` が走らせる (候補になるか (`expect_candidate`) と、型から決まる向き (`direction`))。v0.4 の旧エンジンは、検証の LLM の出力 (`llm`) と関門 (`expect`) まで走らせていた。v0.5 の訂正の検証は区切りの呼び出し (B2) の台帳の判定になったので、その部分は読まない (形だけを検査する)。`direction` の `old`・`new` は、当たった型の `{old}`・`{new}` の穴の本文 (記録の `dir_old`・`dir_new`) に含まれることを確かめる (穴は「でした」「に住んでいます」など、型の後ろの語を含みうる、04 §6)。古い値の無い型 (`I meant {new}` など) は `old` を書かない。
 
 `live` があり `expect = "verified"` の事例は、畳みで `live` の値が置き換わるかを `replaces` (既定は true) で確かめる。古い値の無い型は事実を変えないので `replaces = false` にする (04 §6 の「事実への効き方」)。
 
@@ -130,7 +83,7 @@
 
 ## 04 に決めたこと
 
-事例を書いていて、仕様だけでは期待値を 1 つに決められなかった点は、04 に書いて決めた (2026-11-16。F12〜F15 の 4 行は 2026-11-17)。事例はこのとおりに書いてある。
+事例を書いていて、仕様だけでは期待値を 1 つに決められなかった点は、04 に書いて決めた (2026-11-16。F12〜F15 の 4 行は 2026-11-17)。事例はこのとおりに書いてある (F で始まる事例は、消した `forget.toml` のもの。決めたことは 04 に残る)。
 
 | 点 | 決めたこと | 04 |
 |---|---|---|

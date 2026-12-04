@@ -29,6 +29,7 @@ fn config(root: &std::path::Path) -> CoreConfig {
         serde_json::json!({"enable_thinking": false}),
     );
     CoreConfig {
+        root_format: evorag_core::RootFormat::V05,
         data_root: root.to_path_buf(),
         config_file: None,
         evorag_version: env!("CARGO_PKG_VERSION").into(),
@@ -48,6 +49,7 @@ fn config(root: &std::path::Path) -> CoreConfig {
         ignored_config: Vec::new(),
         embed: None,
         rerank: None,
+        memory: Default::default(),
         aux_request_extra: Default::default(),
         probe_models: false,
         sleep: evorag_core::SleepConfig::immediate(),
@@ -71,7 +73,10 @@ async fn until(rx: &mut UnboundedReceiver<Event>, pred: impl Fn(&Event) -> bool)
 }
 
 async fn say(core: &Core, rx: &mut UnboundedReceiver<Event>, text: &str) -> TurnView {
-    core.command(Command::Send { text: text.into() });
+    core.command(Command::Send {
+        text: text.into(),
+        long_inputs: Vec::new(),
+    });
     let Event::ResponseFinished { turn, .. } =
         until(rx, |e| matches!(e, Event::ResponseFinished { .. })).await
     else {

@@ -20,6 +20,29 @@ pub const TURN_TEXT: &str = "text";
 /// `turn` の本体の改訂の番号の項目 (03 §3.3、04 §7.3)。無いターンは 0 として読む。
 pub const TURN_REV: &str = "rev";
 
+/// 伏せ字の印のすべて (`ja`・`en`、04 §7.3)。抽出の関門 6 は、プロンプトの言語に関わらず両方を当てる (04 §5.2)。
+pub const REDACTION_MARKERS: [&str; 2] = ["[伏せ字]", "[redacted]"];
+
+/// 伏せ字の印 (プロンプトの言語で選ぶ、04 §7.3)。`ja` でなければ `en` の印。
+#[must_use]
+pub fn redaction_marker(language: &str) -> &'static str {
+    if language == "ja" {
+        REDACTION_MARKERS[0]
+    } else {
+        REDACTION_MARKERS[1]
+    }
+}
+
+/// 伏せ字に合うかの判定に使う印 (04 §7.3): データ根のプロンプトの言語 (`ja`・`en`) の印。言語の記録が無い・知らない
+/// 値なら、どちらの印でも合うとみなすので、すべての印。
+#[must_use]
+pub fn matching_markers(prompt_language: Option<&str>) -> Vec<&'static str> {
+    match prompt_language {
+        Some(l @ ("ja" | "en")) => vec![redaction_marker(l)],
+        _ => REDACTION_MARKERS.to_vec(),
+    }
+}
+
 /// 本文の SHA-256 (伏せ字の後の本文のハッシュ、04 §7.3)。指示の本体では 64 桁の小文字の 16 進で持つ。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TextHash([u8; 32]);
@@ -249,6 +272,18 @@ impl Redaction {
         start..end
     }
 
+    /// 範囲の並び (長い一度の入力の範囲、04 §5.2) を伏せ字の後の位置に直し、重なった・接した範囲をつないで位置の順に
+    /// 並べる ([`Self::remap_range`] と [`merge_ranges`])。
+    #[must_use]
+    pub fn remap_ranges(&self, ranges: &[Range<usize>], marker: &str) -> Vec<Range<usize>> {
+        merge_ranges(
+            ranges
+                .iter()
+                .map(|r| self.remap_range(r.clone(), marker))
+                .collect(),
+        )
+    }
+
     /// 伏せ字の後の本文での、印の範囲 (まとめた範囲ごとに 1 つ、始まりの順)。
     #[must_use]
     pub fn marker_ranges(&self, marker: &str) -> Vec<Range<usize>> {
@@ -438,6 +473,119 @@ pub fn turn_patch(text: &str, rev: u32) -> Result<BodyPatch, BodyError> {
     BodyPatch::new().set(TURN_TEXT, &text)?.set(TURN_REV, &rev)
 }
 
+/// `turn` の本体の観測値の項目 (05 §3.6)。
+pub const TURN_OBS: &str = "obs";
+/// 観測値の、長い一度の入力の範囲の項目 (`[{start, end}]`、04 §5.2、v0.5)。
+pub const OBS_LONG_INPUTS: &str = "long_inputs";
+
+/// [`turn_patch`] に加えて、観測値の長い一度の入力の範囲 (`obs.long_inputs`) を伏せ字の後の位置に写し直す差し替え
+/// (04 §7.3 の「伏せ字で本文の長さが変わったら、同じトランザクションで ... 長い一度の入力の範囲を写し直し」)。
+///
+/// `turn` は伏せ字を当てる前の封筒 (今の改訂の番号と範囲を読む)、`steps` は当てた伏せ字 (指示の ID の順。
+/// [`apply_to_turn`] に渡したもの)。改訂の番号を前から順にたどり、伏せ字の前の番号に合う伏せ字だけで位置を写す
+/// ([`apply_forgets`] が当てるものと同じ)。範囲は [`Redaction::remap_range`] で写し (伏せ字に掛かる範囲は印を
+/// 含むように広がる)、重なった・接した範囲はつなぐ。観測値のほかの項目と、範囲の要素の知らない項目はそのまま残す。
+/// 範囲が無い・読めない形 (新しい版の形) なら、範囲には触れない。
+///
+/// # Errors
+/// 値を CBOR にできないとき (起きない)。
+pub fn redacted_turn_patch(
+    turn: &Envelope,
+    text: &str,
+    rev: u32,
+    steps: &[Redaction],
+    marker: &str,
+) -> Result<BodyPatch, BodyError> {
+    let patch = turn_patch(text, rev)?;
+    match remapped_obs(turn, steps, marker) {
+        Some(obs) => patch.set(TURN_OBS, &obs),
+        None => Ok(patch),
+    }
+}
+
+/// 観測値の `long_inputs` を写し直した観測値の全体。写すものが無い・読めない形なら `None`。
+fn remapped_obs(turn: &Envelope, steps: &[Redaction], marker: &str) -> Option<ciborium::Value> {
+    use ciborium::Value;
+    let start_rev = u32::try_from(turn.body_uint(TURN_REV)?).ok()?;
+    let Value::Map(body) = &turn.body else {
+        return None;
+    };
+    let (_, Value::Map(obs)) = body.iter().find(|(k, _)| k.as_text() == Some(TURN_OBS))? else {
+        return None;
+    };
+    let at = obs
+        .iter()
+        .position(|(k, _)| k.as_text() == Some(OBS_LONG_INPUTS))?;
+    let Value::Array(items) = &obs[at].1 else {
+        return None;
+    };
+    // 要素ごとの範囲 (読めない要素が 1 つでもあれば、範囲には触れない)。
+    let mut spans: Vec<(Range<usize>, Value)> = Vec::with_capacity(items.len());
+    for item in items {
+        let start = usize::try_from(map_uint_strict(item, "start")?).ok()?;
+        let end = usize::try_from(map_uint_strict(item, "end")?).ok()?;
+        spans.push((start..end, item.clone()));
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    let mut now = start_rev;
+    let mut moved = false;
+    for step in steps {
+        if step.rev_before != now {
+            continue;
+        }
+        for (r, _) in &mut spans {
+            *r = step.remap_range(r.clone(), marker);
+        }
+        now = step.rev_after;
+        moved = true;
+    }
+    if !moved {
+        return None;
+    }
+    // 写した範囲を位置の順に並べ、重なり・接するものをつなぐ (前の要素の知らない項目を残す)。
+    spans.sort_by_key(|(r, _)| (r.start, r.end));
+    let mut merged: Vec<(Range<usize>, Value)> = Vec::with_capacity(spans.len());
+    for (r, v) in spans {
+        match merged.last_mut() {
+            Some((last, _)) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => merged.push((r, v)),
+        }
+    }
+    let items: Vec<Value> = merged
+        .into_iter()
+        .map(|(r, v)| set_uint(set_uint(v, "start", r.start), "end", r.end))
+        .collect();
+    let mut obs = obs.clone();
+    obs[at].1 = Value::Array(items);
+    Some(Value::Map(obs))
+}
+
+/// map の項目 `name` の符号なし整数 (無い・整数でなければ `None`)。
+fn map_uint_strict(v: &ciborium::Value, name: &str) -> Option<u64> {
+    let ciborium::Value::Map(map) = v else {
+        return None;
+    };
+    match map.iter().find(|(k, _)| k.as_text() == Some(name))? {
+        (_, ciborium::Value::Integer(i)) => u64::try_from(*i).ok(),
+        _ => None,
+    }
+}
+
+/// map の項目 `name` を整数 `n` にする (map でなければそのまま)。
+fn set_uint(v: ciborium::Value, name: &str, n: usize) -> ciborium::Value {
+    let ciborium::Value::Map(mut map) = v else {
+        return v;
+    };
+    let n = ciborium::Value::Integer(u64::try_from(n).unwrap_or(u64::MAX).into());
+    match map.iter_mut().find(|(k, _)| k.as_text() == Some(name)) {
+        Some((_, old)) => *old = n,
+        None => map.push((ciborium::Value::Text(name.to_owned()), n)),
+    }
+    ciborium::Value::Map(map)
+}
+
 /// 画面への印の種類 (§7.3 の「画面への印の範囲」)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MarkKind {
@@ -485,11 +633,11 @@ pub struct TurnDirective<'a> {
 /// ([`Redaction::remap_range`])。`[非表示]` の範囲が後の伏せ字に重なるときは、写した範囲 (印を含む) を
 /// `[非表示]` にする。`[非表示]` の範囲に含まれる伏せ字の印は除く (表示では `[非表示]` が覆う)。
 ///
-/// 求めた範囲は今の本文 `text` で確かめ、本文の外・文字の境界でない範囲と、本文がその範囲で印の文字列になって
-/// いない伏せ字は除く (DB から読んだ位置が壊れていても、本文の外を指す範囲を返さない)。
+/// 求めた範囲は今の本文 `text` で確かめる。本文の外・文字の境界でない・空の範囲と、本文がその範囲で印の文字列に
+/// なっていない伏せ字があれば `None` (DB から読んだ位置が壊れていても、範囲を黙って落として値を表示しない)。
 ///
 /// 指示を順に当てて `rev_now` に届かない・追い越す (指示が欠けている・ターンがまだ伏せ字になっていない)、または
-/// 範囲の改訂の番号が合わないときは `None` (呼び手は、そのターンを「合わないターン」として扱う、04 §7.2)。
+/// 範囲の改訂の番号が合わないときも `None` (呼び手は、そのターンを「合わないターン」として扱う、04 §7.2)。
 #[must_use]
 pub fn display_marks(
     text: &str,
@@ -532,13 +680,13 @@ pub fn display_marks(
     if rev != rev_now {
         return None;
     }
-    marks.retain(|m| {
-        let Some(shown) = text.get(m.range.clone()) else {
-            return false;
-        };
-        !shown.is_empty() && (m.kind == MarkKind::Hidden || shown == marker)
+    // 壊れた範囲を黙って落とすと、伏せるはずの値をそのまま表示するので、ターンの全体を合わないものにする。
+    let valid = marks.iter().all(|m| {
+        text.get(m.range.clone()).is_some_and(|shown| {
+            !shown.is_empty() && (m.kind == MarkKind::Hidden || shown == marker)
+        })
     });
-    Some(normalize_marks(marks))
+    valid.then(|| normalize_marks(marks))
 }
 
 /// 重なる `[非表示]` をまとめ、`[非表示]` に含まれる印と同じ伏せ字の重複を除き、始まりの順に並べる。
@@ -987,11 +1135,196 @@ mod tests {
                 hidden: &far,
             },
         ];
-        let marks = display_marks(&t1, 1, &dirs, M).expect("marks");
+        // 本文の外を指す [非表示] の範囲は、落として表示せずに、ターンの全体を合わないものにする。
+        assert_eq!(display_marks(&t1, 1, &dirs, M), None);
+        let marks = display_marks(&t1, 1, &dirs[..1], M).expect("marks");
         assert_eq!(marks.len(), 1, "{marks:?}");
         assert_eq!(&t1[marks[0].range.clone()], M);
-        // 本文がその位置で印になっていない (伏せ字が当たっていない本文) なら、伏せ字の印を返さない。
-        let marks = display_marks(&"x".repeat(t1.len()), 1, &dirs, M).expect("marks");
-        assert!(marks.is_empty(), "{marks:?}");
+        // 本文がその位置で印になっていない (伏せ字が当たっていない本文) ときも合わない。
+        assert_eq!(display_marks(&"x".repeat(t1.len()), 1, &dirs[..1], M), None);
+    }
+
+    /// 長い一度の入力の範囲 (`obs.long_inputs`) を持つターンの封筒。
+    fn turn_with_long_inputs(text: &str, ranges: &[(u64, u64)]) -> Envelope {
+        use ciborium::Value;
+        let mut env = Envelope::new(
+            evorag_types::Id::from_bytes([2; 16]),
+            "turn",
+            1,
+            evorag_types::Timestamp::from_millis(0),
+            "0.5.0",
+        );
+        let items = ranges
+            .iter()
+            .map(|(s, e)| {
+                Value::Map(vec![
+                    ("start".into(), (*s).into()),
+                    ("end".into(), (*e).into()),
+                ])
+            })
+            .collect();
+        env.body = Value::Map(vec![
+            ("text".into(), text.into()),
+            ("rev".into(), 0.into()),
+            (
+                "obs".into(),
+                Value::Map(vec![
+                    ("tz_offset".into(), 540.into()),
+                    (OBS_LONG_INPUTS.into(), Value::Array(items)),
+                    ("future_obs".into(), "残す".into()),
+                ]),
+            ),
+        ]);
+        env
+    }
+
+    /// 写し直した後の `obs.long_inputs` の範囲。
+    fn long_inputs_of(env: &Envelope) -> Vec<(u64, u64)> {
+        let ciborium::Value::Map(body) = &env.body else {
+            panic!("a map")
+        };
+        let obs = &body
+            .iter()
+            .find(|(k, _)| k.as_text() == Some(TURN_OBS))
+            .unwrap()
+            .1;
+        let ciborium::Value::Map(obs) = obs else {
+            panic!("obs is a map")
+        };
+        let items = &obs
+            .iter()
+            .find(|(k, _)| k.as_text() == Some(OBS_LONG_INPUTS))
+            .unwrap()
+            .1;
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    map_uint_strict(i, "start").unwrap(),
+                    map_uint_strict(i, "end").unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// 伏せ字で本文の長さが変わったら、長い一度の入力の範囲を同じ差し替えで写し直す。範囲より前の伏せ字はずらし、
+    /// 範囲に掛かる伏せ字は印を含むように広げ、写して接した範囲はつなぐ。観測値のほかの項目は残る。
+    ///
+    /// verifies: 04 §7.3 (伏せ字で長い一度の入力の範囲を写し直す), 04 §5.2 (記録: 重ならずに位置の順)
+    #[test]
+    fn a_redaction_remaps_the_long_input_ranges() {
+        let text = "名前は霧ヶ丘太郎。\n以下は貼った文書。\n霧ヶ丘の町内会だより。";
+        let doc = text.find("以下").unwrap();
+        let tail = text.find("霧ヶ丘の").unwrap();
+        // 範囲 1: 文書の頭から 2 つ目の「霧ヶ丘」の手前まで。範囲 2: 2 つ目の「霧ヶ丘」から終わりまで。
+        let long = [
+            (doc as u64, tail as u64),
+            (tail as u64, text.len() as u64 - 3),
+        ];
+        let env = turn_with_long_inputs(text, &long);
+        let first = span(text, "霧ヶ丘太郎");
+        let second = tail..tail + "霧ヶ丘".len();
+        let (r, after) = plan(text, 0, &[first.clone(), second]);
+        let patch = redacted_turn_patch(&env, &after, 1, std::slice::from_ref(&r), M).unwrap();
+        let mut patched = env.clone();
+        patched.apply_patch(&patch).unwrap();
+        let shift = (first.end - first.start - M.len()) as u64;
+        // 前の伏せ字の分だけずれ、2 つ目の伏せ字に掛かる 2 つの範囲は、印を含んで接するので 1 つになる。
+        let want_start = doc as u64 - shift;
+        let want_end = after.len() as u64 - 3;
+        assert_eq!(long_inputs_of(&patched), [(want_start, want_end)]);
+        assert!(after[want_start as usize..].starts_with("以下"));
+        assert!(after[want_start as usize..want_end as usize].contains(M));
+        // 観測値のほかの項目・本文・改訂の番号。
+        let json = crate::envelope_to_json(&patched);
+        assert_eq!(json["body"]["obs"]["future_obs"], "残す");
+        assert_eq!(json["body"]["obs"]["tz_offset"], 540);
+        assert_eq!(json["body"]["text"], after.as_str());
+        assert_eq!(json["body"]["rev"], 1);
+    }
+
+    /// 範囲の無いターン・当て済みの伏せ字・読めない形の範囲には触れない (本文と改訂の番号だけを書く)。範囲の要素の
+    /// 知らない項目は残る。
+    ///
+    /// verifies: 04 §7.3 (長い一度の入力の範囲の写し直し), 03 §4.2 の規則 7 (知らない項目を残す)
+    #[test]
+    fn the_long_input_ranges_are_left_alone_when_there_is_nothing_to_remap() {
+        let text = "前置き。\n貼った文書の本文。";
+        let (r, after) = plan(text, 0, &[span(text, "前置き")]);
+        // 本文と改訂の番号だけを書いた (観測値に触れない) のと同じになる。
+        let untouched = |e: &Envelope| {
+            let mut a = e.clone();
+            a.apply_patch(&redacted_turn_patch(e, &after, 1, std::slice::from_ref(&r), M).unwrap())
+                .unwrap();
+            let mut b = e.clone();
+            b.apply_patch(&turn_patch(&after, 1).unwrap()).unwrap();
+            a.body == b.body
+        };
+        // 観測値の無いターン。
+        let mut bare = turn_with_long_inputs(text, &[]);
+        bare.body = ciborium::Value::Map(vec![("text".into(), text.into())]);
+        assert!(untouched(&bare));
+        // 空の範囲の並び。
+        let empty = turn_with_long_inputs(text, &[]);
+        assert!(untouched(&empty));
+        // 今の改訂の番号が伏せ字の前の番号でない (当て済み) なら写さない。
+        let mut applied = turn_with_long_inputs(text, &[(0, 3)]);
+        applied.apply_patch(&turn_patch(text, 1).unwrap()).unwrap();
+        assert!(untouched(&applied));
+        // 読めない形 (整数でない位置) は触れない。
+        let mut odd = turn_with_long_inputs(text, &[(0, 3)]);
+        let ciborium::Value::Map(body) = &mut odd.body else {
+            panic!("a map")
+        };
+        body.retain(|(k, _)| k.as_text() != Some(TURN_OBS));
+        body.push((
+            TURN_OBS.into(),
+            ciborium::Value::Map(vec![(
+                OBS_LONG_INPUTS.into(),
+                ciborium::Value::Array(vec![ciborium::Value::Map(vec![
+                    ("start".into(), "a".into()),
+                    ("end".into(), 3.into()),
+                ])]),
+            )]),
+        ));
+        assert!(untouched(&odd));
+        // 範囲の要素の知らない項目は残る。
+        let doc = text.find("貼った").unwrap() as u64;
+        let mut extra = turn_with_long_inputs(text, &[(doc, text.len() as u64)]);
+        let ciborium::Value::Map(body) = &mut extra.body else {
+            panic!("a map")
+        };
+        let (_, ciborium::Value::Map(obs)) = body
+            .iter_mut()
+            .find(|(k, _)| k.as_text() == Some(TURN_OBS))
+            .unwrap()
+        else {
+            panic!("obs is a map")
+        };
+        let (_, ciborium::Value::Array(items)) = obs
+            .iter_mut()
+            .find(|(k, _)| k.as_text() == Some(OBS_LONG_INPUTS))
+            .unwrap()
+        else {
+            panic!("an array")
+        };
+        let ciborium::Value::Map(item) = &mut items[0] else {
+            panic!("a map")
+        };
+        item.push(("kind".into(), "paste".into()));
+        let mut patched = extra.clone();
+        patched
+            .apply_patch(
+                &redacted_turn_patch(&extra, &after, 1, std::slice::from_ref(&r), M).unwrap(),
+            )
+            .unwrap();
+        // 印は値より長いので、後ろへずれる。
+        let start = doc + M.len() as u64 - "前置き".len() as u64;
+        assert_eq!(long_inputs_of(&patched), [(start, after.len() as u64)]);
+        assert!(after[start as usize..].starts_with("貼った"));
+        let json = crate::envelope_to_json(&patched);
+        assert_eq!(json["body"]["obs"]["long_inputs"][0]["kind"], "paste");
     }
 }

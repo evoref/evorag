@@ -44,9 +44,19 @@ pub(crate) struct Tasks {
     generation: AtomicU64,
     /// 先読みした枠 (いちばん新しいもの 1 つ)。
     prefetched: Mutex<Option<Prefetched>>,
+    /// 試験のための観測の点 (コアと共有する)。
+    points: Arc<crate::points::Points>,
 }
 
 impl Tasks {
+    /// コアと観測の点を共有して作る。
+    pub(crate) fn with_points(points: Arc<crate::points::Points>) -> Self {
+        Self {
+            points,
+            ..Self::default()
+        }
+    }
+
     fn replace(slot: &Mutex<Option<tokio::task::JoinHandle<()>>>, t: tokio::task::JoinHandle<()>) {
         if let Some(old) = slot.lock().unwrap_or_else(|e| e.into_inner()).replace(t) {
             old.abort();
@@ -92,6 +102,7 @@ impl Tasks {
     /// キャッシュの消去を求める)。
     pub(crate) fn bump(&self) -> Option<tokio::task::JoinHandle<()>> {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.points.mark("generation_bumped");
         self.prefetched
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -104,6 +115,20 @@ impl Tasks {
     }
 
     /// 先読みした枠を取り出す (このセッションの、今の世代のものだけ)。
+    /// 試験のため: 先読みした枠の本文 (下書きと引用。無ければ空)。
+    pub(crate) fn texts(&self) -> Vec<String> {
+        self.prefetched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|p| {
+                let mut out = vec![p.draft.clone()];
+                out.extend(p.attached.quote.clone());
+                out
+            })
+            .unwrap_or_default()
+    }
+
     pub(crate) fn take(&self, session: Id) -> Option<Prefetched> {
         let p = self
             .prefetched
@@ -164,7 +189,7 @@ pub(crate) fn warm_next(inner: &Arc<Inner>, session: Id) {
         let reserve = context::reserve_for_output(n_ctx, worker.reserve);
         // 今の応答までを履歴に入れる (まだ無い発話より後の ID で切る)。
         let conv = crate::conversation(&worker, session, Id::from_bytes([0xff; 16]));
-        // 次のターンと同じシステムプロンプト (置いている事実の表を含む)。
+        // 次のターンと同じシステムプロンプト (置いている事実の表かプロファイルを含む)。
         let defaults = *worker.answer.lock().unwrap_or_else(|e| e.into_inner());
         let (system, _) = crate::system_for_next(&worker, session, &defaults, &conv).await;
         // 今の発話の枠は空にする (次の発話の見出しまでが同じ先頭になる)。
@@ -223,8 +248,8 @@ fn start_idle(inner: &Arc<Inner>, text: String) {
         let reserve = context::reserve_for_output(n_ctx, worker.reserve);
         let conv = crate::conversation(&worker, session, Id::from_bytes([0xff; 16]));
         let defaults = *worker.answer.lock().unwrap_or_else(|e| e.into_inner());
-        let (system, table) = crate::system_for_next(&worker, session, &defaults, &conv).await;
-        let budgets = context::frame_budgets(n_ctx, reserve, table.is_some());
+        let (system, framed) = crate::system_for_next(&worker, session, &defaults, &conv).await;
+        let budgets = context::frame_budgets(n_ctx, reserve, framed);
         let attached = recall::draft_attach(
             &worker.store,
             worker.index.as_deref(),
@@ -238,6 +263,7 @@ fn start_idle(inner: &Arc<Inner>, text: String) {
             conv.next_source,
             &mode,
             vectors.as_ref(),
+            crate::units_check(&worker).as_ref(),
         )
         .await;
         // 枠の先読みは、応答の接続先がループバックのときだけ。添えるものが無ければ、次のターンの分のまま。

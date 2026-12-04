@@ -63,6 +63,7 @@ fn fault_child() {
     rt.block_on(async move {
         let clock = Arc::new(SystemClock);
         let cfg = CoreConfig {
+            root_format: evorag_core::RootFormat::V05,
             data_root: root.into(),
             config_file: None,
             evorag_version: "0.0.5".into(),
@@ -78,6 +79,7 @@ fn fault_child() {
             ignored_config: Vec::new(),
             embed: None,
             rerank: None,
+            memory: Default::default(),
             aux_request_extra: Default::default(),
             probe_models: false,
             sleep: evorag_core::SleepConfig::immediate(),
@@ -109,6 +111,7 @@ fn fault_child() {
                     out("READY".into());
                     core.command(Command::Send {
                         text: format!("u{}-{n}", std::process::id()),
+                        long_inputs: Vec::new(),
                     });
                 }
                 Event::UserTurnSaved { turn } => out(format!("SAVED {}", turn.text)),
@@ -119,6 +122,7 @@ fn fault_child() {
                     n += 1;
                     core.command(Command::Send {
                         text: format!("u{}-{n}", std::process::id()),
+                        long_inputs: Vec::new(),
                     });
                 }
                 _ => {}
@@ -212,14 +216,17 @@ fn reopen(root: &Path) -> Store {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let clock = Arc::new(SystemClock);
-        match Store::open(OpenOptions {
-            data_root: root.to_path_buf(),
-            evorag_version: "0.0.5".into(),
-            kinds: evorag_memory::kinds(),
-            clock: clock.clone(),
-            ids: Arc::new(UuidV7Gen::new(clock)),
-            config_file: None,
-        }) {
+        match Store::open_with(
+            OpenOptions {
+                data_root: root.to_path_buf(),
+                evorag_version: "0.0.5".into(),
+                kinds: evorag_memory::kinds_v05(),
+                clock: clock.clone(),
+                ids: Arc::new(UuidV7Gen::new(clock)),
+                config_file: None,
+            },
+            evorag_store::migrate::FormatPlan::v05(),
+        ) {
             Ok((s, _)) => return s,
             Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => panic!("could not reopen after the kill: {e}"),

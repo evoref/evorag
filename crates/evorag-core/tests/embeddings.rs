@@ -85,6 +85,7 @@ fn config(
 ) -> CoreConfig {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_650_000_000)));
     CoreConfig {
+        root_format: evorag_core::RootFormat::V05,
         data_root: root.to_path_buf(),
         config_file: None,
         evorag_version: "0.0.6".into(),
@@ -103,6 +104,7 @@ fn config(
         ignored_config: Vec::new(),
         embed: Some(emb as Arc<dyn LlmClient>),
         rerank: None,
+        memory: Default::default(),
         aux_request_extra: Default::default(),
         probe_models: false,
         sleep,
@@ -132,7 +134,10 @@ async fn talk(core: &Core, rx: &mut UnboundedReceiver<Event>, texts: &[&str]) {
     });
     until(rx, |e| matches!(e, Event::SessionOpened { .. })).await;
     for t in texts {
-        core.command(Command::Send { text: (*t).into() });
+        core.command(Command::Send {
+            text: (*t).into(),
+            long_inputs: Vec::new(),
+        });
         until(rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
         core.settle().await;
     }
@@ -140,14 +145,17 @@ async fn talk(core: &Core, rx: &mut UnboundedReceiver<Event>, texts: &[&str]) {
 
 fn store(root: &Path) -> evorag_store::Store {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
-    evorag_store::Store::open(evorag_store::OpenOptions {
-        data_root: root.to_path_buf(),
-        evorag_version: "0.0.6".into(),
-        kinds: evorag_memory::kinds(),
-        clock: clock.clone(),
-        ids: Arc::new(UuidV7Gen::with_seed(clock, 1)),
-        config_file: None,
-    })
+    evorag_store::Store::open_with(
+        evorag_store::OpenOptions {
+            data_root: root.to_path_buf(),
+            evorag_version: "0.0.6".into(),
+            kinds: evorag_memory::kinds_v05(),
+            clock: clock.clone(),
+            ids: Arc::new(UuidV7Gen::with_seed(clock, 1)),
+            config_file: None,
+        },
+        evorag_store::migrate::FormatPlan::v05(),
+    )
     .unwrap()
     .0
 }
@@ -260,6 +268,7 @@ async fn switching_the_embedding_model_rebuilds_and_keeps_one_previous_generatio
         let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_660_000_000)));
         let m = DataRootModels::open(
             dir.path(),
+            evorag_core::RootFormat::V05,
             "0.0.6",
             clock.clone(),
             Arc::new(UuidV7Gen::with_seed(clock, seed)),
@@ -401,6 +410,7 @@ async fn deleting_a_session_also_cleans_the_previous_generation() {
         let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_660_000_000)));
         let m = DataRootModels::open(
             dir.path(),
+            evorag_core::RootFormat::V05,
             "0.0.6",
             clock.clone(),
             Arc::new(UuidV7Gen::with_seed(clock, 3)),
@@ -503,6 +513,7 @@ async fn two_generations(root: &Path) -> evorag_types::Id {
         let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_660_000_000)));
         let m = DataRootModels::open(
             root,
+            evorag_core::RootFormat::V05,
             "0.0.6",
             clock.clone(),
             Arc::new(UuidV7Gen::with_seed(clock, 3)),
@@ -555,7 +566,7 @@ async fn a_crash_before_the_indexes_are_cleaned_is_finished_on_the_next_start() 
         let mut ops = {
             let r = store.read().unwrap();
             let s = evorag_memory::load_session(&r, first).unwrap();
-            evorag_memory::delete_session(&r, &s.envelope, &w).unwrap()
+            evorag_memory::delete_session(&r, &s.envelope).unwrap()
         };
         let ids = evorag_memory::deleted_ids(&ops);
         ops.push(evorag_memory::purge_job(&w, ids).unwrap().1);

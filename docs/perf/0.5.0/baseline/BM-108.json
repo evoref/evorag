@@ -1,0 +1,533 @@
+{
+  "id": "BM-108",
+  "evorag": "0.4.0",
+  "date": "2026-12-03",
+  "engine": "v0.4.0",
+  "engine_commit": "03ad9ac",
+  "tool_commit": "c048c97",
+  "tool_sha256": "10d06cfe46ec3ad2d7eed528e5a3efdb4795510e8dff03be049773b8d08922d3",
+  "root_format": "0.3",
+  "setup": "chat+embed+rerank",
+  "models": {
+    "chat": {
+      "model_file": "Qwen3.5-9B-Q4_K_M.gguf",
+      "model_name": "Qwen3.5-9B-Q4_K_M.gguf",
+      "model_fp": "04e555181c24",
+      "build_info": "b1-5d17261",
+      "n_ctx": 16384
+    },
+    "embed": {
+      "model_file": "qwen3-embedding-8b-q4_k_m.gguf",
+      "model_name": "qwen3-embedding-8b-q4_k_m.gguf",
+      "model_fp": "0c044acef127",
+      "build_info": "b1-5d17261",
+      "n_ctx": 8192
+    },
+    "rerank": {
+      "model_file": "bge-reranker-v2-m3-q8_0.gguf",
+      "model_name": "bge-reranker-v2-m3-q8_0.gguf",
+      "model_fp": "cb952a6c3a57",
+      "build_info": "b1-5d17261",
+      "n_ctx": 8192
+    }
+  },
+  "sample": {
+    "file": "tests/bench/day-v0.5.toml",
+    "version": 1,
+    "sha256": "7aa8a0d935dd896265da64c21333c409e1e4853530e7b6d5df555012bf4c59a0",
+    "sessions": 4,
+    "user_turns": 30
+  },
+  "ops": {
+    "file": "tests/bench/day-v0.5-ops.toml",
+    "sha256": "8a281a5c88bb144a594740be1ac9569eca80a23f43edfebbd3ad119640de23b1",
+    "seed": 20261126,
+    "seeds": 10,
+    "count": 120,
+    "quantiles_ms": [
+      3000,
+      8000,
+      14000,
+      21000,
+      30000,
+      42000,
+      58000,
+      80000,
+      120000,
+      200000,
+      600000
+    ],
+    "provisional": true
+  },
+  "method": "per config: checks and calibration once on an empty root (carried over, not counted); per mode: a new data root, the sample day written through the write path at its own times, the core opened with idle 0 and no probes, run until no background step is left. mode ops injects a user operation (Core::touch) each time the background requests have been in flight for the next run_ms of the ops sequence; it is run once for each of the ten seeds seed + k (k = 0..9, fixed before measuring), and ops_pooled is the sum over the ten (rates are ratios of the sums). Counted by wrapping LlmClient: calls = chat requests (chat and memory roles), tokens from usage/timings (generated tokens of a request without Done are estimated by its streamed fragments), stopped = in flight at an injection and ended without Done, kept_partial = stopped requests whose output a new partial ledger kept (read before the injection and before the next request), discarded = stopped - kept_partial. Embedding, rerank and tokenize are recorded in aux only.",
+  "runs": [
+    {
+      "config": "chat",
+      "mode": "uninterrupted",
+      "settled": true,
+      "calls": 9,
+      "calls_by_role": {
+        "chat": 9
+      },
+      "completed": 9,
+      "stopped": 0,
+      "kept_partial": 0,
+      "discarded": 0,
+      "discard_rate": 0.0,
+      "dropped_other": 0,
+      "errors": 0,
+      "prompt_tokens": 7051,
+      "processed_tokens": 4316,
+      "generated_tokens": 2106,
+      "generated_by_role": {
+        "chat": 2106
+      },
+      "estimated_calls": 0,
+      "llm_ms": 179117,
+      "busy_ms": 179117,
+      "wall_ms": 192908,
+      "injections": 0,
+      "aux": {
+        "embed_calls": 3,
+        "embed_inputs": 99,
+        "embed_ms": 13079,
+        "rerank_calls": 0,
+        "tokenize_calls": 35
+      },
+      "seed": null,
+      "date": "2026-12-03",
+      "memory_model": null,
+      "memory_model_fp": null
+    },
+    {
+      "config": "chat",
+      "mode": "ops",
+      "settled": true,
+      "calls": 11,
+      "calls_by_role": {
+        "chat": 11
+      },
+      "completed": 10,
+      "stopped": 1,
+      "kept_partial": 0,
+      "discarded": 1,
+      "discard_rate": 0.09090909090909091,
+      "dropped_other": 0,
+      "errors": 0,
+      "prompt_tokens": 8795,
+      "processed_tokens": 709,
+      "generated_tokens": 3157,
+      "generated_by_role": {
+        "chat": 3157
+      },
+      "estimated_calls": 1,
+      "llm_ms": 267374,
+      "busy_ms": 267374,
+      "wall_ms": 282787,
+      "injections": 1,
+      "aux": {
+        "embed_calls": 3,
+        "embed_inputs": 99,
+        "embed_ms": 14630,
+        "rerank_calls": 0,
+        "tokenize_calls": 35
+      },
+      "seed": 20261126,
+      "date": "2026-12-03",
+      "memory_model": null,
+      "memory_model_fp": null
+    },
+    {
+      "config": "chat",
+      "mode": "ops",
+      "settled": true,
+      "calls": 10,
+      "calls_by_role": {
+        "chat": 10
+      },
+      "completed": 9,
+      "stopped": 1,
+      "kept_partial": 0,
+      "discarded": 1,
+      "discard_rate": 0.1,
+      "dropped_other": 0,
+      "errors": 0,
+      "prompt_tokens": 7051,
+      "processed_tokens": 36,
+      "generated_tokens": 2350,
+      "generated_by_role": {
+        "chat": 2350
+      },
+      "estimated_calls": 1,
+      "llm_ms": 191365,
+      "busy_ms": 191365,
+      "wall_ms": 207153,
+      "injections": 1,
+      "aux": {
+        "embed_calls": 3,
+        "embed_inputs": 99,
+        "embed_ms": 15085,
+        "rerank_calls": 0,
+        "tokenize_calls": 35
+      },
+      "seed": 20261127,
+      "date": "2026-12-03",
+      "memory_model": null,
+      "memory_model_fp": null
+    },
+    {
+      "config": "chat",
+      "mode": "ops",
+      "settled": true,
+      "calls": 11,
+      "calls_by_role": {
+        "chat": 11
+      },
+      "completed": 9,
+      "stopped": 2,
+      "kept_partial": 0,
+      "discarded": 2,
+      "discard_rate": 0.18181818181818182,
+      "dropped_other": 0,
+      "errors": 0,
+      "prompt_tokens": 7051,
+      "processed_tokens": 36,
+      "generated_tokens": 2577,
+      "generated_by_role": {
+        "chat": 2577
+      },
+      "estimated_calls": 2,
+      "llm_ms": 218479,
+      "busy_ms": 218479,
+      "wall_ms": 232642,
+      "injections": 2,
+      "aux": {
+        "embed_calls": 3,
+        "embed_inputs": 99,
+        "embed_ms": 13665,
+        "rerank_calls": 0,
+        "tokenize_calls": 35
+      },
+      "seed": 20261128,
+      "date": "2026-12-03",
+      "memory_model": null,
+      "memory_model_fp": null
+    },
+    {
+      "config": "chat",
+      "mode": "ops",
+      "settled": true,
+      "calls": 11,
+      "calls_by_role": {
+        "chat": 11
+      },
+      "completed": 9,
+      "stopped": 2,
+      "kept_partial": 0,
+      "discarded": 2,
+      "discard_rate": 0.18181818181818182,
+      "dropped_other": 0,
+      "errors": 0,
+      "prompt_tokens": 7051,
+      "processed_tokens": 36,
+      "generated_tokens": 3487,
+      "generated_by_role": {
+        "chat": 3487
+      },
+      "estimated_calls": 2,
+      "llm_ms": 265743,
+      "busy_ms": 265743,
+      "wall_ms": 280638,
+      "injections": 2,
+      "aux": {
+        "embed_calls": 3,
+        "embed_inputs": 99,
+        "embed_ms": 14353,
+        "rerank_calls": 0,
+        "tokenize_calls": 35
+      },
+      "seed": 20261129,
+      "date": "2026-12-03",
+      "memory_model": null,
+      "memory_model_fp": null
+    },
+    {
+      "config": "chat",
+      "mode": "ops",
+      "settled": true,
+      "calls": 15,
+      "calls_by_role": {
+        "chat": 15
+      },
+      "completed": 10,
+      "stopped": 5,
+      "kept_partial": 0,
+      "discarded": 5,
+      "discard_rate": 0.3333333333333333,
+      "dropped_other": 0,
+      "errors": 0,
+      "prompt_tokens": 8795,
+      "processed_tokens": 129,
+      "generated_tokens": 4788,
+      "generated_by_role": {
+        "chat": 4788
+      },
+      "estimated_calls": 5,
+      "llm_ms": 364693,
+      "busy_ms": 364693,
+      "wall_ms": 378886,
+      "injections": 5,
+      "aux": {
+        "embed_calls": 3,
+        "embed_inputs": 99,
+        "embed_ms": 13339,
+        "rerank_calls": 0,
+        "tokenize_calls": 35
+      },
+      "seed": 20261130,
+      "date": "2026-12-03",
+      "memory_model": null,
+      "memory_model_fp": null
+    },
+    {
+      "config": "chat",
+      "mode": "ops",
+      "settled": true,
+      "calls": 36,
+      "calls_by_role": {
+        "chat": 36
+      },
+      "completed": 16,
+      "stopped": 20,
+      "kept_partial": 0,
+      "discarded": 20,
+      "discard_rate": 0.5555555555555556,
+      "dropped_other": 0,
+      "errors": 0,
+      "prompt_tokens": 17990,
+      "processed_tokens": 843,
+      "generated_tokens": 13767,
+      "generated_by_role": {
+        "chat": 13767
+      },
+      "estimated_calls": 20,
+      "llm_ms": 1024297,
+      "busy_ms": 1024297,
+      "wall_ms": 1038100,
+      "injections": 20,
+      "aux": {
+        "embed_calls": 3,
+        "embed_inputs": 99,
+        "embed_ms": 12539,
+        "rerank_calls": 0,
+        "tokenize_calls": 35
+      },
+      "seed": 20261131,
+      "date": "2026-12-03",
+      "memory_model": null,
+      "memory_model_fp": null
+    },
+    {
+      "config": "chat",
+      "mode": "ops",
+      "settled": true,
+      "calls": 14,
+      "calls_by_role": {
+        "chat": 14
+      },
+      "completed": 11,
+      "stopped": 3,
+      "kept_partial": 0,
+      "discarded": 3,
+      "discard_rate": 0.21428571428571427,
+      "dropped_other": 0,
+      "errors": 0,
+      "prompt_tokens": 10539,
+      "processed_tokens": 645,
+      "generated_tokens": 4367,
+      "generated_by_role": {
+        "chat": 4367
+      },
+      "estimated_calls": 3,
+      "llm_ms": 343238,
+      "busy_ms": 343238,
+      "wall_ms": 357218,
+      "injections": 3,
+      "aux": {
+        "embed_calls": 3,
+        "embed_inputs": 99,
+        "embed_ms": 13189,
+        "rerank_calls": 0,
+        "tokenize_calls": 35
+      },
+      "seed": 20261132,
+      "date": "2026-12-03",
+      "memory_model": null,
+      "memory_model_fp": null
+    },
+    {
+      "config": "chat",
+      "mode": "ops",
+      "settled": true,
+      "calls": 12,
+      "calls_by_role": {
+        "chat": 12
+      },
+      "completed": 9,
+      "stopped": 3,
+      "kept_partial": 0,
+      "discarded": 3,
+      "discard_rate": 0.25,
+      "dropped_other": 0,
+      "errors": 0,
+      "prompt_tokens": 7051,
+      "processed_tokens": 36,
+      "generated_tokens": 3817,
+      "generated_by_role": {
+        "chat": 3817
+      },
+      "estimated_calls": 3,
+      "llm_ms": 303581,
+      "busy_ms": 303581,
+      "wall_ms": 318647,
+      "injections": 3,
+      "aux": {
+        "embed_calls": 3,
+        "embed_inputs": 99,
+        "embed_ms": 14264,
+        "rerank_calls": 0,
+        "tokenize_calls": 35
+      },
+      "seed": 20261133,
+      "date": "2026-12-03",
+      "memory_model": null,
+      "memory_model_fp": null
+    },
+    {
+      "config": "chat",
+      "mode": "ops",
+      "settled": true,
+      "calls": 10,
+      "calls_by_role": {
+        "chat": 10
+      },
+      "completed": 9,
+      "stopped": 1,
+      "kept_partial": 0,
+      "discarded": 1,
+      "discard_rate": 0.1,
+      "dropped_other": 0,
+      "errors": 0,
+      "prompt_tokens": 7051,
+      "processed_tokens": 36,
+      "generated_tokens": 3097,
+      "generated_by_role": {
+        "chat": 3097
+      },
+      "estimated_calls": 1,
+      "llm_ms": 237945,
+      "busy_ms": 237945,
+      "wall_ms": 252740,
+      "injections": 1,
+      "aux": {
+        "embed_calls": 3,
+        "embed_inputs": 99,
+        "embed_ms": 14084,
+        "rerank_calls": 0,
+        "tokenize_calls": 35
+      },
+      "seed": 20261134,
+      "date": "2026-12-03",
+      "memory_model": null,
+      "memory_model_fp": null
+    },
+    {
+      "config": "chat",
+      "mode": "ops",
+      "settled": true,
+      "calls": 11,
+      "calls_by_role": {
+        "chat": 11
+      },
+      "completed": 9,
+      "stopped": 2,
+      "kept_partial": 0,
+      "discarded": 2,
+      "discard_rate": 0.18181818181818182,
+      "dropped_other": 0,
+      "errors": 0,
+      "prompt_tokens": 7051,
+      "processed_tokens": 36,
+      "generated_tokens": 3226,
+      "generated_by_role": {
+        "chat": 3226
+      },
+      "estimated_calls": 2,
+      "llm_ms": 260112,
+      "busy_ms": 260112,
+      "wall_ms": 273867,
+      "injections": 2,
+      "aux": {
+        "embed_calls": 3,
+        "embed_inputs": 99,
+        "embed_ms": 13219,
+        "rerank_calls": 0,
+        "tokenize_calls": 35
+      },
+      "seed": 20261135,
+      "date": "2026-12-03",
+      "memory_model": null,
+      "memory_model_fp": null
+    },
+    {
+      "mode": "ops_pooled",
+      "seeds": [
+        20261126,
+        20261127,
+        20261128,
+        20261129,
+        20261130,
+        20261131,
+        20261132,
+        20261133,
+        20261134,
+        20261135
+      ],
+      "settled": true,
+      "unsettled_seeds": [],
+      "injections_by_seed": [
+        1,
+        1,
+        2,
+        2,
+        5,
+        20,
+        3,
+        3,
+        1,
+        2
+      ],
+      "calls": 141,
+      "completed": 101,
+      "stopped": 40,
+      "kept_partial": 0,
+      "discarded": 40,
+      "dropped_other": 0,
+      "errors": 0,
+      "prompt_tokens": 88425,
+      "processed_tokens": 2542,
+      "generated_tokens": 44633,
+      "estimated_calls": 40,
+      "llm_ms": 3476827,
+      "busy_ms": 3476827,
+      "wall_ms": 3622678,
+      "injections": 40,
+      "discard_rate": 0.28368794326241137,
+      "config": "chat",
+      "date": "2026-12-03",
+      "memory_model": null,
+      "memory_model_fp": null
+    }
+  ],
+  "judgement": null
+}

@@ -47,6 +47,8 @@ pub struct Repaired {
     pub metas_restored: usize,
     /// ジャーナルの、チェックサムの合わない (読まなかった) 行の数。
     pub journal_bad_lines: usize,
+    /// ジャーナルの行の欠けた組の数 (読める行は戻した、03 §6)。
+    pub journal_incomplete_groups: usize,
     /// 書き足した関係 (逆向きの行を含む)。
     pub links_added: usize,
     /// 消した関係 (記録から作れない・記録の無いもの。逆向きの行を含む)。
@@ -91,10 +93,12 @@ impl Store {
         if self.token_issued.load(Ordering::SeqCst) {
             return Err(StoreError::TokenTaken);
         }
-        let (lines, bad) = crate::journal::read_all(self.data_root())
+        let read = crate::journal::read_all(self.data_root())
             .map_err(|e| StoreError::Io(format!("journal: {e}")))?;
+        let lines = read.lines;
         let mut out = Repaired {
-            journal_bad_lines: bad,
+            journal_bad_lines: read.bad,
+            journal_incomplete_groups: read.incomplete_groups,
             ..Repaired::default()
         };
         let mut tx = self.write_internal(Durability::Immediate)?;
@@ -102,14 +106,25 @@ impl Store {
         out.metas_restored = restore_metas(&mut tx, &lines)?;
         let has_forgets = self.rebuild_relations(&mut tx, forget_directive, &mut out)?;
         if has_forgets {
-            let mut m = tx.tx.open_table(META).map_err(db)?;
-            m.insert(
-                crate::meta::FORGET_RECHECK.as_bytes(),
-                crate::meta::FORGET_RECHECK_SET.as_bytes(),
-            )
-            .map_err(db)?;
+            tx.set_forget_recheck()?;
             out.forget_recheck = true;
         }
+        // 作り直した DB は、ジャーナルの末尾の組をコミットしたか分からない (次に開くときに切り詰めない、03 §6)。
+        // 行の欠けた組の読める行を当てたなら、その記録の ID を `end` の計画し直しの印に残す。
+        {
+            let mut m = tx.tx.open_table(META).map_err(db)?;
+            m.insert(
+                crate::meta::JOURNAL_TAIL_UNKNOWN.as_bytes(),
+                b"1".as_slice(),
+            )
+            .map_err(db)?;
+        }
+        if !read.partial.is_empty() {
+            tx.add_ids_meta(crate::meta::JOURNAL_PARTIAL_GROUPS, &read.partial)?;
+        }
+        // 戻した記録 (ターン・指示) と作り直した関係で、単位の入力が変わりうる。導出の指紋を消して、次の起動の後に
+        // 全件を導き直す (v0.5 の根、03 §4.2 の規則 12 の (4)・§10)。
+        tx.set_derive_fingerprint(None)?;
         tx.commit()?;
         // 戻した記録の ID を、新しい ID の下限に入れる (03 §3.3)。
         if let Some(max) = max_restored {
@@ -301,8 +316,9 @@ impl Store {
     }
 }
 
-/// ジャーナルの `meta` の行を、DB にそのキーが無いときだけ書く (一度だけ書くキーの規則、`set_meta_once`)。
-/// `memory.forget_key` は開くときの照合 (`check_forget_key`) だけが扱うので、ここでは書かない (03 §3.1.1)。
+/// ジャーナルの `meta` の行を、DB にそのキーが無いときだけ書く (一度だけ書くキーの規則、`set_meta_once`)。上書きして
+/// よいキーは、連番の最も大きい行の値にする (行は連番の順)。`memory.forget_key` は開くときの照合
+/// (`check_forget_key`) だけが扱うので、ここでは書かない (03 §3.1.1)。
 /// 書いたキーの数を返す。
 fn restore_metas(
     tx: &mut WriteTxn<'_>,
@@ -313,6 +329,17 @@ fn restore_metas(
         let LineOp::Meta { key, value } = &line.op else {
             continue;
         };
+        // 上書きしてよいキー (`import.old_root`・`import.v04_ended`) は、連番の最も大きい行の値を採る (03 §3.1.1)。
+        if key == crate::meta::IMPORT_OLD_ROOT || key == crate::meta::IMPORT_V04_ENDED {
+            if meta_in(tx, key)?.as_deref() != Some(value.as_str()) {
+                match tx.set_meta_latest(key, value) {
+                    Ok(()) => n += 1,
+                    Err(StoreError::MetaConflict { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            continue;
+        }
         if key == crate::meta::FORGET_KEY || meta_in(tx, key)?.is_some() {
             continue;
         }
@@ -360,7 +387,7 @@ fn link_owner(k: &[u8]) -> Option<(Id, String)> {
 }
 
 /// 副索引の項目の種類・項目・ID。読めないキーは `None`。
-fn lookup_owner(k: &[u8]) -> Option<(String, String, Id)> {
+pub(crate) fn lookup_owner(k: &[u8]) -> Option<(String, String, Id)> {
     match key::decode(k).ok()?.as_slice() {
         [
             OwnedPart::Str(kind),

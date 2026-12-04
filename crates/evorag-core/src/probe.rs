@@ -2,14 +2,16 @@
 //!
 //! 小さな固定の課題 (作った文) で、速さ・思考を切れるか・型縛りの出力が空にならないかを確かめ、
 //! 役割・model_key・`build_info` ごとに保存する。行うのは setup のときと、model_key か `build_info` が
-//! 前回の点検と違うときだけ (起動のたびには行わない、NFR-101)。
+//! 前回の点検と違うときだけ (起動のたびには行わない、NFR-101)。ただし、setup はすべての役割を点検し直し、速さで
+//! 使えない結果 (rerank の `rerank_slow`) は起動のたびに 1 度だけ測り直す (06 §3.3 の「速さの値を測り直す条件」)。
 
 use std::time::{Duration, Instant};
 
 use evorag_llm::{
     ChatEvent, ChatMessage, ChatRequest, Generation, LlmClient, LlmError, RequestExtra, Role,
 };
-use evorag_memory::ModelProbeBody;
+use evorag_memory::{ModelProbeBody, b2};
+use evorag_types::PromptLanguage;
 use serde_json::json;
 
 /// 1 つの課題の締切 (遅いモデルでも、点検が止まり続けないように)。
@@ -24,13 +26,14 @@ pub enum ProbeIssue {
     StructuredBroken,
 }
 
-/// 点検の結果から、使えない機能を拾う。
+/// 点検の結果から、使えない機能を拾う。B2 の型の点検 (v0.5 の根) に通らないことは、型縛りの出力が使えないことと
+/// して数える (区切りの呼び出しを止める・縮退する理由、06 §3.3)。
 pub fn issues(p: &ModelProbeBody) -> Vec<ProbeIssue> {
     let mut out = Vec::new();
     if p.thinking_off == Some(false) {
         out.push(ProbeIssue::ThinkingNotOff);
     }
-    if p.structured_ok == Some(false) {
+    if p.structured_ok == Some(false) || p.b2_ok == Some(false) {
         out.push(ProbeIssue::StructuredBroken);
     }
     out
@@ -153,6 +156,72 @@ pub fn aux_extra_with(config: &RequestExtra, p: Option<&ModelProbeBody>) -> Requ
     e
 }
 
+/// 要求の付け足し (設定の指定) のハッシュ (点検の結果の `extra_hash`、06 §3.3)。キーの順に依らない
+/// (FNV-1a 64 ビット、16 進 16 文字。版をまたいで変わらない)。
+#[must_use]
+pub fn extra_hash(extra: &RequestExtra) -> String {
+    fn canonical(v: &serde_json::Value, out: &mut String) {
+        match v {
+            serde_json::Value::Object(m) => {
+                let mut keys: Vec<&String> = m.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (i, k) in keys.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::Value::String(k.clone()).to_string());
+                    out.push(':');
+                    canonical(&m[k], out);
+                }
+                out.push('}');
+            }
+            serde_json::Value::Array(a) => {
+                out.push('[');
+                for (i, x) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    canonical(x, out);
+                }
+                out.push(']');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let mut text = String::new();
+    canonical(&serde_json::Value::Object(extra.clone()), &mut text);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// 点検の結果が、今の要求の付け足し `extra` で点検したものか (違えば点検し直す、06 §3.3 の例外)。ハッシュを
+/// 持たない結果 (v0.5 より前の点検と、embed・rerank) は比べない。
+#[must_use]
+pub fn is_current(p: &ModelProbeBody, extra: &RequestExtra) -> bool {
+    p.extra_hash
+        .as_ref()
+        .is_none_or(|h| *h == extra_hash(extra))
+}
+
+/// 保存する点検の結果か。chat・memory で、型縛りの確かめが接続の失敗や締切切れで終わって結果が出なかったものは
+/// 保存せず、次の機会に点検し直す (一時の失敗で「点検に通らない」に固定しないため、06 §3.3 の例外)。
+#[must_use]
+pub fn worth_saving(p: &ModelProbeBody) -> bool {
+    let generating = p.role == evorag_memory::ROLE_CHAT || p.role == evorag_memory::ROLE_MEMORY;
+    !(generating && p.structured_ok.is_none())
+}
+
+/// chat・memory の点検の結果が、点検に通らなかったものか (型縛りの出力が型に合わない・思考を切れない)。
+#[must_use]
+pub fn failed(p: &ModelProbeBody) -> bool {
+    p.structured_ok == Some(false) || p.thinking_off == Some(false) || p.b2_ok == Some(false)
+}
+
 /// chat の点検の結果が、思考を切る指定を試す前のもの (v0.3 までの点検) で、思考を切れない・型縛りの出力が
 /// 空だったか。設定に思考を切る指定が無ければ、点検し直す (v0.3 から更新した利用者にも OQ-52 を効かせる)。
 pub fn needs_retry(p: &ModelProbeBody, config: &RequestExtra) -> bool {
@@ -210,10 +279,52 @@ pub async fn chat(
     aux_extra: &RequestExtra,
     slot: Option<u32>,
 ) -> ModelProbeBody {
+    generating(
+        evorag_memory::ROLE_CHAT,
+        llm,
+        model_key,
+        build_info,
+        aux_extra,
+        slot,
+    )
+    .await
+}
+
+/// memory の役割を点検する (06 §3.3、v0.5)。`extra` は memory の呼び出しに足す JSON
+/// (`llm.memory.request_extra`)。確かめることは chat と同じ (型縛りの出力・思考を切れるか・速さ)。思考を
+/// 切れないと分かったら、`evorag doctor` と `evorag setup` が llama-server の `--reasoning-budget 0` を案内する。
+pub async fn memory(
+    llm: &dyn LlmClient,
+    model_key: &str,
+    build_info: &str,
+    extra: &RequestExtra,
+    slot: Option<u32>,
+) -> ModelProbeBody {
+    generating(
+        evorag_memory::ROLE_MEMORY,
+        llm,
+        model_key,
+        build_info,
+        extra,
+        slot,
+    )
+    .await
+}
+
+/// 生成の役割 (chat・memory) を点検する。
+async fn generating(
+    role: &str,
+    llm: &dyn LlmClient,
+    model_key: &str,
+    build_info: &str,
+    aux_extra: &RequestExtra,
+    slot: Option<u32>,
+) -> ModelProbeBody {
     let mut p = ModelProbeBody {
-        role: evorag_memory::ROLE_CHAT.into(),
+        role: role.into(),
         model_key: model_key.into(),
         build_info: build_info.into(),
+        extra_hash: Some(extra_hash(aux_extra)),
         ..ModelProbeBody::default()
     };
     // 型縛りの補助の呼び出し (06 §6): 型に合う JSON が返るか、思考が出ないか。
@@ -258,6 +369,108 @@ pub async fn chat(
         }
     }
     p
+}
+
+/// B2 の型の点検で呼ぶ、小さな固定の区切りの発話 (作った文、06 §3.3)。
+fn b2_probe_utterance(lang: PromptLanguage) -> &'static str {
+    match lang {
+        PromptLanguage::Ja => "私は大阪に住んでいて、週末は将棋を指します。",
+        PromptLanguage::En => "I live in Osaka and play shogi on weekends.",
+    }
+}
+
+/// B2 の型の点検の生成の上限 (1 文の区切りの出力は 200 トークンに届かない)。
+const B2_PROBE_MAX_TOKENS: u32 = 512;
+
+/// B2 の型の点検 (06 §3.3、v0.5 の根の chat と memory): B2 の要求の形 (システムのメッセージ・利用者のメッセージの
+/// 形・JSON Schema) で 1 文の固定の区切りを呼び、出力が型に合うか (`b2_ok`) を `p` に書く。スロットの文脈の長さが
+/// B2 に足りない構成 (06 §2.1 の「文脈の長さ」) では呼ばずに偽にする。型縛りの確かめ (`structured_ok`) に通って
+/// いなければ呼ばずに偽にする。繋がらない・締切切れで結果が出なければ null のまま (点検を保存せず、次の機会に
+/// 点検し直す、06 §3.3 の例外)。ほかの失敗 (4xx・5xx など) は偽にする。`config` は設定の要求の付け足し (点検が足した思考を切る指定は `p` から足す)。
+pub async fn add_b2(
+    p: &mut ModelProbeBody,
+    llm: &dyn LlmClient,
+    config: &RequestExtra,
+    slot: Option<u32>,
+    lang: PromptLanguage,
+) {
+    if p.structured_ok != Some(true) {
+        p.b2_ok = Some(false);
+        return;
+    }
+    let n_ctx = match llm.server_info().await {
+        Ok(s) => s.n_ctx,
+        Err(e) => {
+            p.error.get_or_insert(format!("b2: {e}"));
+            return;
+        }
+    };
+    if !usize::try_from(n_ctx).is_ok_and(b2::fits) {
+        p.b2_ok = Some(false);
+        p.error.get_or_insert(format!(
+            "b2: the slot context ({n_ctx}) is smaller than {}",
+            b2::REQUEST_TOKENS + b2::MAX_TOKENS as usize
+        ));
+        return;
+    }
+    let utterance = b2_probe_utterance(lang);
+    let pairs = [b2::Pair {
+        utterance: b2::Text {
+            turn: evorag_types::Id::from_bytes([0; 16]),
+            rev: 0,
+            text: utterance,
+            hidden: &[],
+        },
+        reply: None,
+    }];
+    let input = b2::Input {
+        language: lang,
+        pairs: &pairs,
+        candidates: &[],
+        correction_version: evorag_memory::corrections::CORRECTION_V1,
+    };
+    let Ok(layout) = b2::Layout::new(&input) else {
+        p.b2_ok = Some(false);
+        return;
+    };
+    let counts: Vec<usize> = layout.pieces().map(crate::estimate).collect();
+    let Ok(plan) = layout.plan(&counts, usize::MAX) else {
+        p.b2_ok = Some(false);
+        return;
+    };
+    let call = layout.render(&plan);
+    let Some(request) = call.requests.first() else {
+        p.b2_ok = Some(false);
+        return;
+    };
+    let extra = aux_extra_with(config, Some(p));
+    let mut req = crate::ledgers::chat_request(request, &extra, slot);
+    req.generation.max_tokens = Some(B2_PROBE_MAX_TOKENS);
+    match run_chat(llm, req).await {
+        Ok(c) => {
+            let end = if c.finish_reason.as_deref() == Some("length") {
+                b2::StreamEnd::Length
+            } else {
+                b2::StreamEnd::Finished
+            };
+            let ok = matches!(
+                b2::read_output(request, &c.text, end),
+                b2::Reading::Complete(_)
+            );
+            p.b2_ok = Some(ok);
+        }
+        Err(e) => {
+            // 繋がらない・締切切れだけは結果を出さない (点検し直す)。ほかの失敗 (4xx・5xx・途中の切断) は通らない
+            // ものとする (同じ失敗で点検し直し続けないため)。
+            if !matches!(
+                e,
+                ChatError::TimedOut | ChatError::Llm(LlmError::Connect(_))
+            ) {
+                p.b2_ok = Some(false);
+            }
+            p.error.get_or_insert(format!("b2: {e}"));
+        }
+    }
 }
 
 /// embed の役割を点検する。

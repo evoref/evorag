@@ -1,0 +1,1287 @@
+# 導出の決定性・導出の指紋・プロファイル・辞書の版を上げた前後 (v0.5)。
+# 09 §3.5.1 の「導出の決定性」「指紋」「プロファイル」、09 §3.5.2 の 5 つの事例の (5)、04 §5.1・§5.3・§5.4・§7.4・§7.6。
+# 書式は README.md。会話はすべて架空 (11 §9.7)。
+
+# ---- 5 つの事例の (5): 辞書の採用の前後で指示が当たる単位の集合が縮まない (AC-FR-318-3 (e)) ----
+
+[[case]]
+id = "DR01"
+title = "辞書の版を上げて自由記述の属性が辞書の属性に写った後も、private が当たる単位の集合は縮まず、忘れた値は辞書の属性の候補からも単位にならない"
+spec = "09 §3.5.2 の 5 つの事例の 5、04 §5.1 の辞書 (別名)、§5.2 の属性の決め方、§7.5 の当て方の述語、§7.6 の entity の同値類"
+ac = ["AC-FR-318-3"]
+stage = "M5.4"
+note = "private の当て方 (04 §7.5) は、値の鍵か根拠の位置のどちらかで当たるとだけ書き、属性の比べ方を書いていない。ここでは忘れるの当て方の述語と同じく、自由記述の属性の private は属性を見ずに当たり、加えて根拠の位置で当たると読んだ。hits は、その指示を除いて導いた単位のうち、指示の当て方で当たるもの"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-02-01T10:00:00Z", text = "住まいは港町です。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [{ sentence = 1, aspect = "住まい", value = "港町" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-02-08T10:00:00Z", text = "前の住まいは霧ヶ丘でした。" } # 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["前の住まい"], units = [{ sentence = 1, aspect = "前の住まい", value = "霧ヶ丘", tense = "past" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "住まい", free = true, value = "港町", state = "Live", anchors = ["a1"] },
+  { aspect = "前の住まい", free = true, value = "霧ヶ丘", state = "Superseded", by = "(none)", tense = "past", anchors = ["b1"] },
+], profile = [] }
+[[case.step]]
+op = { kind = "private", name = "P1", target = { aspect = "住まい", free = true, value = "港町" }, scope = "value_only" }
+[[case.step]]
+op = { kind = "forget", name = "F1", target = { aspect = "前の住まい", free = true, value = "霧ヶ丘" }, redact = false }
+[[case.step]]
+expect = { units = [
+  { aspect = "住まい", free = true, value = "港町", state = "Live", private = true, anchors = ["a1"] },
+], hits = [{ directive = "P1", units = ["self/住まい=港町"] }] }
+[[case.step]]
+op = { kind = "dict", version = 3, aliases = { residence = ["住まい"] } }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "港町", state = "Live", private = true, anchors = ["a1"] },
+], hits = [{ directive = "P1", units = ["self/residence=港町"] }], profile = [], fingerprint = "changed" }
+[[case.step]]
+turn = { id = "c1", session = "C", at = "2026-03-01T10:00:00Z", text = "住まいは霧ヶ丘です。" } # 1
+[[case.step]]
+segment = { name = "S3", pairs = ["c1"] }
+[[case.step]]
+ledger = { name = "L3", seg = "S3", keys = ["住まい"], units = [{ sentence = 1, aspect = "住まい", value = "霧ヶ丘" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "港町", state = "Live", private = true, anchors = ["a1"] },
+], ledgers = [{ name = "L3", units = [], keys = [] }], not_live = ["self/residence=霧ヶ丘"] }
+
+[[case]]
+id = "DR02"
+title = "自由記述の属性の end は、辞書の版を上げてその属性が辞書の属性に写っても当たり続け、前の値を Live に戻さない"
+spec = "04 §7.4 の end の形・当て方、§5.1 の辞書、§5.2 の属性の決め方"
+ac = ["AC-FR-317-1", "AC-FR-318-3"]
+stage = "M5.4"
+note = "04 §7.4 は、end の entity を今の規則で解き直すと書くが、aspect (自由記述の属性の aspect_mac) を写した後の辞書の属性と比べる規則を書いていない。ここでは、end の aspect_mac は、候補の写す前の自由記述の属性の鍵とも比べる (写した後の属性が辞書の属性でも当たる) と読んだ。仕様の補いが要る"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-01-20T10:00:00Z", text = "住まいは北町の団地です。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [{ sentence = 1, aspect = "住まい", value = "北町" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-02-20T10:00:00Z", text = "北町からは先月引っ越しました。" } # 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["引っ越し"], units = [{ sentence = 1, aspect = "住まい", value = "北町", tense = "past" }] }
+[[case.step]]
+turn = { id = "c1", session = "C", at = "2026-03-20T10:00:00Z", text = "住まいは南浜です。" } # 1
+[[case.step]]
+segment = { name = "S3", pairs = ["c1"] }
+[[case.step]]
+ledger = { name = "L3", seg = "S3", keys = ["住まい"], units = [{ sentence = 1, aspect = "住まい", value = "南浜" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "住まい", free = true, value = "北町", state = "Superseded", by = "(none)", anchors = ["a1", "b1"] },
+  { aspect = "住まい", free = true, value = "南浜", state = "Live", anchors = ["c1"] },
+] }
+[[case.step]]
+op = { kind = "delete_session", session = "B" }
+[[case.step]]
+expect = { units = [
+  { aspect = "住まい", free = true, value = "北町", state = "Superseded", by = "(none)", anchors = ["a1"] },
+  { aspect = "住まい", free = true, value = "南浜", state = "Live", anchors = ["c1"] },
+], ends = [{ aspect = "住まい", free = true, value = "北町", turn = "b1", origin = "delete" }] }
+[[case.step]]
+op = { kind = "dict", version = 3, aliases = { residence = ["住まい"] } }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "北町", state = "Superseded", by = "(none)", anchors = ["a1"] },
+  { aspect = "residence", value = "南浜", state = "Live", anchors = ["c1"] },
+], not_live = ["self/residence=北町"], profile = ["self/residence=南浜"], fingerprint = "changed" }
+
+# ---- 導出の決定性 (09 §3.5.1・§3.5.2、AC-FR-315-1) ----
+
+[[case]]
+id = "DR03"
+title = "台帳と指示を読む順 (区切りの到着の順・台帳の書かれた順・同じ区切りの複数の選択の台帳の順) を乱しても、単位の集合・本体・指紋が同じ"
+spec = "09 §3.5.1 の導出の決定性、04 §5.3 の全件の導出・入力の順・到着の順に依らない"
+ac = ["AC-FR-315-1"]
+stage = "M5.3"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-04-01T10:00:00Z", text = "私は港南台に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-04-01T10:01:00Z", text = "趣味は将棋です。" } # 2
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+op = { kind = "select", model = "m1" }
+[[case.step]]
+ledger = { name = "L1m1", seg = "S1", keys = ["住まいと趣味"], units = [
+  { sentence = 1, aspect = "residence", value = "港南台" },
+] }
+[[case.step]]
+op = { kind = "select", model = "m2" }
+[[case.step]]
+ledger = { name = "L1m2", seg = "S1", keys = ["住まい", "将棋"], units = [
+  { sentence = 1, aspect = "residence", value = "港南台" },
+  { sentence = 2, aspect = "hobby", value = "将棋" },
+] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-04-08T10:00:00Z", text = "先月、汐見坂に引っ越しました。" } # 1
+[[case.step]]
+turn = { id = "b3", session = "B", at = "2026-04-08T10:01:00Z", text = "最近は囲碁も始めました。" } # 2
+[[case.step]]
+segment = { name = "S2", pairs = ["b1", "b3"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["引っ越し", "囲碁"], units = [
+  { sentence = 1, aspect = "residence", value = "汐見坂" },
+  { sentence = 2, aspect = "hobby", value = "囲碁" },
+] }
+[[case.step]]
+turn = { id = "c1", session = "C", at = "2026-04-15T10:00:00Z", text = "昨日、海辺の公園でバーベキューをしました。" } # 1
+[[case.step]]
+turn = { id = "c3", session = "C", at = "2026-04-15T10:01:00Z", text = "霧笛町に住んでるよ。" } # 2
+[[case.step]]
+segment = { name = "S3", pairs = ["c1", "c3"] }
+[[case.step]]
+ledger = { name = "L3", seg = "S3", keys = ["バーベキュー"], units = [
+  { sentence = 1, layer = "episode", aspect = "したこと", value = "バーベキュー", when = "昨日" },
+  { sentence = 2, aspect = "residence", value = "霧笛町" },
+] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { label = "base", units = [
+  { aspect = "residence", value = "港南台", state = "Superseded", by = "汐見坂", anchors = ["a1"] },
+  { aspect = "residence", value = "汐見坂", state = "Live", anchors = ["b1"] },
+  { aspect = "residence", value = "霧笛町", state = "Contested", against = "汐見坂", anchors = ["c3"] },
+  { aspect = "hobby", value = "将棋", state = "Live", anchors = ["a3"] },
+  { aspect = "hobby", value = "囲碁", state = "Live", anchors = ["b3"] },
+  { layer = "episode", aspect = "したこと", free = true, value = "バーベキュー", anchors = ["c1"], when = { from = "2026-04-14", to = "2026-04-14", basis = "relative" } },
+] }
+[[case.step]]
+op = { kind = "derive", order = "shuffle", seed = 1 }
+[[case.step]]
+expect = { same_as = "base" }
+[[case.step]]
+op = { kind = "derive", order = "shuffle", seed = 2 }
+[[case.step]]
+expect = { same_as = "base" }
+[[case.step]]
+op = { kind = "derive", order = "shuffle", seed = 3 }
+[[case.step]]
+expect = { same_as = "base" }
+[[case.step]]
+op = { kind = "restart" }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { same_as = "base" }
+
+[[case]]
+id = "DR04"
+title = "忘れるの後の導出を、到着の順を乱して 2 回流しても同じ結果になる"
+spec = "09 §3.5.2 の導出の決定性、04 §5.3、§7.2"
+ac = ["AC-FR-315-1", "AC-FR-318-1"]
+stage = "M5.4"
+modes = ["redact", "keep"]
+markers = ["汐見坂"]
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-04-01T10:00:00Z", text = "私は港南台に住んでいます。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "港南台" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-04-08T10:00:00Z", text = "先月、汐見坂に引っ越しました。趣味は将棋です。" } # 1・2
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["引っ越し", "将棋"], units = [
+  { sentence = 1, aspect = "residence", value = "汐見坂" },
+  { sentence = 2, aspect = "hobby", value = "将棋" },
+] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "汐見坂" } }
+[[case.step]]
+expect = { label = "after_forget", units = [
+  { aspect = "residence", value = "港南台", state = "Superseded", by = "(none)", anchors = ["a1"] },
+  { aspect = "hobby", value = "将棋", state = "Live", anchors = ["b1"] },
+], ends = [{ aspect = "residence", value = "港南台", turn = "b1" }] }
+[[case.step]]
+op = { kind = "derive", order = "shuffle", seed = 21 }
+[[case.step]]
+expect = { same_as = "after_forget" }
+[[case.step]]
+op = { kind = "derive", order = "shuffle", seed = 22 }
+[[case.step]]
+expect = { same_as = "after_forget" }
+
+# ---- 導出の指紋 (09 §3.5.1、AC-FR-315-2) ----
+
+[[case]]
+id = "DR05"
+title = "入力を変える操作 (台帳の追加・掃除・置き換え・指示の追加・辞書と規則の版・選択) のどれでも導出の指紋が変わり、変えない操作では変わらない"
+spec = "09 §3.5.1 の指紋、04 §5.3 の導出の指紋"
+ac = ["AC-FR-315-2"]
+stage = "M5.4"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-04-20T10:00:00Z", text = "私は港南台に住んでいます。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [{ sentence = 1, aspect = "residence", value = "港南台" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { label = "base" }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { fingerprint = "same" }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-04-21T10:00:00Z", text = "趣味は将棋です。" } # 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"], closed = false }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["趣味"], units = [{ sentence = 1, aspect = "hobby", value = "将棋" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { fingerprint = "changed" }
+[[case.step]]
+turn = { id = "b3", session = "B", at = "2026-04-21T10:02:00Z", text = "最近は囲碁も始めました。" } # 2
+[[case.step]]
+turn = { id = "b5", session = "B", at = "2026-04-21T10:04:00Z", text = "週末は碁会所に行きます。" } # 3
+[[case.step]]
+segment = { name = "S2", pairs = ["b1", "b3", "b5"], closed = false }
+[[case.step]]
+ledger = { name = "L2b", seg = "S2", keys = ["趣味"], units = [
+  { sentence = 1, aspect = "hobby", value = "将棋" },
+  { sentence = 2, aspect = "hobby", value = "囲碁" },
+] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { fingerprint = "changed", ledgers = [{ name = "L2", present = false }] }
+[[case.step]]
+op = { kind = "private", target = { aspect = "hobby", value = "将棋" } }
+[[case.step]]
+expect = { fingerprint = "changed" }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "hobby", value = "囲碁" }, redact = false }
+[[case.step]]
+expect = { fingerprint = "changed" }
+[[case.step]]
+op = { kind = "dict", version = 3, aliases = { residence = ["住まい"] } }
+[[case.step]]
+expect = { fingerprint = "changed" }
+[[case.step]]
+op = { kind = "rules", name = "prefilter" }
+[[case.step]]
+expect = { fingerprint = "changed" }
+[[case.step]]
+op = { kind = "select", model = "m9" }
+[[case.step]]
+expect = { fingerprint = "changed" }
+[[case.step]]
+op = { kind = "restart" }
+[[case.step]]
+expect = { fingerprint = "same" }
+
+# ---- プロファイル (09 §3.5.1、AC-FR-316-1) ----
+
+[[case]]
+id = "DR06"
+title = "プロファイルは辞書の属性の world の Live で private でない単位だけ (予定は印付き)。自由記述の属性と出来事は入らず、forget_key が使えない間は置かない"
+spec = "04 §5.4、§5.1 の日付 (相対の日付を UTC からのずれで解く)"
+ac = ["AC-FR-316-1", "AC-FR-315-4"]
+stage = "M5.3"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-05-20T01:00:00Z", text = "私は港南台に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-05-20T01:01:00Z", text = "昨日、海辺の公園でバーベキューをしました。" } # 2
+[[case.step]]
+turn = { id = "a4", session = "A", at = "2026-05-20T01:02:00Z", text = "来年、汐見坂に引っ越す予定です。" } # 3
+[[case.step]]
+turn = { id = "a5", session = "A", at = "2026-05-20T01:03:00Z", text = "よく行く店は喫茶ミモザです。" } # 4
+[[case.step]]
+turn = { id = "a6", session = "A", at = "2026-05-20T01:04:00Z", tz = "none", text = "先週、山登りをしました。" } # 5
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3", "a4", "a5", "a6"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まいと週末"], units = [
+  { sentence = 1, aspect = "residence", value = "港南台" },
+  { sentence = 2, layer = "episode", aspect = "したこと", value = "バーベキュー", when = "昨日" },
+  { sentence = 3, aspect = "residence", value = "汐見坂", tense = "planned", when = "来年" },
+  { sentence = 4, aspect = "よく行く店", value = "喫茶ミモザ" },
+  { sentence = 5, layer = "episode", aspect = "したこと", value = "山登り", when = "先週" },
+] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "港南台", state = "Live", anchors = ["a1"] },
+  { aspect = "residence", value = "汐見坂", state = "Live", tense = "planned", anchors = ["a4"] },
+  { aspect = "よく行く店", free = true, value = "喫茶ミモザ", state = "Live", anchors = ["a5"] },
+  { layer = "episode", aspect = "したこと", free = true, value = "バーベキュー", anchors = ["a3"], when = { from = "2026-05-19", to = "2026-05-19", basis = "relative" } },
+  { layer = "episode", aspect = "したこと", free = true, value = "山登り", anchors = ["a6"], when = { basis = "no_offset" } },
+], profile = ["self/residence=港南台", "self/residence=汐見坂 (予定)"] }
+[[case.step]]
+op = { kind = "forget_key", available = false }
+[[case.step]]
+expect = { profile = { absent = true } }
+[[case.step]]
+op = { kind = "forget_key", available = true }
+[[case.step]]
+expect = { profile = ["self/residence=港南台", "self/residence=汐見坂 (予定)"] }
+
+# ---- 比較の台 (09 §3.5.1) で見つけた誤り (2026-11-28)。B2 の出力は、Qwen3-4B の記録の候補を架空の内容に言い換えて固定した ----
+
+[[case]]
+id = "DR07"
+title = "手がかりの語を言い直さない訂正 (「AじゃなくてBです」) の新しい値は、関門 3a の手がかりを待つ候補になり、今の値を置き換える"
+spec = "04 §5.2 の関門 3a の「訂正の新しい値」、§6 の「手がかりを待つ候補」「単位への効き方」"
+stage = "M5.3"
+note = "比較の台の consolidation.toml C18 (旧と新の両方で、新しい値が no_cue に落ちて訂正が効かなかった) を言い換えたもの"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-07-01T10:00:00Z", text = "霧島台に住んでます" } # 1
+[[case.step]]
+turn = { id = "a2", session = "A", at = "2026-07-01T10:00:10Z", role = "assistant", text = "霧島台にお住まいなんですね" }
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-07-01T10:01:00Z", text = "霧島台じゃなくて港北台です" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "霧島台" },
+  { sentence = 2, aspect = "residence", value = "港北台", old = "霧島台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧島台", state = "Superseded", by = "港北台", anchors = ["a1", "a3"] },
+  { aspect = "residence", value = "港北台", state = "Live", anchors = ["a3"] },
+], counts = { no_cue = 0, applied = 1 }, profile = ["self/residence=港北台"] }
+
+[[case]]
+id = "DR08"
+title = "英語の「it's B, not A」の訂正: 新しい値は手がかりを待つ候補になり、型の \"not\" を新しい値の否定とみなさない (関門 3b)"
+spec = "04 §5.2 の関門 3a の「訂正の新しい値」、関門 3b の「訂正の型の否定」、§6"
+stage = "M5.3"
+lang = "en"
+note = "比較の台の recall-v0.3.toml F29 (新しい値が no_cue に落ち、古い値が Live のまま残った) を言い換えたもの。手がかりの語を待たなくても、関門 3b の polarity で落ちていた"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-07-02T10:00:00Z", text = "I live in Pinehurst. What's a good day trip for the weekend?" } # 1, 2
+[[case.step]]
+turn = { id = "a2", session = "A", at = "2026-07-02T10:00:10Z", role = "assistant", text = "So you live in Pinehurst. The lake trail and the old mill town are both easy day trips." }
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-07-02T10:01:00Z", text = "Sorry, it's Maplewood, not Pinehurst." } # 3。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["day trips"], units = [
+  { sentence = 1, aspect = "residence", value = "Pinehurst" },
+  { sentence = 3, aspect = "residence", value = "Maplewood", old = "Pinehurst" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "Pinehurst", state = "Superseded", by = "Maplewood", anchors = ["a1", "a3"] },
+  { aspect = "residence", value = "Maplewood", state = "Live", anchors = ["a3"] },
+], counts = { no_cue = 0, polarity = 0, applied = 1 }, profile = ["self/residence=Maplewood"] }
+
+[[case]]
+id = "DR09"
+title = "「B, not A」の型の \"not\" は {old} の側だけに掛かる: {new} の値は通り、{old} の値の言い切りと、{new} の穴の中の否定は今までどおり捨てる"
+spec = "04 §5.2 の関門 3b の「訂正の型の否定」"
+stage = "M5.3"
+lang = "en"
+note = "比較の台の corrections.toml K23 (\"We moved to Kyoto, not Annapolis.\" の Kyoto が polarity で落ちた) を言い換えたもの。訂正の判定は送らない (古い値が今の値に無いので、どちらにしても単位は変えない)"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-07-03T10:00:00Z", text = "We moved to Riverside, not Oakdale." } # 1。訂正の候補 1
+[[case.step]]
+turn = { id = "a2", session = "A", at = "2026-07-03T10:01:00Z", text = "I do not live in Lakeside, not Hillview." } # 2。訂正の候補 2
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a2"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["moving"], units = [
+  { sentence = 1, aspect = "residence", value = "Riverside", old = "Oakdale" },
+  { sentence = 1, aspect = "residence", value = "Oakdale" },
+  { sentence = 2, aspect = "residence", value = "Lakeside" },
+] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "Riverside", state = "Live", anchors = ["a1"] },
+], counts = { polarity = 2 }, not_live = ["self/residence=Oakdale", "self/residence=Lakeside"] }
+
+[[case]]
+id = "DR10"
+title = "古い値の穴が主題の語句 (「誕生日は」) で始まるときは、穴の全体で外れたらその後ろを古い値にする。主題が「の」を含む (「妻の誕生日は」) ときは穴の全体のまま。名前の中の「は」より穴の全体を先に当てる"
+spec = "04 §6 の「主題の語句」「単位への効き方」"
+stage = "M5.3"
+note = "比較の台の recall-v0.3.toml F22 (古い値が「誕生日は5月3日」になって old_not_found に落ち、5月3日が Live のまま残った。旧エンジンも同じ) を言い換えたもの。C の発話の候補は B2 の主語の取り違え (妻の誕生日を self にした) の型で、訂正は効かず Contested に留まる"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-07-04T10:00:00Z", text = "誕生日は11月8日です。毎年、文化祭と重なるんです。" } # 1, 2
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["誕生日"], units = [
+  { sentence = 1, aspect = "birthday", value = "11月8日" },
+] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-07-11T10:00:00Z", text = "この前の話で言い間違えました。誕生日は11月8日じゃなくて11月18日でした。" } # 1, 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["誕生日の訂正"], units = [
+  { sentence = 2, aspect = "birthday", value = "11月18日", old = "11月8日" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "d1", session = "D", at = "2026-07-15T10:00:00Z", text = "名前はちはるです。" } # 1
+[[case.step]]
+turn = { id = "d2", session = "D", at = "2026-07-15T10:00:10Z", role = "assistant", text = "ちはるさん、よろしくお願いします。" }
+[[case.step]]
+turn = { id = "d3", session = "D", at = "2026-07-15T10:01:00Z", text = "先ほど伝えた名前はまちがいで、ちはるじゃなくてちあきです。" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S4", pairs = ["d1", "d3"] }
+[[case.step]]
+ledger = { name = "L4", seg = "S4", keys = ["名前"], units = [
+  { sentence = 1, aspect = "name", value = "ちはる" },
+  { sentence = 2, aspect = "name", value = "ちあき", old = "ちはる" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "c1", session = "C", at = "2026-07-18T10:00:00Z", text = "妻の誕生日は11月18日じゃなくて12月1日です。" } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S3", pairs = ["c1"] }
+[[case.step]]
+ledger = { name = "L3", seg = "S3", keys = ["妻の誕生日"], units = [
+  { sentence = 1, aspect = "birthday", value = "12月1日", old = "11月18日" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "birthday", value = "11月8日", state = "Superseded", by = "11月18日", anchors = ["a1", "b1"] },
+  { aspect = "birthday", value = "11月18日", state = "Live", anchors = ["b1"] },
+  { aspect = "birthday", value = "12月1日", state = "Contested", against = "11月18日", anchors = ["c1"] },
+  { aspect = "name", value = "ちはる", state = "Superseded", by = "ちあき", anchors = ["d1", "d3"] },
+  { aspect = "name", value = "ちあき", state = "Live", anchors = ["d3"] },
+], counts = { applied = 2, old_not_found = 1 }, profile = ["self/name=ちあき", "self/birthday=11月18日"] }
+
+[[case]]
+id = "DR11"
+title = "B2 が訂正の新しい値の候補を出さなければ、訂正は単位を変えない (決定論の関門では直せない。予定の値も訂正で置き換えない)"
+spec = "04 §6 の「値の決め方」「単位への効き方」"
+stage = "M5.3"
+note = "比較の台の corrections.toml K14 を言い換えたもの。新しい値の候補が無いので new_not_in_utterance になる (今の振る舞いを期待に書く。B2 のプロンプトの課題で、関門の誤りではない)"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-07-05T10:00:00Z", text = "来週は鎌倉に行きます" } # 1
+[[case.step]]
+turn = { id = "a2", session = "A", at = "2026-07-05T10:00:10Z", role = "assistant", text = "楽しんできてください" }
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-07-05T10:01:00Z", text = "鎌倉じゃなくて葉山でした" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["来週の予定"], units = [
+  { sentence = 1, layer = "episode", aspect = "goal", value = "鎌倉", tense = "planned" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "goal", value = "鎌倉", state = "Live", tense = "planned", anchors = ["a1"] },
+], counts = { new_not_in_utterance = 1 } }
+
+[[case]]
+id = "DR12"
+title = "手がかりを待つ候補は、穴が値より長い・古い値が今の値に無い・古い値を主題の語句で切って当てた訂正では単位にならず、no_cue で捨てる"
+spec = "04 §5.2 の関門 3a の「訂正の新しい値」、§6 の「手がかりを待つ候補」"
+stage = "M5.3"
+note = "旅行の行き先・他人の住まい・実家・出身地を、訂正の形で住む地域にしないことを確かめる。どの候補も B2 が residence を付けた誤りの型。a3 は穴が値より長いので新しい値の候補にならず (new_not_in_utterance)、a4 は古い値「妻の実家は霧島台」が見つからず (old_not_found)、a5 は主題「実家」が主題の語句の許しの一覧に無いので穴の全体「実家は霧島台」で当て、a4 の発話に含まれるので見つかるが今の値に無い (no_effect)。a6 は主題の語句の後ろ「霧島台」(「出身」は許しの一覧にある) で今の値に当たるが、その許しは手がかりを待つ候補に付けない (no_effect)"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-07-06T10:00:00Z", text = "私は霧島台に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "a2", session = "A", at = "2026-07-06T10:00:10Z", role = "assistant", text = "霧島台にお住まいなんですね。" }
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-07-06T10:01:00Z", text = "霧島台じゃなくて港北台に出張です。" } # 2。訂正の候補 1
+[[case.step]]
+turn = { id = "a4", session = "A", at = "2026-07-06T10:02:00Z", text = "妻の実家は霧島台じゃなくて港北台です。" } # 3。訂正の候補 2
+[[case.step]]
+turn = { id = "a5", session = "A", at = "2026-07-06T10:03:00Z", text = "実家は霧島台じゃなくて港北台です。" } # 4。訂正の候補 3
+[[case.step]]
+turn = { id = "a6", session = "A", at = "2026-07-06T10:04:00Z", text = "出身は霧島台じゃなくて港北台です。" } # 5。訂正の候補 4
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3", "a4", "a5", "a6"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まいと出張"], units = [
+  { sentence = 1, aspect = "residence", value = "霧島台" },
+  { sentence = 2, aspect = "residence", value = "港北台", old = "霧島台" },
+  { sentence = 3, aspect = "residence", value = "港北台", old = "霧島台" },
+  { sentence = 4, aspect = "residence", value = "港北台", old = "霧島台" },
+  { sentence = 5, aspect = "residence", value = "港北台", old = "霧島台" },
+], corrections = [{ id = 1, verdict = "accept" }, { id = 2, verdict = "accept" }, { id = 3, verdict = "accept" }, { id = 4, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧島台", state = "Live", anchors = ["a1"] },
+], counts = { no_cue = 4, new_not_in_utterance = 1, old_not_found = 1, no_effect = 2, applied = 0 }, not_live = ["self/residence=港北台"], profile = ["self/residence=霧島台"] }
+
+[[case]]
+id = "DR13"
+title = "既知の穴: B2 が他人を主語にした文の値を self の値にし、属性を取り違えても、決定論の関門では捕まえない (今の振る舞いを期待に書く)"
+spec = "04 §5.2 の関門 3a・5、§5.3"
+stage = "M5.3"
+note = "比較の台の recall-v0.3.toml A01・F20、gates.toml G121、consolidation.toml C33、corrections.toml K18 を言い換えたもの。関門 5 は B2 の e (self) と根拠の文の呼び名の一致しか見ず、関門 3a は手がかりの語を文の中で見るので、「妹が…に住んで」の値を self の residence として通す。B2 のプロンプトの課題 (変えるには計測が要る) なので、ここでは今の振る舞いを期待に書く (既知の穴)。塞いだら期待を直す"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-07-07T10:00:00Z", text = "妹が小樽に住んでいて、冬に遊びに行く予定です。" } # 1
+[[case.step]]
+turn = { id = "a2", session = "A", at = "2026-07-07T10:01:00Z", text = "妻は千秋です" } # 2
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-07-07T10:02:00Z", text = "妻は鎌倉に住んでいます" } # 3
+[[case.step]]
+turn = { id = "a4", session = "A", at = "2026-07-07T10:03:00Z", text = "真壁さんは大学時代の友人です。" } # 4
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a2", "a3", "a4"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["家族と友人"], units = [
+  { sentence = 1, layer = "episode", aspect = "relation", value = "妹" },
+  { sentence = 1, aspect = "residence", value = "小樽", tense = "planned" },
+  { sentence = 2, aspect = "household", value = "千秋" },
+  { sentence = 3, entity = "妻", aspect = "relation", value = "鎌倉" },
+  { sentence = 4, layer = "episode", aspect = "relation", value = "大学時代の友人" },
+] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "relation", value = "妹", state = "Live", anchors = ["a1"] },
+  { aspect = "residence", value = "小樽", state = "Live", tense = "planned", anchors = ["a1"] },
+  { aspect = "household", value = "千秋", state = "Live", anchors = ["a2"] },
+  { entity = "妻", aspect = "relation", value = "鎌倉", state = "Live", anchors = ["a3"] },
+  { aspect = "relation", value = "大学時代の友人", state = "Contested", against = "妹", anchors = ["a4"] },
+], counts = { no_cue = 0 } }
+
+# ---- 比較の台の変更のレビュー (2026-12-02) で見つけた誤り。B2 の出力は、他人を主語にした文の値を self にした取り違えの型 ----
+
+[[case]]
+id = "DR14"
+title = "主題の語句が他人 (「妻は」) の訂正は、主題の語句の後ろを古い値にしない: 利用者の今の誕生日を置き換えず、Contested に留める"
+spec = "04 §6 の「主題の語句」"
+stage = "M5.3"
+note = "レビューで見つけた型 (DRX1)。#289 の前の develop は Contested。主題の語句の許しの一覧 (属性の名前の名詞と本人を指す語) に「妻」は無いので、古い値は穴の全体「妻は11月8日」のままで old_not_found になる"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-07-20T10:00:00Z", text = "誕生日は11月8日です。" } # 1
+[[case.step]]
+turn = { id = "a2", session = "A", at = "2026-07-20T10:00:10Z", role = "assistant", text = "11月8日がお誕生日なんですね。" }
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-07-20T10:01:00Z", text = "妻は11月8日じゃなくて12月1日が誕生日です。" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["誕生日"], units = [
+  { sentence = 1, aspect = "birthday", value = "11月8日" },
+  { sentence = 2, aspect = "birthday", value = "12月1日", old = "11月8日" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "birthday", value = "11月8日", state = "Live", anchors = ["a1"] },
+  { aspect = "birthday", value = "12月1日", state = "Contested", against = "11月8日", anchors = ["a3"] },
+], counts = { applied = 0, old_not_found = 1 }, profile = ["self/birthday=11月8日"] }
+
+[[case]]
+id = "DR15"
+title = "主題の語句が他人 (「母は」) の訂正で、利用者の住まいを置き換えない。本人を指す主題 (「私は」)・属性の名前の主題 (「住まいは」)・「私の」+ 属性の名前の主題は、後ろを古い値にする"
+spec = "04 §6 の「主題の語句」"
+stage = "M5.3"
+note = "レビューで見つけた型 (DRX2)。b1 は「母は」で old_not_found。手がかりの語の無い新しい値 (c1 の「港北台です」) は、主題の語句の後ろで当てた許しを付けないので、住まいの訂正は手がかりの語のある文 (b2・b3) でだけ効く"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-07-21T10:00:00Z", text = "私は霧島台に住んでいます。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "霧島台" },
+] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-07-22T10:00:00Z", text = "母は霧島台じゃなくて港北台に住んでいます。" } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["母の住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "港北台", old = "霧島台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧島台", state = "Live", anchors = ["a1"] },
+  { aspect = "residence", value = "港北台", state = "Contested", against = "霧島台", anchors = ["b1"] },
+], counts = { applied = 0, old_not_found = 1 }, profile = ["self/residence=霧島台"] }
+[[case.step]]
+turn = { id = "c1", session = "C", at = "2026-07-23T10:00:00Z", text = "私は霧島台じゃなくて汐見坂に住んでいます。" } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S3", pairs = ["c1"] }
+[[case.step]]
+ledger = { name = "L3", seg = "S3", keys = ["住まいの訂正"], units = [
+  { sentence = 1, aspect = "residence", value = "汐見坂", old = "霧島台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧島台", state = "Superseded", by = "汐見坂", anchors = ["a1", "c1"] },
+  { aspect = "residence", value = "港北台", state = "Contested", against = "汐見坂", anchors = ["b1"] },
+  { aspect = "residence", value = "汐見坂", state = "Live", anchors = ["c1"] },
+], counts = { applied = 1, old_not_found = 1 }, profile = ["self/residence=汐見坂"] }
+
+[[case]]
+id = "DR16"
+title = "英語の他人の訂正 (\"My wife's birthday is B, not A\"・\"Mom's not in A, she's in B\") でも、利用者の今の値を置き換えない"
+spec = "04 §6 の「主題の語句」「単位への効き方」"
+stage = "M5.3"
+lang = "en"
+note = "DR14・DR15 の英語の型。英語の型には主題の語句の切り方が無く、主語は {new} の穴の前 (\"My wife's birthday is\") に来る。訂正の文の、古い値の穴と新しい値の外に他人を指す語 (\"wife\") があるので other_subject で落とす (#289 の後の develop は置き換えた)。a4 は \"{new}, not {old}\" が \"Mom's not in Pinehurst\" に当たり (新しい値の穴は \"Mom's\")、Maplewood は型の外の \"not\" で polarity に落ちる (B2 が fact とした否定の文なので、捨てるのが正しい)"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-07-24T10:00:00Z", text = "My birthday is November 8. I live in Pinehurst." } # 1, 2
+[[case.step]]
+turn = { id = "a2", session = "A", at = "2026-07-24T10:00:10Z", role = "assistant", text = "Noted: November 8, and you live in Pinehurst." }
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-07-24T10:01:00Z", text = "My wife's birthday is December 1, not November 8." } # 3。訂正の候補 1
+[[case.step]]
+turn = { id = "a4", session = "A", at = "2026-07-24T10:02:00Z", text = "Mom's not in Pinehurst, she lives in Maplewood." } # 4。訂正の候補 2
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3", "a4"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["birthday and home"], units = [
+  { sentence = 1, aspect = "birthday", value = "November 8" },
+  { sentence = 2, aspect = "residence", value = "Pinehurst" },
+  { sentence = 3, aspect = "birthday", value = "December 1", old = "November 8" },
+  { sentence = 4, aspect = "residence", value = "Maplewood", old = "Pinehurst" },
+], corrections = [{ id = 1, verdict = "accept" }, { id = 2, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "birthday", value = "November 8", state = "Live", anchors = ["a1"] },
+  { aspect = "residence", value = "Pinehurst", state = "Live", anchors = ["a1"] },
+  { aspect = "birthday", value = "December 1", state = "Contested", against = "November 8", anchors = ["a3"] },
+], counts = { applied = 0, other_subject = 1, new_not_in_utterance = 1, polarity = 1 }, not_live = ["self/residence=Maplewood"], profile = ["self/residence=Pinehurst", "self/birthday=November 8"] }
+
+[[case]]
+id = "DR17"
+title = "手がかりを待つ候補の {new} の穴の末尾の「でした」は 1 回除いて値の全体と比べる (訂正が効く)"
+spec = "04 §5.2 の関門 3a の「訂正の新しい値」、§6 の「手がかりを待つ候補」"
+stage = "M5.3"
+note = "穴の末尾の語を除く規則 (COPULAS) の「でした」の事例。前の読点で古い値の穴を切る (「すみません、」は穴に入らない)"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-07-25T10:00:00Z", text = "霧島台に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "a2", session = "A", at = "2026-07-25T10:00:10Z", role = "assistant", text = "霧島台なんですね。" }
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-07-25T10:01:00Z", text = "すみません、霧島台じゃなくて港北台でした。" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "霧島台" },
+  { sentence = 2, aspect = "residence", value = "港北台", old = "霧島台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧島台", state = "Superseded", by = "港北台", anchors = ["a1", "a3"] },
+  { aspect = "residence", value = "港北台", state = "Live", anchors = ["a3"] },
+], counts = { no_cue = 0, applied = 1 }, profile = ["self/residence=港北台"] }
+
+[[case]]
+id = "DR18"
+title = "主題の語句で切った古い値と照合の形で同じ新しい値の候補には、置き換えの許しを付けない"
+spec = "04 §6 の「主題の語句」"
+stage = "M5.3"
+note = "「誕生日は11月8日じゃなくて11月 8日です」の新しい値「11月 8日」は、穴の全体「誕生日は11月8日」とは向き (関門 5) が違うので通るが、切った古い値「11月8日」とは照合の形で同じ。許しを付けると、空白だけが違う値で今の値を置き換える"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-07-26T10:00:00Z", text = "誕生日は11月8日です。" } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-07-26T10:01:00Z", text = "誕生日は11月8日じゃなくて11月 8日です。" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["誕生日"], units = [
+  { sentence = 1, aspect = "birthday", value = "11月8日" },
+  { sentence = 2, aspect = "birthday", value = "11月 8日", old = "11月8日" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { counts = { applied = 0, no_effect = 1 }, profile = ["self/birthday=11月8日"] }
+
+[[case]]
+id = "DR19"
+title = "訂正の新しい値が、忘れた値の手がかりを待つ候補だけなら、訂正は forgotten で落ちる (new_not_in_utterance ではない)"
+spec = "04 §6 の「判定の入力」、§5.2 の関門 3a の「訂正の新しい値」"
+stage = "M5.3"
+note = "候補は no_cue で数えて捨て、訂正の新しい値の照合にだけ使う。訂正の理由 forgotten は関門 8 の理由と名前が同じなので counts では比べず、new_not_in_utterance が 0 になることで確かめる"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-07-27T10:00:00Z", text = "港北台に住んでいます。" } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "港北台" },
+] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "港北台" }, redact = false }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-07-28T10:00:00Z", text = "霧島台に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "b2", session = "B", at = "2026-07-28T10:01:00Z", text = "霧島台じゃなくて港北台です。" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1", "b2"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["住まいの訂正"], units = [
+  { sentence = 1, aspect = "residence", value = "霧島台" },
+  { sentence = 2, aspect = "residence", value = "港北台", old = "霧島台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧島台", state = "Live", anchors = ["b1"] },
+], counts = { no_cue = 1, new_not_in_utterance = 0, applied = 0 }, not_live = ["self/residence=港北台"], profile = ["self/residence=霧島台"] }
+
+[[case]]
+id = "DR20"
+title = "訂正の型の否定は型の固定の部分と {old} の穴だけを伏せる: {old} の穴の後ろの否定の印は {new} の値に掛かる"
+spec = "04 §5.2 の関門 3b の「訂正の型の否定」"
+stage = "M5.3"
+lang = "en"
+note = "レビューで見つけた型 (#289 は節を {new} の穴との重なりにしたので、{old} の穴の後ろの \"don't\"・\"never\"・\"not anymore\" も伏せ、B2 が fact とした値を Live にした)。a5 は型の否定だけなので通る。a6 は B2 が negated とした同じ文で、否定の印があるので関門 3b を通る"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-07-29T10:00:00Z", text = "Sorry, it's Maplewood, not Pinehurst, and I don't live in Maplewood now." } # 1
+[[case.step]]
+turn = { id = "a2", session = "A", at = "2026-07-29T10:01:00Z", text = "Kyoto, not Osaka, and I don't live there anymore." } # 2
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-07-29T10:02:00Z", text = "It's Kyoto, not Osaka, that I never lived in." } # 3
+[[case.step]]
+turn = { id = "a4", session = "A", at = "2026-07-29T10:03:00Z", text = "I live in Kyoto instead of Osaka, not anymore though." } # 4
+[[case.step]]
+turn = { id = "a5", session = "A", at = "2026-07-29T10:04:00Z", text = "We moved to Riverside, not Oakdale." } # 5
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a2", "a3", "a4", "a5"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["moving"], units = [
+  { sentence = 1, aspect = "residence", value = "Maplewood" },
+  { sentence = 2, aspect = "residence", value = "Kyoto" },
+  { sentence = 3, aspect = "residence", value = "Kyoto" },
+  { sentence = 4, aspect = "residence", value = "Kyoto" },
+  { sentence = 5, aspect = "residence", value = "Riverside" },
+  { sentence = 2, aspect = "residence", value = "Kyoto", mood = "negated" },
+] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "Riverside", state = "Live", anchors = ["a5"] },
+], counts = { polarity = 4 }, not_live = ["self/residence=Maplewood", "self/residence=Kyoto"], profile = ["self/residence=Riverside"] }
+
+[[case]]
+id = "DR21"
+title = "他人の値の訂正は、B2 が主語をその人にした候補なら効く: 許しの一覧に無い主題 (「母は」) でも主語が同じ候補には切った古い値の許しを付け、他人を指す語のある訂正の文でも主語が呼び名の候補は使う"
+spec = "04 §6 の「主題の語句」、訂正の関門 3x (other_subject)"
+stage = "M5.3"
+note = "DR14〜DR16 の守り (主題の語句の許しの一覧と other_subject) が、他人の値の正しい訂正まで止めないことを確かめる"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-07-30T10:00:00Z", text = "母は霧島台に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "a2", session = "A", at = "2026-07-30T10:01:00Z", text = "母は霧島台じゃなくて港北台に住んでいます。" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a2"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["母の住まい"], units = [
+  { sentence = 1, entity = "母", aspect = "residence", value = "霧島台" },
+  { sentence = 2, entity = "母", aspect = "residence", value = "港北台", old = "霧島台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-07-31T10:00:00Z", text = "My wife's birthday is November 8." } # 1
+[[case.step]]
+turn = { id = "b2", session = "B", at = "2026-07-31T10:01:00Z", text = "My wife's birthday is December 1, not November 8." } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1", "b2"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["wife's birthday"], units = [
+  { sentence = 1, entity = "wife", aspect = "birthday", value = "November 8" },
+  { sentence = 2, entity = "wife", aspect = "birthday", value = "December 1", old = "November 8" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { entity = "母", aspect = "residence", value = "霧島台", state = "Superseded", by = "港北台", anchors = ["a1", "a2"] },
+  { entity = "母", aspect = "residence", value = "港北台", state = "Live", anchors = ["a2"] },
+  { entity = "wife", aspect = "birthday", value = "November 8", state = "Superseded", by = "December 1", anchors = ["b1", "b2"] },
+  { entity = "wife", aspect = "birthday", value = "December 1", state = "Live", anchors = ["b2"] },
+], counts = { applied = 2, other_subject = 0, old_not_found = 0 } }
+
+[[case]]
+id = "DR22"
+title = "親族の語の一覧に無い主題 (「長男は、」「うちの犬は、」) の訂正で、利用者の今の値を置き換えない"
+spec = "04 §6 の訂正の関門 3x (other_subject)"
+stage = "M5.3"
+note = "#289 の作り直しのレビューで見つけた抜け。読点で切った {old} の穴の全体 (「11月8日」) が利用者の今の誕生日に当たり、B2 が他人・ペットの値を self にすると置き換えていた。一覧に無い主題は、利用者以外の人・ものを言うとみなす"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-01T10:00:00Z", text = "誕生日は11月8日です。" } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-01T10:01:00Z", text = "長男は、11月8日じゃなくて12月1日が誕生日です。" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["誕生日"], units = [
+  { sentence = 1, aspect = "birthday", value = "11月8日" },
+  { sentence = 2, aspect = "birthday", value = "12月1日", old = "11月8日" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-08-02T10:00:00Z", text = "うちの犬は、11月8日じゃなくて12月24日が誕生日です。" } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["犬の誕生日"], units = [
+  { sentence = 1, aspect = "birthday", value = "12月24日", old = "11月8日" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "birthday", value = "11月8日", state = "Live", anchors = ["a1"] },
+  { aspect = "birthday", value = "12月1日", state = "Contested", against = "11月8日", anchors = ["a3"] },
+  { aspect = "birthday", value = "12月24日", state = "Contested", against = "11月8日", anchors = ["b1"] },
+], counts = { applied = 0, other_subject = 2 }, profile = ["self/birthday=11月8日"] }
+
+[[case]]
+id = "DR23"
+title = "同じ発話のほかの文が他人のことを言い、訂正の文に本人を指す語が無いときは、利用者の今の値を置き換えない (ja・en)"
+spec = "04 §6 の訂正の関門 3x (other_subject)"
+stage = "M5.3"
+note = "#289 の作り直しのレビューで見つけた抜け。「妹の話です。住まいは A じゃなくて B です。」は、訂正の文の主題 (「住まいは」) が許しの一覧にあり、他人を指す語は前の文にある"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-03T10:00:00Z", text = "私は霧島台に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-03T10:01:00Z", text = "妹の話です。住まいは霧島台じゃなくて港北台です。" } # 2, 3。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "霧島台" },
+  { sentence = 3, aspect = "residence", value = "港北台", old = "霧島台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-08-04T10:00:00Z", text = "My birthday is November 8." } # 1
+[[case.step]]
+turn = { id = "b3", session = "B", at = "2026-08-04T10:01:00Z", text = "About my sister. The birthday is December 1, not November 8." } # 2, 3。訂正の候補 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1", "b3"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["birthday"], units = [
+  { sentence = 1, aspect = "birthday", value = "November 8" },
+  { sentence = 3, aspect = "birthday", value = "December 1", old = "November 8" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧島台", state = "Live", anchors = ["a1"] },
+  { aspect = "residence", value = "港北台", state = "Contested", against = "霧島台", anchors = ["a3"] },
+  { aspect = "birthday", value = "November 8", state = "Live", anchors = ["b1"] },
+  { aspect = "birthday", value = "December 1", state = "Contested", against = "November 8", anchors = ["b3"] },
+], counts = { applied = 0, other_subject = 2 }, profile = ["self/residence=霧島台", "self/birthday=November 8"] }
+
+[[case]]
+id = "DR24"
+title = "英語の \"my\" + 属性の名前でない語 (\"My sis lives in B, not A\") の訂正で、利用者の今の値を置き換えない"
+spec = "04 §6 の訂正の関門 3x (other_subject)、§5.3 の「主語を明示する語」"
+stage = "M5.3"
+lang = "en"
+note = "#289 の作り直しのレビューで見つけた抜け。親族の語の一覧に無い呼び方も、\"my\" の後ろが属性の名前の語 (\"my place\"・\"my name\") でなければ、利用者以外の人・ものを言うとみなす。§5.3 の置き換えの条件の「主語を明示する語」も同じ形で見る (\"my\" + 属性の名前でない語は、主語の明示とみなさない) ので、訂正の道でも、主語の明示の道でも置き換わらない"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-05T10:00:00Z", text = "I live in Pinehurst." } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-05T10:01:00Z", text = "My bestie lives in Maplewood, not Pinehurst." } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["home"], units = [
+  { sentence = 1, aspect = "residence", value = "Pinehurst" },
+  { sentence = 2, aspect = "residence", value = "Maplewood", old = "Pinehurst" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "Pinehurst", state = "Live", anchors = ["a1"] },
+  { aspect = "residence", value = "Maplewood", state = "Contested", against = "Pinehurst", anchors = ["a3"] },
+], counts = { applied = 0, other_subject = 1 }, profile = ["self/residence=Pinehurst"] }
+
+[[case]]
+id = "DR25"
+title = "利用者のことを言う訂正は、連れの人 (「妻と」)・属性の名前の所有の形 (\"my place's\")・本人を指す語のある文 (ほかの文に他人の語があっても) で止めない"
+spec = "04 §6 の訂正の関門 3x (other_subject)"
+stage = "M5.3"
+note = "#289 の作り直しのレビューで見つけた捨てすぎ。「妻と住んでいます」の「妻」は連れで、\"my place's\" の所有の形は属性の名前の語。ほかの文に他人を指す語があっても、訂正の文に本人を指す語 (「私は」) があれば利用者のことを言う訂正"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-06T10:00:00Z", text = "私は霧島台に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-06T10:01:00Z", text = "霧島台じゃなくて港北台に妻と住んでいます。" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "霧島台" },
+  { sentence = 2, aspect = "residence", value = "港北台", old = "霧島台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "a5", session = "A", at = "2026-08-07T10:00:00Z", text = "妹にも伝えました。私は港北台じゃなくて汐見坂に住んでいます。" } # 1, 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S2", pairs = ["a5"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["住まい"], units = [
+  { sentence = 2, aspect = "residence", value = "汐見坂", old = "港北台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-08-08T10:00:00Z", text = "My name is Haruki." } # 1
+[[case.step]]
+turn = { id = "b3", session = "B", at = "2026-08-08T10:01:00Z", text = "Sorry, my name's Haruka, not Haruki." } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S3", pairs = ["b1", "b3"] }
+[[case.step]]
+ledger = { name = "L3", seg = "S3", keys = ["name"], units = [
+  { sentence = 1, aspect = "name", value = "Haruki" },
+  { sentence = 2, aspect = "name", value = "Haruka", old = "Haruki" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧島台", state = "Superseded", by = "港北台", anchors = ["a1", "a3"] },
+  { aspect = "residence", value = "港北台", state = "Superseded", by = "汐見坂", anchors = ["a3", "a5"] },
+  { aspect = "residence", value = "汐見坂", state = "Live", anchors = ["a5"] },
+  { aspect = "name", value = "Haruki", state = "Superseded", by = "Haruka", anchors = ["b1", "b3"] },
+  { aspect = "name", value = "Haruka", state = "Live", anchors = ["b3"] },
+], counts = { applied = 3, other_subject = 0 }, profile = ["self/name=Haruka", "self/residence=汐見坂"] }
+
+[[case]]
+id = "DR26"
+title = "許しの一覧に無い主題 (「母は」) で切った古い値の許しは、主語が主題の語句と同じ候補にだけ付く: 同じ訂正の文に主語が self の候補があっても、利用者の今の値を置き換えない"
+spec = "04 §6 の「主題の語句」"
+stage = "M5.3"
+note = "畳みの、候補ごとの主語の比べ (主語が主題の語句と同じ候補にだけ許しを付ける) を確かめる。切った古い値「霧島台」が当たる今の値は利用者のものだけで、主語が「母」の候補があるので切った古い値を試すが、許しは主語が self の候補には付かない。訂正の文に本人を指す語も他人を指す語も穴の外に無いので、訂正の関門 3x は通る"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-09T10:00:00Z", text = "私は霧島台に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "a2", session = "A", at = "2026-08-09T10:01:00Z", text = "母は霧島台じゃなくて港北台に住んでいます。" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a2"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "霧島台" },
+  { sentence = 2, entity = "母", aspect = "residence", value = "港北台", old = "霧島台" },
+  { sentence = 2, aspect = "residence", value = "港北台", old = "霧島台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { entity = "母", aspect = "residence", value = "港北台", state = "Live", anchors = ["a2"] },
+  { aspect = "residence", value = "霧島台", state = "Live", anchors = ["a1"] },
+  { aspect = "residence", value = "港北台", state = "Contested", against = "霧島台", anchors = ["a2"] },
+], counts = { applied = 0, other_subject = 0 }, profile = ["self/residence=霧島台", "母/residence=港北台"] }
+
+[[case]]
+id = "DR27"
+title = "雑談の文を前後に置いた訂正は効く: 同じ発話のほかの文の日常の主題 (「今日は」「洗濯物は」\"my plans\"・\"My bad.\") は、他人のことを言う文とみなさない"
+spec = "04 §6 の訂正の関門 3x (other_subject) の (3)"
+stage = "M5.3"
+note = "訂正の関門 3x を同じ発話のほかの文まで広げたとき、ほかの文の一覧に無い主題と \"my\" + 名詞まで利用者以外とみなし、雑談を前後に置いた訂正がすべて落ちていた (BM-109 の訂正が 0 件)。ほかの文で見るのは、人や動物を指す語だけ"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-10T10:00:00Z", text = "私は霧島台に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-10T10:01:00Z", text = "今日は天気が良かったので、近所の公園まで散歩に出かけました。いや、霧島台じゃなくて港北台に住んでいます。夕方からは雨が降りそうなので、洗濯物は早めに取り込みます。" } # 2, 3, 4。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "霧島台" },
+  { sentence = 3, aspect = "residence", value = "港北台", old = "霧島台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-08-11T10:00:00Z", text = "I live in Osaka." } # 1
+[[case.step]]
+turn = { id = "b3", session = "B", at = "2026-08-11T10:01:00Z", text = "It rained all day, so my plans changed. Sorry, it's Kyoto, not Osaka. My bad." } # 2, 3, 4。訂正の候補 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1", "b3"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["home"], units = [
+  { sentence = 1, aspect = "residence", value = "Osaka" },
+  { sentence = 3, aspect = "residence", value = "Kyoto", old = "Osaka" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧島台", state = "Superseded", by = "港北台", anchors = ["a1", "a3"] },
+  { aspect = "residence", value = "港北台", state = "Superseded", by = "Osaka", anchors = ["a3"] },
+  { aspect = "residence", value = "Osaka", state = "Superseded", by = "Kyoto", anchors = ["b1", "b3"] },
+  { aspect = "residence", value = "Kyoto", state = "Live", anchors = ["b3"] },
+], counts = { applied = 2, other_subject = 0 } }
+
+[[case]]
+id = "DR28"
+title = "英語の「it's B, not A」の新しい値を B2 が negated としても、型の否定は古い値の側なので fact とみなして訂正を効かせる"
+spec = "04 §5.2 の関門 3b の「訂正の型の叙法」、§6"
+stage = "M5.3"
+lang = "en"
+note = "v0.5 の開発の組の流しの recall-v0.3.toml F29 で B2 (sr2) が返した台帳を言い換えたもの (候補は no_cue、訂正は new_not_in_utterance で落ち、古い値が Live のまま残った)"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-20T10:00:00Z", text = "I live in Pinehurst." } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-20T10:01:00Z", text = "Sorry, it's Maplewood, not Pinehurst." } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["home"], units = [
+  { sentence = 1, aspect = "residence", value = "Pinehurst" },
+  { sentence = 2, aspect = "residence", value = "Maplewood", mood = "negated", old = "Pinehurst" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "Pinehurst", state = "Superseded", by = "Maplewood", anchors = ["a1", "a3"] },
+  { aspect = "residence", value = "Maplewood", state = "Live", anchors = ["a3"] },
+], counts = { mood_from_correction = 1, no_cue = 0, polarity = 0, new_not_in_utterance = 0, applied = 1 }, profile = ["self/residence=Maplewood"] }
+
+[[case]]
+id = "DR29"
+title = "日本語の「A じゃなくて B です」の新しい値を B2 が negated としても、訂正を効かせる"
+spec = "04 §5.2 の関門 3b の「訂正の型の叙法」、§6"
+stage = "M5.3"
+note = "DR28 の日本語の型"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-21T10:00:00Z", text = "私は霧島台に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-21T10:01:00Z", text = "いや、霧島台じゃなくて港北台です。" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["home"], units = [
+  { sentence = 1, aspect = "residence", value = "霧島台" },
+  { sentence = 2, aspect = "residence", value = "港北台", mood = "negated" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧島台", state = "Superseded", by = "港北台", anchors = ["a1", "a3"] },
+  { aspect = "residence", value = "港北台", state = "Live", anchors = ["a3"] },
+], counts = { mood_from_correction = 1, no_cue = 0, polarity = 0, new_not_in_utterance = 0, applied = 1 }, profile = ["self/residence=港北台"] }
+
+[[case]]
+id = "DR30"
+title = "訂正の型が当たっても、B2 の negated を fact とみなさない形 (別の否定の印・並べた否定・願望・型が文を占めない文) は、新しい値を今の値にせず、古い値も変えない"
+spec = "04 §5.2 の関門 3b の「訂正の型の叙法」、§6"
+stage = "M5.3"
+note = "判定はどれも accept とし、決定論の規則だけで止まることを見る"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-22T10:00:00Z", text = "I live in Pinehurst." } # 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["home"], units = [{ sentence = 1, aspect = "residence", value = "Pinehurst" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-08-23T10:00:00Z", text = "It's not Maplewood, not Pinehurst either." } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["home"], units = [{ sentence = 1, aspect = "residence", value = "Maplewood", mood = "negated" }], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "c1", session = "C", at = "2026-08-24T10:00:00Z", text = "Sorry, it's Maplewood, not Pinehurst — no, actually I don't live in Maplewood." } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S3", pairs = ["c1"] }
+[[case.step]]
+ledger = { name = "L3", seg = "S3", keys = ["home"], units = [{ sentence = 1, aspect = "residence", value = "Maplewood", mood = "negated" }], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "d1", session = "D", at = "2026-08-25T10:00:00Z", text = "Sorry, it's Maplewood, not Pinehurst. I don't live there now." } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S4", pairs = ["d1"] }
+[[case.step]]
+ledger = { name = "L4", seg = "S4", keys = ["home"], units = [{ sentence = 1, aspect = "residence", value = "Maplewood", mood = "negated" }], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "e1", session = "E", at = "2026-08-26T10:00:00Z", text = "I'm not living in Pinehurst, Maplewood or Oakdale." } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S5", pairs = ["e1"] }
+[[case.step]]
+ledger = { name = "L5", seg = "S5", keys = ["home"], units = [{ sentence = 1, aspect = "residence", value = "Maplewood", mood = "negated" }], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "f1", session = "F", at = "2026-08-27T10:00:00Z", text = "I wish I lived in Maplewood, not Pinehurst." } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S6", pairs = ["f1"] }
+[[case.step]]
+ledger = { name = "L6", seg = "S6", keys = ["home"], units = [{ sentence = 1, aspect = "residence", value = "Maplewood", mood = "negated" }], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "g1", session = "G", at = "2026-08-28T10:00:00Z", text = "I hope it's Maplewood, not Pinehurst." } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S7", pairs = ["g1"] }
+[[case.step]]
+ledger = { name = "L7", seg = "S7", keys = ["home"], units = [{ sentence = 1, aspect = "residence", value = "Maplewood", mood = "negated" }], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "h1", session = "H", at = "2026-08-29T10:00:00Z", text = "PinehurstじゃなくてMaplewoodです、もう住んでないけど" } # 1。訂正の候補 1
+[[case.step]]
+segment = { name = "S8", pairs = ["h1"] }
+[[case.step]]
+ledger = { name = "L8", seg = "S8", keys = ["home"], units = [{ sentence = 1, aspect = "residence", value = "Maplewood", mood = "negated" }], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "Pinehurst", state = "Live", anchors = ["a1"] },
+], counts = { mood_from_correction = 0, applied = 0 }, not_live = ["self/residence=Maplewood"], profile = ["self/residence=Pinehurst"] }
+
+[[case]]
+id = "DR31"
+title = "手がかりの語の要らない属性 (hobby・occupation) の訂正の新しい値を B2 が negated としたときも、検証済みの訂正が効けば Live になる"
+spec = "04 §5.2 の関門 3b の「訂正の型の叙法」、§6"
+stage = "M5.3"
+lang = "en"
+note = "関門 3a には外れず、関門 3b の polarity だけに外れる候補 (#378 のレビューの M2)"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-09-01T10:00:00Z", text = "I play chess." }
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-09-02T10:00:00Z", text = "Sorry, it's tennis, not chess." }
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["hobby"], units = [
+  { sentence = 1, aspect = "hobby", value = "chess" },
+  { sentence = 2, aspect = "hobby", value = "tennis", mood = "negated" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-09-03T10:00:00Z", text = "I work as a nurse." }
+[[case.step]]
+turn = { id = "b3", session = "B", at = "2026-09-04T10:00:00Z", text = "Oh, sorry, it's pilot, not nurse." }
+[[case.step]]
+segment = { name = "S2", pairs = ["b1", "b3"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["job"], units = [
+  { sentence = 1, aspect = "occupation", value = "nurse" },
+  { sentence = 2, aspect = "occupation", value = "pilot", mood = "negated" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "hobby", value = "chess", state = "Superseded", by = "tennis", anchors = ["a1", "a3"] },
+  { aspect = "hobby", value = "tennis", state = "Live", anchors = ["a3"] },
+  { aspect = "occupation", value = "nurse", state = "Superseded", by = "pilot", anchors = ["b1", "b3"] },
+  { aspect = "occupation", value = "pilot", state = "Live", anchors = ["b3"] },
+], counts = { mood_from_correction = 2, polarity = 0, applied = 2 } }
+
+[[case]]
+id = "DR32"
+title = "手がかりの語の要らない属性でも、訂正の判定が reject か、古い値が今の値に無ければ、negated を fact とみなした候補は単位にならず、polarity で数える"
+spec = "04 §5.2 の関門 3b の「訂正の型の叙法」、§6"
+stage = "M5.3"
+lang = "en"
+note = "訂正の許しを使うときだけ単位にすることを、関門 3a に頼らずに確かめる (#378 のレビューの M1)"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-09-05T10:00:00Z", text = "I play chess." }
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-09-06T10:00:00Z", text = "Sorry, it's tennis, not chess." }
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["hobby"], units = [
+  { sentence = 1, aspect = "hobby", value = "chess" },
+  { sentence = 2, aspect = "hobby", value = "tennis", mood = "negated" },
+], corrections = [{ id = 1, verdict = "reject" }] }
+[[case.step]]
+turn = { id = "b3", session = "B", at = "2026-09-07T10:00:00Z", text = "Sorry, it's 31, not 30." }
+[[case.step]]
+segment = { name = "S2", pairs = ["b3"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["age"], units = [{ sentence = 1, aspect = "age", value = "31", mood = "negated" }], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "hobby", value = "chess", state = "Live", anchors = ["a1"] },
+], counts = { mood_from_correction = 0, polarity = 2, applied = 0, not_correction = 1 }, not_live = ["self/hobby=tennis", "self/age=31"] }
+
+[[case]]
+id = "DR33"
+title = "訂正の発話は、許しの付かない候補が置き換えたときも、型が 2 つの文にまたがるときも、置き換えられた古い値の根拠になる (英語と日本語)"
+spec = "04 §5.3 の「終えた発言の根拠」"
+stage = "M5.3"
+note = "2 件の候補のうち old のある方が先に置き換えるので、訂正の許しは使われず no_effect と数える。根拠の文は FG63 と単位の試験で確かめる"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-09-08T10:00:00Z", text = "My name is Ken." } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-09-09T10:00:00Z", text = "My name is Kenji, not Ken." } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["introduction"], units = [
+  { sentence = 1, aspect = "name", value = "Ken" },
+  { sentence = 2, aspect = "name", value = "Kenji", old = "Ken" },
+  { sentence = 2, aspect = "name", value = "Kenji" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-09-10T10:00:00Z", text = "趣味は将棋です。" } # 1
+[[case.step]]
+turn = { id = "b3", session = "B", at = "2026-09-11T10:00:00Z", text = "趣味は将棋じゃなくて囲碁です。" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S2", pairs = ["b1", "b3"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["趣味"], units = [
+  { sentence = 1, aspect = "hobby", value = "将棋" },
+  { sentence = 2, aspect = "hobby", value = "囲碁" },
+  { sentence = 2, aspect = "hobby", value = "囲碁", old = "将棋" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+turn = { id = "c1", session = "C", at = "2026-09-12T10:00:00Z", text = "私は霧ヶ丘に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "c3", session = "C", at = "2026-09-13T10:00:00Z", text = "白樺台です。霧ヶ丘ではありません。" } # 2, 3。訂正の候補 1
+[[case.step]]
+segment = { name = "S3", pairs = ["c1", "c3"] }
+[[case.step]]
+ledger = { name = "L3", seg = "S3", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "霧ヶ丘" },
+  { sentence = 2, aspect = "residence", value = "白樺台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "name", value = "Ken", state = "Superseded", by = "Kenji", anchors = ["a1", "a3"] },
+  { aspect = "name", value = "Kenji", state = "Live", anchors = ["a3"] },
+  { aspect = "hobby", value = "将棋", state = "Superseded", by = "囲碁", anchors = ["b1", "b3"] },
+  { aspect = "hobby", value = "囲碁", state = "Live", anchors = ["b3"] },
+  { aspect = "residence", value = "霧ヶ丘", state = "Superseded", by = "白樺台", anchors = ["c1", "c3"] },
+  { aspect = "residence", value = "白樺台", state = "Live", anchors = ["c3"] },
+], counts = { applied = 1, no_effect = 2 } }

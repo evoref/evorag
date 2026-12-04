@@ -52,14 +52,17 @@ fn text(i: usize) -> String {
 /// 会話 1 万ターン (200 セッション × 50) のデータ根を作る。
 fn build_root(root: &Path) {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let (store, _) = Store::open(OpenOptions {
-        data_root: root.to_path_buf(),
-        evorag_version: env!("CARGO_PKG_VERSION").into(),
-        kinds: evorag_memory::kinds(),
-        clock: clock.clone(),
-        ids: Arc::new(UuidV7Gen::new(clock.clone())),
-        config_file: None,
-    })
+    let (store, _) = Store::open_with(
+        OpenOptions {
+            data_root: root.to_path_buf(),
+            evorag_version: env!("CARGO_PKG_VERSION").into(),
+            kinds: evorag_memory::kinds_v05(),
+            clock: clock.clone(),
+            ids: Arc::new(UuidV7Gen::new(clock.clone())),
+            config_file: None,
+        },
+        evorag_store::migrate::FormatPlan::v05(),
+    )
     .unwrap();
     let store = Arc::new(store);
     let (w, h) = Writer::new(store.clone()).unwrap();
@@ -161,6 +164,7 @@ fn llm(replies: usize) -> Timed {
 fn config(root: &Path) -> CoreConfig {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     CoreConfig {
+        root_format: evorag_core::RootFormat::V05,
         data_root: root.to_path_buf(),
         config_file: None,
         evorag_version: env!("CARGO_PKG_VERSION").into(),
@@ -176,6 +180,7 @@ fn config(root: &Path) -> CoreConfig {
         ignored_config: Vec::new(),
         embed: None,
         rerank: None,
+        memory: Default::default(),
         aux_request_extra: Default::default(),
         probe_models: false,
         sleep: evorag_core::SleepConfig::immediate(),
@@ -278,6 +283,7 @@ async fn bm_102_send_to_request() {
                 "前に話した{}のこと、もう一度教えて",
                 TOPICS[i % TOPICS.len()]
             ),
+            long_inputs: Vec::new(),
         });
         until(&mut rx, |e| matches!(e, Event::UserTurnSaved { .. })).await;
         let saved = Instant::now();
@@ -354,7 +360,10 @@ async fn bm_201_memory() {
     core.command(Command::OpenSession { id: latest });
     until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
     for i in 0..5 {
-        core.command(Command::Send { text: text(i) });
+        core.command(Command::Send {
+            text: text(i),
+            long_inputs: Vec::new(),
+        });
         until(&mut rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
     }
     core.settle().await;
@@ -405,6 +414,7 @@ async fn bm_102_send_to_request_with_embed_and_rerank() {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     evorag_core::rebind::DataRootModels::open(
         dir.path(),
+        evorag_core::RootFormat::V05,
         env!("CARGO_PKG_VERSION"),
         clock.clone(),
         Arc::new(UuidV7Gen::new(clock)),
@@ -436,6 +446,7 @@ async fn bm_102_send_to_request_with_embed_and_rerank() {
                 "前に話した{}のこと、もう一度教えて ({i})",
                 TOPICS[i % TOPICS.len()]
             ),
+            long_inputs: Vec::new(),
         });
         until(&mut rx, |e| matches!(e, Event::UserTurnSaved { .. })).await;
         let saved = Instant::now();

@@ -38,6 +38,7 @@ async fn start(
 ) -> (Core, UnboundedReceiver<Event>, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_650_000_000)));
     let config = CoreConfig {
+        root_format: evorag_core::RootFormat::V05,
         data_root: root.to_path_buf(),
         config_file: None,
         evorag_version: "0.0.6".into(),
@@ -53,6 +54,7 @@ async fn start(
         ignored_config: Vec::new(),
         embed: None,
         rerank: None,
+        memory: Default::default(),
         aux_request_extra: Default::default(),
         probe_models: false,
         sleep: evorag_core::SleepConfig::immediate(),
@@ -89,7 +91,10 @@ async fn new_session(core: &Core, rx: &mut UnboundedReceiver<Event>, title: &str
 }
 
 async fn say(core: &Core, rx: &mut UnboundedReceiver<Event>, text: &str) {
-    core.command(Command::Send { text: text.into() });
+    core.command(Command::Send {
+        text: text.into(),
+        long_inputs: Vec::new(),
+    });
     until(rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
     core.settle().await;
 }

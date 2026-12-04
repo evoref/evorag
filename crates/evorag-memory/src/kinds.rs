@@ -1,7 +1,7 @@
 //! 会話の層の種類 (03 §3.3、04 §2)。本体は項目を省略せずに書く (値の無い項目は null、03 §4.2 の規則 7)。
 
 use evorag_store::key::OwnedPart;
-use evorag_store::{DeriveFn, Envelope, KindSpec, WriteOp};
+use evorag_store::{DeriveFn, Envelope, KindSpec, RecordIds, WriteOp};
 use evorag_types::Id;
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +18,8 @@ pub const KIND_MODEL_BINDING: &str = "model_binding";
 pub const ROLE_CHAT: &str = "chat";
 pub const ROLE_EMBED: &str = "embed";
 pub const ROLE_RERANK: &str = "rerank";
+/// 区切りの呼び出し (B2) の役割 (06 §2.1、v0.5)。`llm.memory` を設定したときだけ記録する。
+pub const ROLE_MEMORY: &str = "memory";
 /// 設定の名前: 読んで無視した設定のキーと、その内容のハッシュ (同じなら 2 回目から知らせない、07 §4.1)。
 pub const SETTING_IGNORED_CONFIG: &str = "notice.ignored_config";
 /// 設定の名前: 答え方の既定 (07 §3 の `/style`)。
@@ -32,6 +34,9 @@ pub const JOB_PURGE_INDEXES: &str = "purge_indexes";
 /// job の手順: 忘れるの退避の写し直し (03 §7.3)。忘れるの指示の ID を任意の項目 `directive` に持ち、`ids` は
 /// 退避から除く ID だけを持つ。
 pub const JOB_FORGET_BACKUPS: &str = "forget_backups";
+/// job の手順: 台帳を今の選択で呼び直す (`evorag rebuild --ledgers`、04 §5.2.1 の「呼び直しの job」、v0.5)。`ids` は
+/// 呼び直す区切りの ID。1 つの根に 1 つだけ。
+pub const JOB_REDO_LEDGERS: &str = "redo_ledgers";
 
 /// restore で、置き換える DB から戻した DB へ引き継ぐ記録か (残っている整理の job、03 §10)。
 /// `evorag_store::restore::restore` の `carry` に渡す。
@@ -63,13 +68,19 @@ pub const KIND_EMBEDDING: &str = "embedding";
 pub const UNIT_CHUNK: &str = "chunk";
 /// 埋め込みの単位: ノートの検索の鍵 (04 §2)。`target` はノート、`key` は鍵の位置。
 pub const UNIT_KEY: &str = "key";
+/// 埋め込みの単位: 区切りの鍵 (04 §5.5、v0.5 の根)。`target` は台帳、`vk` は鍵の文字列の値の鍵。
+pub const UNIT_SEGMENT_KEY: &str = "segment_key";
+/// 埋め込みの単位: 単位の鍵 (04 §5.5、v0.5 の根)。`target` は単位、`vk` は鍵の本文の値の鍵 (鍵の本文が変わったかを
+/// 見分ける)、`session` は単位の鍵の項目のセッション (どのセッションにも属さない値)。退避と書き出しには写さない
+/// (03 §7.1。`evorag-store` の `backup` が本体の `unit` で見分ける)。
+pub const UNIT_UNIT_KEY: &str = "unit_key";
 
 /// `embedding` の本体 (v1)。出典の ID を本体にも持つ (03 §4.2 の規則 12)。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmbeddingBody {
-    /// 対象の記録 (チャンクかノート)。
+    /// 対象の記録 (チャンク・ノート・台帳・単位)。
     pub target: Id,
-    /// 単位 (`chunk`・`key`)。知らない値は読んで残し、使わない。
+    /// 単位 (`chunk`・`key`・`segment_key`・`unit_key`)。知らない値は読んで残し、使わない。
     pub unit: String,
     /// 対象のセッション (今のセッションを候補から除くため)。
     pub session: Id,
@@ -85,43 +96,34 @@ pub struct EmbeddingBody {
     /// 無い・null は 0 とみなす ([`SrcRev::of`])。
     #[serde(default)]
     pub src_rev: Option<u32>,
-}
-
-/// 関係: ノート → 出典の往復の発話のターン (04 §2)。
-pub const REL_NOTE_OF: &str = "note_of";
-
-/// 話題の検索の鍵 (04 §2、v0.2)。作り直せる派生の記録なので、ジャーナルに書かない。
-pub const KIND_NOTE: &str = "note";
-
-/// `note` の本体 (v1)。出典の往復の発話のターンの ID を本体にも持つ (03 §4.2 の規則 12)。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NoteBody {
-    pub session: Id,
-    /// 区切りの往復 (各往復の利用者の発話のターンの ID、古い順)。
-    pub exchanges: Vec<Id>,
-    /// 検索の鍵 (検査を通ったもの、8 個まで)。空なら索引の項目を作らない。
-    pub keys: Vec<String>,
-    /// 鍵を作った応答のモデルの model_key。
-    pub model_key: String,
-    /// 区切りと鍵の作り方の版 (04 §2)。変われば作り直す。
-    pub rules: u32,
-    /// 鍵を作ったときに読んだ出典のターン (往復の発話と応答) ごとの改訂の番号 (v0.3 の任意の項目、03 §3.3、
-    /// 04 §7.7 の 4)。項目の無い (古い) ノートは空で読み、出典の番号を 0 とみなす。合わなければノートを
-    /// 作り直す。
-    #[serde(default)]
-    pub src_revs: Vec<SrcRev>,
-    /// 鍵を作る入力を読んだときに見えていた、最も新しい忘れるの指示の ID (v0.3 の任意の項目、04 §7.2 の当て直し
-    /// の一覧の 4)。指示が無ければ null。忘れるの当て直しは、伏せ字にしないときの `[非表示]` の範囲を持つ往復の
-    /// ノートのうち、これが無いか指示より前のもの (その範囲を伏せずに作ったもの) を消す。
-    #[serde(default)]
-    pub forgets_seen: Option<Id>,
+    /// 単位 `segment_key`・`unit_key` のときの、鍵の文字列の値の鍵 (64 桁の小文字の 16 進、04 §5.5)。区切りの鍵の
+    /// 埋め込みは (台帳の ID, この値) で指す (台帳の掃除で `keys` の位置がずれるため)。単位の鍵の埋め込みは単位の ID
+    /// で指し、この値で鍵の本文が変わったかを見分ける。ほかの単位では書かない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vk: Option<String>,
 }
 
 /// ターンの本体の、改訂の番号の項目の名前 (04 §7.3、03 §3.3 の任意の項目。無ければ 0)。
 pub const TURN_REV_FIELD: &str = "rev";
 
+/// ターンの改訂の番号 (04 §7.3、03 §3.3 の任意の項目)。項目が無ければ 0 (03 §12.1 の「改訂の番号の無いターンは
+/// 0 として読む」)。整数でない・`u32` に収まらない値は読めない (`None`)。書き手の前提
+/// ([`crate::expect_turn`] が作る `WriteOp::Expect`) と同じ読み方 (`Envelope::body_uint`) で読むので、
+/// ここで読めた番号は、書き手でも同じ番号として合う。
+pub fn turn_rev_checked(turn: &Envelope) -> Option<u32> {
+    turn.body_uint(TURN_REV_FIELD)
+        .and_then(|v| u32::try_from(v).ok())
+}
+
+/// ターンの改訂の番号 ([`turn_rev_checked`])。読めない値は 0 として扱う。派生の記録を書く前提
+/// ([`crate::expect_turn`]) には使わず、[`turn_rev_checked`] で読めないターンを飛ばす (書き手の前提が合わずに
+/// 作り直しを繰り返さないため)。
+pub fn turn_rev(turn: &Envelope) -> u32 {
+    turn_rev_checked(turn).unwrap_or(0)
+}
+
 /// 派生の記録の出典のターンと、作ったときのその改訂の番号 (03 §3.3 の `src_revs`、04 §7.7 の 4)。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SrcRev {
     pub turn: Id,
     pub rev: u32,
@@ -199,12 +201,18 @@ pub struct RecallFeedbackBody {
 /// 副索引: セッションの更新時刻 (一覧を新しい順に並べる)。
 pub(crate) const LOOKUP_UPDATED_AT: &str = "updated_at";
 
-/// この版が書く、会話の層の種類。会話の追記は、新しい版の記録があっても今の `v` で足してよい
+/// v0.4 のデータ根 (形式の版 `0.3`) の種類。今の版が開く根の種類で、[`crate::import_v04::kinds_v04`] と同じ
+/// (会話の層の種類に、v0.4 だけの種類 [`V04_ONLY_KINDS`](crate::import_v04::V04_ONLY_KINDS) を足したもの)。
+pub fn kinds() -> Vec<KindSpec> {
+    crate::import_v04::kinds_v04()
+}
+
+/// 会話の層の種類 (v0.4 の根と v0.5 の根に共通)。会話の追記は、新しい版の記録があっても今の `v` で足してよい
 /// (巻き戻した後も会話を続けられるように、03 §4.2 の規則 6)。
 ///
-/// どれも会話と利用者の明示の操作なので、ジャーナルにも書く (03 §6)。ジャーナルから取り込むときは、
-/// 本体から関係と副索引を作り直す。
-pub fn kinds() -> Vec<KindSpec> {
+/// 会話と利用者の明示の操作は、ジャーナルにも書く (03 §6)。ジャーナルから取り込むときは、本体から関係と
+/// 副索引を作り直す。
+pub(crate) fn conversation_kinds() -> Vec<KindSpec> {
     // `derive` の関数と、それが作りうる関係の名前・副索引の項目 (`repair` が作り直すときに消すのはこれだけ)。
     let append = |name, derive: DeriveFn, rels, lookups| KindSpec {
         name,
@@ -215,6 +223,8 @@ pub fn kinds() -> Vec<KindSpec> {
         derived_rels: rels,
         derived_lookups: lookups,
         monotonic: None,
+        ids: RecordIds::Generated,
+        fingerprinted: false,
     };
     vec![
         append(KIND_SESSION, derive_session, &[], &[LOOKUP_UPDATED_AT]),
@@ -244,7 +254,7 @@ pub fn kinds() -> Vec<KindSpec> {
         },
         // 点検の結果は作り直せる派生の記録なので、ジャーナルには書かない (03 §3.3)。
         KindSpec::new(KIND_MODEL_PROBE, 1),
-        // チャンク・埋め込み・ノートは作り直せる派生の記録 (05 §2.4・§2.2、04 §2)。関係は書くときに足し、
+        // チャンクと埋め込みは作り直せる派生の記録 (05 §2.4・§2.2)。関係は書くときに足し、
         // `repair` は本体から作り直す (03 §10)。
         KindSpec {
             derive: Some(derive_chunk),
@@ -256,45 +266,65 @@ pub fn kinds() -> Vec<KindSpec> {
             derived_rels: &[REL_EMBEDDING_OF],
             ..KindSpec::new(KIND_EMBEDDING, 1)
         },
-        KindSpec {
-            derive: Some(derive_note),
-            derived_rels: &[REL_NOTE_OF],
-            ..KindSpec::new(KIND_NOTE, 1)
-        },
         // v0.2 のしきい値は同梱の事例から求め直せるので、ジャーナルには書かない (03 §3.3)。
         KindSpec::new(KIND_THRESHOLD, 1),
         // job は作り直せる手順の記録なので、ジャーナルには書かない。
         KindSpec::new(KIND_JOB, 1),
-        // 事実は LLM で作る派生の記録 (04 §2)。ジャーナルに書かない。関係と副索引は本体から作り直せる。
-        KindSpec {
-            derive: Some(crate::facts::derive_fact),
-            derived_rels: crate::facts::FACT_RELS,
-            derived_lookups: crate::facts::FACT_LOOKUPS,
-            ..KindSpec::new(crate::facts::KIND_FACT, crate::facts::FACT_V)
-        },
-        // 訂正の候補と検証済みの訂正は、字句の規則と LLM で作る派生の記録 (04 §6)。ジャーナルに書かない。関係は
-        // 本体 (`turn`) から作り直せる。
-        KindSpec {
-            derive: Some(crate::correction::derive_correction),
-            derived_rels: &[crate::correction::REL_CORRECTION_OF],
-            ..KindSpec::new(
-                crate::correction::KIND_CORRECTION,
-                crate::correction::CORRECTION_V,
-            )
-        },
-        // 事実への指示は利用者の明示の操作の正本 (04 §7.5)。ジャーナルに書き、追記だけにする。
+    ]
+}
+
+/// v0.5 の新しいデータ根 (形式の版 `0.5`、03 §12.4) の種類。会話の層の種類 ([`kinds`] から v0.4 だけの種類
+/// [`V04_ONLY_KINDS`](crate::import_v04::V04_ONLY_KINDS) を除いたもの) に、指示・区切り・台帳・単位を足す。耐久性とジャーナルの正本は 03 §3.3 の
+/// 「v0.5 の種類の耐久性とジャーナル」。
+pub fn kinds_v05() -> Vec<KindSpec> {
+    let mut out = conversation_kinds();
+    out.extend([
+        // 指示は利用者の明示の操作の正本 (04 §7.5)。ジャーナルに書き、追記だけにする。
         KindSpec {
             create_when_newer_present: true,
             journaled: true,
-            derive: Some(crate::facts::derive_directive),
-            derived_rels: crate::facts::DIRECTIVE_RELS,
-            derived_lookups: crate::facts::DIRECTIVE_LOOKUPS,
+            derive: Some(crate::directive::derive_directive),
+            derived_rels: crate::directive::DIRECTIVE_RELS,
+            derived_lookups: crate::directive::DIRECTIVE_LOOKUPS,
             ..KindSpec::new(
-                crate::facts::KIND_FACT_DIRECTIVE,
-                crate::facts::FACT_DIRECTIVE_V,
+                crate::directive::KIND_DIRECTIVE,
+                crate::directive::DIRECTIVE_V,
             )
         },
-    ]
+        // 区切りは派生 (ジャーナルに書かない)。ID は最初の往復の発話のターンから作る (04 §2)。
+        KindSpec {
+            derive: Some(crate::segment::derive_segment),
+            derived_rels: crate::segment::SEGMENT_RELS,
+            derived_lookups: crate::segment::SEGMENT_LOOKUPS,
+            ids: RecordIds::Content,
+            ..KindSpec::new(crate::segment::KIND_SEGMENT, crate::segment::SEGMENT_V)
+        },
+        // 台帳は派生だが作り直せない (`Immediate` と退避で守る、03 §3.4)。ジャーナルには書かない。
+        KindSpec {
+            derive: Some(crate::ledger::derive_ledger),
+            derived_rels: crate::ledger::LEDGER_RELS,
+            derived_lookups: crate::ledger::LEDGER_LOOKUPS,
+            ..KindSpec::new(crate::ledger::KIND_PROPOSAL, crate::ledger::PROPOSAL_V)
+        },
+        // 単位は導出で作り直す派生 (ジャーナル・退避・書き出しに写さない)。ID は中身から作る (04 §5.1)。新しい版の
+        // 単位があっても導き直して置き換え、壊れた単位は消して導出の指紋を消す (03 §4.2 の規則 6、§8)。
+        KindSpec {
+            create_when_newer_present: true,
+            fingerprinted: true,
+            derive: Some(crate::unit::derive_unit),
+            derived_rels: crate::unit::UNIT_RELS,
+            derived_lookups: crate::unit::UNIT_LOOKUPS,
+            ids: RecordIds::Content,
+            ..KindSpec::new(crate::unit::KIND_UNIT, crate::unit::UNIT_V)
+        },
+    ]);
+    out
+}
+
+/// v0.5 の新しいデータ根を開くときの、種類と形式の組 (03 §3.1.1・§12.4)。`Store::open_with` に渡す。
+#[must_use]
+pub fn v05_root() -> (Vec<KindSpec>, evorag_store::migrate::FormatPlan) {
+    (kinds_v05(), evorag_store::migrate::FormatPlan::v05())
 }
 
 /// モデルの性質の点検の結果 (06 §3.3、v0.2)。
@@ -327,6 +357,13 @@ pub struct ModelProbeBody {
     pub rerank6_ms: Option<u32>,
     /// 点検が失敗した理由 (利用者に見せる文言ではない)。
     pub error: Option<String>,
+    /// chat・memory: 点検に渡した要求の付け足し (設定の指定) のハッシュ。違えば点検し直す (06 §3.3、v0.5)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_hash: Option<String>,
+    /// chat・memory (v0.5 の根): B2 の型で小さな固定の区切りを呼び、出力が型に合った (06 §3.3)。スロットの文脈の
+    /// 長さが B2 に足りなければ、呼ばずに偽。v0.5 の根で点検していない結果は null (点検し直す)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b2_ok: Option<bool>,
 }
 
 /// リランクのしきい値と帯の下限 (05 §3.7、v0.2)。
@@ -490,23 +527,6 @@ fn derive_embedding(e: &Envelope) -> Vec<WriteOp> {
     }
 }
 
-/// ノートの本体のうち、関係を作るのに要る項目だけ。
-#[derive(Deserialize)]
-struct NoteLinks {
-    exchanges: Vec<Id>,
-}
-
-fn derive_note(e: &Envelope) -> Vec<WriteOp> {
-    match e.body_as::<NoteLinks>() {
-        Ok(b) => b
-            .exchanges
-            .into_iter()
-            .map(|t| link(e.id, REL_NOTE_OF, t))
-            .collect(),
-        Err(_) => Vec::new(),
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionState {
@@ -619,6 +639,10 @@ pub struct TurnObs {
     /// 置いた事実の表の版 (表の本文の SHA-256 の 16 進、04 §5.4、v0.3)。表を置かなかったら無い。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fact_table: Option<String>,
+    /// 置いたプロファイルの版 (本文 (前置きを含む) の SHA-256 の 16 進、04 §5.4・05 §3.6、v0.5 の根)。置かなかったら
+    /// 無い。v0.5 の根では `fact_table` を書かず、これを書く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// 候補の上位 (融合の順。往復の代表のターンと、語彙とベクトルのそれぞれの順位、05 §3.6、v0.4)。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<RecallCandidate>,
@@ -647,6 +671,47 @@ pub struct TurnObs {
     /// 起動の突き合わせを終えた時点で残っていた裏の処理の手順 (起動の後の最初の発話のターン、v0.4)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_at_start: Option<Vec<String>>,
+    /// 1 回の読み取りで届いた長い一度の入力の範囲 (発話のターン、v0.5、04 §5.2 の「見分け方と記録の細目」)。保存した
+    /// 本文の UTF-8 のバイト位置で、書記素の境界に合わせ、重ならずに位置の順 ([`round_long_inputs`])。伏せ字で
+    /// 写し直す (04 §7.3)。無ければ書かない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub long_inputs: Vec<crate::ledger::ByteRange>,
+}
+
+impl TurnObs {
+    /// 長い一度の入力の範囲 (導出に渡す形、04 §5.3 の「導出の細目」)。記録したまま渡す。
+    #[must_use]
+    pub fn long_input_ranges(&self) -> Vec<std::ops::Range<usize>> {
+        let at = |p: u32| usize::try_from(p).unwrap_or(usize::MAX);
+        self.long_inputs
+            .iter()
+            .map(|r| at(r.start)..at(r.end))
+            .collect()
+    }
+}
+
+/// 画面が渡した長い一度の入力の範囲 `ranges` を、記録する形に丸める (04 §5.2 の「見分け方と記録の細目」の記録)。
+/// 本文 `text` に収まらない範囲 (空・逆向き・本文の外に出る) を捨て、書記素の境界でない端を外側の境界に広げ、重なりと
+/// 接する範囲をつないで位置の順に並べる (画面の誤りで、範囲の外の値を置き換えの条件から外さないため)。
+#[must_use]
+pub fn round_long_inputs(
+    text: &str,
+    ranges: &[std::ops::Range<usize>],
+) -> Vec<crate::ledger::ByteRange> {
+    let fitting = ranges
+        .iter()
+        .filter(|r| r.start < r.end && r.end <= text.len())
+        .map(|r| evorag_store::forget::widen_to_graphemes(text, r.clone()))
+        .collect();
+    evorag_store::forget::merge_ranges(fitting)
+        .into_iter()
+        .filter_map(|r| {
+            Some(crate::ledger::ByteRange {
+                start: u32::try_from(r.start).ok()?,
+                end: u32::try_from(r.end).ok()?,
+            })
+        })
+        .collect()
 }
 
 /// 候補の 1 つ (05 §3.6、v0.4)。順位は 1 から。その順位の列に無ければ無い。
@@ -778,10 +843,11 @@ mod derived_names {
     use evorag_types::{Clock, IdGen, ManualClock, Timestamp, UuidV7Gen};
 
     use super::*;
+    use crate::import_v04::V04_ONLY_KINDS;
     use crate::write::{AssistantTurn, Writes};
 
     /// 関係の名前と副索引の項目 (種類の名前の下の `field`) を、記録の種類ごとに集めたもの。
-    #[derive(Debug, Default, PartialEq, Eq)]
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
     struct Names {
         rels: BTreeSet<String>,
         lookups: BTreeSet<String>,
@@ -912,25 +978,24 @@ mod derived_names {
             dim: 1,
             key: None,
             src_rev: None,
+            vk: None,
         };
         out.push(w.embedding(&embedding, &[0.0]).expect("embedding").1);
-        let note = NoteBody {
-            session: session_id,
-            exchanges: vec![user_id, answer],
-            keys: vec!["鍵".into()],
-            model_key: "m".into(),
-            rules: 1,
-            src_revs: Vec::new(),
-            forgets_seen: None,
-        };
-        out.push(w.note(&[], &[], &note).expect("note").1);
-        // 事実・訂正・指示は、本体の項目をすべて埋めた例から `derive` で作る (書き込みの経路も同じ関数
-        // (`fact_entries`・`directive_entries`・`derive_correction`) で作る)。
+        // v0.4 だけの種類 (ノート・事実・訂正・指示) は、本体の項目をすべて埋めた例から `derive` で作る (v0.4 の根を
+        // 取り込みで読むときの種類の宣言と合うか)。
         let vk = "00".repeat(16);
         let examples = [
             sample(
                 &ids,
-                crate::facts::KIND_FACT,
+                crate::import_v04::KIND_NOTE,
+                &serde_json::json!({
+                    "session": session_id, "exchanges": [user_id, answer], "keys": ["鍵"],
+                    "model_key": "m", "rules": 1,
+                }),
+            ),
+            sample(
+                &ids,
+                crate::import_v04::KIND_FACT,
                 &serde_json::json!({
                     "subject": "user", "attribute": "lives_in", "vk": vk,
                     "sources": [{"turn": user_id, "rev": 0, "start": null, "end": null}],
@@ -938,12 +1003,12 @@ mod derived_names {
             ),
             sample(
                 &ids,
-                crate::correction::KIND_CORRECTION,
+                crate::import_v04::KIND_CORRECTION,
                 &serde_json::json!({"turn": user_id, "previous": answer}),
             ),
             sample(
                 &ids,
-                crate::facts::KIND_FACT_DIRECTIVE,
+                crate::import_v04::KIND_FACT_DIRECTIVE,
                 &serde_json::json!({
                     "op": "forget", "subject": "user", "attribute": "lives_in", "vk": vk,
                     "marks": ["ab"], "target": answer,
@@ -958,6 +1023,99 @@ mod derived_names {
             out.push(ops);
         }
         out
+    }
+
+    /// v0.5 の種類の、どの項目も埋めた本体の例 (`private` でない単位と、`private` の単位)。
+    fn v05_examples(ids: &dyn IdGen) -> Vec<Envelope> {
+        let t = |n: u8| Id::from_bytes([n; 16]);
+        let span = serde_json::json!({"turn": t(1), "rev": 0, "start": 0, "end": 3});
+        let unit = |private: bool| {
+            sample(
+                ids,
+                crate::unit::KIND_UNIT,
+                &serde_json::json!({
+                    "entity": "self", "aspect": "residence", "vk": "ab".repeat(32),
+                    "private": private,
+                    "when": {"from": "2026-01", "to": null, "basis": "stated"},
+                    "anchors": [{"turn": t(1)}, {"turn": t(2)}],
+                }),
+            )
+        };
+        vec![
+            sample(
+                ids,
+                crate::directive::KIND_DIRECTIVE,
+                &serde_json::json!({
+                    "op": "forget", "entity": "self", "vks": ["ab", "cd"], "at": span,
+                    "target": t(9), "turns": [t(1)], "redactions": [{"turn": t(2)}],
+                    "hidden": [span], "turn": t(3),
+                }),
+            ),
+            sample(
+                ids,
+                crate::segment::KIND_SEGMENT,
+                &serde_json::json!({"session": t(8), "pairs": [t(1), t(2)]}),
+            ),
+            sample(
+                ids,
+                crate::ledger::KIND_PROPOSAL,
+                &serde_json::json!({
+                    "segment": t(7), "model_key": "m", "variant": "v1",
+                    "sentences": [{"turn": t(1)}], "inputs": {"refs": [{"turn": t(2)}]},
+                }),
+            ),
+            unit(false),
+            unit(true),
+        ]
+    }
+
+    /// v0.5 の種類の `derive` は、宣言したすべての名前を作りうり、宣言の外の名前を作らない。private の単位は `vk` と
+    /// `date` の副索引を持たない (03 §3.3)。v0.5 の根は v0.4 だけの種類を持たない。
+    #[test]
+    fn v05_derived_names_are_declared_on_the_kind() {
+        let specs: BTreeMap<&str, KindSpec> =
+            kinds_v05().into_iter().map(|k| (k.name, k)).collect();
+        for name in V04_ONLY_KINDS {
+            assert!(
+                !specs.contains_key(name),
+                "{name} is not made in a v0.5 root"
+            );
+        }
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
+        let ids = UuidV7Gen::with_seed(clock, 4);
+        let mut derived: BTreeMap<String, Names> = BTreeMap::new();
+        for e in v05_examples(&ids) {
+            let spec = &specs[e.kind.as_str()];
+            let kinds_of: BTreeMap<Id, String> = [(e.id, e.kind.clone())].into();
+            let names = names_by_kind(&spec.derive.expect("derive")(&e), &kinds_of);
+            let got = names.get(&e.kind).cloned().unwrap_or_default();
+            #[derive(serde::Deserialize)]
+            struct Flag {
+                #[serde(default)]
+                private: bool,
+            }
+            if e.kind == crate::unit::KIND_UNIT && e.body_as::<Flag>().is_ok_and(|f| f.private) {
+                assert!(
+                    !got.lookups.contains(crate::unit::LOOKUP_UNIT_VK)
+                        && !got.lookups.contains(crate::unit::LOOKUP_UNIT_DATE),
+                    "{got:?}"
+                );
+            }
+            derived.entry(e.kind.clone()).or_default().extend(got);
+        }
+        for name in [
+            crate::directive::KIND_DIRECTIVE,
+            crate::segment::KIND_SEGMENT,
+            crate::ledger::KIND_PROPOSAL,
+            crate::unit::KIND_UNIT,
+        ] {
+            assert_eq!(derived[name], declared(&specs[name]), "{name}");
+        }
+        // 退避と書き出しに写さない種類は、ストアの層の一覧と同じ (03 §7.1・§11)。
+        assert_eq!(
+            evorag_store::backup::UNCOPIED_KINDS,
+            [crate::unit::KIND_UNIT]
+        );
     }
 
     /// 書き込みの経路と `derive` が作る関係の名前と副索引の項目は、どれも種類の宣言 (`derived_rels`・
@@ -1012,5 +1170,61 @@ mod derived_names {
                 .unwrap_or_else(|| panic!("no sample of {name}"));
             assert_eq!(d, &want, "{name}: derive and the declaration differ");
         }
+    }
+}
+
+#[cfg(test)]
+mod long_inputs {
+    use super::*;
+    use std::ops::Range;
+
+    use crate::ledger::ByteRange;
+
+    fn br(start: usize, end: usize) -> ByteRange {
+        ByteRange {
+            start: u32::try_from(start).unwrap(),
+            end: u32::try_from(end).unwrap(),
+        }
+    }
+
+    /// 画面が渡した範囲を丸める: 本文に収まらない範囲 (空・逆向き・本文の外に出る) を捨て、書記素の境界でない端を
+    /// 外側へ広げ、重なりと接する範囲をつないで位置の順に並べる。
+    ///
+    /// verifies: 04 §5.2 (見分け方と記録の細目の記録: 本文に収まらない範囲を捨て、書記素の境界に広げ、つなぐ)
+    #[test]
+    fn ranges_are_dropped_widened_and_joined() {
+        // 「が」は「か」+ 結合の濁点 (2 つのスカラー値、1 つの書記素)。
+        let text = "前の文。\nか\u{3099}の文書の本文。\n後ろ。";
+        let ka = text.find('か').unwrap();
+        let dakuten = ka + 'か'.len_utf8();
+        let doc_end = text.find("\n後ろ").unwrap();
+        // 端が結合文字の途中 (濁点の前) → 書記素の終わりまで広げる。始まりが文字の途中 → 文字の頭へ。
+        let mid = ka + 1..dakuten;
+        assert_eq!(
+            round_long_inputs(text, std::slice::from_ref(&mid)),
+            [br(ka, dakuten + '\u{3099}'.len_utf8())]
+        );
+        // 本文の外に出る・空・逆向きは捨てる。
+        let (empty, reversed) = (3..3, Range { start: 6, end: 2 });
+        assert!(round_long_inputs(text, &[0..text.len() + 1, empty, reversed]).is_empty());
+        // 重なる・接する範囲は 1 つ。順不同でも位置の順。
+        assert_eq!(
+            round_long_inputs(text, &[doc_end..text.len(), ka..doc_end, 0..2, 1..4]),
+            [br(0, 6), br(ka, text.len())]
+        );
+        assert!(round_long_inputs(text, &[]).is_empty());
+    }
+
+    /// 記録した範囲は、導出に渡す形 (本文のバイト位置の範囲) で読める。無い観測値は空。
+    ///
+    /// verifies: 04 §5.3 (導出の細目: 記録した範囲をそのまま渡す)
+    #[test]
+    fn recorded_ranges_are_read_for_the_derivation() {
+        let obs = TurnObs {
+            long_inputs: vec![br(3, 10), br(12, 20)],
+            ..TurnObs::default()
+        };
+        assert_eq!(obs.long_input_ranges(), [3..10, 12..20]);
+        assert!(TurnObs::default().long_input_ranges().is_empty());
     }
 }

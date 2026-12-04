@@ -53,6 +53,8 @@ message_keys! {
     NothingToRate => "error.nothing_to_rate",
     /// セッションを消せなかった。引数: `detail`。
     DeleteFailed => "error.delete_failed",
+    /// 取り込んだ古い根が残っているので、セッションを消さない (先に処分を求める、04 §7.1)。
+    DeleteOldRootKept => "error.delete_old_root_kept",
     /// 空きが足りないので裏の処理を止めた。引数: `free`、`need` (MiB)。
     LowSpace => "notice.low_space",
     /// 引数: `detail`。
@@ -188,8 +190,6 @@ message_keys! {
     FactsNotAllowed => "error.facts.not_allowed",
     /// `memory.forget_key` が使えないので、事実への操作ができない。
     FactsDisabled => "error.facts.disabled",
-    /// 戻す値が忘れた値 (再び覚えない印に当たる)。
-    FactsBlocked => "error.facts.blocked",
     /// 引数: `detail`。
     FactsNotSaved => "error.facts.not_saved",
     /// 伏せる値 (private・忘れた値) を確かめられないので、往復の本文を出さなかった (04 §7.5)。
@@ -229,8 +229,6 @@ message_keys! {
     UiFactsHistoryHint => "ui.facts.history_hint",
     UiFactsMarkPrivate => "ui.facts.mark_private",
     UiFactsForgottenTitle => "ui.facts.forgotten_title",
-    /// 引数: `n`・`subject`・`attr`・`at`・`values`・`how`・`sessions`。
-    UiFactsForgottenRow => "ui.facts.forgotten_row",
     UiFactsForgottenRedacted => "ui.facts.forgotten_redacted",
     UiFactsForgottenKept => "ui.facts.forgotten_kept",
     /// 引数: `n`。
@@ -243,6 +241,89 @@ message_keys! {
     UiFactsDoneRevert => "ui.facts.done_revert",
     UiFactsDoneUnblock => "ui.facts.done_unblock",
     UiFactsSlowNext => "ui.facts.slow_next",
+    // v0.5 の単位の一覧 (07 §3 の `/memory`、04 §7.1)。行の形は事実の一覧のキーを使い回し、違う分だけを足す。
+    /// 出来事 (`episode`) の行の前の見出し。
+    UiUnitsEpisodes => "ui.units.episodes",
+    /// 出来事の行。引数: `n`・`when`・`subject`・`attr`・`value`・`marks`。
+    UiUnitsEpisodeRow => "ui.units.episode_row",
+    /// 出来事の日付の範囲。引数: `from`・`to`。
+    UiUnitsDateRange => "ui.units.date_range",
+    /// 終わりだけが分かる日付。引数: `to`。
+    UiUnitsDateUntil => "ui.units.date_until",
+    UiUnitsDateNone => "ui.units.date_none",
+    /// 日付の決め方の印 (相対の日付を発話のときから解いた)。
+    UiUnitsDateRelative => "ui.units.date_relative",
+    /// 日付の決め方の印 (発話のときの日付)。
+    UiUnitsDateUtterance => "ui.units.date_utterance",
+    /// 日付の決め方の印 (UTC からのずれが無いターンの日付)。
+    UiUnitsDateNoOffset => "ui.units.date_no_offset",
+    /// 値の行の印 (自由記述の属性の `world` の単位で、状態が `Superseded`)。
+    UiUnitsMarkSuperseded => "ui.units.mark_superseded",
+    /// 導出が今の入力で済んでいない (行や private の印が変わりうる)。
+    UiUnitsNoteDeriving => "ui.units.note_deriving",
+    /// まだ台帳の無い区切りがある。引数: `n`。
+    UiUnitsNotePending => "ui.units.note_pending",
+    /// 取り込んだ古い根が残っている。引数: `path`。
+    UiUnitsNoteOldRoot => "ui.units.note_old_root",
+    /// どの単位にも当たらなかった取り込みの private がある (04 §7.5)。引数: `n`。
+    UiUnitsNoteUnmatchedPrivates => "ui.units.note_unmatched_privates",
+    /// 忘れた単位の一覧で、自由記述の属性 (名前を示さない、04 §7.5)。
+    UiUnitsFreeAspect => "ui.units.free_aspect",
+    /// 忘れた単位の一覧の行。引数: `n`・`label`・`at`・`how`・`sessions`。
+    UiUnitsForgottenRow => "ui.units.forgotten_row",
+    /// 忘れた単位の一覧で、entity も属性も持たない指示。
+    UiUnitsForgottenNoLabel => "ui.units.forgotten_no_label",
+    /// 置き換えた時刻の分からない履歴の行。引数: `n`・`value`・`marks`。
+    UiUnitsHistoryRowUndated => "ui.units.history_row_undated",
+    /// 中止の理由: 根拠の文に値の跡がまったく無い (F11)。
+    UiForgetWarnNoTrace => "ui.forget.warn_no_trace",
+    /// まとめて忘れる単位の見出し (2 件以上のとき)。引数: `n`。
+    UiForgetForgotten => "ui.forget.forgotten",
+    // 古い根の処分を先に求める (04 §7.1、07 §3 の `/forget`・`/delete`)。
+    UiOldRootTitle => "ui.old_root.title",
+    /// 忘れるの確認の先頭。引数: `path`。
+    UiOldRootForgetHead => "ui.old_root.forget_head",
+    /// 削除の前の確認の先頭。引数: `path`。
+    UiOldRootDeleteHead => "ui.old_root.delete_head",
+    /// 取り込みで除いたターンの数。引数: `n`。
+    UiOldRootExcluded => "ui.old_root.excluded",
+    UiOldRootDisposable => "ui.old_root.disposable",
+    /// 前の処分が途中で止まっている (`*.deleting-*`)。
+    UiOldRootResume => "ui.old_root.resume",
+    /// 取り込みの後に v0.4 で記録を足した (消すと一緒に消える、03 §10.2 の「足した古い根」)。引数: `added`
+    /// (`reset.added_lines` か `reset.added_uncountable` の文言)。
+    UiOldRootChanged => "ui.old_root.changed",
+    /// 足した記録も消すことを確かめる段に進む、Enter の選択。引数: `word` (次に打つ語)。
+    UiOldRootChoiceChanged => "ui.old_root.choice_changed",
+    /// 見つからない古い根の、外の退避も消すことを確かめる段に進む、Enter の選択。引数: `word` (次に打つ語)。
+    UiOldRootChoiceMissing => "ui.old_root.choice_missing",
+    /// 見つからない古い根の重ねた確かめ。引数: `word`。
+    UiOldRootConfirmMissing => "ui.old_root.confirm_missing",
+    /// 古い根の今の様子を照会している (まだ処分を送れない)。
+    UiOldRootChecking => "ui.old_root.checking",
+    /// 重ねた確かめ (語を打って Enter で、足した記録も含めて消す)。引数: `word`。
+    UiOldRootConfirmChanged => "ui.old_root.confirm_changed",
+    /// 打った語が違うので消していない。引数: `word`。
+    UiOldRootTypedMismatch => "ui.old_root.typed_mismatch",
+    UiOldRootChoiceForget => "ui.old_root.choice_forget",
+    /// 処分できないときに、もう一度確かめる (照会し直す) Enter の選択。
+    UiOldRootChoiceRetry => "ui.old_root.choice_retry",
+    /// 本文が窓に入りきらないときに、読み進めるキー。
+    UiOldRootScroll => "ui.old_root.scroll",
+    /// 処分を送ったのと同じキーが続いたので、次の確認で受けていない (07 §3 の「処分を送ったキー」)。
+    UiKeyHeld => "ui.key_held",
+    UiOldRootChoiceDelete => "ui.old_root.choice_delete",
+    UiOldRootChoiceCancel => "ui.old_root.choice_cancel",
+    UiOldRootDisposing => "ui.old_root.disposing",
+    /// 引数: `n` (一緒に消した古い根の退避の数)。
+    UiOldRootDisposed => "ui.old_root.disposed",
+    /// 古い根が見つからず、外の退避を消して処分を記録した。引数: `n` (消した退避の数)。
+    UiOldRootDisposedMissing => "ui.old_root.disposed_missing",
+    /// 処分の後に、忘れるの見本を求め直した。
+    UiOldRootThenForget => "ui.old_root.then_forget",
+    /// 確認の画面を閉じたが、処分は続いている。
+    UiOldRootContinues => "ui.old_root.continues",
+    UiOldRootHint => "ui.old_root.hint",
     UiPanelHint => "ui.panel.hint",
     UiPrivateTitle => "ui.private.title",
     /// 引数: `label` (主語・属性・値)。
@@ -266,6 +347,8 @@ message_keys! {
     ForgetOutdated => "error.forget.outdated",
     /// 伏せ字にできないので中止した (理由は、一緒に返す見本の警告)。
     ForgetAborted => "error.forget.aborted",
+    /// 取り込んだ古い根が残っているので、忘れるを受け付けない (先に処分を求める、04 §7.1)。
+    ForgetOldRootKept => "error.forget.old_root_kept",
     /// 伏せ字にできない見本で Enter を押した。
     ForgetBlocked => "error.forget.blocked",
     /// 見本がまだ届いていない。
@@ -278,8 +361,6 @@ message_keys! {
     UiForgetContinues => "ui.forget.continues",
     /// 確認の画面の外で忘れるが済み、`broken/` に置き場所が残っている。引数: `n`。
     UiForgetBrokenLater => "ui.forget.broken_later",
-    /// 引数: `detail`。
-    ForgetNotSaved => "error.forget.not_saved",
     UiForgetTitle => "ui.forget.title",
     /// 引数: `label` (主語・属性・値)。
     UiForgetTarget => "ui.forget.target",
@@ -299,19 +380,12 @@ message_keys! {
     UiForgetSkipped => "ui.forget.skipped",
     /// 引数: `n`。
     UiForgetUnredacted => "ui.forget.unredacted",
-    /// 引数: `n`。
-    UiForgetSourceOutside => "ui.forget.source_outside",
-    /// 引数: `n`。
-    UiForgetWhole => "ui.forget.whole",
-    /// 引数: `n`。
-    UiForgetMismatched => "ui.forget.mismatched",
     UiForgetAffected => "ui.forget.affected",
     /// 引数: `reason`。
     UiForgetWarning => "ui.forget.warning",
     UiForgetWarnUnreadable => "ui.forget.warn_unreadable",
     UiForgetWarnStale => "ui.forget.warn_stale",
     UiForgetWarnValue => "ui.forget.warn_value",
-    UiForgetWarnMismatched => "ui.forget.warn_mismatched",
     UiForgetKeptNote => "ui.forget.kept_note",
     /// 引数: `summary`。
     UiForgetChoicesFolded => "ui.forget.choices_folded",
@@ -354,6 +428,8 @@ message_keys! {
     UiStatusLimited => "ui.status.limited",
     UiStatusWorking => "ui.status.working",
     UiStatusPending => "ui.status.pending",
+    /// 引数: `count`, `segments`。
+    UiStatusPendingSegments => "ui.status.pending_segments",
     UiStatusBattery => "ui.status.paused_battery",
     UiStatusLowSpace => "ui.status.paused_low_space",
     UiRecallStandard => "ui.status.recall_standard",
@@ -395,6 +471,8 @@ message_keys! {
     /// 引数: `name`。
     UiNotYet => "ui.error.not_yet",
     UiQuitHint => "ui.quit_hint",
+    /// 引数: `count`。
+    UiQuitSegments => "ui.quit_segments",
     UiDefaultSessionTitle => "ui.default_session_title",
     UiDraftRestored => "ui.notice.draft_restored",
     /// 引数: `detail`。
@@ -425,37 +503,6 @@ message_keys! {
     CliRebuiltIndex => "cli.rebuilt_index",
     /// 引数: `detail`。
     CliRebuildFailed => "cli.rebuild_failed",
-    /// `rebuild --facts` で抽出を始める。
-    CliRebuildingFacts => "cli.rebuilding_facts",
-    /// 引数: `backup`・`removed`・`docs`・`utterances`・`facts`・`old`・`skipped`・`filtered`・`too_long`・`mismatch`・
-    /// `corrections`。
-    CliRebuiltFacts => "cli.rebuilt_facts",
-    /// 抽出できずに飛ばした発話がある (作り直しが部分的)。引数: `lost`・`truncated`・`invalid`。
-    CliRebuiltFactsPartial => "cli.rebuilt_facts_partial",
-    /// 引数: `url`・`detail`。
-    CliRebuildFactsUnreachable => "cli.rebuild_facts_unreachable",
-    /// 引数: `recorded`・`connected`。
-    CliRebuildFactsModelMismatch => "cli.rebuild_facts_model_mismatch",
-    CliRebuildFactsNoProbe => "cli.rebuild_facts_no_probe",
-    CliRebuildFactsProbeFailed => "cli.rebuild_facts_probe_failed",
-    /// 引数: `n_ctx`。
-    CliRebuildFactsContextTooSmall => "cli.rebuild_facts_context_too_small",
-    /// 引数: `detail`。
-    CliRebuildFactsKeyUnusable => "cli.rebuild_facts_key_unusable",
-    CliRebuildFactsForgetPending => "cli.rebuild_facts_forget_pending",
-    /// 新しい版の evorag が書いた事実がある。引数: `count`。
-    CliRebuildFactsNewer => "cli.rebuild_facts_newer",
-    /// 抽出の要求を断られた (4xx)。引数: `url`・`detail`。
-    CliRebuildFactsRejected => "cli.rebuild_facts_rejected",
-    /// 締切切れか 5xx が続いた。引数: `url`・`attempts`・`detail`。
-    CliRebuildFactsFailed => "cli.rebuild_facts_failed",
-    /// 事実を入れ替えた後の派生データの作り直しに失敗した。引数: `backup`・`detail`。
-    CliRebuildFailedAfterFacts => "cli.rebuild_failed_after_facts",
-    /// 値の鍵が使えない理由 (`cli.rebuild_facts_key_unusable` の `detail` に入れる)。
-    CliFactsKeyConflict => "cli.facts_key.conflict",
-    CliFactsKeyMissing => "cli.facts_key.missing",
-    CliFactsKeyMalformed => "cli.facts_key.malformed",
-    CliFactsKeyReadOnly => "cli.facts_key.read_only",
     CliRestoredFromJournal => "cli.restored_from_journal",
     /// `repair` の結果。引数: `backup`・`replayed`・`deletes`・`restored`・`lower`・`quarantined`・`metas`・
     /// `bad_lines`・`links_added`・`links_removed`・`lookups_added`・`lookups_removed`。
@@ -507,6 +554,8 @@ message_keys! {
     CliExportSkipped => "cli.export_skipped",
     /// 引数: `path`。
     CliExportNotEmpty => "cli.export_not_empty",
+    /// 出力先がデータ根の中にある (03 §11)。引数: `path`・`root`。
+    CliExportInsideDataRoot => "cli.export_inside_data_root",
     /// 取り込んでいないジャーナルの行があるので書き出さない (03 §11)。引数: `count`。
     CliExportRefusedJournal => "cli.export_refused_journal",
     /// 当て直しの済んでいない忘れるがあるので書き出さない (03 §11)。
@@ -572,6 +621,14 @@ message_keys! {
     CliUpdateDataBackup => "cli.update.data_backup",
     CliUpdateDataJournal => "cli.update.data_journal",
     CliUpdateDataNoBackup => "cli.update.data_no_backup",
+    /// v0.5 の取り込みで作った根を、戻した版が開けない (12 §7.2 の rollback の 3)。引数: `format`・`min_read`。
+    CliUpdateDataImported => "cli.update.data_imported",
+    /// 取り込みの前の古い根が残っている (`import.old_root` が `kept`)。引数: `path`。
+    CliUpdateDataImportedKept => "cli.update.data_imported_kept",
+    /// 取り込みの前の古い根を処分した (`disposed`)。
+    CliUpdateDataImportedDisposed => "cli.update.data_imported_disposed",
+    /// 取り込みの前の古い根が残っているかが分からない。引数: `path`。
+    CliUpdateDataImportedUnknown => "cli.update.data_imported_unknown",
     /// 引数: `path`。
     CliUpdateConfigBackup => "cli.update.config_backup",
     /// 引数: `channel`。
@@ -801,6 +858,8 @@ message_keys! {
     /// 引数: `path`。
     DoctorRoot => "doctor.root",
     DoctorDbMissing => "doctor.db_missing",
+    /// DB のファイルが無いが、ジャーナルに行がある (DB を失った)。引数: `lines`。
+    DoctorDbLost => "doctor.db_lost",
     /// 引数: `format`, `writer`。
     DoctorDbOk => "doctor.db_ok",
     /// 引数: `detail`。
@@ -859,6 +918,294 @@ message_keys! {
     BackupsPurged => "backups.purged",
     /// 消せなかった退避がある。引数: `count`・`detail`。
     BackupsPurgeFailed => "backups.purge_failed",
+    /// `import-v04` の確認 (03 §12.4、07 §5)。引数: `old`・`renamed`・`root`。
+    ImportV04Ask => "import_v04.ask",
+    /// `import-v04` の確認に足す、前の取り込みを消してやり直すこと。引数: `new`。
+    ImportV04AskRedo => "import_v04.ask_redo",
+    /// 照合を終えて止まった入れ替えを続けるかの確認。引数: `new`・`old`・`renamed`・`root`。
+    ImportV04AskContinue => "import_v04.ask_continue",
+    /// 確認で y 以外を答えた。
+    ImportV04Declined => "import_v04.declined",
+    /// 取り込みを始めた (書き始める前)。
+    ImportV04Started => "import_v04.started",
+    /// 取り込んで入れ替えた。引数: `root`・`renamed`・`copied`・`directives`・`excluded`。
+    ImportV04Done => "import_v04.done",
+    /// 止まった入れ替えを続けて終えた。引数: `root`・`renamed`。
+    ImportV04Continued => "import_v04.continued",
+    /// 取り込める根でない。引数: `reason`・`next`。
+    ImportV04Refused => "import_v04.refused",
+    /// 断った理由: データ根でない。引数: `path`。
+    ImportV04ReasonNotDataRoot => "import_v04.reason.not_data_root",
+    /// 断った理由: v0.4 で書き込みで開いていない。引数: `format`・`writer`。
+    ImportV04ReasonNotOpenedByV04 => "import_v04.reason.not_opened_by_v04",
+    /// 断った理由: もう新しい形式。引数: `format`。
+    ImportV04ReasonNewerFormat => "import_v04.reason.newer_format",
+    /// 断った理由: 忘れるの当て直しが残る。
+    ImportV04ReasonForgetPending => "import_v04.reason.forget_pending",
+    /// 断った理由: ジャーナルに取り込んでいない行・書きかけの末尾・書き直しの跡がある。引数: `lines`。
+    ImportV04ReasonJournalPending => "import_v04.reason.journal_pending",
+    /// 断った理由: 忘れるの鍵が使えない。
+    ImportV04ReasonForgetKey => "import_v04.reason.forget_key",
+    /// 断った理由: 前の v0.4 が正しく閉じていない。引数: `detail`。
+    ImportV04ReasonUnfinished => "import_v04.reason.unfinished",
+    /// 断った理由: 読めない。引数: `detail`。
+    ImportV04ReasonUnreadable => "import_v04.reason.unreadable",
+    /// 次にすること: 取り込み元のパスを確かめる。
+    ImportV04NextCheckPath => "import_v04.next.check_path",
+    /// 次にすること: v0.4 で一度起動して閉じる。
+    ImportV04NextOpenOnceWithV04 => "import_v04.next.open_once_with_v04",
+    /// 次にすること: v0.4 の doctor・repair で確かめる。
+    ImportV04NextRepairWithV04 => "import_v04.next.repair_with_v04",
+    /// 次にすること: 取り込みは要らない。
+    ImportV04NextNothing => "import_v04.next.nothing",
+    /// 照合が合わなかった (新しい根は消した)。引数: `detail`。
+    ImportV04Mismatch => "import_v04.mismatch",
+    /// 残った `.v05-import` を続けることも片付けることもできない。引数: `path`。
+    ImportV04Leftover => "import_v04.leftover",
+    /// 照合を終えた新しい根の古い根が無い。引数: `new`・`path`。
+    ImportV04OldRootMissing => "import_v04.old_root_missing",
+    /// 入れ替えの改名ができなかった。引数: `detail`。
+    ImportV04RenameFailed => "import_v04.rename_failed",
+    /// 入れ替えの改名の隙に、ほかのプロセスが根を開いた・書いた (改名は元に戻した)。引数: `detail`。
+    ImportV04RenameGap => "import_v04.rename_gap",
+    /// 作りかけの新しい根を消せなかった。引数: `path`・`detail`。
+    ImportV04NotRemoved => "import_v04.not_removed",
+    /// 断った理由: 古い根のパスがリンク。引数: `path`。
+    ImportV04ReasonLink => "import_v04.reason.link",
+    /// 断った理由: 古い根がマウントポイント。引数: `path`。
+    ImportV04ReasonMountPoint => "import_v04.reason.mount_point",
+    /// 断った理由: パスが Unicode として読めない。引数: `path`。
+    ImportV04ReasonNonUnicode => "import_v04.reason.non_unicode",
+    /// 次にすること: リンクの先の実際のフォルダを指す。
+    ImportV04NextRealFolder => "import_v04.next.real_folder",
+    /// 次にすること: マウントポイントの下のフォルダへ移す。
+    ImportV04NextMoveIntoFolder => "import_v04.next.move_into_folder",
+    /// 改名を元に戻せなかった (根の残った場所を示す)。引数: `left`・`detail`。
+    ImportV04RenameNotUndone => "import_v04.rename_not_undone",
+    /// 元の名前の根が無いので、`.v05-import` に触れずに止めた。引数: `root`・`new`。
+    ImportV04OriginalMissing => "import_v04.original_missing",
+    /// 元の名前の根と改名の後の古い根の両方がある。引数: `root`・`renamed`。
+    ImportV04BothRoots => "import_v04.both_roots",
+    /// 元の名前の根が、取り込み元とは別の根。引数: `root`・`new`。
+    ImportV04OtherRoot => "import_v04.other_root",
+    /// 元の名前の根を読めない。引数: `root`。
+    ImportV04OriginalUnreadable => "import_v04.original_unreadable",
+    /// `.v05-import` が壊れている (DB を読めない・ジャーナルが無い)。引数: `path`。
+    ImportV04DamagedLeftover => "import_v04.damaged_leftover",
+    /// `.v05-import` の DB を、ほかのプログラムが開いている (壊れたとせずに触れずに止めた)。引数: `path`。
+    ImportV04LeftoverInUse => "import_v04.leftover_in_use",
+    /// 照合の後に新しい根へ書いたのに、古い根も変わっている。引数: `new`。
+    ImportV04NewRootUsed => "import_v04.new_root_used",
+    ImportV04NewRootUnclear => "import_v04.new_root_unclear",
+    /// `.v05-import` の取り込み元の記録が、この根のものでない。引数: `new`。
+    ImportV04ForeignSource => "import_v04.foreign_source",
+    /// データ根が無く、入れ替えが途中 (根を作らずに断った)。引数: `new`。
+    CliImportPending => "cli.import_pending",
+    /// `import.source` があって `import.report` が無い、ふだん使う名前のデータ根なので開かずに断った (03 §12.4 の
+    /// 「書き方」)。引数: `path`。
+    CliUnfinishedImport => "cli.unfinished_import",
+    /// 照合の前に止まった取り込みの新しい根 (`.v05-import`) なので開かずに断った。引数: `path`・`original`。
+    CliUnfinishedNewRoot => "cli.unfinished_new_root",
+    /// v0.4 の根なので、在り場所では開かずに断った (何も書いていない、03 §12.4)。引数: `path`・`format`。
+    CliNeedsImport => "cli.needs_import",
+    /// 前回正しく閉じていない v0.4 の根か、DB が無い・読めない v0.4 の根なので、修復も作り直しもせずに断った (何も
+    /// 書いていない、03 §8)。引数: `path`・`format`。
+    CliNeedsV04Open => "cli.needs_v04_open",
+    /// 形式の版が分からないときの `format` の引数。
+    CliFormatUnknown => "cli.format_unknown",
+    /// v0.5 の根へ、v0.4 以前の形式の退避を戻そうとした (何も変えていない)。引数: `backup`・`format`。
+    CliRestoreBackupV04 => "cli.restore_backup_v04",
+    CliRestoreOtherRoot => "cli.restore_other_root",
+    CliRestoreUnproven => "cli.restore_unproven",
+    CliRestoreUnprovenDamaged => "cli.restore_unproven_damaged",
+    /// `rebuild --facts` は v0.5 では受け付けない (03 §10、OQ-55 の 5)。
+    CliRebuildFactsV05 => "cli.rebuild_facts_v05",
+    /// `rebuild --ledgers` の確認の前に示す、頼む呼び直し (03 §10、04 §5.2.1)。引数: `count`。
+    CliRebuildLedgersPlan => "cli.rebuild_ledgers_plan",
+    /// `rebuild --ledgers` の時間の目安 (分)。引数: `minutes`。
+    CliRebuildLedgersEstimateMinutes => "cli.rebuild_ledgers_estimate_minutes",
+    /// `rebuild --ledgers` の時間の目安 (時間)。引数: `hours`。
+    CliRebuildLedgersEstimateHours => "cli.rebuild_ledgers_estimate_hours",
+    /// `rebuild --ledgers` で、点検で測った生成の速さが無いので時間の目安を示せない。
+    CliRebuildLedgersNoEstimate => "cli.rebuild_ledgers_no_estimate",
+    /// `rebuild --ledgers` の確認。
+    CliRebuildLedgersAsk => "cli.rebuild_ledgers_ask",
+    /// `rebuild --ledgers` の確認で y 以外を答えた (何も変えずに 1 で終わる)。
+    CliRebuildLedgersDeclined => "cli.rebuild_ledgers_declined",
+    /// `rebuild --ledgers` で、区切りが 1 つも無い (何も変えずに 0 で終わる)。
+    CliRebuildLedgersNone => "cli.rebuild_ledgers_none",
+    /// `rebuild --ledgers` で job を書いた。引数: `backup`・`count`。
+    CliRebuiltLedgers => "cli.rebuilt_ledgers",
+    /// TUI の起動で v0.4 の根を開こうとした (取り込むかを尋ねる前の説明、03 §12.4)。引数: `path`・`format`。
+    ImportV04AtStartup => "import_v04.at_startup",
+    /// TUI の起動の取り込みの確認で y 以外を答えた (何も変えずに 2 で終わる)。
+    ImportV04DeclinedAtStartup => "import_v04.declined_at_startup",
+    /// `doctor`: v0.4 の根 (v0.5 では取り込みが要る)。引数: `format`。
+    DoctorNeedsImport => "doctor.needs_import",
+    /// `doctor`: 前回正しく閉じていない (か DB が無い・読めない) v0.4 の根。引数: `format`。
+    DoctorNeedsV04Open => "doctor.needs_v04_open",
+    /// `backups list` の、ID の分からない退避の行。引数: `kind`, `dir`, `seq`。
+    BackupsItemUnknownRoot => "backups.item_unknown_root",
+    /// 起動の前に、止まった入れ替えを続けて終えた。引数: `root`・`renamed`。
+    ImportV04ResumedAtStartup => "import_v04.resumed_at_startup",
+    /// 起動の前に、作りかけの新しい根を消した。引数: `new`。
+    ImportV04RemovedUnfinishedAtStartup => "import_v04.removed_unfinished_at_startup",
+    /// 起動の前に、古い根が変わっていたので、取り込んだ新しい根を消して古い根を元の名前に戻した。引数: `root`。
+    ImportV04RemovedStaleAtStartup => "import_v04.removed_stale_at_startup",
+    /// `reset` の確認: 今のデータ根を消す (03 §10.2)。引数: `path`・`backups` (中の退避の数)。
+    ResetAskRoot => "reset.ask_root",
+    /// `reset --old` の確認: 古い根を消す。引数: `path`・`backups`。
+    ResetAskOldRoot => "reset.ask_old_root",
+    /// `reset --old` の確認: 古い根がもう無い (外の退避を消して処分を記録するだけ)。引数: `path`。
+    ResetAskOldMissing => "reset.ask_old_missing",
+    /// `reset --old` の確認: 古い根が無いまま続けると消す外の退避。引数: `dir`・`count`・`paths` (始めの 10 個)。画面でも
+    /// 使う。
+    ResetAskOldOutside => "reset.ask_old_outside",
+    /// `reset --old` の 2 つ目の問い: 古い根が無いまま、外の退避も消すか。引数: `count`。
+    ResetAskOldOutsideConfirm => "reset.ask_old_outside_confirm",
+    /// 古い根が無く、外の退避に取り込みより新しいものか読めないものがある。画面でも使う。
+    ResetAskOldOutsideNewer => "reset.ask_old_outside_newer",
+    /// `reset` の確認: 前の reset の消しかけのフォルダの続きも消す。引数: `path`。
+    ResetAskLeftover => "reset.ask_leftover",
+    /// `reset` の確認: `storage.backup_dir` の中の、対象の根の退避も消す。引数: `dir`・`count`。
+    ResetAskBackups => "reset.ask_backups",
+    /// `reset --old` の確認: 古い根の中の DB (退避と `broken/`) は、別の根のものも一緒に消える (03 §10.2 の「中の退避」)。
+    /// 引数: `count`・`others`。画面でも使う。
+    ResetAskOldInside => "reset.ask_old_inside",
+    ResetAskOldNewerBackups => "reset.ask_old_newer_backups",
+    /// `reset` の確認: `storage.backup_dir` の中に、写しを修復しても読めない退避がある (どの根のものか分からないので
+    /// 消さない、03 §10.2)。引数: `count`・`paths`。
+    ResetAskUnreadableBackups => "reset.ask_unreadable_backups",
+    /// `reset` の結果: 読めない退避を消さずに残した。引数: `count`・`paths`。
+    ResetUnreadableBackups => "reset.unreadable_backups",
+    /// `reset --old` の確認: 取り込みの後に忘れた値が古い根に残っていること。引数: `forgets`・`excluded`。
+    ResetAskOldForgets => "reset.ask_old_forgets",
+    /// `reset --old` の確認: 取り込みの後に v0.4 で記録を足した (消すと一緒に消える、03 §10.2 の「足した古い根」)。
+    /// 引数: `added` (`reset.added_lines` か `reset.added_uncountable` の文言)。
+    ResetAskOldChanged => "reset.ask_old_changed",
+    /// `reset --old` の確認: DB が無いか壊れていて、中の手がかりで古い根と確かめたもの (書き出せないので、フォルダごと
+    /// 写すことを示す、03 §10.2 の「足した古い根」)。画面でも使う。
+    ResetAskOldNoDatabase => "reset.ask_old_no_database",
+    /// `reset --old` の重ねた確認: 語を打たせる (`--yes` でも省かない)。引数: `word`。
+    ResetAskOldChangedConfirm => "reset.ask_old_changed_confirm",
+    ResetAskOldOnlyHere => "reset.ask_old_only_here",
+    ResetAskOldTotal => "reset.ask_old_total",
+    /// 足した様子: 増えた行の数。引数: `lines`。
+    ResetAddedLines => "reset.added_lines",
+    /// 足した様子: 古い根の連番が減っていて、数えられない。
+    ResetAddedUncountable => "reset.added_uncountable",
+    /// 足した様子: 古い根の DB が無い・壊れていて、数えられない。
+    ResetAddedNoDatabase => "reset.added_no_database",
+    /// 足した様子: 古い根のジャーナルが無い・読めないので、数えられない。
+    ResetAddedNoJournal => "reset.added_no_journal",
+    /// 足した様子: 取り込みより新しい退避があり、数えられない。
+    ResetAddedNewerBackup => "reset.added_newer_backup",
+    /// 足した様子: 古い根が見つからず、外の退避に取り込みより新しいものか読めないものがある。
+    ResetAddedMissingRoot => "reset.added_missing_root",
+    /// 古い根の DB をほかが開いている・権限が無い (2)。引数: `path`。
+    ResetDbInUse => "reset.db_in_use",
+    /// DB を読むための写しを作れない (壊れたとはみなさない)。引数: `path`・`detail`。
+    ResetDbNotCopied => "reset.db_not_copied",
+    ResetDbUnreadable => "reset.db_unreadable",
+    /// 古い根の中に、evorag の作らないものがある。引数: `path`・`count`・`names`。
+    ResetOldForeign => "reset.old_foreign",
+    /// DB が無いか壊れていて、古い根だと示す手がかりも無い。引数: `path`。
+    ResetOldUnconfirmed => "reset.old_unconfirmed",
+    /// 確かめた後にファイルが足された・変わった。引数: `path`・`names`。
+    ResetChangedAfterCheck => "reset.changed_after_check",
+    /// 今の根が正しく閉じていないか壊れていて、`--old` を続けられない。引数: `root`。
+    ResetCurrentUnclean => "reset.current_unclean",
+    /// `reset` の確認: 今の根が正しく閉じていない。引数: `path`。
+    ResetAskUnclean => "reset.ask_unclean",
+    /// 古い根を処分できないときに、次にすること: ほかのプログラムを閉じてやり直す。引数: `path`。
+    ResetOldNext => "reset.old_next",
+    /// 次にすること: 一時のフォルダに空きを作る。引数: `path`。
+    ResetOldNextCopy => "reset.old_next_copy",
+    /// 次にすること: evorag の作らないものを外へ移す。引数: `path`。
+    ResetOldNextForeign => "reset.old_next_foreign",
+    /// 次にすること: 中身を確かめて手で消すか移す (別の根・マウントポイント・消しかけに見えないフォルダ)。引数: `path`。
+    ResetOldNextByHand => "reset.old_next_by_hand",
+    /// 次にすること: DB が無いか壊れている (v0.4 で開かず、残すならフォルダごと写す)。引数: `path`。
+    ResetOldNextNoDatabase => "reset.old_next_no_database",
+    /// 次にすること: 古い根がリンク。引数: `path`。
+    ResetOldNextLink => "reset.old_next_link",
+    /// 次にすること: 古い根の中の退避の置き場所の中身を移してから、設定を直す。引数: `path`・`dir`。
+    ResetOldNextMoveBackups => "reset.old_next_move_backups",
+    /// 次にすること: 重なるものがあるので、手で消さない。引数: `path`。
+    ResetOldNextOverlap => "reset.old_next_overlap",
+    /// 次にすること: 確かめた後に変わったので、確かめ直す。引数: `path`。
+    ResetOldNextAgain => "reset.old_next_again",
+    /// 次にすることの続き: 手で消せば、古い根が見つからないものとして続けられる。
+    ResetOldNextMissing => "reset.old_next_missing",
+    /// 次にすることの続き: 手で消しても、ほかに残るものがある。引数: `paths`。
+    ResetOldNextRest => "reset.old_next_rest",
+    /// 次にすることの続き: 見つからないものとして続けると、外の退避も消える。引数: `dir`。
+    ResetOldNextBackups => "reset.old_next_backups",
+    /// `reset` の確認: 取り込みの前の古い根が残っている (一緒に消すことを勧める)。引数: `path`。
+    ResetAskKeptOld => "reset.ask_kept_old",
+    /// `reset` の確認: 消しかけの続きだけでなく、今のデータ根も消すこと。引数: `path`。
+    ResetAskAlsoRoot => "reset.ask_also_root",
+    /// `reset` (`--old` なし) の確認: 古い根の消しかけは、この操作では消えない (`--old` で消す)。引数: `path`。
+    ResetAskOldLeftoverNotHere => "reset.ask_old_leftover_not_here",
+    /// `reset` の注意 (元に戻せない・OS のバックアップと書き出しには残りうる・設定は残す)。`--yes` でも出す。
+    ResetIrreversible => "reset.irreversible",
+    /// `reset` の問い。
+    ResetAskConfirm => "reset.ask_confirm",
+    /// 確認で y 以外を答えた。
+    ResetDeclined => "reset.declined",
+    /// 今のデータ根を消した。引数: `path`・`backups` (消した外の退避の数)。
+    ResetDone => "reset.done",
+    /// 古い根を消して処分を記録した。引数: `path`・`backups`。
+    ResetDoneOld => "reset.done_old",
+    /// 古い根が見つからず、外の退避を消して処分を記録した。引数: `path`・`backups`。
+    ResetDoneOldMissing => "reset.done_old_missing",
+    /// 画面に示した古い根の様子と、処分の直前に調べたものが違う。
+    ResetStateChanged => "reset.state_changed",
+    /// 消せないものが残った。引数: `paths`・`command`。
+    ResetLeft => "reset.left",
+    /// データ根でない。引数: `path`。
+    ResetNotDataRoot => "reset.not_data_root",
+    /// 今の根が import-v04 で作った根でない。引数: `root`。
+    ResetNotImported => "reset.not_imported",
+    /// 古い根はもう処分してある。
+    ResetAlreadyDisposed => "reset.already_disposed",
+    /// 古い根の ID が import.source と違う。引数: `path`。
+    ResetIdMismatch => "reset.id_mismatch",
+    /// 対象が今の根・設定・状態のフォルダと重なる。引数: `path`・`other`。
+    ResetOverlaps => "reset.overlaps",
+    /// 対象がリンク。引数: `path`。
+    ResetLink => "reset.link",
+    /// 古い根がリンク。引数: `path`・`to` (リンクの先)。
+    ResetOldLink => "reset.old_link",
+    /// 対象がマウントポイント。引数: `path`。
+    ResetMountPoint => "reset.mount_point",
+    /// 取り込みの後に古い根へ足した記録を消すことが、確かめられていない (手順の (0))。引数: `path`。
+    ResetOldChanged => "reset.old_changed",
+    /// 消しかけに見えないフォルダがある。引数: `path`。
+    ResetUnknownLeftover => "reset.unknown_leftover",
+    ResetUnknownLeftoverNext => "reset.unknown_leftover_next",
+    /// 改名の隙にほかのプロセスが開いた (2)。引数: `detail`。
+    ResetRenameGap => "reset.rename_gap",
+    /// 改名できなかった。引数: `detail`。
+    ResetRenameFailed => "reset.rename_failed",
+    /// 改名を元に戻せなかった。引数: `left`・`detail`・`command`。
+    ResetRenameNotUndone => "reset.rename_not_undone",
+    /// 今の根の取り込みが途中 (`.v05-import` がある)。引数: `root`・`new`。
+    ResetImportPending => "reset.import_pending",
+    /// 今の根に取り込みの照合の結果が無い。引数: `root`。
+    ResetImportUnfinished => "reset.import_unfinished",
+    /// 古い根の親のフォルダが無い。引数: `path`。
+    ResetOldParentMissing => "reset.old_parent_missing",
+    /// 対象の中の退避の置き場所に、ほかの根の退避がある。引数: `path`・`dir`・`backup`。
+    ResetBackupDirInside => "reset.backup_dir_inside",
+    /// 古い根の中の `backups` のほかの場所に、`storage.backup_dir` がある。引数: `path`・`dir`。
+    ResetBackupDirInsideOld => "reset.backup_dir_inside_old",
+    /// 古い根を消したが、処分を記録できなかった。引数: `detail`。
+    ResetMarkFailed => "reset.mark_failed",
+    /// `doctor`: 今の根の reset の消しかけのフォルダが残っている。引数: `path`・`root`。
+    ResetLeftoverFound => "reset.leftover_found",
+    /// `doctor`: 古い根の reset --old の消しかけのフォルダが残っている。引数: `path`。
+    ResetLeftoverFoundOld => "reset.leftover_found_old",
     /// 終了のために中断した。
     InterruptedByShutdown => "response.interrupted_by_shutdown",
     /// 並べた語の区切り (`ja` は読点)。セッションの題名・点検の理由・書き出した記録の種類を並べる。
@@ -896,6 +1243,8 @@ message_keys! {
     CliHelpRebuild => "cli.help.rebuild",
     CliHelpRebuildIndex => "cli.help.rebuild_index",
     CliHelpRebuildFacts => "cli.help.rebuild_facts",
+    CliHelpRebuildLedgers => "cli.help.rebuild_ledgers",
+    CliHelpRebuildYes => "cli.help.rebuild_yes",
     CliHelpRestore => "cli.help.restore",
     CliHelpRestoreBackup => "cli.help.restore_backup",
     CliHelpRepair => "cli.help.repair",
@@ -904,6 +1253,273 @@ message_keys! {
     CliHelpUpdateApply => "cli.help.update_apply",
     CliHelpUpdateApplyVersion => "cli.help.update_apply_version",
     CliHelpUpdateRollback => "cli.help.update_rollback",
+    CliHelpImportV04 => "cli.help.import_v04",
+    CliHelpImportV04From => "cli.help.import_v04_from",
+    CliHelpReset => "cli.help.reset",
+    CliHelpResetOld => "cli.help.reset_old",
+    CliHelpResetYes => "cli.help.reset_yes",
+    CliHelpSleep => "cli.help.sleep",
+    CliHelpSleepYes => "cli.help.sleep_yes",
+    /// `evorag sleep` (07 §5): 始めた (止め方を示す)。
+    CliSleepStarted => "cli.sleep.started",
+    /// `evorag sleep`: 電池で動いている (続けるかを尋ねる)。
+    CliSleepAskBattery => "cli.sleep.ask_battery",
+    /// `evorag sleep`: 電池の問いに y 以外を答えた (何も変えずに 1 で終わる)。
+    CliSleepDeclined => "cli.sleep.declined",
+    /// `evorag sleep`: 進み具合の 1 行 (件数を数えない手順)。引数: `elapsed`・`step`・`steps`。
+    CliSleepProgress => "cli.sleep.progress",
+    /// `evorag sleep`: 進み具合の 1 行 (残りの件数のある手順)。引数: `elapsed`・`step`・`count`・`steps`。
+    CliSleepProgressCount => "cli.sleep.progress_count",
+    /// `evorag sleep`: 止める操作を受けた (書き終えたものを残してから終わる)。
+    CliSleepStopping => "cli.sleep.stopping",
+    /// `evorag sleep`: 残りが無くなった。引数: `segments`・`ledgers`・`tokens`・`elapsed`。
+    CliSleepDone => "cli.sleep.done",
+    /// `evorag sleep`: 止めた。引数: `segments`・`ledgers`・`tokens`・`elapsed`。
+    CliSleepStopped => "cli.sleep.stopped",
+    /// `evorag sleep`: 手順の一部が終わらなかった。引数: `segments`・`ledgers`・`tokens`・`elapsed`。
+    CliSleepFailed => "cli.sleep.failed",
+    /// `evorag sleep`: 空きが足りないので止めた。引数: `segments`・`ledgers`・`tokens`・`elapsed`。
+    CliSleepLowSpace => "cli.sleep.low_space",
+    /// `evorag sleep`: 残っている手順。引数: `steps` (`ui.sep.comma` で並べた手順の名前)。
+    CliSleepRemaining => "cli.sleep.remaining",
+    /// `evorag sleep`: 呼び直すかの判定に当たる区切りの残り。引数: `count`。
+    CliSleepRemainingSegments => "cli.sleep.remaining_segments",
+    /// `evorag sleep`: 区切りの呼び出しを止めている (モデルの点検に通らない、06 §2.1)。
+    CliSleepMemoryStopped => "cli.sleep.memory_stopped",
+    /// `evorag sleep`: 区切りの呼び出しが、モデルの点検を待っている (点検が終わらなかった)。
+    CliSleepMemoryPending => "cli.sleep.memory_pending",
+    /// `evorag sleep`: 続きは次の `evorag sleep` か TUI の裏の処理で進む。
+    CliSleepContinueLater => "cli.sleep.continue_later",
+    /// `evorag sleep` の手順の名前 (進み具合と残りの行)。
+    CliSleepStepProbe => "cli.sleep.step.probe",
+    CliSleepStepCalibrate => "cli.sleep.step.calibrate",
+    CliSleepStepForget => "cli.sleep.step.forget",
+    CliSleepStepEmbed => "cli.sleep.step.embed",
+    CliSleepStepLedgers => "cli.sleep.step.ledgers",
+    CliSleepStepDerive => "cli.sleep.step.derive",
+    CliSleepStepIndex => "cli.sleep.step.index",
+    CliSleepStepProfile => "cli.sleep.step.profile",
+    CliSleepStepCleanup => "cli.sleep.step.cleanup",
+    CliSleepStepBackup => "cli.sleep.step.backup",
+    CliSleepStepOther => "cli.sleep.step.other",
+    /// `/model` の memory の役割で、`llm.memory` を設定していない (chat と同じモデルを使う、06 §2.1)。
+    UiRoleStatusSameAsChat => "ui.role_status.same_as_chat",
+    /// 状態の行: memory の役割を使えず、chat で区切りの呼び出しをしている (06 §2.1)。
+    UiStatusMemoryFallback => "ui.status.memory_fallback",
+    /// 状態の行: chat でも呼べないので、区切りの呼び出しを止めている (06 §2.1)。
+    UiStatusMemoryStopped => "ui.status.memory_stopped",
+    /// memory の役割の縮退に入った。引数: `reason` (`ui.memory_reason.*`)。
+    UiMemoryFallback => "ui.notice.memory_fallback",
+    /// memory の役割が使えるようになった (縮退から戻った)。
+    UiMemoryRestored => "ui.notice.memory_restored",
+    /// chat でも呼べないので、区切りの呼び出しを止めた。
+    UiMemoryStopped => "ui.notice.memory_stopped",
+    /// chat で区切りの呼び出しができるようになった (止めていたのを戻した)。
+    UiMemoryResumed => "ui.notice.memory_resumed",
+    /// memory の役割を使えない理由。
+    UiMemoryReasonWaiting => "ui.memory_reason.waiting",
+    UiMemoryReasonMismatch => "ui.memory_reason.mismatch",
+    UiMemoryReasonProbeFailed => "ui.memory_reason.probe_failed",
+    /// memory のモデルの点検で、使えない機能が見つかった。引数: `reasons`。
+    UiProbeIssuesMemory => "ui.notice.probe_issues_memory",
+    /// memory のモデルの点検: 思考を切れない (`--reasoning-budget 0` の案内、06 §3.3)。
+    UiProbeMemoryThinkingNotOff => "probe.memory_thinking_not_off",
+    /// 起動時: memory の役割に繋がらない (chat で代行する)。
+    CliMemoryWaiting => "cli.memory_waiting",
+    /// 起動時: memory のモデルが記録と違う (chat で代行する)。引数: `recorded`、`connected`。
+    CliMemoryMismatch => "cli.memory_mismatch",
+    /// `doctor` の memory の役割 (06 §2.1)。
+    DoctorMemoryDefault => "doctor.memory_default",
+    /// 引数: `url`、`file`。
+    DoctorMemoryOk => "doctor.memory_ok",
+    /// 引数: `url`、`file`。
+    DoctorMemoryNotRecorded => "doctor.memory_not_recorded",
+    /// 引数: `url`、`detail`。
+    DoctorMemoryUnreachable => "doctor.memory_unreachable",
+    /// 引数: `recorded`、`connected`。
+    DoctorMemoryMismatch => "doctor.memory_mismatch",
+    DoctorMemoryProbeFailed => "doctor.memory_probe_failed",
+    DoctorMemoryStopped => "doctor.memory_stopped",
+    /// `doctor` の memory のモデルの点検。引数: `prompt`、`gen`、`issues`。
+    DoctorProbeMemory => "doctor.probe_memory",
+    /// 点検が memory の呼び出しに思考を切る指定を自動で足した (06 §6、OQ-52)。
+    DoctorProbeMemoryAuxThinkingOff => "doctor.probe_memory_aux_thinking_off",
+    /// 要求の指定では思考を切れないモデルへの `--reasoning-budget 0` の案内 (06 §3.3)。
+    DoctorProbeReasoningBudget => "doctor.probe_reasoning_budget",
+    /// `doctor --deep` (03 §10.1)。値と本文を出さない (ID と件数だけ、NFR-502)。
+    DoctorDeepStart => "doctor.deep_start",
+    DoctorDeepNeedsImport => "doctor.deep_needs_import",
+    DoctorDeepNoDatabase => "doctor.deep_no_database",
+    /// 引数: `detail`。
+    DoctorDeepFailed => "doctor.deep_failed",
+    /// 記録の整合 (03 §10.1)。
+    DoctorDeepIntegrityStart => "doctor.deep_integrity_start",
+    /// 引数: `corrupt`、`unreadable`、`bad_keys`。
+    DoctorDeepIntegrityRecords => "doctor.deep_integrity_records",
+    /// 種類ごとの壊れた記録。引数: `kind`、`corrupt`、`unreadable`。
+    DoctorDeepIntegrityRecordKind => "doctor.deep_integrity_record_kind",
+    /// 引数: `dangling`、`unowned`、`unpaired`、`missing`、`extra`。
+    DoctorDeepIntegrityLinks => "doctor.deep_integrity_links",
+    /// 引数: `stale`、`missing`、`extra`。
+    DoctorDeepIntegrityLookups => "doctor.deep_integrity_lookups",
+    /// 引数: `missing`、`inverted`。
+    DoctorDeepIntegrityJournal => "doctor.deep_integrity_journal",
+    /// 種類ごとの、ジャーナルにあって DB に無い記録。引数: `kind`、`count`。
+    DoctorDeepIntegrityJournalKind => "doctor.deep_integrity_journal_kind",
+    /// ジャーナルの壊れた行と欠けた組 (知らせ)。引数: `bad`、`groups`。
+    DoctorDeepIntegrityJournalLines => "doctor.deep_integrity_journal_lines",
+    DoctorDeepIntegrityJournalUnknown => "doctor.deep_integrity_journal_unknown",
+    /// 引数: `chunks`、`embeddings`、`blobs`、`feedback`、`segments`、`ledgers`、`units`。
+    DoctorDeepIntegritySourceless => "doctor.deep_integrity_sourceless",
+    DoctorDeepIntegrityOk => "doctor.deep_integrity_ok",
+    DoctorDeepIntegrityNext => "doctor.deep_integrity_next",
+    DoctorDeepDeriveStart => "doctor.deep_derive_start",
+    DoctorDeepDeriveSelectionRecorded => "doctor.deep_derive_selection_recorded",
+    DoctorDeepDeriveSelectionNoSelection => "doctor.deep_derive_selection_no_selection",
+    DoctorDeepDeriveSelectionNoRecord => "doctor.deep_derive_selection_no_record",
+    DoctorDeepDeriveSelectionChanged => "doctor.deep_derive_selection_changed",
+    /// 引数: `derived`、`stored`。
+    DoctorDeepDeriveUnits => "doctor.deep_derive_units",
+    /// 引数: `layer` (`world`・`episode`)、`missing`、`extra`、`differ`。
+    DoctorDeepDeriveLayer => "doctor.deep_derive_layer",
+    /// 引数: `count`。
+    DoctorDeepDeriveUnreadable => "doctor.deep_derive_unreadable",
+    DoctorDeepDeriveFingerprintOk => "doctor.deep_derive_fingerprint_ok",
+    DoctorDeepDeriveFingerprintDiffers => "doctor.deep_derive_fingerprint_differs",
+    DoctorDeepDeriveFingerprintMissing => "doctor.deep_derive_fingerprint_missing",
+    /// 引数: `count`。
+    DoctorDeepDeriveImportEnds => "doctor.deep_derive_import_ends",
+    DoctorDeepDeriveKeyUnavailable => "doctor.deep_derive_key_unavailable",
+    DoctorDeepDeriveDirectivesUnreadable => "doctor.deep_derive_directives_unreadable",
+    DoctorDeepDeriveOk => "doctor.deep_derive_ok",
+    DoctorDeepDeriveMismatchRestart => "doctor.deep_derive_mismatch_restart",
+    DoctorDeepDeriveMismatchRebuild => "doctor.deep_derive_mismatch_rebuild",
+    /// 忘れた値の残りの走査 (03 §10.1)。引数: `count` (忘れるの指示の数)。
+    DoctorDeepForgetStart => "doctor.deep_forget_start",
+    DoctorDeepForgetNone => "doctor.deep_forget_none",
+    DoctorDeepForgetDirectivesUnreadable => "doctor.deep_forget_directives_unreadable",
+    DoctorDeepForgetKeyUnavailable => "doctor.deep_forget_key_unavailable",
+    /// 置き場所ごとの件数。引数: `left`、`unknown`。
+    DoctorDeepForgetTurns => "doctor.deep_forget_turns",
+    /// 引数: `left`、`unknown`。
+    DoctorDeepForgetJournal => "doctor.deep_forget_journal",
+    /// 引数: `left`、`unknown`。
+    DoctorDeepForgetLedgers => "doctor.deep_forget_ledgers",
+    /// 引数: `left`、`unknown`。
+    DoctorDeepForgetUnits => "doctor.deep_forget_units",
+    /// 引数: `left`、`unknown`。
+    DoctorDeepForgetChunks => "doctor.deep_forget_chunks",
+    /// 引数: `left`、`unknown`。
+    DoctorDeepForgetIndex => "doctor.deep_forget_index",
+    /// 引数: `left`、`unknown`。
+    DoctorDeepForgetQuarantine => "doctor.deep_forget_quarantine",
+    /// 引数: `checked`、`unopened`。
+    DoctorDeepForgetBackups => "doctor.deep_forget_backups",
+    /// 引数: `turns`、`turns_unknown`、`ledgers`、`ledgers_unknown`、`quarantine`、`quarantine_unknown`。
+    DoctorDeepForgetBackupPlaces => "doctor.deep_forget_backup_places",
+    /// 引数: `count` (取り込みの後の忘れるの数)。
+    DoctorDeepForgetOldRoot => "doctor.deep_forget_old_root",
+    DoctorDeepForgetOk => "doctor.deep_forget_ok",
+    DoctorDeepForgetNextRestart => "doctor.deep_forget_next_restart",
+    DoctorDeepForgetNextBackups => "doctor.deep_forget_next_backups",
+    DoctorDeepForgetNextOldRoot => "doctor.deep_forget_next_old_root",
+    // `evorag doctor` の v0.5 の根の項目 (03 §10)。
+    /// 取り込みの記録 (`import.report`、03 §3.1.1)。引数: `copied`・`directives`・`without_at`・`excluded`・`v04_ended`。
+    DoctorImportReport => "doctor.import_report",
+    /// 写した種類ごとの数。引数: `kind`・`count`。
+    DoctorImportReportKind => "doctor.import_report_kind",
+    /// 除いた理由ごとの数。引数: `reason` (理由の文言か名前)・`count`。
+    DoctorImportReportExcluded => "doctor.import_report_excluded",
+    /// 除いた理由 `turn_without_session`。
+    DoctorImportExcludedTurnWithoutSession => "doctor.import_excluded_turn_without_session",
+    /// 除いた理由 `redaction_mismatch`。
+    DoctorImportExcludedRedactionMismatch => "doctor.import_excluded_redaction_mismatch",
+    /// 除いた理由 `target_not_copied`。
+    DoctorImportExcludedTargetNotCopied => "doctor.import_excluded_target_not_copied",
+    /// 除いた理由 `deleted`。
+    DoctorImportExcludedDeleted => "doctor.import_excluded_deleted",
+    /// `import.report` が読めない (知らない版・壊れた値)。
+    DoctorImportReportUnreadable => "doctor.import_report_unreadable",
+    /// 古い根が残っている (`import.old_root` が `kept`)。引数: `path`。
+    DoctorImportOldRootKept => "doctor.import_old_root_kept",
+    /// 古い根を消した。引数: `at` (UTC の時刻)。
+    DoctorImportOldRootDisposed => "doctor.import_old_root_disposed",
+    /// 古い根の処分の状態が分からない。
+    DoctorImportOldRootUnknown => "doctor.import_old_root_unknown",
+    /// 台帳の数 (04 §5.2.1)。引数: `total`・`invalid`・`partial`・`failed`。
+    DoctorLedgers => "doctor.ledgers",
+    /// 選択ごとの台帳の数。引数: `variant`・`model`・`count`。
+    DoctorLedgersSelection => "doctor.ledgers_selection",
+    /// 縮退で作った台帳の数。引数: `variant`・`model`・`count`。
+    DoctorLedgersSelectionFallback => "doctor.ledgers_selection_fallback",
+    /// 使う台帳の選び方の段ごとの区切りの数。引数: `segments`・`current`・`previous`・`latest`・`mismatch`・`none`・`unledgered`。
+    DoctorLedgersStages => "doctor.ledgers_stages",
+    /// 残っている区切りの数。引数: `count`・`needs`・`redo`。
+    DoctorLedgersRemaining => "doctor.ledgers_remaining",
+    /// 新しい版の台帳があるので、区切りの呼び出しを止めている。引数: `count`。
+    DoctorLedgersNewer => "doctor.ledgers_newer",
+    /// 段と残りを、導出の記録の選択で数えた。
+    DoctorLedgersBasisRecorded => "doctor.ledgers_basis_recorded",
+    /// 段と残りを、役割の記録のモデルで数えた (導出の記録に選択が無い)。
+    DoctorLedgersBasisRole => "doctor.ledgers_basis_role",
+    /// 台帳と区切りを読めない。
+    DoctorLedgersUnreadable => "doctor.ledgers_unreadable",
+    /// どの単位にも当たらなかった取り込みの private (04 §7.5)。引数: `count`。
+    DoctorImportedPrivates => "doctor.imported_privates",
+    /// どの単位にも当たらなかった取り込みの private が無い。
+    DoctorImportedPrivatesNone => "doctor.imported_privates_none",
+    /// 導出の記録が無いので数えない。
+    DoctorImportedPrivatesNotDerived => "doctor.imported_privates_not_derived",
+    /// 忘れるの鍵が使えないので数えない。
+    DoctorImportedPrivatesKeyUnavailable => "doctor.imported_privates_key_unavailable",
+    /// 読めない指示があるので数えない。
+    DoctorImportedPrivatesUnreadable => "doctor.imported_privates_unreadable",
+    /// 欠けた組のジャーナルの行 (`journal.partial_groups`、03 §6)。引数: `count`。
+    DoctorPartialGroups => "doctor.partial_groups",
+    /// 導出の指紋が今の入力と合う (03 §3.1.1)。
+    DoctorDeriveFingerprintOk => "doctor.derive_fingerprint_ok",
+    /// 導出の指紋が今の入力と合わない。
+    DoctorDeriveFingerprintDiffers => "doctor.derive_fingerprint_differs",
+    /// 導出の指紋の記録が無い。
+    DoctorDeriveFingerprintMissing => "doctor.derive_fingerprint_missing",
+    /// 役割の記録のモデルが、導出に使ったモデルと違う。
+    DoctorDeriveSelectionChanged => "doctor.derive_selection_changed",
+    /// 台帳か指示を読めないので、指紋を確かめられない。
+    DoctorDeriveUnreadable => "doctor.derive_unreadable",
+    /// 最後の導出で数えた理由の見出し (04 §5.3 の「数えた理由」。名前と件数だけ)。引数: `units`。
+    DoctorDeriveCounts => "doctor.derive_counts",
+    /// 数えた理由の 1 つの組の行。引数: `group` (組の名前)・`items` (`ui.sep.comma` で並べた「名前 数」)。
+    DoctorDeriveCountsGroup => "doctor.derive_counts_group",
+    /// 組の名前: 関門で捨てた候補 (04 §5.2)。
+    DoctorDeriveCountsGates => "doctor.derive_counts_gates",
+    /// 組の名前: 関門を通ったが別に数えた候補。
+    DoctorDeriveCountsNotes => "doctor.derive_counts_notes",
+    /// 組の名前: 訂正 (04 §6)。
+    DoctorDeriveCountsCorrections => "doctor.derive_counts_corrections",
+    /// 組の名前: 畳み (04 §5.3)。
+    DoctorDeriveCountsFold => "doctor.derive_counts_fold",
+    /// 組に数えた理由が無い。
+    DoctorDeriveCountsNone => "doctor.derive_counts_none",
+    /// 読むときの型が合わずに捨てた台帳の要素の数。引数: `count`。
+    DoctorDeriveCountsMismatched => "doctor.derive_counts_mismatched",
+    CliHelpDoctorDeep => "cli.help.doctor_deep",
+    /// `evorag setup` の memory の役割 (06 §3.2)。
+    CliSetupMemoryDefault => "cli.setup.memory_default",
+    /// 引数: `url`。
+    CliSetupMemoryMissing => "cli.setup.memory_missing",
+    CliSetupRedoMemory => "cli.setup.redo_memory",
+    /// chat のモデルを切り替えると、台帳の選択も替わる (`llm.memory` を設定していないとき)。
+    CliSetupRedoChatLedgers => "cli.setup.redo_chat_ledgers",
+    /// memory に chat と別のモデルを置くと、chat のキャッシュを追い出しうる (06 §2.1)。
+    CliSetupMemoryCache => "cli.setup.memory_cache",
+    /// memory の接続先がループバック以外 (06 §9)。引数: `url`。
+    CliSetupMemoryRemote => "cli.setup.memory_remote",
+    /// 設定の移行に失敗した・見送った (古い版のまま続ける、07 §4.1)。引数: `detail` (ファイルの名前と理由)。
+    CliConfigMigrateFailed => "cli.config_migrate_failed",
+    /// `[llm.memory]` に `url` も `model` も無いのに `request_extra` を書いた (07 §4.2)。
+    CliConfigMemoryExtraUnused => "cli.config_memory_extra_unused",
+    /// 起動時に、OS の一時のフォルダに残ったデータ根の写しを消せなかった (03 §2.3)。引数: `count`。
+    CliTempCopiesLeft => "cli.temp_copies_left",
 }
 
 /// 漢字・仮名・全角の文字を含むか。`ja` 以外の文言カタログの検査 (`cargo xtask i18n`) と、英語の UI の試験で

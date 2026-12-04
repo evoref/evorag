@@ -7,9 +7,11 @@
 //! - 出典は「信頼しない引用」の枠に入れ、今の発話の直前に置く (次のターンでは外す、§4.1)。枠の区切りに
 //!   は要求ごとの乱数の並びを含め、本文に同じ並びがあれば除く (§4.3)。予算は 800 トークン (n_ctx が
 //!   小さければ半分、§4.1。`context::frame_budgets`)。
-//! - 事実から作った検索の鍵 (04 §5.5) は、出典の往復を引くためだけに使う。当たったら、今の事実の状態を
-//!   読み直し (private・`Retracted` になった事実の鍵は、索引に残っていても使わない、05 §3.2)、出典の
-//!   往復の原文を添える (鍵は添えない、OQ-36 の 7)。
+//! - 区切りの鍵 (04 §5.5、v0.5 の根) は、区切りのすべての往復を引くためだけに使う。当たったら区切りの往復の原文を
+//!   添える (鍵は添えない、OQ-36 の 7)。項目は区切りの ID で、セッションに結び付けない値で入れ、今のセッションの
+//!   区切りの項目は候補を集める段階で除く ([`CurrentOnly`])。
+//! - 単位の鍵 (04 §5.5) は、根拠の往復を引くためだけに使う。当たったら、今の単位を読み直し (private になった
+//!   単位の鍵は、索引に残っていても使わない、05 §3.2)、根拠の往復の原文を添える (鍵は添えない、OQ-36 の 7)。
 //! - 出典の番号は、セッションの中の通し番号 (§5.1)。
 
 use std::collections::{HashMap, HashSet};
@@ -19,8 +21,8 @@ use std::sync::Arc;
 use evorag_index::lex::{LexIndex, Opened};
 use evorag_llm::LlmClient;
 use evorag_memory::{
-    ChunkBody, FactKey, KIND_CHUNK, KIND_NOTE, KIND_SESSION, KIND_TURN, NoteBody, RecallDecision,
-    RecallRecord, Turn, TurnBody, TurnRole, TurnState,
+    ChunkBody, KIND_CHUNK, KIND_SEGMENT, KIND_SESSION, KIND_TURN, KIND_UNIT, REL_SEGMENT_SESSION,
+    RecallDecision, RecallRecord, SegmentBody, Turn, TurnBody, TurnRole, TurnState, UnitBody,
 };
 use evorag_retrieval::doc_input;
 use evorag_retrieval::recall::{Decision, RecallConfig, recall};
@@ -102,7 +104,8 @@ fn tuning() -> RecallTuning {
 }
 
 /// 想起の作りの版 (観測値の `versions`、05 §3.6)。選び方・窓・予算を変えたら上げる。
-pub(crate) const RECALL_VERSION: &str = "0.4.0";
+/// 0.5.0: 検索の鍵を、ノートと事実から区切りと単位に替えた。
+pub(crate) const RECALL_VERSION: &str = "0.5.0";
 
 /// 索引の置き場所 (05 §2.3)。v0.2 はチャンクを単位にした `chunk-lex/`。
 pub fn index_dir(data_root: &std::path::Path) -> std::path::PathBuf {
@@ -155,98 +158,157 @@ pub(crate) fn chunk_doc(id: Id, c: &ChunkBody, text: &str) -> evorag_index::lex:
     doc_input(id, c.session, &evorag_retrieval::chunk::slice(text, span))
 }
 
-/// ノートの鍵を索引の項目にする (鍵ごとに 1 件。ID はノートの ID、04 §2)。
-pub(crate) fn note_docs(id: Id, n: &NoteBody) -> Vec<evorag_index::lex::DocInput> {
-    n.keys.iter().map(|k| doc_input(id, n.session, k)).collect()
-}
+/// 区切りの鍵の項目のセッション (04 §5.5)。鍵の項目はセッションに結び付けないので、どのセッションにも属さない
+/// 値で語彙とベクトルの索引に入れる。今のセッションの区切りの項目は、候補を集める段階で除く ([`CurrentOnly`])。
+pub(crate) const SEGMENT_KEY_SESSION: Id =
+    Id::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
 
-/// 事実の検索の鍵の項目のセッション (04 §5.5)。1 つの事実の出典は複数のセッションにまたがるので、鍵は
-/// どのセッションにも属さない値で索引に入れ、今のセッションの往復は当たりをターンに直すときに除く
-/// ([`hit_turns`])。
-const FACT_KEY_SESSION: Id = Id::from_bytes([0; 16]);
-
-/// 事実の検索の鍵を索引の項目にする (ID は事実の ID、04 §5.5)。
-pub(crate) fn fact_doc(k: &FactKey) -> evorag_index::lex::DocInput {
-    doc_input(k.fact, FACT_KEY_SESSION, &k.text)
-}
-
-/// 語彙の索引に今ある事実の鍵の項目 (事実の ID)。
-pub(crate) fn indexed_fact_keys(index: &LexIndex) -> HashSet<Id> {
-    index.snapshot().ids_where(is_fact_key)
-}
-
-/// 索引の項目が事実の鍵か。
-pub(crate) fn is_fact_key(d: &evorag_index::lex::Doc) -> bool {
-    d.session == FACT_KEY_SESSION
-}
-
-/// 今のセッション `current` のターンだけを出典とする事実 (残っている出典のターンが、今のセッションの外に
-/// 1 つも無いもの)。その鍵は想起の候補を集める段階で除く (今のセッションのターンを添えないのと同じ、04 §5.5、
-/// 05 §3.2)。事実は数百件の見込みなので、問いごとに読む。
-fn current_only_facts(store: &Store, current: Id) -> HashSet<Id> {
-    let Ok(rtx) = store.read() else {
-        return HashSet::new();
-    };
-    let Ok(loaded) = evorag_memory::load_facts(&rtx) else {
-        return HashSet::new();
-    };
-    let mut sessions: HashMap<Id, Option<Id>> = HashMap::new();
-    let mut session_of = |turn: Id| {
-        *sessions
-            .entry(turn)
-            .or_insert_with(|| match rtx.get(KIND_TURN, turn) {
-                Ok(Some(Read::Ok(e))) => e.body_as::<TurnBody>().ok().map(|b| b.session),
-                _ => None,
-            })
-    };
-    loaded
-        .set
-        .facts
-        .iter()
-        .filter_map(evorag_memory::fact_key)
-        .filter(|k| {
-            !k.turns
-                .iter()
-                .any(|t| session_of(*t).is_some_and(|s| s != current))
-        })
-        .map(|k| k.fact)
+/// 区切りの鍵を語彙の索引の項目にする (鍵ごとに 1 件。ID は区切りの ID、04 §5.5)。
+pub(crate) fn segment_docs<'k>(
+    segment: Id,
+    keys: impl IntoIterator<Item = &'k str>,
+) -> Vec<evorag_index::lex::DocInput> {
+    keys.into_iter()
+        .map(|k| doc_input(segment, SEGMENT_KEY_SESSION, k))
         .collect()
 }
 
-/// 索引の当たり (チャンク・ノート・事実の鍵) が指すターン。ノートは、指す往復の発話のターンのすべて
-/// (04 §2)。事実の鍵は、今の状態で鍵を持つ事実の出典のターンのうち、今のセッション `current` に無いもの
-/// (新しい順、04 §5.5、05 §3.2)。
-fn hit_turns(rtx: &evorag_store::ReadTxn<'_>, id: Id, current: Id) -> Vec<Id> {
+/// 索引の項目が区切りの鍵か。
+pub(crate) fn is_segment_key(d: &evorag_index::lex::Doc) -> bool {
+    d.session == SEGMENT_KEY_SESSION
+}
+
+/// 単位の鍵の項目のセッション (04 §5.5)。単位の根拠は複数のセッションにまたがるので、鍵はどのセッションにも属さ
+/// ない値で語彙の索引に入れる。区切りの鍵の値とは分ける (それぞれの手順が、ほかの鍵の項目を除かないため)。
+/// 今のセッションのターンは、当たりをターンに直すときに除く ([`hit_turns`])。
+pub(crate) const UNIT_KEY_SESSION: Id =
+    Id::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+
+/// 単位の鍵を語彙の索引の項目にする (単位 1 つに 1 件。ID は単位の ID、04 §5.5)。
+pub(crate) fn unit_doc(k: &evorag_memory::unit_keys::UnitKey) -> evorag_index::lex::DocInput {
+    doc_input(k.unit, UNIT_KEY_SESSION, &k.text)
+}
+
+/// 索引の項目が単位の鍵か。
+pub(crate) fn is_unit_key(d: &evorag_index::lex::Doc) -> bool {
+    d.session == UNIT_KEY_SESSION
+}
+
+/// セッションに結び付けない索引の項目のうち、今のセッション `current` の往復だけを指すもの。想起の候補を集める
+/// 段階で除く (今のセッションのターンを添えないのと同じ、04 §5.5、05 §3.2)。
+struct CurrentOnly {
+    session: Id,
+    /// 今のセッションの区切り (の鍵の ID)。
+    segments: HashSet<Id>,
+}
+
+impl CurrentOnly {
+    fn of(store: &Store, current: Id) -> Self {
+        Self {
+            session: current,
+            segments: current_segments(store, current),
+        }
+    }
+
+    /// 語彙の索引の項目を除くか。
+    fn skips(&self, d: &evorag_index::lex::Doc) -> bool {
+        d.session == self.session || (is_segment_key(d) && self.segments.contains(&d.id))
+    }
+
+    /// ベクトルの索引の行を除くか。
+    fn skips_row(&self, row: &evorag_index::vec::VecRow) -> bool {
+        row.session == self.session
+            || (row.session == SEGMENT_KEY_SESSION && self.segments.contains(&row.id))
+    }
+}
+
+/// セッション `current` の区切り (v0.5 の根。区切りの無い根では空)。
+fn current_segments(store: &Store, current: Id) -> HashSet<Id> {
+    store
+        .read()
+        .ok()
+        .and_then(|r| r.links_to(current, REL_SEGMENT_SESSION).ok())
+        .map(|v| v.into_iter().map(|(id, _)| id).collect())
+        .unwrap_or_default()
+}
+
+/// 索引の当たり (チャンク・区切りの鍵・単位の鍵) が指すターン。区切りの鍵は、区切りのすべての往復の発話のターンの
+/// うち読めるもの (今のセッションの区切りは無し、04 §5.5)。単位の鍵は、今の状態で鍵を持つ単位の根拠のターンの
+/// うち、今のセッション `current` に無いもの (新しい順、04 §5.5、05 §3.2)。
+/// 単位の鍵の当たりで、単位が private かを決める材料 (04 §5.5・§7.5)。記録の印だけでなく、今の指示の集合でも
+/// 確かめる (指示を足してから導き直すまでの間に、private にした単位の鍵を使わないため)。
+enum UnitGate {
+    /// 指示を読めない (単位の鍵の当たりを使わない)。
+    Unreadable,
+    /// 解かれていない private の指示が無い (記録の印で決める)。
+    Plain,
+    Directives(Box<crate::masking::UnitPrivacy>),
+}
+
+impl UnitGate {
+    fn load(rtx: &evorag_store::ReadTxn<'_>, lang: PromptLanguage) -> Self {
+        match crate::masking::UnitPrivacy::load(rtx, lang) {
+            Ok(Some(p)) => Self::Directives(Box::new(p)),
+            Ok(None) => Self::Plain,
+            Err(()) => Self::Unreadable,
+        }
+    }
+
+    fn private(&self, id: Id, body: &UnitBody) -> bool {
+        match self {
+            Self::Unreadable => true,
+            Self::Plain => body.private,
+            Self::Directives(p) => p.is_private(id, body),
+        }
+    }
+}
+
+fn hit_turns(rtx: &evorag_store::ReadTxn<'_>, id: Id, current: Id, gate: &UnitGate) -> Vec<Id> {
     if let Ok(Some(Read::Ok(e))) = rtx.get(KIND_CHUNK, id) {
         return e
             .body_as::<ChunkBody>()
             .map(|c| vec![c.turn])
             .unwrap_or_default();
     }
-    if let Ok(Some(Read::Ok(e))) = rtx.get(KIND_NOTE, id) {
-        // 出典が DB に無い・改訂の番号が今と合わないノート (消した・伏せ字にした前の本文から作ったもの) は
-        // 除く (04 §7.7 の 1)。
+    if let Ok(Some(Read::Ok(e))) = rtx.get(KIND_SEGMENT, id) {
+        // 消したセッションの区切りは DB に無い (05 §3.2 の「DB に無い記録」)。往復の発話のターンが見えなくなっても
+        // 区切りは変わらないので、読めるターンだけを指す。
         return e
-            .body_as::<NoteBody>()
+            .body_as::<SegmentBody>()
             .ok()
-            .filter(|n| evorag_memory::note_is_current(rtx, n))
-            .map(|n| n.exchanges)
+            .filter(|s| s.session != current)
+            .map(|s| {
+                s.pairs
+                    .into_iter()
+                    .filter(|t| matches!(rtx.get(KIND_TURN, *t), Ok(Some(Read::Ok(_)))))
+                    .collect()
+            })
             .unwrap_or_default();
     }
-    let Some(key) = evorag_memory::load_fact(rtx, id)
-        .ok()
-        .flatten()
-        .and_then(|f| evorag_memory::fact_key(&f))
-    else {
-        return Vec::new();
-    };
-    key.turns
-        .into_iter()
-        .filter(|t| match rtx.get(KIND_TURN, *t) {
-            Ok(Some(Read::Ok(e))) => e.body_as::<TurnBody>().is_ok_and(|b| b.session != current),
-            _ => false,
-        })
-        .collect()
+    if let Ok(Some(Read::Ok(e))) = rtx.get(KIND_UNIT, id) {
+        // 単位を読み直し、今も鍵を持つ (private でない・範囲の中) ときだけ指す (04 §5.5。索引から除くまでの間に
+        // private になった・状態が変わった単位の鍵を使わない)。消した単位は DB に無い。
+        return e
+            .body_as::<UnitBody>()
+            .ok()
+            .filter(|b| !gate.private(id, b))
+            .and_then(|b| {
+                evorag_memory::unit_keys::unit_key(id, &b, evorag_memory::b3::Dictionary::bundled())
+            })
+            .map(|k| {
+                k.turns
+                    .into_iter()
+                    .filter(|t| match rtx.get(KIND_TURN, *t) {
+                        Ok(Some(Read::Ok(e))) => {
+                            e.body_as::<TurnBody>().is_ok_and(|b| b.session != current)
+                        }
+                        _ => false,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    Vec::new()
 }
 
 /// 起動時の突き合わせの計画 (DB を読むだけ)。
@@ -256,7 +318,7 @@ pub(crate) struct SyncPlan {
     pub delete: Vec<Id>,
     /// チャンクの無いターンの、新しいチャンク。
     pub create: Vec<ChunkBody>,
-    /// 残すチャンク・ノートの鍵・事実の鍵の、索引の 1 件。
+    /// 残すチャンクの、索引の 1 件。
     pub keep: Vec<evorag_index::lex::DocInput>,
     /// ターンの本文 (新しいチャンクの索引の 1 件を作るため)。
     pub texts: HashMap<Id, String>,
@@ -289,30 +351,8 @@ pub(crate) fn sync_plan(store: &Store) -> SyncPlan {
         }
         true
     });
-    let mut notes: Vec<(Id, NoteBody)> = Vec::new();
-    let _ = rtx.for_each(KIND_NOTE, |r| {
-        // 出典が今と合うノートだけ (04 §7.7 の 1。合わないノートは、ノートの手順が作り直す)。
-        if let Read::Ok(e) = r
-            && let Ok(b) = e.body_as::<NoteBody>()
-            && evorag_memory::note_is_current(&rtx, &b)
-        {
-            notes.push((e.id, b));
-        }
-        true
-    });
-    // 事実の鍵 (出典のターンの残っているもの。表と同じ判定、04 §5.4・§5.5)。
-    let facts = crate::fact_table::surviving_facts(&rtx)
-        .map(|set| evorag_memory::fact_keys(&set))
-        .unwrap_or_default();
     drop(rtx);
     let mut plan = SyncPlan::default();
-    // ノートの鍵 (出典の往復の残っているもの。出典の無いノートは、ノートの手順が消す)。
-    for (id, n) in &notes {
-        if n.exchanges.iter().any(|t| turns.contains_key(t)) {
-            plan.keep.extend(note_docs(*id, n));
-        }
-    }
-    plan.keep.extend(facts.iter().map(fact_doc));
     let mut covered: HashSet<Id> = HashSet::new();
     for (id, c) in chunks {
         match turns.get(&c.turn) {
@@ -343,14 +383,16 @@ fn turn_hits(
     store: &Store,
     hits: &[evorag_retrieval::recall::Hit],
     current: Id,
+    lang: PromptLanguage,
 ) -> Vec<evorag_retrieval::recall::Hit> {
     let Ok(rtx) = store.read() else {
         return Vec::new();
     };
+    let gate = UnitGate::load(&rtx, lang);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for h in hits {
-        for turn in hit_turns(&rtx, h.id, current) {
+        for turn in hit_turns(&rtx, h.id, current, &gate) {
             if seen.insert(turn) {
                 out.push(evorag_retrieval::recall::Hit { id: turn, ..*h });
             }
@@ -600,12 +642,18 @@ struct Exchange {
 
 /// 語彙の上位のターンを往復にまとめ、上位 `limit` 往復にする (05 §3.3 の 2)。本文には `[非表示]` の置き換えを
 /// 当てる (リランクの要求にも private の値を送らない、04 §7.5)。
-fn exchanges(store: &Store, ranked: &[Id], limit: usize, lang: PromptLanguage) -> Vec<Exchange> {
+fn exchanges(
+    store: &Store,
+    ranked: &[Id],
+    limit: usize,
+    lang: PromptLanguage,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
+) -> Vec<Exchange> {
     let Ok(rtx) = store.read() else {
         return Vec::new();
     };
     // 伏せる値を確かめられなければ、リランクにも送らない (今回は添えない)。
-    let Some(hide) = crate::masking::Hide::load(&rtx, lang) else {
+    let Some(hide) = crate::masking::Hide::load_for_recall(&rtx, lang, check) else {
         return Vec::new();
     };
     let mut session_turns: HashMap<Id, Vec<Turn>> = HashMap::new();
@@ -632,6 +680,10 @@ fn exchanges(store: &Store, ranked: &[Id], limit: usize, lang: PromptLanguage) -
             TurnRole::User => *id,
             _ => other.unwrap_or(*id),
         };
+        // 後継の値がまだ単位になっていないかもしれない往復は、リランクにも帯にも出さない (04 §7.5)。
+        if hide.unsettled(&rtx, rep, b.session) {
+            continue;
+        }
         if out.iter().any(|x| x.rep == rep) {
             continue;
         }
@@ -809,14 +861,20 @@ pub async fn embed_query(
 }
 
 /// ベクトルの当たり (チャンク) を、ターンの順位にする (チャンクの最も良い順位をターンの順位にする)。
-fn vector_turns(store: &Store, rows: &[(evorag_index::vec::VecRow, f32)], current: Id) -> Vec<Id> {
+fn vector_turns(
+    store: &Store,
+    rows: &[(evorag_index::vec::VecRow, f32)],
+    current: Id,
+    lang: PromptLanguage,
+) -> Vec<Id> {
     let Ok(rtx) = store.read() else {
         return Vec::new();
     };
+    let gate = UnitGate::load(&rtx, lang);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (row, _) in rows {
-        for turn in hit_turns(&rtx, row.id, current) {
+        for turn in hit_turns(&rtx, row.id, current, &gate) {
             if seen.insert(turn) {
                 out.push(turn);
             }
@@ -847,21 +905,22 @@ pub(crate) async fn eval_exchanges(
     query: &str,
     vectors: Option<&VectorQuery>,
     limit: usize,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
 ) -> Vec<Vec<Id>> {
     let Some(index) = index else {
         return Vec::new();
     };
     let snap = index.snapshot();
-    let current_only = current_only_facts(store, session);
+    let current_only = CurrentOnly::of(store, session);
     let r = recall(
         &snap,
         query,
         None,
-        &|d| d.session == session || (is_fact_key(d) && current_only.contains(&d.id)),
+        &|d| current_only.skips(d),
         &RecallConfig::default(),
     );
     let mut lists: Vec<Vec<Id>> = vec![
-        turn_hits(store, &r.candidates, session)
+        turn_hits(store, &r.candidates, session, PromptLanguage::Ja)
             .iter()
             .map(|h| h.id)
             .collect(),
@@ -872,11 +931,11 @@ pub(crate) async fn eval_exchanges(
         let rows = v
             .index
             .snapshot()
-            .search(&qv, CANDIDATES, &|row| row.session == session);
-        lists.push(vector_turns(store, &rows, session));
+            .search(&qv, CANDIDATES, &|row| current_only.skips_row(row));
+        lists.push(vector_turns(store, &rows, session, PromptLanguage::Ja));
     }
     // ID だけを返すので、置き換えの言語はどちらでもよい。
-    exchanges(store, &rrf(&lists), limit, PromptLanguage::Ja)
+    exchanges(store, &rrf(&lists), limit, PromptLanguage::Ja, check)
         .into_iter()
         .map(|x| x.turns.iter().map(|t| t.envelope.id).collect())
         .collect()
@@ -911,6 +970,7 @@ fn user_texts(store: &Store, session: Id, upto: Id, lang: PromptLanguage) -> Vec
 }
 
 /// 引いて、添えるターンを自動で選ぶ (05 §3.3〜§3.5)。
+#[allow(clippy::too_many_arguments)]
 async fn select(
     store: &Store,
     index: Option<&LexIndex>,
@@ -919,6 +979,7 @@ async fn select(
     user_turn: Id,
     mode: &RerankMode,
     vectors: Option<&VectorQuery>,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
 ) -> Selection {
     let mut users = user_texts(store, session, user_turn, lang).into_iter();
     let query = users.next().unwrap_or_default();
@@ -933,6 +994,7 @@ async fn select(
         mode,
         vectors,
         RESPONSE_DEADLINES,
+        check,
     )
     .await
 }
@@ -948,6 +1010,7 @@ async fn select_for(
     mode: &RerankMode,
     vectors: Option<&VectorQuery>,
     deadlines: Deadlines,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
 ) -> Selection {
     let mut obs = RecallObs::default();
     let t = tuning();
@@ -978,13 +1041,13 @@ async fn select_for(
     };
     let snap = index.snapshot();
     // 今のセッションのターンは直近の会話に入るので、候補から除く (05 §3.2)。今のセッションだけを出典とする
-    // 事実の鍵も除く (04 §5.5)。
-    let current_only = current_only_facts(store, session);
+    // 事実の鍵と、今のセッションの区切りの鍵も除く (04 §5.5)。
+    let current_only = CurrentOnly::of(store, session);
     let mut r = recall(
         &snap,
         &query,
         previous.as_deref(),
-        &|d| d.session == session || (is_fact_key(d) && current_only.contains(&d.id)),
+        &|d| current_only.skips(d),
         &RecallConfig::default(),
     );
     if r.decision == Decision::Skip {
@@ -992,8 +1055,8 @@ async fn select_for(
         return none(RecallDecision::Skip, obs);
     }
     // 索引の単位はチャンク。ターンにまとめる (05 §2.4)。
-    r.hits = turn_hits(store, &r.hits, session);
-    r.candidates = turn_hits(store, &r.candidates, session);
+    r.hits = turn_hits(store, &r.hits, session, lang);
+    r.candidates = turn_hits(store, &r.candidates, session, lang);
     {
         let lex: Vec<Id> = r.candidates.iter().map(|h| h.id).collect();
         obs.candidates = candidate_obs(store, std::slice::from_ref(&lex), &lex);
@@ -1035,8 +1098,8 @@ async fn select_for(
                 let rows = v
                     .index
                     .snapshot()
-                    .search(&qv, CANDIDATES, &|row| row.session == session);
-                lists.push(vector_turns(store, &rows, session));
+                    .search(&qv, CANDIDATES, &|row| current_only.skips_row(row));
+                lists.push(vector_turns(store, &rows, session, lang));
             }
             // 問いの埋め込みが締切に間に合わない: その要求だけ語彙の候補で (05 §3.5)。
             None => obs
@@ -1047,7 +1110,7 @@ async fn select_for(
     let ranked = rrf(&lists);
     obs.candidates = candidate_obs(store, &lists, &ranked);
     let top_n = if widen { t.count_top.max(u.top) } else { u.top };
-    let ex = exchanges(store, &ranked, top_n, lang);
+    let ex = exchanges(store, &ranked, top_n, lang, check);
     if ex.is_empty() {
         return none(RecallDecision::Abstain, obs);
     }
@@ -1145,13 +1208,15 @@ pub async fn attach(
     mode: &RerankMode,
     vectors: Option<&VectorQuery>,
     extra: &[Id],
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
 ) -> Attached {
-    let mut sel = select(store, index, lang, session, user_turn, mode, vectors).await;
+    let mut sel = select(store, index, lang, session, user_turn, mode, vectors, check).await;
     for id in extra {
         if !sel.hits.contains(id) {
             sel.hits.push(*id);
         }
     }
+    drop_unsettled(store, &mut sel.hits, lang, check);
     sel.obs.user_attached = extra.to_vec();
     if sel.hits.is_empty() {
         return Attached {
@@ -1224,12 +1289,13 @@ pub async fn draft_attach(
     base: u32,
     mode: &RerankMode,
     vectors: Option<&VectorQuery>,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
 ) -> Attached {
     // 送ると、今の最後の発話が「直前の発話」になる。
     let previous = user_texts(store, session, Id::from_bytes([0xff; 16]), lang)
         .into_iter()
         .next();
-    let sel = select_for(
+    let mut sel = select_for(
         store,
         index,
         lang,
@@ -1239,8 +1305,10 @@ pub async fn draft_attach(
         mode,
         vectors,
         PRECOMPUTE_DEADLINES,
+        check,
     )
     .await;
+    drop_unsettled(store, &mut sel.hits, lang, check);
     if sel.hits.is_empty() {
         return Attached {
             quote: None,
@@ -1261,17 +1329,64 @@ pub async fn draft_attach(
 
 /// 先読みで作った引用のターンを、今も添えてよいか (添える直前のふるい分け、05 §3.4)。DB に無い・忘れるの
 /// 指示と合わないターンがあれば偽。
-pub fn still_attachable(store: &Store, ids: &[Id], lang: PromptLanguage) -> bool {
+pub fn still_attachable(
+    store: &Store,
+    ids: &[Id],
+    lang: PromptLanguage,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
+) -> bool {
     let Ok(rtx) = store.read() else {
         return false;
     };
-    let Some(hide) = crate::masking::Hide::load(&rtx, lang) else {
+    let Some(hide) = crate::masking::Hide::load_for_recall(&rtx, lang, check) else {
         return false;
     };
     ids.iter().all(|id| match rtx.get(KIND_TURN, *id) {
-        Ok(Some(Read::Ok(e))) => !hide.excluded(&e),
+        Ok(Some(Read::Ok(e))) => {
+            !hide.excluded(&e)
+                && e.body_as::<TurnBody>()
+                    .is_ok_and(|b| !hide.unsettled(&rtx, exchange_user(*id, &b), b.session))
+        }
         _ => false,
     })
+}
+
+/// 選んだ当たりから、後継の値がまだ単位になっていないかもしれないターン (とその往復) を除く (添える直前の
+/// ふるい分け、04 §7.5・05 §3.4)。伏せる値を確かめられなければ、すべて除く。
+fn drop_unsettled(
+    store: &Store,
+    hits: &mut Vec<Id>,
+    lang: PromptLanguage,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
+) {
+    if hits.is_empty() || check.is_none() {
+        return;
+    }
+    let Ok(rtx) = store.read() else {
+        hits.clear();
+        return;
+    };
+    let Some(hide) = crate::masking::Hide::load_for_recall(&rtx, lang, check) else {
+        hits.clear();
+        return;
+    };
+    hits.retain(|id| {
+        let Ok(Some(Read::Ok(e))) = rtx.get(KIND_TURN, *id) else {
+            return false;
+        };
+        let Ok(b) = e.body_as::<TurnBody>() else {
+            return false;
+        };
+        !hide.unsettled(&rtx, exchange_user(*id, &b), b.session)
+    });
+}
+
+/// ターン `id` (本体 `b`) の往復の発話のターン (区切りの `pairs` が持つもの)。応答は、その発話。
+fn exchange_user(id: Id, b: &TurnBody) -> Id {
+    match b.role {
+        TurnRole::User => id,
+        _ => b.reply_to.unwrap_or(id),
+    }
 }
 
 /// 1 ターンを窓にした引用の本文 (v0.4、05 §3.4)。`scores` はそのターンの文ごとの点数。
@@ -1666,6 +1781,42 @@ pub fn session_title(store: &Store, session: Id) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 今のセッションの区切りの鍵の項目と行は、候補を集める段階で除く。ほかのセッションの区切りの鍵と、セッションに
+    /// 結び付く項目 (チャンク) の今のセッションの判定は、そのまま。
+    ///
+    /// verifies: 04 §5.5 (鍵の項目はセッションに結び付けない), 05 §3.2 (今のセッションのターンは除く)
+    #[test]
+    fn segment_keys_of_the_current_session_are_skipped() {
+        let id = |b: u8| Id::from_bytes([b; 16]);
+        let (current, other) = (id(1), id(2));
+        let (mine, theirs) = (id(3), id(4));
+        let only = CurrentOnly {
+            session: current,
+            segments: [mine].into_iter().collect(),
+        };
+        let doc = |id: Id, session: Id| evorag_index::lex::Doc {
+            id,
+            session,
+            len: 1,
+        };
+        assert!(only.skips(&doc(mine, SEGMENT_KEY_SESSION)));
+        assert!(!only.skips(&doc(theirs, SEGMENT_KEY_SESSION)));
+        assert!(
+            only.skips(&doc(id(5), current)),
+            "a chunk of the current session"
+        );
+        assert!(!only.skips(&doc(id(5), other)));
+        let row = |id: Id, session: Id| evorag_index::vec::VecRow {
+            id,
+            session,
+            unit: evorag_index::vec::Unit::Key,
+        };
+        assert!(only.skips_row(&row(mine, SEGMENT_KEY_SESSION)));
+        assert!(!only.skips_row(&row(theirs, SEGMENT_KEY_SESSION)));
+        // 区切りの鍵の値でない行は、区切りの ID と同じでも除かない (ノートの鍵などの別の項目)。
+        assert!(!only.skips_row(&row(mine, other)));
+    }
 
     /// verifies: AC-FR-402-1 (語彙とベクトルの順位を RRF で合わせる、05 §3.3)
     #[test]

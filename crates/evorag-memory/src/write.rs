@@ -415,45 +415,6 @@ impl Writes<'_> {
         ))
     }
 
-    /// ノートを書く (04 §2)。同じ区切りの前のノート `old` (とその埋め込み `old_embeddings`) は消す。
-    /// 本体の `src_revs` (鍵を作るときに読んだ出典のターンと改訂の番号、03 §3.3) ごとに、書き手が、出典が
-    /// 残っていて番号が合うことを確かめてから書く (合わなければ依頼の全体を断る、04 §7.7 の 4)。
-    pub fn note(
-        &self,
-        old: &[Id],
-        old_embeddings: &[Id],
-        body: &NoteBody,
-    ) -> Result<(Id, Vec<WriteOp>), BodyError> {
-        let mut ops = Vec::new();
-        for e in old_embeddings {
-            ops.extend(self.delete_embedding(*e));
-        }
-        for id in old {
-            ops.push(WriteOp::Delete {
-                kind: KIND_NOTE.into(),
-                id: *id,
-            });
-            ops.push(WriteOp::DeleteLinksOf(*id));
-        }
-        ops.extend(body.src_revs.iter().map(|s| expect_turn(s.turn, s.rev)));
-        let id = self.ids.next_id();
-        ops.push(WriteOp::Put(envelope(
-            id,
-            KIND_NOTE,
-            self.clock.now(),
-            body,
-        )?));
-        for turn in &body.exchanges {
-            ops.push(WriteOp::PutLink {
-                from: id,
-                rel: REL_NOTE_OF.into(),
-                to: *turn,
-                attrs: Vec::new(),
-            });
-        }
-        Ok((id, ops))
-    }
-
     /// 埋め込みを消す (記録・ベクトル・関係)。
     pub fn delete_embedding(&self, id: Id) -> Vec<WriteOp> {
         vec![
@@ -540,56 +501,24 @@ impl Writes<'_> {
 /// 副索引、セッションを 1 つの依頼で消す。ジャーナルの行と語彙の索引から消すのは、それぞれを
 /// 持つ層が足す。
 ///
-/// 事実は、そのセッションのターンの出典を外し、出典の無くなった事実を消す (04 §7.1・§7.4。書き込みの
-/// 入口 [`crate::facts::drop_turns`] を通す。private でなくなる事実には、その値だけの private の指示を足す、
-/// 04 §7.5)。`writes` の時計は書き換えた事実の更新時刻に、ID は足す指示に使う。呼ぶ側は、事実を書く経路の
-/// ロックを `tx` を開く前から書き終えるまで持つ (04 §5.2.1 の「書き込みの直列化」)。消した事実の ID は
-/// [`deleted_ids`] に入る (退避と索引から除く。事実の検索の鍵の ID は事実の ID と同じ、04 §5.5)。
+/// 区切りと台帳も消す (04 §5.2.1 の「台帳を消すとき」)。単位は導き直しで消える。呼ぶ側は、書き込みの経路の
+/// ロックを `tx` を開く前から書き終えるまで持つ (04 §5.2.1 の「書き込みの直列化」)。消した記録の ID は
+/// [`deleted_ids`] に入る (退避と索引から除く)。
 ///
 /// # Errors
 /// 記録を読めない・本体を書けないとき。
 pub fn delete_session(
     tx: &evorag_store::ReadTxn<'_>,
     session: &Envelope,
-    writes: &Writes<'_>,
 ) -> Result<Vec<WriteOp>, crate::MemoryError> {
     let turns: std::collections::BTreeSet<Id> = tx
         .links_to(session.id, REL_IN_SESSION)?
         .into_iter()
         .map(|(turn, _)| turn)
         .collect();
-    let mut ops =
-        crate::facts::drop_turns(tx, &|t| turns.contains(&t), writes.ids, writes.clock.now())?.ops;
+    let mut ops = Vec::new();
     let mut feedback = std::collections::BTreeSet::new();
-    let mut notes = std::collections::BTreeSet::new();
     for &turn in &turns {
-        // ノートは出典の往復と一緒に消す (鍵の埋め込みを含む、03 §4.2 の規則 12)。
-        for (n, _) in tx.links_to(turn, REL_NOTE_OF)? {
-            if notes.insert(n) {
-                for (emb, _) in tx.links_to(n, REL_EMBEDDING_OF)? {
-                    ops.push(WriteOp::Delete {
-                        kind: KIND_EMBEDDING.into(),
-                        id: emb,
-                    });
-                    ops.push(WriteOp::DeleteBlobs(emb));
-                    ops.push(WriteOp::DeleteLinksOf(emb));
-                }
-                ops.push(WriteOp::Delete {
-                    kind: KIND_NOTE.into(),
-                    id: n,
-                });
-                ops.push(WriteOp::DeleteLinksOf(n));
-            }
-        }
-        // 訂正の候補と検証済みの訂正は、候補の発話と一緒に消す (出典の無い派生の記録、03 §4.2 の規則 12)。
-        // 直前の応答は同じセッションにあるので、出典のターンはすべて消える。
-        for (c, _) in tx.links_to(turn, crate::correction::REL_CORRECTION_OF)? {
-            ops.push(WriteOp::Delete {
-                kind: crate::correction::KIND_CORRECTION.into(),
-                id: c,
-            });
-            ops.push(WriteOp::DeleteLinksOf(c));
-        }
         for (signal, _) in tx.links_to(turn, REL_TARGET)? {
             ops.push(WriteOp::Delete {
                 kind: KIND_SIGNAL.into(),
@@ -632,6 +561,7 @@ pub fn delete_session(
         });
         ops.push(WriteOp::DeleteLinksOf(turn));
     }
+    ops.extend(segment_and_ledger_deletes(tx, session.id, &turns)?);
     ops.push(WriteOp::DeleteLookup {
         kind: KIND_SESSION.into(),
         field: LOOKUP_UPDATED_AT.into(),
@@ -644,6 +574,97 @@ pub fn delete_session(
     });
     ops.push(WriteOp::DeleteLinksOf(session.id));
     Ok(ops)
+}
+
+/// セッションの区切りと台帳を消す操作 (04 §5.2.1 の「台帳を消すとき」、03 §4.2 の規則 12、v0.5 の根)。区切りは
+/// セッションへの関係から、台帳は区切りへの関係 (区切りの記録を失った台帳を含む) と、出典のターンへの関係から
+/// 集める。読めない記録も、封筒と関係を消す。
+fn segment_and_ledger_deletes(
+    tx: &evorag_store::ReadTxn<'_>,
+    session: Id,
+    turns: &std::collections::BTreeSet<Id>,
+) -> Result<Vec<WriteOp>, crate::MemoryError> {
+    use crate::ledger::{KIND_PROPOSAL, REL_LEDGER_SEGMENT, REL_LEDGER_TURN};
+    use crate::segment::{KIND_SEGMENT, REL_SEGMENT_SESSION};
+    let mut segments = std::collections::BTreeSet::new();
+    let mut ledgers = std::collections::BTreeSet::new();
+    for (seg, _) in tx.links_to(session, REL_SEGMENT_SESSION)? {
+        segments.insert(seg);
+        ledgers.extend(
+            tx.links_to(seg, REL_LEDGER_SEGMENT)?
+                .into_iter()
+                .map(|(l, _)| l),
+        );
+    }
+    for &turn in turns {
+        for (l, _) in tx.links_to(turn, REL_LEDGER_TURN)? {
+            ledgers.insert(l);
+            // 区切りの記録を失った台帳の区切りへの関係 (区切りの ID は台帳の `segment`)。
+            for (seg, _) in tx.links_from(l, REL_LEDGER_SEGMENT)? {
+                segments.insert(seg);
+            }
+        }
+    }
+    let mut ops = Vec::new();
+    // 台帳の区切りの鍵の埋め込み (台帳を指す、04 §5.5) も消す (ベクトルを含む)。
+    for &l in &ledgers {
+        ops.extend(ledger_embedding_deletes(tx, l)?);
+    }
+    for (kind, ids) in [(KIND_SEGMENT, &segments), (KIND_PROPOSAL, &ledgers)] {
+        for &id in ids {
+            match tx.get(kind, id)? {
+                Some(evorag_store::Read::Ok(e)) => ops.extend(delete_segment_or_ledger(&e)),
+                Some(_) => {
+                    ops.push(WriteOp::Delete {
+                        kind: kind.into(),
+                        id,
+                    });
+                    ops.push(WriteOp::DeleteLinksOf(id));
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(ops)
+}
+
+/// 台帳 `ledger` を指す埋め込み (区切りの鍵の埋め込み、04 §5.5) を消す操作 (ベクトルと関係を含む)。台帳を消す
+/// 依頼 (セッションの削除・置き換え・出典の無い台帳の片付け) に入れる。
+///
+/// # Errors
+/// 関係か記録を読めないとき。
+pub fn ledger_embedding_deletes(
+    tx: &evorag_store::ReadTxn<'_>,
+    ledger: Id,
+) -> Result<Vec<WriteOp>, crate::MemoryError> {
+    let mut ops = Vec::new();
+    for (emb, _) in crate::read::embeddings_of(tx, ledger)? {
+        ops.push(WriteOp::Delete {
+            kind: KIND_EMBEDDING.into(),
+            id: emb,
+        });
+        ops.push(WriteOp::DeleteBlobs(emb));
+        ops.push(WriteOp::DeleteLinksOf(emb));
+    }
+    Ok(ops)
+}
+
+/// 区切りか台帳の記録を、関係と副索引ごと消す操作 (ほかの種類の記録は封筒と関係だけを消す)。
+#[must_use]
+pub fn delete_segment_or_ledger(e: &Envelope) -> Vec<WriteOp> {
+    match e.kind.as_str() {
+        crate::segment::KIND_SEGMENT => {
+            crate::derived::delete_ops(e, crate::segment::derive_segment)
+        }
+        crate::ledger::KIND_PROPOSAL => crate::derived::delete_ops(e, crate::ledger::derive_ledger),
+        _ => vec![
+            WriteOp::Delete {
+                kind: e.kind.clone(),
+                id: e.id,
+            },
+            WriteOp::DeleteLinksOf(e.id),
+        ],
+    }
 }
 
 /// 消した記録を退避から除く job (03 §7.3)。削除と同じ依頼に入れる。

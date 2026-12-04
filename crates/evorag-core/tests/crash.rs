@@ -49,6 +49,7 @@ fn crash_child() {
     rt.block_on(async move {
         let clock = Arc::new(SystemClock);
         let cfg = CoreConfig {
+            root_format: evorag_core::RootFormat::V05,
             data_root: root.into(),
             config_file: None,
             evorag_version: "0.0.3".into(),
@@ -64,6 +65,7 @@ fn crash_child() {
             ignored_config: Vec::new(),
             embed: None,
             rerank: None,
+            memory: Default::default(),
             aux_request_extra: Default::default(),
             probe_models: false,
             sleep: evorag_core::SleepConfig::immediate(),
@@ -79,7 +81,10 @@ fn crash_child() {
         });
         while let Some(ev) = rx.recv().await {
             match ev {
-                Event::SessionOpened { .. } => core.command(Command::Send { text: TEXT.into() }),
+                Event::SessionOpened { .. } => core.command(Command::Send {
+                    text: TEXT.into(),
+                    long_inputs: Vec::new(),
+                }),
                 Event::UserTurnSaved { turn } => {
                     println!("SAVED {}", turn.session);
                     use std::io::Write;
@@ -142,14 +147,17 @@ fn pending_after_restart(root: &Path, session: Id) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(10);
     let store = loop {
         let clock = Arc::new(SystemClock);
-        match Store::open(OpenOptions {
-            data_root: root.to_path_buf(),
-            evorag_version: "0.0.3".into(),
-            kinds: evorag_memory::kinds(),
-            clock: clock.clone(),
-            ids: Arc::new(UuidV7Gen::new(clock)),
-            config_file: None,
-        }) {
+        match Store::open_with(
+            OpenOptions {
+                data_root: root.to_path_buf(),
+                evorag_version: "0.0.3".into(),
+                kinds: evorag_memory::kinds_v05(),
+                clock: clock.clone(),
+                ids: Arc::new(UuidV7Gen::new(clock)),
+                config_file: None,
+            },
+            evorag_store::migrate::FormatPlan::v05(),
+        ) {
             Ok((s, _)) => break s,
             Err(e) if Instant::now() < deadline => {
                 let _ = e;

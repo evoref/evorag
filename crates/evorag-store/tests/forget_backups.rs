@@ -255,6 +255,8 @@ fn plan<'a>(
             value: OwnedPart::Str("aa".into()),
         }],
         drop,
+        rewrite: None,
+        drop_quarantined: BTreeSet::new(),
     }
 }
 
@@ -391,6 +393,8 @@ fn backups_proven_to_hold_no_target_are_skipped() {
         marker: M.into(),
         candidates: Vec::new(),
         drop: &never,
+        rewrite: None,
+        drop_quarantined: BTreeSet::new(),
     };
     let n = store.forget_backups(None, &p, &|| false).unwrap();
     assert_eq!(n.rewritten, 0);
@@ -418,6 +422,8 @@ fn backups_proven_to_hold_no_target_are_skipped() {
             value: OwnedPart::Str("zz".into()),
         }],
         drop: &never,
+        rewrite: None,
+        drop_quarantined: BTreeSet::new(),
     };
     assert_eq!(
         store.forget_backups(None, &p, &|| false).unwrap().rewritten,
@@ -438,6 +444,8 @@ fn backups_proven_to_hold_no_target_are_skipped() {
             value: OwnedPart::Str("aa".into()),
         }],
         drop: &rule,
+        rewrite: None,
+        drop_quarantined: BTreeSet::new(),
     };
     assert_eq!(
         store.forget_backups(None, &p, &|| false).unwrap().rewritten,
@@ -518,6 +526,8 @@ fn a_quarantined_copy_of_a_turn_is_dropped_even_without_the_turn() {
         marker: M.into(),
         candidates: Vec::new(),
         drop: &never,
+        rewrite: None,
+        drop_quarantined: BTreeSet::new(),
     };
     let n = store.forget_backups(None, &p, &|| false).unwrap();
     // 日次は写し直す。週次はターンを持つので、伏せ字にして写し直す。
@@ -547,6 +557,8 @@ fn unreadable_records_naming_a_target_are_dropped() {
         marker: M.into(),
         candidates: Vec::new(),
         drop: &rule,
+        rewrite: None,
+        drop_quarantined: BTreeSet::new(),
     };
     store.forget_backups(None, &p, &|| false).unwrap();
     let records = rows(&daily.join(DB_FILE), RECORDS);
@@ -679,6 +691,8 @@ fn a_turn_with_a_broken_directive_is_dropped_as_a_record_only() {
         marker: M.into(),
         candidates: Vec::new(),
         drop: &rule,
+        rewrite: None,
+        drop_quarantined: BTreeSet::new(),
     };
     assert_eq!(
         store.forget_backups(None, &p, &|| false).unwrap().rewritten,
@@ -734,6 +748,8 @@ fn backups_newer_than_the_directive_are_scanned() {
         marker: M.into(),
         candidates: Vec::new(),
         drop: &count,
+        rewrite: None,
+        drop_quarantined: BTreeSet::new(),
     };
     // 退避の記録がすべて指示より前なら飛ばす。
     store.forget_backups(None, &plan(later), &|| false).unwrap();
@@ -743,4 +759,60 @@ fn backups_newer_than_the_directive_are_scanned() {
         .forget_backups(None, &plan(ids.session), &|| false)
         .unwrap();
     assert!(scanned.get() > 0);
+}
+
+/// 呼び手の書き換え (`rewrite`) が返した封筒で、写しの中の記録を置き換える。除いた記録と伏せ字にしたターンには
+/// 呼ばない。挙げた元の種類の隔離の記録は写さない。v0.5 の根の退避の台帳の掃除が使う口 (03 §7.3)。
+/// verifies: 03 §7.3 (退避の写しの中の記録の書き換え)
+#[test]
+fn the_caller_can_rewrite_a_record_inside_the_copy() {
+    let dir = TempDir::new("forget-recopy-rewrite");
+    let c = clock();
+    let store = open(dir.path(), c.clone());
+    let ids = seed(&store);
+    let daily = store.daily_backup(None).unwrap().unwrap();
+    let file = daily.join(DB_FILE);
+    let never = |_: &Envelope, _: &RecopyView<'_>| false;
+    let fact = ids.fact;
+    let rewrite = move |e: &Envelope, _: &RecopyView<'_>| -> Option<Envelope> {
+        (e.kind == "fact" && e.id == fact).then(|| {
+            let mut e = e.clone();
+            e.body = map(vec![("vk", "cc".into())]);
+            e
+        })
+    };
+    let p = ForgetRecopy {
+        // 記録のある退避は飛ばさずに調べる。
+        scan_from: Some(Id::from_bytes([0; 16])),
+        remove: BTreeSet::new(),
+        turns: BTreeMap::new(),
+        drop_turns: BTreeSet::new(),
+        marker: M.into(),
+        candidates: Vec::new(),
+        drop: &never,
+        rewrite: Some(&rewrite),
+        // 元の種類が `turn` の隔離の記録を写さない (v0.5 の根では台帳 `proposal`)。
+        drop_quarantined: BTreeSet::from(["turn".to_owned()]),
+    };
+    let n = store.forget_backups(None, &p, &|| false).unwrap();
+    assert_eq!(n.rewritten, 2, "the daily and the weekly copy");
+    let records = rows(&file, RECORDS);
+    let k = record_key("fact", fact);
+    let env = Envelope::decode(&k, &records[&k]).unwrap();
+    let Value::Map(m) = &env.body else {
+        panic!("a map body")
+    };
+    assert!(
+        m.iter()
+            .any(|(k, v)| k.as_text() == Some("vk") && v.as_text() == Some("cc")),
+        "{m:?}"
+    );
+    // ほかの記録はそのまま。
+    let other = record_key("fact", ids.other_fact);
+    let o = Envelope::decode(&other, &records[&other]).unwrap();
+    assert_ne!(o.body, env.body);
+    assert!(
+        !records.contains_key(&record_key(KIND_QUARANTINE, ids.other_quarantine)),
+        "a quarantine record of a dropped kind is not copied"
+    );
 }

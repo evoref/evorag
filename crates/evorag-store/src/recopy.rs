@@ -23,7 +23,7 @@ use crate::forget::{self, Redaction, TurnOutcome};
 use crate::fsutil;
 use crate::key::{self, KeyBuf, OwnedPart};
 use crate::restore::{list_backups, mentions};
-use crate::store::{DB_FILE, KIND_QUARANTINE, LOOKUP, RECORDS, Store, StoreError, db};
+use crate::store::{DB_FILE, KIND_QUARANTINE, LOOKUP, META, RECORDS, Store, StoreError, db};
 
 /// 副索引の 1 つの値 (種類, 項目, 値) の前方一致。[`ForgetRecopy::drop`] が除きうる記録の在りかを示す。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +61,7 @@ pub enum TurnInCopy {
 pub struct RecopyView<'a> {
     turns: &'a BTreeMap<Id, TurnInCopy>,
     dropped: &'a BTreeSet<Id>,
+    root_id: Option<&'a str>,
 }
 
 impl RecopyView<'_> {
@@ -76,10 +77,21 @@ impl RecopyView<'_> {
     pub fn is_dropped(&self, id: Id) -> bool {
         self.dropped.contains(&id)
     }
+
+    /// この写しの `meta` の `data_root.id` (どの根の退避か、03 §7.1 の「退避と根の ID」)。読めなければ `None`
+    /// (ID の分からない退避)。置き場所はほかの根と共有されうるので、呼び手は、ほかの根の記録を除かないように、
+    /// 根に属する記録 (v0.4 の事実・訂正・ノートなど) を除く前にこれを確かめる。
+    #[must_use]
+    pub fn root_id(&self) -> Option<&str> {
+        self.root_id
+    }
 }
 
 /// 呼び手の判定を繰り返す上限 (派生の記録の段の数より多ければよい)。
 const DROP_ROUNDS: usize = 4;
+
+/// 写しの記録を書き換える呼び手の判定 ([`ForgetRecopy::rewrite`])。新しい封筒を返せば置き換える。
+pub type RewriteFn<'f> = dyn Fn(&Envelope, &RecopyView<'_>) -> Option<Envelope> + 'f;
 
 /// 退避の写し直しの対象 (1 つ以上の `forget_backups` の job をまとめたもの)。
 pub struct ForgetRecopy<'a> {
@@ -103,6 +115,13 @@ pub struct ForgetRecopy<'a> {
     /// 印に当たる事実、`vks` に当たる訂正、伏せ字にしたターンを出典とし出典の改訂の番号が写しのターンと合わない
     /// 派生の記録などを、ここで判定する (03 §7.3)。
     pub drop: &'a dyn Fn(&Envelope, &RecopyView<'_>) -> bool,
+    /// 写しの記録 (除かなかった読めるもの。伏せ字にしたターン・`quarantine` を除く) ごとに呼ぶ。新しい封筒を返せば、
+    /// 写しの中でその記録を置き換える (v0.5 の根の台帳の掃除、03 §7.3。関係と副索引は変えない)。`None` なら書き換え
+    /// ない。
+    pub rewrite: Option<&'a RewriteFn<'a>>,
+    /// 写しの中の隔離の記録のうち、元の記録の種類がこれに入るものを写さない (v0.5 の根の台帳 `proposal`。隔離した
+    /// 台帳に忘れた値が残りうるため、03 §7.3)。
+    pub drop_quarantined: BTreeSet<String>,
 }
 
 impl fmt::Debug for ForgetRecopy<'_> {
@@ -364,6 +383,13 @@ fn quarantined_id(k: &[u8], v: &[u8]) -> Option<Id> {
         .and_then(|s| s.parse().ok())
 }
 
+/// 写しの `meta` の `data_root.id`。`meta` の表か値を読めなければ `None`。
+fn copy_root_id(rtx: &redb::ReadTransaction) -> Option<String> {
+    let t = rtx.open_table(META).ok()?;
+    let v = t.get(crate::meta::DATA_ROOT_ID.as_bytes()).ok()??;
+    String::from_utf8(v.value().to_vec()).ok()
+}
+
 /// 1 つの退避の写しで変えるもの。
 #[derive(Debug, Default)]
 struct Changes {
@@ -381,6 +407,7 @@ impl Changes {
     fn scan(src: &Database, plan: &ForgetRecopy<'_>) -> Result<Self, StoreError> {
         let rtx = src.begin_read().map_err(db)?;
         let records = rtx.open_table(RECORDS).map_err(db)?;
+        let root_id = copy_root_id(&rtx);
         let needles = id_strings(plan.id_targets().iter());
         let mut out = Self::default();
         let mut turns: BTreeMap<Id, TurnInCopy> = BTreeMap::new();
@@ -412,6 +439,11 @@ impl Changes {
                     out.drop_record.insert(id);
                 }
             } else if kind == KIND_QUARANTINE
+                && crate::backup::quarantined_kind(k, v)
+                    .is_some_and(|q| plan.drop_quarantined.contains(&q))
+            {
+                out.drop_record.insert(id);
+            } else if kind == KIND_QUARANTINE
                 && let Some(orig) = quarantined_id(k, v)
             {
                 quarantined.push((id, orig));
@@ -424,6 +456,7 @@ impl Changes {
             let view = RecopyView {
                 turns: &turns,
                 dropped: &out.drop,
+                root_id: root_id.as_deref(),
             };
             for item in records.iter().map_err(db)? {
                 let (k, v) = item.map_err(db)?;
@@ -448,6 +481,36 @@ impl Changes {
                 break;
             }
             out.drop.extend(more);
+        }
+        // 呼び手の書き換え (除かなかった記録。v0.5 の根の台帳の掃除)。
+        if let Some(rewrite) = plan.rewrite {
+            let view = RecopyView {
+                turns: &turns,
+                dropped: &out.drop,
+                root_id: root_id.as_deref(),
+            };
+            let mut changed: Vec<(Id, Vec<u8>)> = Vec::new();
+            for item in records.iter().map_err(db)? {
+                let (k, v) = item.map_err(db)?;
+                let (k, v) = (k.value(), v.value());
+                let Some((kind, id)) = crate::store::split_record_key(k) else {
+                    continue;
+                };
+                if kind == KIND_QUARANTINE
+                    || out.drop.contains(&id)
+                    || out.drop_record.contains(&id)
+                    || turns.contains_key(&id)
+                {
+                    continue;
+                }
+                if let Ok(env) = Envelope::decode(k, v)
+                    && let Some(new) = rewrite(&env, &view)
+                    && new.id == id
+                {
+                    changed.push((id, new.encode(k)));
+                }
+            }
+            out.rewritten.extend(changed);
         }
         // 除く記録・除く ID・伏せ字にするターンの隔離の記録 (隔離した原文に伏せる前の本文が残るため、04 §7.2)。
         // 写しに元の記録が無くても、計画の ID なら除く。
@@ -479,7 +542,8 @@ impl Changes {
                 .and_then(|r| u32::try_from(r).ok())
                 .map_or(TurnInCopy::Dropped, |rev| TurnInCopy::Kept { rev }),
             TurnOutcome::Changed { text, rev } => {
-                let patched = forget::turn_patch(&text, rev)
+                // 長い一度の入力の範囲 (観測値) も写し直す (04 §7.3)。
+                let patched = forget::redacted_turn_patch(&env, &text, rev, steps, marker)
                     .ok()
                     .and_then(|p| env.apply_patch(&p).ok());
                 if patched.is_none() {

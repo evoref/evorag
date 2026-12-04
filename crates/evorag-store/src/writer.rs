@@ -67,8 +67,14 @@ pub enum WriteOp {
         bytes: Vec<u8>,
     },
     DeleteBlobs(Id),
-    /// 一度だけ書く `meta` の値 (`WriteTxn::set_meta_once`)。
+    /// 一度だけ書く `meta` の値 (`WriteTxn::set_meta_once`)。ジャーナルにも `meta` の行として書く。
     SetMetaOnce {
+        key: String,
+        value: String,
+    },
+    /// 上書きしてよい、ジャーナルにも書く `meta` の値 (`import.old_root`・`import.v04_ended`、
+    /// `WriteTxn::set_meta_latest`)。ジャーナルに `meta` の行として書く。
+    SetMetaLatest {
         key: String,
         value: String,
     },
@@ -90,6 +96,14 @@ pub enum WriteOp {
         id: Id,
         field: Option<(String, u64)>,
     },
+    /// 依頼の前提: 記録 `kind`/`id` の本体が、外で読んだときの本体 (`body` は [`Envelope::body_digest`]) と同じ。
+    /// `body` が `None` なら、記録が無いこと。合わなければ依頼の全体を断る ([`StoreError::Stale`])。外で読んだ記録の
+    /// 上に書くときに、その間の書き換え (閉じた区切りなど) を古い本体で上書きしないために使う (04 §2)。
+    ExpectBody {
+        kind: String,
+        id: Id,
+        body: Option<[u8; 32]>,
+    },
     /// 開くときに残した「索引と退避から除く ID」([`Store::pending_deletes`]) を消す。整理の job を書くのと同じ
     /// 依頼に入れる。
     ClearPendingDeletes,
@@ -101,6 +115,23 @@ pub enum WriteOp {
     /// 起動時の退避の写し直しの job の作り直しを済ませた (`meta` の `forget.recheck` を消す)。job を書くのと
     /// 同じ依頼に入れる。
     ClearForgetRecheck,
+    /// 導出の指紋 (`meta` の `memory.derive_fingerprint`、03 §3.1.1・04 §5.3) を書く (`None` なら消す)。上書きして
+    /// よい派生の値で、ジャーナルには書かない。単位と同じ依頼に入れる (03 §4.2 の規則 12 の突き合わせでは消す)。
+    SetDeriveFingerprint(Option<String>),
+    /// 種類 `kind` の副索引のうち、記録 `id` を指す項目をすべて消す (種類の `derived_lookups` の項目を走査する)。本体を
+    /// 読めない記録を消して作り直すとき (v0.5 の `unit`、03 §4.2 の規則 6) に使う。
+    DeleteLookupsOf {
+        kind: String,
+        id: Id,
+    },
+    /// 依頼の前提: 種類 `kind` の記録の件数 (読めない記録を含む) と最大の ID が、外で読んだときと同じ。合わなければ
+    /// 依頼の全体を断る ([`StoreError::Stale`]、`id` は最大の ID か 0)。追記だけの種類 (指示) に、読んだ後に記録が
+    /// 足されていないことを確かめるのに使う (04 §5.3 の「単位の書き方」)。
+    ExpectIds {
+        kind: String,
+        count: u64,
+        max: Option<Id>,
+    },
     /// コミットの後に、ジャーナルから ID ごとの `put` の行を除く書き直し (03 §6 の「削除と忘れる」)。DB には何も
     /// 書かない。忘れるでは、指示の `put` と伏せ字にしたターンの `Patch` と同じ依頼に入れる (伏せ字の後の行を
     /// 追記してから書き直す)。sleep-time の試し直しと起動時の当て直しは、この操作だけの依頼で送る (そのときは
@@ -108,6 +139,11 @@ pub enum WriteOp {
     /// 依頼は断らない (コミットは済んでいる)。`Delete` で消すジャーナルに書く種類の ID には、
     /// [`JournalCut::All`] を自動で足す。
     RewriteJournal(BTreeMap<Id, JournalCut>),
+    /// この依頼のジャーナルの行を、1 つの操作を成す組の行にする (03 §6 の「組の行」、v0.5。v0.5 の根でだけ組にし、
+    /// ほかの根では何もしない)。忘れる (`forget` の行
+    /// → `end` の行 → 伏せ字にしたターンの行) と削除 (`delete` の行 → `end`・`private` の行) の依頼に入れる。取り込みは、
+    /// 組の行がすべてそろったときだけ組を当てる。DB には何も書かない。
+    GroupJournalLines,
 }
 
 /// 書き込みの依頼。`ops` は 1 つのトランザクションで、すべて書くか、何も書かない。
@@ -136,6 +172,16 @@ impl WriteRequest {
         Self {
             ops,
             durability: Durability::None,
+            priority: Priority::Background,
+        }
+    }
+
+    /// 裏の処理の結果のうち、作り直せないもの (`Immediate`)。会話の追記より後に回すが、`None` のコミットにまとめず、
+    /// 1 つの依頼を書き切る。v0.5 の台帳と閉じた区切り (03 §3.4 の「台帳」)。
+    pub fn background_durable(ops: Vec<WriteOp>) -> Self {
+        Self {
+            ops,
+            durability: Durability::Immediate,
             priority: Priority::Background,
         }
     }
@@ -331,7 +377,8 @@ impl Writer {
                 WriteOp::Put(e) => {
                     gone.remove(&e.id);
                 }
-                WriteOp::Delete { id, .. } => {
+                // 中身から ID を作る種類は、消してから同じ中身で作り直すと同じ ID になる (03 §4.2 の規則 0 の例外)。
+                WriteOp::Delete { kind, id } if !self.store.has_content_ids(kind) => {
                     gone.insert(*id);
                 }
                 _ => {}
@@ -350,13 +397,26 @@ impl Writer {
             let mut guard = self.store.journal.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(journal) = guard.as_mut() {
                 let now = self.store.clock().now();
-                let seq = match journal.append(now, &lines) {
+                // 組の行は v0.5 の根だけで書く (03 §6)。
+                let grouped = self.store.is_v05_root()
+                    && req
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, WriteOp::GroupJournalLines));
+                let append = |journal: &mut crate::journal::Journal| {
+                    if grouped {
+                        journal.append_group(now, &lines)
+                    } else {
+                        journal.append(now, &lines)
+                    }
+                };
+                let seq = match append(journal) {
                     // 空きが尽きたら、予備のファイルを消してもう一度書く (03 §8)。
                     Err(e)
                         if e.kind() == std::io::ErrorKind::StorageFull
                             && self.store.release_reserve() =>
                     {
-                        journal.append(now, &lines)
+                        append(journal)
                     }
                     r => r,
                 }
@@ -483,10 +543,12 @@ impl Writer {
                         id: *id,
                     });
                 }
-                WriteOp::SetMetaOnce { key, value } => lines.push(LineOp::Meta {
-                    key: key.clone(),
-                    value: value.clone(),
-                }),
+                WriteOp::SetMetaOnce { key, value } | WriteOp::SetMetaLatest { key, value } => {
+                    lines.push(LineOp::Meta {
+                        key: key.clone(),
+                        value: value.clone(),
+                    });
+                }
                 _ => {}
             }
         }
@@ -494,7 +556,7 @@ impl Writer {
     }
 }
 
-fn part(p: &OwnedPart) -> Part<'_> {
+pub(crate) fn part(p: &OwnedPart) -> Part<'_> {
     match p {
         OwnedPart::Str(s) => Part::Str(s),
         OwnedPart::Bytes(b) => Part::Bytes(b),
@@ -560,6 +622,19 @@ pub(crate) fn apply_op(
                 });
             }
         }
+        WriteOp::ExpectBody { kind, id, body } => {
+            let ok = match (tx.get(kind, *id)?, body) {
+                (None, None) => true,
+                (Some(Read::Ok(env)), Some(want)) => env.body_digest() == *want,
+                _ => false,
+            };
+            if !ok {
+                return Err(StoreError::Stale {
+                    kind: kind.clone(),
+                    id: *id,
+                });
+            }
+        }
         WriteOp::Put(env) => {
             let mut env = env.clone();
             // 改訂の番号を上げる書き換え (伏せ字) は、前の本文の跡を次の起動で compact して除く (03 §3.1.1)。
@@ -615,11 +690,29 @@ pub(crate) fn apply_op(
             tx.delete_blobs(*id)?;
         }
         WriteOp::SetMetaOnce { key, value } => tx.set_meta_once(key, value)?,
+        WriteOp::SetMetaLatest { key, value } => tx.set_meta_latest(key, value)?,
         WriteOp::ClearPendingDeletes => tx.clear_pending_deletes()?,
         WriteOp::SetCompactPending => tx.set_compact_pending()?,
         WriteOp::ClearForgetRecheck => tx.clear_forget_recheck()?,
-        // コミットの後に書き手が行う (DB には書かない)。
-        WriteOp::RewriteJournal(_) => {}
+        WriteOp::SetDeriveFingerprint(value) => tx.set_derive_fingerprint(value.as_deref())?,
+        WriteOp::DeleteLookupsOf { kind, id } => {
+            let fields = tx
+                .store
+                .kinds
+                .get(kind.as_str())
+                .map_or(&[][..], |s| s.derived_lookups);
+            tx.delete_lookups_of(kind, fields, *id)?;
+        }
+        WriteOp::ExpectIds { kind, count, max } => {
+            if tx.count_ids(kind)? != (*count, *max) {
+                return Err(StoreError::Stale {
+                    kind: kind.clone(),
+                    id: max.unwrap_or(Id::from_bytes([0; 16])),
+                });
+            }
+        }
+        // コミットの後に書き手が行う・ジャーナルの行の書き方だけを決める (DB には書かない)。
+        WriteOp::RewriteJournal(_) | WriteOp::GroupJournalLines => {}
     }
     Ok(None)
 }

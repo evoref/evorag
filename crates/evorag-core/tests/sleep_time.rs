@@ -98,6 +98,7 @@ impl LlmClient for Slow {
 fn config(root: &Path, rerank: Arc<Slow>, sleep: SleepConfig, power: fn() -> Power) -> CoreConfig {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_650_000_000)));
     CoreConfig {
+        root_format: evorag_core::RootFormat::V05,
         data_root: root.to_path_buf(),
         config_file: None,
         evorag_version: "0.0.6".into(),
@@ -116,6 +117,7 @@ fn config(root: &Path, rerank: Arc<Slow>, sleep: SleepConfig, power: fn() -> Pow
         ignored_config: Vec::new(),
         embed: None,
         rerank: Some(rerank as Arc<dyn LlmClient>),
+        memory: Default::default(),
         aux_request_extra: Default::default(),
         probe_models: true,
         sleep,
@@ -202,7 +204,10 @@ async fn background_work_yields_to_the_user_and_resumes_to_the_same_result() {
     // 発話の送信でも止まる (コアの命令の側)。
     wait_until(|| rr.finished.load(Ordering::SeqCst) >= 20).await;
     cut_within_a_second(&rr, || {
-        core.command(evorag_types::api::Command::Send { text: "x".into() })
+        core.command(evorag_types::api::Command::Send {
+            text: "x".into(),
+            long_inputs: Vec::new(),
+        })
     })
     .await;
     // また入力が途切れると、続きから求めて、止めずに通したときと同じ結果になる。

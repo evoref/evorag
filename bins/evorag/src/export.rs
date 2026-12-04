@@ -56,12 +56,7 @@ pub fn run(c: &Catalog, data_root: &Path, config_file: &Path, out: &Path, now_ms
     let opts = ExportOptions {
         evorag_version: env!("CARGO_PKG_VERSION"),
         now_ms,
-        exclude: &[
-            evorag_memory::KIND_MODEL_PROBE,
-            evorag_memory::KIND_CHUNK,
-            evorag_memory::KIND_EMBEDDING,
-            evorag_memory::KIND_JOB,
-        ],
+        exclude: evorag_core::export_checks::EXPORT_EXCLUDED_KINDS,
         checks: &checks,
     };
     let report = match export(data_root, out, &opts) {
@@ -89,6 +84,17 @@ pub fn run(c: &Catalog, data_root: &Path, config_file: &Path, out: &Path, now_ms
                 )
             );
             return ExitCode::from(1);
+        }
+        Err(ExportError::InsideDataRoot { out, root }) => {
+            return crate::fail(
+                c,
+                1,
+                MessageKey::CliExportInsideDataRoot,
+                &[
+                    ("path", &out.display().to_string()),
+                    ("root", &root.display().to_string()),
+                ],
+            );
         }
         Err(ExportError::Open(evorag_store::OpenError::Lock(
             evorag_store::lock::LockError::InUse { pid },

@@ -9,33 +9,44 @@
 //! 書き手のスレッドはここで作る (02 §4.3 の R7)。tokio の実行器の中で使う。
 
 pub mod calibration;
+pub mod deep;
 pub(crate) mod embedding;
 pub mod forget_key;
+mod old_root;
 pub mod power;
 mod sleep;
+mod unit_ops;
 pub use sleep::{OnBattery, SleepConfig};
 mod context;
-mod correction;
 pub mod export_checks;
-mod extraction;
-mod fact_ops;
-mod fact_table;
 mod forget_ops;
 mod forgets;
 pub use forgets::ForgetStatus;
+pub use old_root::next_steps as old_root_next_steps;
+pub mod import_v04;
+mod ledgers;
 pub mod localtime;
 pub mod logging;
+pub use ledgers::{HaltReason, LedgerStats};
 mod masking;
-mod notes;
+mod memory_role;
+pub use memory_role::{MemoryCall, MemoryConfig, MemoryRoute, VerifyError};
 mod orphans;
+mod points;
+#[doc(hidden)]
+pub use points::PointHook;
 mod precompute;
 pub mod probe;
+mod profile;
 mod prompt;
 pub mod rebind;
 pub mod rebuild;
 mod recall;
 pub mod repair;
 mod roles;
+mod root_format;
+pub mod root_report;
+pub use root_format::RootFormat;
 mod views;
 
 use std::path::PathBuf;
@@ -49,7 +60,7 @@ use evorag_store::{
     Envelope, OpenError, OpenOptions, Read, Store, WriteOp, WriteRequest, Writer, WriterHandle,
     meta,
 };
-use evorag_types::api::{Command, Event, RecallState, RoleStatus};
+use evorag_types::api::{Command, Event, MemoryState, RecallState, RoleStatus};
 use evorag_types::{Clock, Id, IdGen, Message, MessageKey};
 use tokio::sync::{mpsc, oneshot};
 
@@ -61,6 +72,9 @@ pub use recall::{RecallTuning, set_tuning};
 /// コアの設定。
 pub struct CoreConfig {
     pub data_root: PathBuf,
+    /// 開く (無ければ作る) データ根の形式 (03 §12.4)。製品は [`RootFormat::V05`]。v0.4 の根は
+    /// [`StartError::Store`] の [`OpenError::NeedsImport`] で断る (何も書かない)。
+    pub root_format: RootFormat,
     /// `config.toml` (移行の前の退避に含める、03 §7.2)。
     pub config_file: Option<PathBuf>,
     pub evorag_version: String,
@@ -88,6 +102,8 @@ pub struct CoreConfig {
     /// embed と rerank の役割の llama-server (設定 `llm.embed`・`llm.rerank`、06 §2)。無ければ `None`。
     pub embed: Option<Arc<dyn LlmClient>>,
     pub rerank: Option<Arc<dyn LlmClient>>,
+    /// memory の役割 (設定 `llm.memory`、06 §2.1)。既定は設定なし (chat のサーバとモデルで区切りの呼び出しを行う)。
+    pub memory: MemoryConfig,
     /// 設定 `llm.chat.aux_request_extra` (補助の呼び出しに足す JSON、06 §6)。
     pub aux_request_extra: evorag_llm::RequestExtra,
     /// 裏の処理で、モデルの点検とリランカーの較正を行う (06 §3.3、05 §3.7)。試験では切る。
@@ -207,10 +223,12 @@ pub struct StartReport {
     pub chat_model_recorded: Option<bool>,
     /// 知らせる、読んで無視した設定のキー (07 §4.1)。
     pub ignored_config: Vec<String>,
-    /// embed と rerank の役割の状態 (06 §3)。
+    /// embed と rerank と、設定したときの memory の役割の状態 (06 §3)。
     pub roles: Vec<evorag_types::api::ModelRoleInfo>,
-    /// この起動でモデルを初めて記録した役割 (embed・rerank)。
+    /// この起動でモデルを初めて記録した役割 (embed・rerank・memory)。
     pub recorded_roles: Vec<String>,
+    /// 区切りの呼び出し (B2) を出す先の状態 (memory の役割と縮退、06 §2.1)。
+    pub memory: MemoryState,
     /// 想起の状態 (07 §2.1)。
     pub recall: evorag_types::api::RecallState,
     /// 事実の機能を止めた理由 (`memory.forget_key` が使えない、03 §3.1.1)。`None` なら使える。
@@ -252,13 +270,19 @@ struct Inner {
     conn: std::sync::RwLock<(Arc<dyn LlmClient>, ServerInfo, String)>,
     /// 記録した応答のモデル (06 §3.1)。送る前に、繋がっているモデルと照合する。
     chat_model: evorag_memory::ModelOrigin,
-    /// embed と rerank の役割 (06 §3)。
+    /// embed と rerank と、設定したときの memory の役割 (06 §3)。
     aux: Mutex<Vec<roles::AuxRole>>,
+    /// 設定 `llm.memory.request_extra` (06 §6)。
+    memory_request_extra: evorag_llm::RequestExtra,
+    /// 最後に知らせた memory の役割の状態 (変わったときだけ知らせる)。
+    memory_shown: Mutex<Option<MemoryState>>,
     /// 繋がらない役割を試し直す task と、点検の task (終了のときに止める)。
     aux_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// 裏の処理 (sleep-time) の task (終了のときに止める)。
     sleep_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     sleep: sleep::SleepConfig,
+    /// 前景の実行 (`evorag sleep`、07 §5) の状態。
+    foreground: sleep::Foreground,
     /// 利用者の操作 (裏の処理を止め、アイドルの判定に使う、04 §4)。
     activity: Activity,
     /// 裏の処理の状態 (状態の行)。
@@ -271,10 +295,8 @@ struct Inner {
     startup_done: std::sync::atomic::AtomicBool,
     /// 起動の突き合わせを終えた時点で残っていた裏の処理の手順 (起動の後の最初の発話の観測値、05 §3.6)。
     pending_at_start: Mutex<Option<Vec<String>>>,
-    /// セッションごとに置いている事実の表 (05 §4.1 の「事実の表の差し替え」)。
-    placed: Mutex<std::collections::HashMap<Id, Placed>>,
-    /// 状態の行に知らせた、残っている裏の処理の手順の数 (07 §2.1)。
-    pending_shown: std::sync::atomic::AtomicU32,
+    /// 状態の行に知らせた、残っている裏の処理の手順の数と残りの区切りの数 (07 §2.1)。
+    pending_shown: Mutex<(u32, Option<u32>)>,
     /// 今の埋め込みのモデルのベクトルの索引 (05 §2.2)。
     vectors: Mutex<Option<embedding::Vectors>>,
     /// ベクトルの索引を DB と突き合わせ終えた埋め込みのモデル (それまでは埋め込みの手順を動かさない)。
@@ -291,22 +313,32 @@ struct Inner {
     /// 先に済ませる処理 (05 §4.5) の task と、入力が止まったときの処理を動かすか。
     pre: precompute::Tasks,
     precompute: bool,
-    /// ノートの手順の状態 (04 §2)。
-    notes: Mutex<notes::State>,
-    /// 事実の抽出の手順の状態 (04 §5.2.1)。
-    extraction: Mutex<extraction::State>,
-    /// 訂正の候補の検証の手順の状態 (04 §6)。
-    correction: Mutex<correction::State>,
-    /// 事実の表と事実の検索の鍵の状態 (04 §5.4・§5.5)。
-    fact_table: Mutex<fact_table::State>,
-    /// 事実を書く経路のロック (04 §5.2.1 の「書き込みの直列化」)。記録を読む前に取り、書き手が書き終えるまで
-    /// 放さない。統合のほか、事実への指示・出典の無い事実の掃除・忘れる・`rebuild --facts` も取る。
+    /// 区切りと区切りの呼び出し (B2) の手順の状態 (04 §4 の手順 2・3、v0.5 の根)。
+    ledgers: Mutex<ledgers::State>,
+    /// 区切りの鍵を索引に入れる手順の状態 (04 §5.5、v0.5 の根)。
+    segment_keys: Mutex<ledgers::keys::State>,
+    /// 単位の鍵を索引に入れる手順の状態 (04 §5.5、v0.5 の根)。
+    unit_keys: Mutex<ledgers::unit_keys::State>,
+    /// 全件の導出の手順の状態 (04 §5.3、v0.5 の根。関門の結果の覚えを含む)。
+    derive: Mutex<ledgers::derive::State>,
+    /// プロファイルと、セッションごとに置いたものの状態 (04 §5.4、05 §4.1、v0.5 の根)。
+    profile: Mutex<profile::State>,
+    /// 記憶を書く経路のロック (04 §5.2.1 の「書き込みの直列化」)。記録を読む前に取り、書き手が書き終えるまで
+    /// 放さない。台帳の保存・導出の書き込み・統治の操作・忘れる (と当て直し)・セッションの削除・出典の無い記録の
+    /// 掃除が取る。
     /// 落とされない保存の task には、spawn の前に取った鍵 (`lock_owned`) を渡す。
     facts_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 忘れるの途中の印 (`State::forgetting`) を下ろしたことの知らせ。台帳の保存が、印が下りるのを待つ (04 §7.2 の
+    /// 「止めた区切りの呼び出しの台帳」)。
+    forget_done: tokio::sync::Notify,
     /// 埋め込みのサーバに断られた・読めないチャンク (このプロセスの間は飛ばす)。
     embed_skip: Mutex<std::collections::HashSet<Id>>,
-    /// 終えたのにまだ要るので待たせている裏の処理の手順と、その時刻 (04 §4 の「繰り返しを防ぐ」)。
+    /// 終えたのにまだ要るので待たせている裏の処理の手順と、待ちが明ける時刻 (04 §4 の「繰り返しを防ぐ」と
+    /// 「応答のスロットが使用中のとき」)。
     backoff: Mutex<std::collections::HashMap<sleep::Step, std::time::Instant>>,
+    /// このプロセスで測り直した、速さで使えない (`rerank_slow`) 点検の結果の役割・model_key・`build_info` (起動の
+    /// たびに 1 度だけ測り直す、06 §3.3 の「速さの値を測り直す条件」)。
+    slow_rechecked: Mutex<std::collections::HashSet<(String, String, String)>>,
     /// 途中まで済んだ較正 (リランカーの model_key と、済んだ問いの結果)。裏の処理で落とされたら続きから。
     calib_progress: Mutex<Option<(String, CalibProgress)>>,
     aux_request_extra: evorag_llm::RequestExtra,
@@ -332,6 +364,8 @@ struct Inner {
     /// 答え方の既定 (07 §3 の `/style`)。データ根の `setting` から読み、選び直したらすぐ効かせる。
     answer: Mutex<prompt::AnswerDefaults>,
     backup_dir: Option<PathBuf>,
+    /// 設定のファイル (古い根の処分で、消してはいけない場所に入れる、03 §10.2)。
+    config_file: Option<PathBuf>,
     probe: Probe,
     /// 裏で走らせている退避・退避の整理の task (終了のときに待つ。ストアを持ったまま戻らないように)。
     background: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -345,6 +379,8 @@ struct Inner {
     shutting_down: std::sync::atomic::AtomicBool,
     /// 試験のための注入: 索引から除くのを、この回数だけ失敗させる。
     fail_index_removal: std::sync::atomic::AtomicUsize,
+    /// 試験のための観測の点 (既定では切ってある、`points.rs`)。先に済ませる処理の task と共有する。
+    points: Arc<points::Points>,
     /// 命令の待ち行列を回す task と、その止め方。
     command_loop: Mutex<Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
     /// 忘れるの状態 (合わないターン、ジャーナルの書き直しの残り、04 §7.2)。
@@ -368,6 +404,26 @@ pub(crate) struct Activity {
     generation: std::sync::atomic::AtomicU64,
     /// 画面の外で入力している (外部のエディタ)。
     pub(crate) held: std::sync::atomic::AtomicBool,
+    /// 飛んでいる裏の LLM の要求 (B2・埋め込み・リランク・点検) の数と、0 になった知らせ (忘れるが、止まったことを
+    /// 確かめる、04 §7.2 の順)。
+    requests: std::sync::atomic::AtomicUsize,
+    requests_idle: tokio::sync::Notify,
+}
+
+/// 裏の LLM の要求が飛んでいる間持つ印 ([`Activity::request`])。落としたら数から除く。
+pub(crate) struct InFlight<'a>(&'a Activity);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if self
+            .0
+            .requests
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1
+        {
+            self.0.requests_idle.notify_waiters();
+        }
+    }
 }
 
 impl Activity {
@@ -378,7 +434,33 @@ impl Activity {
             kick: tokio::sync::Notify::new(),
             generation: std::sync::atomic::AtomicU64::new(0),
             held: std::sync::atomic::AtomicBool::new(false),
+            requests: std::sync::atomic::AtomicUsize::new(0),
+            requests_idle: tokio::sync::Notify::new(),
         }
+    }
+
+    /// 裏の LLM の要求を出す間、持つ印を返す。
+    pub(crate) fn request(&self) -> InFlight<'_> {
+        self.requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        InFlight(self)
+    }
+
+    /// 飛んでいる裏の LLM の要求が無くなるまで、`limit` まで待つ (呼ぶ前に [`Self::touch`] で止めさせておく)。
+    /// 無くなったら `true`。
+    pub(crate) async fn requests_stopped(&self, limit: std::time::Duration) -> bool {
+        let wait = async {
+            loop {
+                let idle = self.requests_idle.notified();
+                tokio::pin!(idle);
+                idle.as_mut().enable();
+                if self.requests.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    return;
+                }
+                idle.await;
+            }
+        };
+        tokio::time::timeout(limit, wait).await.is_ok()
     }
 
     fn touch(&self) {
@@ -421,6 +503,8 @@ impl Activity {
 pub struct Core {
     inner: Arc<Inner>,
     commands: mpsc::UnboundedSender<Command>,
+    /// 複製の数を数える (終了のときに、複製の外が持つ `inner` の参照だけを待つ、[`Core::shutdown`])。
+    clones: Arc<()>,
 }
 
 fn llm_message(e: &LlmError) -> Message {
@@ -475,20 +559,17 @@ impl Core {
             }
         }
 
-        let mut kinds = evorag_memory::kinds();
-        kinds.sort_by_key(|k| k.name);
+        // v0.5 の根だけを開く (無ければ v0.5 の根を作る)。v0.4 の根は在り場所で移行せず、何も書かずに
+        // `NeedsImport` で断る (03 §12.4。呼ぶ側が取り込むかを尋ねる)。
         let opts = OpenOptions {
             data_root: cfg.data_root,
             evorag_version: cfg.evorag_version,
-            kinds,
+            kinds: Vec::new(),
             clock: cfg.clock.clone(),
             ids: cfg.ids.clone(),
-            config_file: cfg.config_file,
+            config_file: cfg.config_file.clone(),
         };
-        let (store, mut open_report) = match lock {
-            Some(lock) => Store::open_locked(opts, lock)?,
-            None => Store::open(opts)?,
-        };
+        let (store, mut open_report) = cfg.root_format.open(opts, lock)?;
         if let Some(r) = store.read_only() {
             return Err(StartError::ReadOnly(format!("{r:?}")));
         }
@@ -588,11 +669,19 @@ impl Core {
         let ignored_config =
             ignored_config_notices(&store, &handle, &cfg.ignored_config, &*cfg.clock, &*cfg.ids);
 
-        // embed と rerank の役割 (06 §3)。記録と違えば使わず、繋がらなければ後で試す。
+        // embed と rerank の役割 (06 §3)。記録と違えば使わず、繋がらなければ後で試す。memory の役割は、設定した
+        // ときだけ同じく照合して記録する (設定しなければ記録を作らず、chat の記録を使う、06 §3.1)。
         let mut aux = vec![
             roles::AuxRole::new(evorag_memory::ROLE_EMBED, cfg.embed.clone(), &bindings),
             roles::AuxRole::new(evorag_memory::ROLE_RERANK, cfg.rerank.clone(), &bindings),
         ];
+        if cfg.memory.client.is_some() {
+            aux.push(roles::AuxRole::new(
+                evorag_memory::ROLE_MEMORY,
+                cfg.memory.client.clone(),
+                &bindings,
+            ));
+        }
         let mut recorded_roles = Vec::new();
         for a in &mut aux {
             let Some(client) = a.client.clone() else {
@@ -601,7 +690,12 @@ impl Core {
             match roles::check(&*client, a.recorded.as_ref()).await {
                 roles::Checked::Waiting => a.state = roles::RoleState::Waiting,
                 roles::Checked::Mismatch(o) => a.state = roles::RoleState::Mismatch(o),
-                roles::Checked::Ready { origin, record } => {
+                roles::Checked::Ready {
+                    origin,
+                    record,
+                    slots,
+                } => {
+                    a.slots = slots;
                     if record {
                         let w = Writes {
                             clock: &*cfg.clock,
@@ -638,6 +732,7 @@ impl Core {
 
         let (events, rx) = mpsc::unbounded_channel();
         let (commands, mut cmd_rx) = mpsc::unbounded_channel();
+        let points = Arc::new(points::Points::default());
         let inner = Arc::new(Inner {
             store,
             writer: handle,
@@ -645,9 +740,12 @@ impl Core {
             conn: std::sync::RwLock::new((llm, server.clone(), cfg.model_name)),
             chat_model: recorded_chat.unwrap_or(connected),
             aux: Mutex::new(aux),
+            memory_request_extra: cfg.memory.request_extra,
+            memory_shown: Mutex::new(None),
             aux_task: Mutex::new(None),
             sleep_task: Mutex::new(None),
             sleep: cfg.sleep,
+            foreground: sleep::Foreground::default(),
             activity: Activity::new(),
             background_state: Mutex::new(evorag_types::api::BackgroundState::Idle),
             working: std::sync::atomic::AtomicBool::new(false),
@@ -659,18 +757,20 @@ impl Core {
             embed_skip: Mutex::new(std::collections::HashSet::new()),
             query_cache: Arc::new(recall::QueryCache::default()),
             rerank_cache: Arc::new(recall::RerankCache::default()),
-            pre: precompute::Tasks::default(),
-            notes: Mutex::new(notes::State::default()),
-            extraction: Mutex::new(extraction::State::default()),
-            correction: Mutex::new(correction::State::default()),
-            fact_table: Mutex::new(fact_table::State::default()),
+            pre: precompute::Tasks::with_points(points.clone()),
+            ledgers: Mutex::new(ledgers::State::default()),
+            segment_keys: Mutex::new(ledgers::keys::State::default()),
+            unit_keys: Mutex::new(ledgers::unit_keys::State::default()),
+            derive: Mutex::new(ledgers::derive::State::default()),
+            profile: Mutex::new(profile::State::default()),
             facts_lock: Arc::new(tokio::sync::Mutex::new(())),
+            forget_done: tokio::sync::Notify::new(),
             precompute: cfg.precompute,
             backoff: Mutex::new(std::collections::HashMap::new()),
+            slow_rechecked: Mutex::new(std::collections::HashSet::new()),
             startup_done: std::sync::atomic::AtomicBool::new(false),
             pending_at_start: Mutex::new(None),
-            placed: Mutex::new(std::collections::HashMap::new()),
-            pending_shown: std::sync::atomic::AtomicU32::new(0),
+            pending_shown: Mutex::new((0, None)),
             aux_request_extra: cfg.aux_request_extra,
             background_checks: cfg.probe_models,
             threshold: Mutex::new(None),
@@ -689,21 +789,31 @@ impl Core {
             language,
             answer: Mutex::new(answer),
             backup_dir: cfg.backup_dir,
+            config_file: cfg.config_file,
             probe: cfg.probe,
             background: Mutex::new(Vec::new()),
             cleanup_pending: std::sync::atomic::AtomicBool::new(false),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             cleanup_lock: Arc::new(tokio::sync::Mutex::new(())),
             fail_index_removal: std::sync::atomic::AtomicUsize::new(0),
+            points,
             command_loop: Mutex::new(None),
             forget: Mutex::new(forgets::State::default()),
             forget_batch: Mutex::new(forgets::Batch::default()),
             forget_preview_seq: std::sync::atomic::AtomicU64::new(0),
         });
+        // 試験のため: 起動の途中 (忘れるの当て直し) から観測の点を記録する (既定では無い)。
+        if let Some(hook) = points::take_at_start(inner.store.data_root()) {
+            inner.points.start(Some(hook));
+        }
         // 忘れるの当て直し (04 §7.2 の「起動の順」): 書き手を作った後、照会と命令を受け付ける前。`Core` を返す
         // のはこの後なので、照会と命令は当て直しを終えてから届く。
         forgets::startup(&inner).await;
-        let core = Self { inner, commands };
+        let core = Self {
+            inner,
+            commands,
+            clones: Arc::new(()),
+        };
         let worker = core.inner.clone();
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
@@ -731,8 +841,17 @@ impl Core {
             // 古い版で消した会話の派生の記録を、DB・索引・退避から除く (03 §4.2 の規則 12)。
             orphans::reconcile(&worker, gone).await;
             embedding::open(&worker).await;
-            // 事実の表を作っておく (最初の応答の経路で数えないように、04 §5.4)。
-            fact_table::prepare(&worker).await;
+            // 導出の指紋と一緒に記録した成分を今と比べる (v0.5 の根。合わなければ裏の処理で導き直す、04 §4)。
+            let derived = ledgers::derive::check_at_start(&worker).await;
+            // 区切りの鍵を索引に合わせる (v0.5 の根。前の起動の後に変わった区切りだけを入れ替える、04 §5.5)。合わ
+            // なかったときも突き合わせ、前の起動の鍵を外す (区切りの鍵の手順は、導出が今の入力で済んでいなければ
+            // 鍵をすべて外す。古い単位の private の印でふるった鍵を残さないため)。
+            ledgers::keys::sync(&worker).await;
+            // 単位の鍵も同じく合わせる (導出が今の入力で済んでいなければ、すべて外す、04 §5.5)。
+            ledgers::unit_keys::sync(&worker).await;
+            tracing::debug!(derived, "segment keys checked at startup");
+            // プロファイルを作っておく (最初の応答の経路で数えないように、04 §5.4)。
+            profile::prepare(&worker).await;
             // 前の起動で済まなかった整理の job (強制終了・索引や退避を除けなかった分) を続ける (04 §7.7 の 2・5)。
             run_cleanup_jobs(&worker).await;
             let done = worker.clone();
@@ -760,6 +879,12 @@ impl Core {
             "core started"
         );
         core.inner.load_threshold();
+        let memory = memory_role::resolve(&core.inner).0;
+        *core
+            .inner
+            .memory_shown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(memory);
         let report = StartReport {
             server,
             store: open_report,
@@ -771,6 +896,7 @@ impl Core {
             ignored_config,
             roles: role_infos,
             recorded_roles,
+            memory,
             recall: core.inner.recall_state(),
             facts_disabled: core.inner.facts_key.problem(),
             forget_key_created: matches!(
@@ -788,20 +914,7 @@ impl Core {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(task);
         if waiting {
-            let worker = core.inner.clone();
-            let task = tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(roles::RETRY).await;
-                    if !recheck_roles(&worker).await {
-                        break;
-                    }
-                }
-            });
-            *core
-                .inner
-                .aux_task
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(task);
+            ensure_role_retry(&core.inner);
         }
         Ok((core, rx, report))
     }
@@ -848,6 +961,25 @@ impl Core {
             .collect()
     }
 
+    /// 試験のための注入: 全件の導出を、次の `failures` 回失敗させ、1 回の書き込みの依頼の操作の数を `ops_per_write`
+    /// にし、次の導出の `stale_batch` 番目の依頼を書き手に前提の外れで断らせる (04 §5.3 の「単位の書き方」)。
+    #[doc(hidden)]
+    pub fn inject_derive(
+        &self,
+        failures: usize,
+        ops_per_write: Option<usize>,
+        stale_batch: Option<usize>,
+    ) {
+        ledgers::derive::inject(
+            &self.inner,
+            ledgers::derive::Injected {
+                failures,
+                ops_per_write,
+                stale_batch,
+            },
+        );
+    }
+
     /// 試験のための注入: 次の `n` 回、消した ID を索引から除くのを失敗させる (04 §7.7 の 2)。
     #[doc(hidden)]
     pub fn inject_index_removal_failure(&self, n: usize) {
@@ -872,31 +1004,43 @@ impl Core {
         forgets::status(&self.inner)
     }
 
-    /// 試験のため: 忘れるを実行する (04 §7.1〜§7.3。見本を確かめずに、既定の計画で書く)。画面からの操作は
-    /// `/forget` の命令 (`Command::ForgetFact`) が同じ経路を通す。書いたら忘れるの指示の ID。
-    ///
-    /// # Errors
-    /// 応答を生成している、中止した (04 §7.1 の「中止」)、記録を読めない・書けないとき (理由の文)。
-    #[doc(hidden)]
-    pub async fn forget_now(
-        &self,
-        target: evorag_types::api::FactKey,
-        options: evorag_memory::ForgetOptions,
-    ) -> Result<Id, String> {
-        match forgets::execute(&self.inner, target, options, None).await {
-            forgets::Executed::Done { directive, .. } => Ok(directive),
-            forgets::Executed::Changed { hash, .. } => Err(format!("the plan changed ({hash})")),
-            forgets::Executed::Aborted(a) => Err(a.to_string()),
-            forgets::Executed::Busy => Err("a reply is being generated".into()),
-            forgets::Executed::Failed(e) => Err(e),
-        }
-    }
-
     /// 試験のため: 索引を書き換える経路の鍵を取って持つ (落とすまで、忘れる・削除などがロックを待つ。忘れるの
     /// 途中の操作をまねる)。
     #[doc(hidden)]
     pub async fn hold_index_lock(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.inner.index_lock.clone().lock_owned().await
+    }
+
+    /// 試験のため: 観測の点 (`prefetch_stopped`・`commit`・`slot_erase:chat` など、`points.rs`) の記録を始める。
+    /// `hook` があれば、点を通るたびにその場で呼ぶ (強制終了の注入では、止まって戻らなくてよい)。
+    #[doc(hidden)]
+    pub fn record_points(&self, hook: Option<PointHook>) {
+        self.inner.points.start(hook);
+    }
+
+    /// 試験のため: 次にデータ根 `root` を開く起動で、起動の途中 (忘れるの当て直し) から観測の点を記録させる
+    /// ([`Self::record_points`] と同じ。起動の後に `record_points` を呼べば、関数を差し替える)。
+    #[doc(hidden)]
+    pub fn record_points_at_start(root: &std::path::Path, hook: PointHook) {
+        points::at_start(root, hook);
+    }
+
+    /// 試験のため: これまでに通った観測の点 (起きた順) を取り出して、記録を空にする。
+    #[doc(hidden)]
+    pub fn take_points(&self) -> Vec<&'static str> {
+        self.inner.points.take()
+    }
+
+    /// 試験のため: `meta` の値 (導出の指紋など)。無い・読めなければ `None`。
+    #[doc(hidden)]
+    pub fn meta_value(&self, key: &str) -> Option<String> {
+        self.inner.store.meta(key).ok().flatten()
+    }
+
+    /// 試験のため: 先読みした枠 (05 §4.5) の本文 (下書きと引用の枠。無ければ空)。
+    #[doc(hidden)]
+    pub fn prefetched_texts(&self) -> Vec<String> {
+        self.inner.pre.texts()
     }
 
     /// 試験のための注入: 次のジャーナルの書き直しを、決まった点で失敗させる (09 §3.5)。
@@ -945,28 +1089,12 @@ impl Core {
             && write(&self.inner, vec![WriteOp::Put(env)]).await.is_ok()
     }
 
-    /// 試験のため: 事実を private にする (事実への指示を足し、次のターンの前に事実の表を作り直させる、
-    /// 04 §7.5・§5.4)。画面からの操作は `Command::SetFactPrivate`。書けたら `true`。
-    #[doc(hidden)]
-    pub async fn make_fact_private(&self, subject: &str, attribute: &str, value: &str) -> bool {
-        fact_table::make_private(&self.inner, subject, attribute, value).await
-    }
-
-    /// 試験のため: 語彙の索引に今ある事実の検索の鍵の数 (04 §5.5)。
-    #[doc(hidden)]
-    pub fn indexed_fact_keys(&self) -> usize {
-        self.inner
-            .index
-            .as_deref()
-            .map_or(0, |ix| recall::indexed_fact_keys(ix).len())
-    }
-
     /// `/tokenize` を呼んだ回数 (キャッシュの試験のため)。
     pub fn tokenize_calls(&self) -> usize {
         self.inner.tokens.calls()
     }
 
-    /// 事実の機能 (抽出・統合・事実の表) が使えるか。`memory.forget_key` が使えないときは止める
+    /// 記憶の機能 (区切りの呼び出し・導出・プロファイル) が使えるか。`memory.forget_key` が使えないときは止める
     /// (03 §3.1.1 のフェイルクローズ)。
     pub fn facts_enabled(&self) -> bool {
         self.inner.facts_key.key().is_some()
@@ -984,9 +1112,230 @@ impl Core {
             .is_some()
     }
 
+    /// 区切りの呼び出し (B2) を出す先 (memory の役割と縮退、06 §2.1)。
+    pub fn memory_route(&self) -> MemoryRoute {
+        memory_role::resolve(&self.inner).1
+    }
+
+    /// memory の役割の状態 (状態の行、06 §2.1)。
+    pub fn memory_state(&self) -> MemoryState {
+        memory_role::resolve(&self.inner).0
+    }
+
+    /// 試験のため: 記録した台帳 (区切りの呼び出しのもの。記録の ID と本体、ID の順)。
+    #[doc(hidden)]
+    pub fn ledger_bodies(&self) -> Vec<(Id, evorag_memory::LedgerBody)> {
+        let mut out = Vec::new();
+        if let Ok(r) = self.inner.store.read() {
+            let _ = r.for_each(evorag_memory::KIND_PROPOSAL, |x| {
+                if let Read::Ok(e) = x
+                    && let Some(evorag_memory::LedgerRead::Segment(b)) =
+                        evorag_memory::read_ledger(&e)
+                {
+                    out.push((e.id, *b));
+                }
+                true
+            });
+        }
+        out.sort_by_key(|(id, _)| *id);
+        out
+    }
+
+    /// 試験のため: 種類 `kind` の読める記録 (ID の順。事例の走らせる側が、置き場所の状態を比べる、09 §3.5.2)。
+    #[doc(hidden)]
+    pub fn records(&self, kind: &str) -> Vec<evorag_store::Envelope> {
+        let mut out = Vec::new();
+        if let Ok(r) = self.inner.store.read() {
+            let _ = r.for_each(kind, |x| {
+                if let Read::Ok(e) = x {
+                    out.push(e);
+                }
+                true
+            });
+        }
+        out.sort_by_key(|e| e.id);
+        out
+    }
+
+    /// 試験のため: 次のターンに置くプロファイルの単位の ID (行の順、04 §5.4)。置けるものが無ければ `None`、作れたが
+    /// 行が無ければ空。
+    #[doc(hidden)]
+    pub async fn profile_units(&self) -> Option<Vec<Id>> {
+        profile::current_units(&self.inner).await
+    }
+
+    /// 試験のため: 語彙の索引に入れた単位の鍵の本文 (「属性 値」、単位の ID の順、04 §5.5)。
+    #[doc(hidden)]
+    pub fn indexed_unit_key_texts(&self) -> Vec<String> {
+        self.indexed_unit_keys()
+            .into_iter()
+            .filter_map(|id| ledgers::unit_keys::indexed_text(&self.inner, id))
+            .collect()
+    }
+
+    /// 試験のため: 呼び直すかの判定 (04 §5.2.1 の `needs_call`) が真の区切りの ID (何も書かない)。
+    #[doc(hidden)]
+    pub fn segments_to_call(&self) -> Vec<Id> {
+        ledgers::segments_to_call(&self.inner)
+    }
+
+    /// 終了の通知のため (07 §2.1、v0.5): 残りの区切りの数 (`evorag sleep` の残りの区切りの数と同じ数え方)。区切りの
+    /// 呼び出しを出さない (起動時の突き合わせの前・呼ぶ先が無い・`memory.forget_key` が使えない・
+    /// 続けての失敗で止めた) とき、呼ぶ区切りが無いときは `None`。状態の行に出した後に会話・指示・呼ぶ先が変わって
+    /// いなければ、その数を使い (読み直さない)、変わっていれば全区切りを読んで数え直す (話し終えてすぐ閉じたときに、
+    /// 裏の処理がまだ数えていない区切りを落とさないため)。`memory.sleep_time` は見ない (裏の処理を切っていても、
+    /// 区切りは `evorag sleep` で済ませられるため)。
+    pub fn pending_segments(&self) -> Option<u32> {
+        if !self
+            .inner
+            .startup_done
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return None;
+        }
+        ledgers::pending_segments(&self.inner)
+    }
+
+    /// 試験のため: 語彙の索引に入っている文書の ID (チャンク・鍵の項目)。
+    #[doc(hidden)]
+    pub fn lexical_ids(&self) -> std::collections::HashSet<Id> {
+        self.inner
+            .index
+            .as_deref()
+            .map(|ix| ix.snapshot().ids_where(|_| true))
+            .unwrap_or_default()
+    }
+
+    /// 試験のため: 記録した区切り (本体、ID の順)。
+    #[doc(hidden)]
+    pub fn segment_bodies(&self) -> Vec<evorag_memory::SegmentBody> {
+        let mut out = Vec::new();
+        if let Ok(r) = self.inner.store.read() {
+            let _ = r.for_each(evorag_memory::KIND_SEGMENT, |x| {
+                if let Read::Ok(e) = x
+                    && let Ok(b) = e.body_as::<evorag_memory::SegmentBody>()
+                {
+                    out.push(b);
+                }
+                true
+            });
+        }
+        out
+    }
+
+    /// 試験のため: 索引に入れた区切りの鍵 (区切りの ID と鍵の文字列。区切りの ID の順、04 §5.5)。語彙の索引にある
+    /// 区切りだけ。
+    #[doc(hidden)]
+    pub fn indexed_segment_keys(&self) -> Vec<(Id, Vec<String>)> {
+        let in_lex = self
+            .inner
+            .index
+            .as_deref()
+            .map(|ix| ix.snapshot().ids_where(recall::is_segment_key))
+            .unwrap_or_default();
+        ledgers::keys::snapshot(&self.inner)
+            .into_iter()
+            .filter(|(id, _)| in_lex.contains(id))
+            .collect()
+    }
+
+    /// 試験のため: 語彙の索引に入れた単位の鍵の単位の ID (ID の順、04 §5.5)。
+    #[doc(hidden)]
+    pub fn indexed_unit_keys(&self) -> Vec<Id> {
+        let in_lex = self
+            .inner
+            .index
+            .as_deref()
+            .map(|ix| ix.snapshot().ids_where(recall::is_unit_key))
+            .unwrap_or_default();
+        let mut ids: Vec<Id> = in_lex.into_iter().collect();
+        ids.sort();
+        ids
+    }
+
+    /// 試験のため: 今の埋め込みのモデルのベクトルの索引に行のある単位 (単位の鍵の行、04 §5.5)。
+    #[doc(hidden)]
+    pub fn vector_unit_keys(&self) -> std::collections::HashSet<Id> {
+        embedding::current(&self.inner)
+            .map(|(_, ix)| {
+                ix.snapshot()
+                    .ids_where(|r| r.session == recall::UNIT_KEY_SESSION)
+            })
+            .unwrap_or_default()
+    }
+
+    /// 試験のため: 今の埋め込みのモデルのベクトルの索引に行のある区切り (区切りの鍵の行、04 §5.5)。
+    #[doc(hidden)]
+    pub fn vector_segment_keys(&self) -> std::collections::HashSet<Id> {
+        embedding::current(&self.inner)
+            .map(|(_, ix)| {
+                ix.snapshot()
+                    .ids_where(|r| r.session == recall::SEGMENT_KEY_SESSION)
+            })
+            .unwrap_or_default()
+    }
+
+    /// 試験のため: 問い `text` を埋め込みのモデルで埋め込み、今の世代のベクトルの索引の区切りの鍵の行と比べた値
+    /// (区切りの ID と値。値の高い順)。埋め込みのモデルか索引が無ければ空。
+    #[doc(hidden)]
+    pub async fn segment_key_vector_hits(&self, text: &str) -> Vec<(Id, f32)> {
+        let (Some((client, _)), Some((_, ix))) = (
+            embedding::embedder(&self.inner),
+            embedding::current(&self.inner),
+        ) else {
+            return Vec::new();
+        };
+        let Ok(mut out) = client.embed(&[text.to_owned()]).await else {
+            return Vec::new();
+        };
+        let Some(q) = out.pop() else {
+            return Vec::new();
+        };
+        ix.snapshot()
+            .search(&q, 50, &|r| r.session != recall::SEGMENT_KEY_SESSION)
+            .into_iter()
+            .map(|(r, v)| (r.id, v))
+            .collect()
+    }
+
+    /// 試験のため: 区切りの呼び出し (B2) の手順の数 (このプロセスの間。04 §5.2.1)。
+    #[doc(hidden)]
+    pub fn ledger_stats(&self) -> LedgerStats {
+        ledgers::stats(&self.inner)
+    }
+
+    /// B2 の呼ぶ側と試験のため: 設定した memory のサーバに繋がらなかった。繋がるまで chat で代行し、30 秒ごとに
+    /// 試し直す (06 §3 の表)。
+    #[doc(hidden)]
+    pub fn memory_unreachable(&self) {
+        memory_role::mark_unreachable(&self.inner);
+    }
+
     /// 利用者が操作した (キー入力、発話の送信)。動いている裏の処理を止め、アイドルの判定を始め直す (04 §4)。
     pub fn touch(&self) {
         self.inner.activity.touch();
+    }
+
+    /// 試験のため: ストアを持ったまま `d` の間走り続ける、切り離した仕事を 1 つ出す (落とせない `spawn_blocking` の
+    /// 読み取りの代わり。終了のときに、その仕事がストアとデータ根のロックを手放すまで待つことを確かめる)。
+    #[doc(hidden)]
+    pub fn spawn_detached_reader(&self, d: std::time::Duration) {
+        let inner = self.inner.clone();
+        drop(tokio::task::spawn_blocking(move || {
+            let _read = inner.store.read();
+            std::thread::sleep(d);
+        }));
+    }
+
+    /// 試験のため: [`Self::spawn_detached_reader`] の、`Inner` を持たずにストアの写しだけを持つ形 (ジャーナルの
+    /// 書き直しの読み取りなど。終了のときに、この仕事も待つことを確かめる)。
+    #[doc(hidden)]
+    pub fn spawn_detached_store_reader(&self, d: std::time::Duration) {
+        let store = self.inner.store.clone();
+        drop(tokio::task::spawn_blocking(move || {
+            let _read = store.read();
+            std::thread::sleep(d);
+        }));
     }
 
     /// 利用者が画面の外で入力している (外部のエディタ) 間は、裏の処理を出さない (06 §4)。
@@ -1021,8 +1370,16 @@ impl Core {
             query,
             self.inner.vector_query().as_ref(),
             limit,
+            units_check(&self.inner).as_ref(),
         )
         .await
+    }
+
+    /// 試験のため: 帯の往復の詳細と同じ経路で読んだ、往復 `target` の本文 (`[非表示]` の置き換えの後、05 §5.2)。
+    #[doc(hidden)]
+    pub fn masked_exchange(&self, target: Id) -> Option<Vec<String>> {
+        recall::exchange_turns(&self.inner.store, target, self.inner.language)
+            .map(|ts| ts.into_iter().map(|t| t.body.text).collect())
     }
 
     /// 試験のため: ターンの本体 (添えたもの・観測値を見る)。
@@ -1032,8 +1389,8 @@ impl Core {
             .and_then(|e| e.body_as::<evorag_memory::TurnBody>().ok())
     }
 
-    /// 試験のため: 待たせている裏の処理の手順 (終えたのにまだ要る手順、sleep.rs の `BACKOFF`) を、待たずに
-    /// 次の見直しで試し直させる。
+    /// 試験のため: 待たせている裏の処理の手順 (終えたのにまだ要る手順と、応答のスロットの空きを待つ手順。sleep.rs の
+    /// `BACKOFF` と `SLOT_RECHECK`) を、待たずに次の見直しで試し直させる。
     #[doc(hidden)]
     pub fn retry_background_now(&self) {
         self.inner
@@ -1044,27 +1401,34 @@ impl Core {
         self.inner.activity.kick();
     }
 
-    /// 試験のため: 裏の処理の要る手順が無くなるまで待つ (10 秒で終わらなければ panic する)。
+    /// 試験のため: 裏の処理の要る手順が無くなるまで待つ (60 秒で終わらなければ panic する)。落ち着けばすぐに
+    /// 返るので、上限は止まった試験を見つけるためだけのもの。混んだ CI の Windows の実行機では、埋め込み・
+    /// 退避・導出の手順が 10 秒を越えて落ちることが続いたので、10 秒から上げた (2026-12-01)。
     #[doc(hidden)]
     pub async fn settle_background(&self) {
-        self.settle_background_within(std::time::Duration::from_secs(10))
+        self.settle_background_within(std::time::Duration::from_secs(60))
             .await;
     }
 
-    /// 試験のため: 裏の処理の要る手順が無くなるまで、`limit` まで待つ (実際のサーバを使う試験)。
+    /// 試験のため: 裏の処理の要る手順が無くなるまで、`limit` まで待つ (実際のサーバを使う試験)。起動の後の
+    /// 裏の task (索引の突き合わせ・ベクトルの索引を開く) を終えるまでは、手順が要るかを決められない
+    /// (埋め込みなどは、その前は「要らない」と見える) ので、それも待つ。
     #[doc(hidden)]
     pub async fn settle_background_within(&self, limit: std::time::Duration) {
+        use std::sync::atomic::Ordering;
         let rounds = (limit.as_millis() / 20).max(1);
         for _ in 0..rounds {
-            if !sleep::pending(&self.inner)
-                && !self.inner.working.load(std::sync::atomic::Ordering::SeqCst)
+            if self.inner.startup_done.load(Ordering::SeqCst)
+                && !sleep::pending(&self.inner)
+                && !self.inner.working.load(Ordering::SeqCst)
             {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         panic!(
-            "background work did not settle within {limit:?}: {:?}",
+            "background work did not settle within {limit:?}: startup done {}, {:?}",
+            self.inner.startup_done.load(Ordering::SeqCst),
             sleep::pending_steps(&self.inner)
         );
     }
@@ -1137,6 +1501,12 @@ impl Core {
             let _ = stop.send(());
             let _ = task.await;
         }
+        // 前景の実行は、落とさずに止めさせてから待つ (止めた区切りの呼び出しの台帳を書かせる、04 §5.2.1 の「止められた
+        // とき」)。
+        if let Some(t) = self.inner.foreground.take_task() {
+            self.inner.activity.touch();
+            let _ = t.await;
+        }
         for slot in [&self.inner.aux_task, &self.inner.sleep_task] {
             let t = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(t) = t {
@@ -1147,7 +1517,7 @@ impl Core {
         }
         // 落とされない保存 (埋め込み) が終わるのを待つ (書き手を止める前に、ストアを手放させるため)。
         drop(self.inner.index_lock.lock().await);
-        // 落とされない事実の書き込み (抽出・統合) も同じく待つ。
+        // 落とされない書き込みの経路の保存 (台帳・単位) も同じく待つ。
         drop(self.inner.facts_lock.lock().await);
         // 落とされない整理 (索引と退避から消した ID を除く) も待つ。
         drop(self.inner.cleanup_lock.lock().await);
@@ -1192,8 +1562,32 @@ impl Core {
         if let Some(t) = thread {
             let _ = tokio::task::spawn_blocking(move || t.join()).await;
         }
+        // 止めた手順の中の切り離した仕事 (落とせない `spawn_blocking` の読み取りなど) が `Inner` の写しを持っている
+        // 間は、ストアとデータ根のロックが残る。戻る前に手放すため、写しが無くなるまで待つ (待ちすぎないように上限を
+        // 置く。上限を過ぎたら、仕事が終わったときに手放される)。呼び手が持つ `Core` の複製の分は待たない (複製を
+        // 落とすまでストアは残る)。
+        // `Inner` を持たずにストアの写し (`Arc<Store>`) だけを持つ仕事 (ジャーナルの書き直しの読み取りなど) も、
+        // ロックを残すので待つ。書き手のスレッドは上で止めてあるので、残るストアの写しは `Inner` の分だけになる。
+        let started = std::time::Instant::now();
+        let background = |core: &Self| {
+            Arc::strong_count(&core.inner).saturating_sub(Arc::strong_count(&core.clones))
+                + Arc::strong_count(&core.inner.store).saturating_sub(1)
+        };
+        while background(&self) > 0 {
+            if started.elapsed() >= SHUTDOWN_RELEASE_WAIT {
+                tracing::warn!(
+                    refs = background(&self),
+                    "background work still holds the store; the data root lock is released when it ends"
+                );
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 }
+
+/// 終了のときに、切り離した仕事がストアを手放すのを待つ上限 ([`Core::shutdown`])。
+const SHUTDOWN_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Inner {
     /// 今の接続先と能力と名前の写し。
@@ -1255,29 +1649,46 @@ fn ignored_config_notices(
     fresh
 }
 
-/// まだ点検していないモデル (役割・model_key・`build_info` ごと) を点検して保存する (06 §3.3、裏の処理の手順)。
+/// まだ点検していないモデル (役割・model_key・`build_info` ごと) と、点検し直すモデル ([`probe_due`]) を点検して
+/// 保存する (06 §3.3、裏の処理の手順)。
 /// 使えない機能が見つかれば知らせる。chat の点検は、裏の処理と同じく最後のスロットを使う (06 §4)。
 /// 役割ごとに保存するので、途中で落とされても、済んだ役割は次の機会に飛ばす。
 pub(crate) async fn probe_unprobed(inner: &Arc<Inner>) {
-    let server = inner.conn().1;
-    let slot = (server.total_slots > 1).then(|| server.total_slots - 1);
-    for (role, client, key, build) in probe_targets(inner) {
+    for (role, client, key, build, slot) in probe_targets(inner) {
         let old = inner
             .store
             .read()
             .ok()
             .and_then(|r| evorag_memory::load_probe(&r, role, &key, &build).ok())
             .flatten();
-        if old.is_some_and(|(_, p)| !probe::needs_retry(&p, &inner.aux_request_extra)) {
+        if old.as_ref().is_some_and(|(_, p)| !probe_due(inner, p)) {
             continue;
         }
-        let body = match role {
+        // 速さで使えない記録を、起動の後に 1 度だけ測り直す (06 §3.3 の「速さの値を測り直す条件」)。
+        let slow_recheck = old
+            .as_ref()
+            .is_some_and(|(_, p)| probe_fresh(inner, p) && slow_unchecked(inner, p));
+        let mut body = match role {
             evorag_memory::ROLE_CHAT => {
                 probe::chat(&*client, &key, &build, &inner.aux_request_extra, slot).await
             }
             evorag_memory::ROLE_EMBED => probe::embed(&*client, &key, &build).await,
+            evorag_memory::ROLE_MEMORY => {
+                probe::memory(&*client, &key, &build, &inner.memory_request_extra, slot).await
+            }
             _ => probe::rerank(&*client, &key, &build).await,
         };
+        // v0.5 の根の chat と memory は、B2 の型で小さな固定の区切りを呼ぶ (06 §3.3)。
+        if inner.store.is_v05_root() && probes_b2(role) {
+            probe::add_b2(
+                &mut body,
+                &*client,
+                inner.probe_extra(role),
+                slot,
+                inner.language,
+            )
+            .await;
+        }
         tracing::info!(
             role,
             prompt_tps = body.prompt_tps,
@@ -1290,9 +1701,96 @@ pub(crate) async fn probe_unprobed(inner: &Arc<Inner>) {
             failed = body.error.is_some(),
             "model probed"
         );
+        if slow_recheck {
+            inner
+                .slow_rechecked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(slow_key(&body));
+            // 測れなかった (繋がらない・答えが読めない) ときは、遅さの記録を残す (失敗の記録で置き換えて、遅い
+            // リランカーを使い始めないため)。次の起動で測り直す。
+            if body.rerank6_ms.is_none() {
+                tracing::warn!(role, error = ?body.error, "the slow model could not be measured again; its record is kept");
+                continue;
+            }
+        }
+        // 型縛りの確かめが接続の失敗や締切切れで終わったものは保存せず、次の機会に点検し直す (06 §3.3 の例外)。
+        if !probe::worth_saving(&body) || b2_unfinished(inner, &body) {
+            tracing::warn!(role, "the model probe did not finish; it is retried later");
+            continue;
+        }
         // 保存と知らせは、落とされない task で行う (記録だけが残って、知らせが出ないことが無いように)。
         let worker = inner.clone();
-        let _ = tokio::spawn(async move { save_probe_result(&worker, role, body).await }).await;
+        let old = old.map(|(e, _)| e);
+        let _ =
+            tokio::spawn(async move { save_probe_result(&worker, role, old, body).await }).await;
+    }
+}
+
+/// 保存した点検の結果を、点検し直さずに使えるか (06 §3.3)。v0.3 までの思考を切れなかった chat の結果と、今と
+/// 違う要求の付け足しで点検した chat・memory の結果は、点検し直す。
+pub(crate) fn probe_fresh(inner: &Inner, p: &evorag_memory::ModelProbeBody) -> bool {
+    !probe::needs_retry(p, &inner.aux_request_extra)
+        && probe::is_current(p, inner.probe_extra(&p.role))
+        && !b2_unfinished(inner, p)
+}
+
+/// 保存した点検の結果を、点検し直すか (06 §3.3)。点検し直す結果 ([`probe_fresh`] でないもの) と、速さで使えない
+/// 結果のうち、このプロセスでまだ測り直していないもの (「速さの値を測り直す条件」、OQ-57 の 7)。
+fn probe_due(inner: &Inner, p: &evorag_memory::ModelProbeBody) -> bool {
+    !probe_fresh(inner, p) || slow_unchecked(inner, p)
+}
+
+/// 速さで使えない点検の結果 (rerank の `rerank_slow`) で、このプロセスでまだ測り直していないか (起動のたびに、起動の
+/// 後の点検で 1 度だけ測り直す、06 §3.3 の「速さの値を測り直す条件」)。速い記録のまま遅くなったときは測り直さない
+/// (応答の経路のリランクの締切が要求ごとに縮退させる)。
+fn slow_unchecked(inner: &Inner, p: &evorag_memory::ModelProbeBody) -> bool {
+    p.role == evorag_memory::ROLE_RERANK
+        && recall_rerank_top(p.rerank6_ms).is_none()
+        && !inner
+            .slow_rechecked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&slow_key(p))
+}
+
+fn slow_key(p: &evorag_memory::ModelProbeBody) -> (String, String, String) {
+    (p.role.clone(), p.model_key.clone(), p.build_info.clone())
+}
+
+/// 点検で測った往復 6 件のリランクの時間から、応答の経路でリランクする往復の数 (05 §3.4・§3.5)。締切を超えるときは
+/// 往復の数を減らし、3 件でも超えるなら `None` (リランクしない、`rerank_slow`)。測っていなければ既定の数。
+fn recall_rerank_top(rerank6_ms: Option<u32>) -> Option<usize> {
+    let deadline = recall::RERANK_DEADLINE.as_millis() as f64;
+    match rerank6_ms {
+        Some(ms) if f64::from(ms) > deadline => {
+            let n = (deadline / (f64::from(ms) / 6.0)).floor() as usize;
+            (n >= 3).then_some(n)
+        }
+        _ => Some(evorag_retrieval::calibrate::TOP),
+    }
+}
+
+/// B2 の型で点検する役割か (06 §3.3、v0.5 の根の chat と memory)。
+fn probes_b2(role: &str) -> bool {
+    role == evorag_memory::ROLE_CHAT || role == evorag_memory::ROLE_MEMORY
+}
+
+/// v0.5 の根で、B2 の型の点検の結果が出ていない chat・memory の点検か (保存せず、保存したものは点検し直す。B2 の型の
+/// 点検を足す前の結果と、繋がらない・締切切れで終わった点検、06 §3.3)。
+fn b2_unfinished(inner: &Inner, p: &evorag_memory::ModelProbeBody) -> bool {
+    inner.store.is_v05_root() && probes_b2(&p.role) && p.b2_ok.is_none()
+}
+
+impl Inner {
+    /// 役割の点検に渡す要求の付け足し (chat は `llm.chat.aux_request_extra`、memory は `llm.memory.request_extra`)。
+    pub(crate) fn probe_extra(&self, role: &str) -> &evorag_llm::RequestExtra {
+        static NONE: std::sync::OnceLock<evorag_llm::RequestExtra> = std::sync::OnceLock::new();
+        match role {
+            evorag_memory::ROLE_CHAT => &self.aux_request_extra,
+            evorag_memory::ROLE_MEMORY => &self.memory_request_extra,
+            _ => NONE.get_or_init(evorag_llm::RequestExtra::new),
+        }
     }
 }
 
@@ -1300,10 +1798,11 @@ pub(crate) async fn probe_unprobed(inner: &Arc<Inner>) {
 async fn save_probe_result(
     inner: &Arc<Inner>,
     role: &'static str,
+    old: Option<Envelope>,
     body: evorag_memory::ModelProbeBody,
 ) {
     {
-        if let Ok(ops) = writes(inner).save_probe(None, &body) {
+        if let Ok(ops) = writes(inner).save_probe(old.as_ref(), &body) {
             let _ = write_derived(inner, ops).await;
         }
         let found = probe::issues(&body);
@@ -1317,6 +1816,12 @@ async fn save_probe_result(
                 },
             );
         }
+        // 点検の結果で、区切りの呼び出しを出す先が変わりうる (縮退・止める、06 §2.1)。点検の知らせを出したときは、
+        // 状態の変化の知らせを重ねない。区切りの手順は呼ぶ先を選び直す (導出と区切りの鍵の使う台帳も選び直す)。
+        ledgers::touch(inner);
+        ledgers::derive::touch(inner);
+        ledgers::keys::touch(inner);
+        memory_role::refresh_after_probe(inner, !found.is_empty());
     }
 }
 
@@ -1346,7 +1851,12 @@ async fn recheck_roles(inner: &Arc<Inner>) -> bool {
                 continue;
             }
             roles::Checked::Mismatch(o) => roles::RoleState::Mismatch(o),
-            roles::Checked::Ready { origin, record } => {
+            roles::Checked::Ready {
+                origin,
+                record,
+                slots,
+            } => {
+                inner.aux.lock().unwrap_or_else(|e| e.into_inner())[i].slots = slots;
                 if record {
                     let role = inner.aux.lock().unwrap_or_else(|e| e.into_inner())[i].role;
                     let bindings = inner
@@ -1386,6 +1896,10 @@ async fn recheck_roles(inner: &Arc<Inner>) -> bool {
             embedding::open(inner).await;
             inner.activity.kick();
         }
+        if info.role == evorag_memory::ROLE_MEMORY && info.status == RoleStatus::Ready {
+            // 点検と区切りの呼び出しを、次の機会に memory で行う。
+            inner.activity.kick();
+        }
         emit(inner, Event::RoleChanged { info, recorded_now });
         if rerank_ready {
             inner.load_threshold();
@@ -1398,7 +1912,41 @@ async fn recheck_roles(inner: &Arc<Inner>) -> bool {
             inner.activity.kick();
         }
     }
+    memory_role::refresh(inner);
     still
+}
+
+/// 繋がらない役割を 30 秒ごとに試し直す task を、動いていなければ始める (06 §3 の表)。
+///
+/// task が抜けるかの判定と、ここでの起動の判定は、同じ `aux_task` の鍵の中で行う。役割を接続待ちに戻す側は、
+/// 状態を書いてからここを呼ぶ。task は、鍵を取ってから接続待ちの役割が無いことを確かめて `aux_task` を空に
+/// して抜けるので、抜けかけの task に頼って再試行の task が無いまま接続待ちになることは無い。
+fn ensure_role_retry(inner: &Arc<Inner>) {
+    let mut slot = inner.aux_task.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return;
+    }
+    let worker = inner.clone();
+    *slot = Some(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(roles::RETRY).await;
+            if recheck_roles(&worker).await {
+                continue;
+            }
+            let mut slot = worker.aux_task.lock().unwrap_or_else(|e| e.into_inner());
+            let waiting = worker
+                .aux
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|a| matches!(a.state, roles::RoleState::Waiting));
+            if !waiting {
+                // 自分の取っ手を落とす (task は続けて抜ける)。
+                *slot = None;
+                break;
+            }
+        }
+    }));
 }
 
 impl Inner {
@@ -1479,16 +2027,8 @@ impl Inner {
             })
             .flatten()
             .and_then(|(_, p)| p.rerank6_ms);
-        let deadline = recall::RERANK_DEADLINE.as_millis() as f64;
-        let top = match ms {
-            Some(ms) if f64::from(ms) > deadline => {
-                let n = (deadline / (f64::from(ms) / 6.0)).floor() as usize;
-                if n < 3 {
-                    return recall::RerankMode::Lexical(evorag_memory::DEGRADED_RERANK_SLOW);
-                }
-                n
-            }
-            _ => evorag_retrieval::calibrate::TOP,
+        let Some(top) = recall_rerank_top(ms) else {
+            return recall::RerankMode::Lexical(evorag_memory::DEGRADED_RERANK_SLOW);
         };
         let threshold = self
             .threshold
@@ -1639,33 +2179,49 @@ pub(crate) async fn calibrate_now(inner: &Arc<Inner>) {
     );
 }
 
-/// まだ点検していないモデルがあるか (06 §3.3)。
+/// まだ点検していないモデルか、点検し直すモデル ([`probe_due`]。速さで使えない結果は起動のたびに 1 度) があるか
+/// (06 §3.3)。
 pub(crate) fn needs_probe(inner: &Inner) -> bool {
-    probe_targets(inner).iter().any(|(role, _, key, build)| {
+    probe_targets(inner).iter().any(|(role, _, key, build, _)| {
         inner
             .store
             .read()
             .ok()
             .and_then(|r| evorag_memory::load_probe(&r, role, key, build).ok())
             .flatten()
-            .is_none_or(|(_, p)| probe::needs_retry(&p, &inner.aux_request_extra))
+            .is_none_or(|(_, p)| probe_due(inner, &p))
     })
 }
 
-/// 点検する役割 (chat と、使える embed・rerank) と、その接続・model_key・`build_info`。
-type ProbeTarget = (&'static str, Arc<dyn LlmClient>, String, String);
+/// 点検する役割 (chat と、使える embed・rerank・memory) と、その接続・model_key・`build_info`・使うスロット
+/// (chat と memory は、スロットが 2 つ以上なら裏の処理と同じく最後のスロット、06 §4)。
+type ProbeTarget = (
+    &'static str,
+    Arc<dyn LlmClient>,
+    String,
+    String,
+    Option<u32>,
+);
 
 fn probe_targets(inner: &Inner) -> Vec<ProbeTarget> {
     let (llm, server, _) = inner.conn();
+    let last = |slots: u32| (slots > 1).then(|| slots - 1);
     let mut targets: Vec<ProbeTarget> = vec![(
         evorag_memory::ROLE_CHAT,
         llm,
         server.model_key.clone(),
         server.build_info.clone(),
+        last(server.total_slots),
     )];
     for a in inner.aux.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         if let (Some(c), roles::RoleState::Ready(o)) = (a.ready_client(), &a.state) {
-            targets.push((a.role, c, o.model_key.clone(), o.build_info.clone()));
+            targets.push((
+                a.role,
+                c,
+                o.model_key.clone(),
+                o.build_info.clone(),
+                last(a.slots),
+            ));
         }
     }
     targets
@@ -1700,18 +2256,32 @@ fn show_model(inner: &Inner, name: Option<String>) {
                 Some(&inner.chat_model),
                 Some(&connected),
             ))
-            .chain(
-                inner
-                    .aux
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .map(roles::AuxRole::info),
-            )
+            .chain(aux_infos_with_memory(inner))
             .collect(),
             n_ctx: server.n_ctx,
         },
     );
+}
+
+/// embed・rerank・memory の役割の行。memory を設定していなければ、chat と同じモデルを使うことを「未設定」の
+/// 行で示す (06 §2.1。画面が「chat と同じ」と示す)。
+fn aux_infos_with_memory(inner: &Inner) -> Vec<evorag_types::api::ModelRoleInfo> {
+    let mut infos: Vec<_> = inner
+        .aux
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(roles::AuxRole::info)
+        .collect();
+    if !infos.iter().any(|i| i.role == evorag_memory::ROLE_MEMORY) {
+        infos.push(evorag_types::api::ModelRoleInfo {
+            role: evorag_memory::ROLE_MEMORY.to_owned(),
+            recorded: None,
+            connected: None,
+            status: RoleStatus::Unset,
+        });
+    }
+    infos
 }
 
 /// 送る前に、繋がっている応答のモデルが記録と同じかを確かめる (06 §3、AC-FR-512-3)。
@@ -1743,6 +2313,11 @@ fn reject(inner: &Inner, key: MessageKey) {
             error: Message::new(key),
         },
     );
+}
+
+/// 想起が、導出が今の入力で済んでいるかを確かめるためのもの (04 §7.5 の「想起での private」)。
+pub(crate) fn units_check(inner: &Inner) -> Option<ledgers::derive::UnitsCheck> {
+    Some(ledgers::derive::UnitsCheck::of(inner))
 }
 
 /// 書き手に送り、結果を待つ。
@@ -1812,7 +2387,7 @@ fn is_running(inner: &Inner) -> bool {
 }
 
 /// `/forget` を実行しているか (その間は生成を始めない)。
-fn forgetting(inner: &Inner) -> bool {
+pub(crate) fn forgetting(inner: &Inner) -> bool {
     inner
         .state
         .lock()
@@ -1853,9 +2428,9 @@ async fn handle_command(inner: &Arc<Inner>, cmd: Command) {
                 precompute::warm_next(inner, id);
             }
         }
-        Command::Send { text } => {
+        Command::Send { text, long_inputs } => {
             inner.activity.touch();
-            send(inner, text).await;
+            send(inner, text, long_inputs).await;
         }
         Command::Interrupt => {
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1888,25 +2463,47 @@ async fn handle_command(inner: &Arc<Inner>, cmd: Command) {
         Command::Style { set } => style(inner, set).await,
         Command::InputIdle { text } => precompute::input_idle(inner, text),
         Command::Memory => show_memory(inner),
-        Command::ShowFacts => fact_ops::show_facts(inner),
-        Command::ShowFactHistory { group } => fact_ops::show_history(inner, &group),
-        Command::ShowForgotten => fact_ops::show_forgotten(inner),
-        Command::SetFactPrivate { target, scope } => {
-            fact_ops::run(inner, fact_ops::Request::Private { target, scope });
+        Command::DiscardBroken => forget_ops::discard_broken(inner),
+        // 単位への照会 (07 §3 の `/memory`・`/memory history`・`/memory forgotten`)。
+        Command::ShowUnits => unit_ops::show(inner, unit_ops::Query::Units),
+        Command::ShowUnitHistory { group } => {
+            unit_ops::show(inner, unit_ops::Query::History(group))
         }
-        Command::UnsetFactPrivate { target } => {
-            fact_ops::run(inner, fact_ops::Request::PrivateOff(target));
+        Command::ShowForgottenUnits => unit_ops::show(inner, unit_ops::Query::Forgotten),
+        // 単位への操作 (04 §7、M5.4)。中身はこの後の段で入れる。それまでは開発中の版として断る (v0.5 の根の
+        // 事実への操作と同じ文言)。
+        Command::SetUnitPrivate { target, scope } => {
+            unit_ops::run(inner, unit_ops::OpRequest::Private { target, scope });
         }
-        Command::AcceptFact { target } => fact_ops::run(inner, fact_ops::Request::Accept(target)),
-        Command::RevertFact { target } => fact_ops::run(inner, fact_ops::Request::Revert(target)),
-        Command::UnblockFact { target } => fact_ops::run(inner, fact_ops::Request::Unblock(target)),
-        Command::PreviewForget { target, options } => forget_ops::preview(inner, target, options),
-        Command::ForgetFact {
+        Command::UnsetUnitPrivate { target, directives } => {
+            unit_ops::run(
+                inner,
+                unit_ops::OpRequest::PrivateOff { target, directives },
+            );
+        }
+        Command::AcceptUnit { target } => unit_ops::run(inner, unit_ops::OpRequest::Accept(target)),
+        Command::RevertUnit { target } => unit_ops::run(inner, unit_ops::OpRequest::Revert(target)),
+        Command::UnblockUnit { target } => {
+            unit_ops::run(inner, unit_ops::OpRequest::Unblock(target));
+        }
+        Command::PreviewUnitForget { target, options } => {
+            unit_ops::preview(inner, target, options);
+        }
+        Command::ForgetUnit {
             target,
             options,
             plan,
-        } => forget_ops::run(inner, target, options, plan),
-        Command::DiscardBroken => forget_ops::discard_broken(inner),
+        } => unit_ops::forget(inner, target, options, plan),
+        Command::ShowOldRoot => old_root::show(inner),
+        Command::DisposeOldRoot {
+            seen,
+            missing_ok,
+            discard_added,
+        } => old_root::dispose(inner, seen, missing_ok, discard_added),
+        // 前景の実行は task で流す (命令の待ち行列を止めない。止める命令を受けるため)。
+        Command::Sleep => sleep::start_foreground(inner),
+        // 利用者の中止の操作 (04 §4 の「譲る」): 前景の実行の手順が、飛んでいる要求を止めて書き終えたものを残す。
+        Command::StopSleep => inner.activity.touch(),
         _ => {}
     }
 }
@@ -1953,14 +2550,23 @@ async fn delete(inner: &Arc<Inner>) {
         reject(inner, MessageKey::NoSession);
         return;
     };
+    // 取り込んだ古い根が残っている間は消さない (古い根に消す会話が残るため、04 §7.1 の「古い根の処分を先に求める」)。
+    if inner.store.read().is_ok_and(|r| {
+        matches!(
+            unit_ops::old_root(&r),
+            evorag_types::api::OldRootState::Kept(_)
+        )
+    }) {
+        reject(inner, MessageKey::DeleteOldRootKept);
+        return;
+    }
+    // 利用者の操作として世代を進める (裏の導出が単位を書く経路のロックを持っていれば、段の間で手放させる、04 §4)。
+    inner.activity.touch();
     // 関係を読んでから索引から除くまでを、チャンクと索引の鍵の下で行う (保存中の埋め込みや、作り直し中の
     // チャンクが、消した会話に残らないように)。
     let _lock = inner.index_lock.lock().await;
-    // 事実を書く経路のロックも取る (統合が出典の改訂の番号を照合してから書き終えるまでの間に、出典のターンを
+    // 書き込みの経路のロックも取る (台帳の保存が出典の改訂の番号を照合してから書き終えるまでの間に、出典のターンを
     // 消さないように、04 §4)。鍵の順は index_lock → facts_lock (逆の順で取る経路は無い)。
-    // 事実は、そのセッションの出典を外し、出典の無くなった事実を同じ依頼で消す (04 §7.1・§7.4)。private で
-    // なくなる値には、その値だけの private の指示を同じ依頼で足す (04 §7.5)。消した事実の ID (= 事実の検索の
-    // 鍵の ID、04 §5.5) は、下で退避と索引から除く ID に入る。
     let facts_guard = inner.facts_lock.lock().await;
     let failed = |detail: String| {
         emit(
@@ -1979,9 +2585,26 @@ async fn delete(inner: &Arc<Inner>) {
             Err(evorag_memory::MemoryError::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e.to_string()),
         };
-        evorag_memory::delete_session(&rtx, &s.envelope, &writes(&worker))
-            .map(Some)
-            .map_err(|e| e.to_string())
+        let mut ops =
+            evorag_memory::delete_session(&rtx, &s.envelope).map_err(|e| e.to_string())?;
+        // v0.5 の根: そのセッションのターンを根拠に持つ単位を同じ依頼で消し、導出の指紋を消す (次の導出で全件を
+        // 導き直す。04 §7.1・§7.2 の表の `evorag.redb` の行)。
+        if rtx.is_v05_root() {
+            ops.extend(
+                ledgers::derive::session_unit_deletes(&rtx, sid).map_err(|e| e.to_string())?,
+            );
+            // 消した後に前の値が戻らないための `end` と、後継でなくなって private でなくなる値の「この値だけ」の
+            // private を、同じ依頼で足す (04 §7.1・§7.5)。ジャーナルは、削除の行の後に指示の行を組で書く (03 §6)。
+            let added = ledgers::forget::delete_directives(&worker, sid)?;
+            if !added.is_empty() {
+                let w = writes(&worker);
+                for (id, body) in &added {
+                    ops.extend(w.directive_with(*id, body).map_err(|e| e.to_string())?);
+                }
+                ops.push(WriteOp::GroupJournalLines);
+            }
+        }
+        Ok(Some(ops))
     })
     .await;
     let mut ops = match planned {
@@ -2010,10 +2633,12 @@ async fn delete(inner: &Arc<Inner>) {
         }
     };
     ops.push(put);
+    inner.points.mark("delete_before_write");
     if let Err(e) = write(inner, ops).await {
         failed(e);
         return;
     }
+    inner.points.mark("commit");
     drop(facts_guard);
     // 以後の想起に出ないよう、知らせる前に、今と前の世代のすべての索引から除く (AC-FR-309-1、04 §7.7 の 2)。
     // 消した事実の検索の鍵もここで除く (04 §5.5)。除けなかった分は job に残る (読み出しでも DB で確かめて除く)。
@@ -2028,10 +2653,13 @@ async fn delete(inner: &Arc<Inner>) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .session = None;
-    notes::touch(inner);
-    extraction::touch(inner);
-    // 削除の後は、次のターンの前に事実の表を作り直す (04 §5.4 の「作り直す時機」)。
-    fact_table::invalidate(inner);
+    ledgers::touch(inner);
+    // 消したセッションの台帳が無くなったので導き直す (04 §7.1 の表の「単位は全件を導き直す」)。
+    ledgers::derive::touch(inner);
+    ledgers::keys::touch(inner);
+    ledgers::unit_keys::touch(inner);
+    // 削除の後は、次のターンの前にプロファイルを作り直す (04 §5.4 の「作り直す時機」)。
+    profile::invalidate(inner);
     // 応答のモデルのスロットのキャッシュの消去を求める (06 §4。断られたら無視する)。知らせる前に `background` に
     // 載せる (知らせを受けてから裏の処理を待つ呼び手が、この task を見落とさないため)。
     let worker = inner.clone();
@@ -2121,8 +2749,14 @@ pub(crate) async fn run_cleanup_jobs(inner: &Arc<Inner>) -> bool {
             .await
             .unwrap_or_default();
         let mut all = true;
+        let ran = !jobs.is_empty();
         for job in jobs {
             all &= run_cleanup_job(&worker, &job, false).await;
+        }
+        // 整理の job は区切りと単位の ID も索引から除くので、その後に区切りの鍵と単位の鍵を入れ直す (04 §5.5)。
+        if ran {
+            ledgers::keys::touch(&worker);
+            ledgers::unit_keys::touch(&worker);
         }
         // 忘れるの退避の写し直し (03 §7.3)。残っている job をまとめて 1 回の写しにする。
         if !forgets::run_backup_jobs(&worker).await {
@@ -2363,7 +2997,9 @@ fn open_session(inner: &Inner, id: Id) {
     );
 }
 
-async fn send(inner: &Arc<Inner>, text: String) {
+/// 発話を送る。`long_inputs` は画面が渡した長い一度の入力の範囲 (`text` の位置)。丸めて発話のターンの観測値に書き
+/// (04 §5.2 の「見分け方と記録の細目」)、送るのを断って本文を入力欄に戻すときは、渡されたまま返す。
+async fn send(inner: &Arc<Inner>, text: String, long_inputs: Vec<std::ops::Range<usize>>) {
     if is_running(inner) {
         reject(inner, MessageKey::Busy);
         return;
@@ -2374,6 +3010,7 @@ async fn send(inner: &Arc<Inner>, text: String) {
             inner,
             Event::SendRejected {
                 text,
+                long_inputs,
                 error: Message::new(MessageKey::ForgetInProgress),
             },
         );
@@ -2389,18 +3026,29 @@ async fn send(inner: &Arc<Inner>, text: String) {
     };
     // 0. 応答のモデルが記録と違えば送らない。発話は入力欄に戻す (06 §3)。
     if let Err(error) = check_chat_model(inner).await {
-        emit(inner, Event::SendRejected { text, error });
+        emit(
+            inner,
+            Event::SendRejected {
+                text,
+                long_inputs,
+                error,
+            },
+        );
         return;
     }
     // 1. 発話を先に確定する (04 §3 の 1、FR-201)。確定できなければ送らない。
-    let (uid, ops) = match writes(inner).user_turn_with(&session, &text, Some(user_obs(inner, sid)))
-    {
+    let obs = evorag_memory::TurnObs {
+        long_inputs: evorag_memory::round_long_inputs(&text, &long_inputs),
+        ..user_obs(inner, sid)
+    };
+    let (uid, ops) = match writes(inner).user_turn_with(&session, &text, Some(obs)) {
         Ok(v) => v,
         Err(e) => {
             emit(
                 inner,
                 Event::SendRejected {
                     text,
+                    long_inputs,
                     error: Message::new(MessageKey::SendNotSaved).arg("detail", e.to_string()),
                 },
             );
@@ -2412,6 +3060,7 @@ async fn send(inner: &Arc<Inner>, text: String) {
             inner,
             Event::SendRejected {
                 text,
+                long_inputs,
                 error: Message::new(MessageKey::SendNotSaved).arg("detail", e),
             },
         );
@@ -2477,9 +3126,8 @@ async fn regenerate(inner: &Arc<Inner>, retry: bool) {
 
 /// 書いたターンを裏でチャンクに分け、チャンクを記録して語彙の索引に足す (05 §2.3・§2.4)。
 fn index_turns(inner: &Arc<Inner>, ids: Vec<Id>) {
-    // 話題の区切りが変わったかもしれない (04 §2)。事実を抽出する発話が増えたかもしれない (04 §5.2.1)。
-    notes::touch(inner);
-    extraction::touch(inner);
+    // 区切りが変わったかもしれない (04 §2)。
+    ledgers::touch(inner);
     if inner.index.is_none() {
         return;
     }
@@ -2626,7 +3274,11 @@ async fn sync_chunks(inner: &Arc<Inner>, rebuild: bool) -> Vec<Id> {
         if rebuild {
             ix.replace_all(docs)?;
         } else {
-            let have = ix.snapshot().ids();
+            // 区切りの鍵と単位の鍵の項目は、それぞれの入れ替えが指紋で合わせる (ここで除くと、起動のたびにすべての
+            // 鍵を入れ替えることになる、04 §5.5)。
+            let have = ix
+                .snapshot()
+                .ids_where(|d| !recall::is_segment_key(d) && !recall::is_unit_key(d));
             let want: std::collections::HashSet<Id> = docs.iter().map(|d| d.id).collect();
             let extra: std::collections::HashSet<Id> = have.difference(&want).copied().collect();
             if !extra.is_empty() {
@@ -2646,11 +3298,7 @@ async fn sync_chunks(inner: &Arc<Inner>, rebuild: bool) -> Vec<Id> {
             ms = started.elapsed().as_millis() as u64,
             "lexical index synced"
         ),
-        _ => {
-            tracing::warn!("lexical index sync failed");
-            // 事実の鍵は、sleep-time の手順で索引の中身から合わせ直す (04 §5.5)。
-            fact_table::touch(inner);
-        }
+        _ => tracing::warn!("lexical index sync failed"),
     }
     gone
 }
@@ -3225,54 +3873,18 @@ fn start_generation(inner: &Arc<Inner>, session: Id, user_turn: Id, extra: Vec<I
     }
 }
 
-/// 凍結の核・選べる既定・事実の表 `table` のシステムプロンプト (05 §4.1 の順 1〜4)。答え方の既定と事実の表が
-/// 変わらなければ、ターンをまたいで同じバイト列になる (ADR-0017、AC-FR-304-5)。
+/// 凍結の核・選べる既定・順 4 (`frame`: プロファイルの本文) のシステムプロンプト (05 §4.1 の順 1〜4)。
+/// 答え方の既定と順 4 が変わらなければ、ターンをまたいで同じバイト列になる (ADR-0017、AC-FR-304-5・AC-FR-316-1)。
 fn system_with(
     inner: &Inner,
     defaults: &prompt::AnswerDefaults,
-    table: Option<&evorag_memory::FactTable>,
+    frame: Option<&str>,
 ) -> ChatMessage {
     let mut text = prompt::system_prompt(inner.language, defaults);
-    if let Some(t) = table {
-        text = prompt::with_fact_table(text, &t.text);
+    if let Some(t) = frame {
+        text = prompt::with_fact_table(text, t);
     }
     ChatMessage::new(Role::System, text)
-}
-
-/// セッションに置いている事実の表 (05 §4.1 の「事実の表の差し替え」、v0.4)。
-#[derive(Clone)]
-pub(crate) struct Placed {
-    table: Option<evorag_memory::FactTable>,
-    /// 置いたときの、忘れる・private・削除の回数 (`fact_table::invalidations`)。
-    invalidations: u64,
-}
-
-/// 事実の表を差し替えてよい、履歴の短さ (トークン、目安。05 §4.1)。
-const SWAP_HISTORY_TOKENS: usize = 1_000;
-
-/// 次のターンに置く事実の表を選ぶ (05 §4.1、FR-419)。新しい表 `new` に差し替えるのは、このセッションで
-/// まだ置いていない (新しいセッション・起動の後の最初)、忘れる・private・削除の後、版が同じ、履歴が短い、の
-/// どれかのとき。ほかは前に置いた表のまま待つ (先頭を変えると履歴の全体を処理し直すため)。
-fn choose_table(
-    inner: &Inner,
-    session: Id,
-    new: Option<evorag_memory::FactTable>,
-    history_tokens: usize,
-) -> Option<evorag_memory::FactTable> {
-    let placed = inner
-        .placed
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&session)
-        .cloned();
-    let version = |t: &Option<evorag_memory::FactTable>| t.as_ref().map(|t| t.version.clone());
-    match placed {
-        None => new,
-        Some(p) if p.invalidations < fact_table::invalidations(inner) => new,
-        Some(p) if version(&p.table) == version(&new) => new,
-        Some(_) if history_tokens < SWAP_HISTORY_TOKENS => new,
-        Some(p) => p.table,
-    }
 }
 
 /// 履歴 (前のターンが始めた位置から) のトークン数の見積もり。
@@ -3289,16 +3901,49 @@ fn history_estimate(conv: &Conversation) -> usize {
         .sum()
 }
 
-/// 次のターンのシステムプロンプト (置いている表を変えずに選ぶ。次のターンの分と先読みが使う)。
+/// 次のターンのシステムプロンプトの順 4 に置くプロファイル (05 §4.1、04 §5.4)。要求を組み立てる前に選び、古い
+/// 発言を省いたと分かったら [`Frame::compacted`] で選び直し、応答の要求では [`Frame::commit`] で置いたものを覚える。
+pub(crate) struct Frame(profile::Pick);
+
+impl Frame {
+    /// セッション `session` の次のターン (会話 `conv`) に置くもの。
+    pub(crate) async fn of(inner: &Arc<Inner>, session: Id, conv: &Conversation) -> Self {
+        let history = history_estimate(conv);
+        Self(profile::Pick::of(inner, session, history).await)
+    }
+
+    /// 置く本文。
+    pub(crate) fn text(&self) -> Option<&str> {
+        self.0.chosen().map(|p| p.text.as_str())
+    }
+
+    /// 置くプロファイルの版 (応答のターンの観測値 `profile`、05 §3.6)。
+    fn profile_version(&self) -> Option<String> {
+        self.0.chosen().map(|p| p.version.clone())
+    }
+
+    /// 古い発言をまとめて省いた (どのみち処理し直すので、新しいものに差し替える、05 §4.1)。置くものが変わったら
+    /// 真 (呼び手は組み立て直す)。
+    fn compacted(&mut self) -> bool {
+        self.0.compacted()
+    }
+
+    /// 応答の要求に置いたものを覚える。差し替えたら、先読みの世代を上げる (05 §4.5)。
+    fn commit(&self, inner: &Inner, session: Id) {
+        self.0.commit(inner, session);
+    }
+}
+
+/// 次のターンのシステムプロンプト (置いているものを変えずに選ぶ。次のターンの分と先読みが使う) と、順 4 を置くか。
 pub(crate) async fn system_for_next(
-    inner: &Inner,
+    inner: &Arc<Inner>,
     session: Id,
     defaults: &prompt::AnswerDefaults,
     conv: &Conversation,
-) -> (ChatMessage, Option<evorag_memory::FactTable>) {
-    let new = fact_table::for_turn(inner, session).await;
-    let table = choose_table(inner, session, new, history_estimate(conv));
-    (system_with(inner, defaults, table.as_ref()), table)
+) -> (ChatMessage, bool) {
+    let frame = Frame::of(inner, session, conv).await;
+    let text = frame.text();
+    (system_with(inner, defaults, text), text.is_some())
 }
 
 /// LLM に送る会話 (05 §4.1)。
@@ -3324,15 +3969,18 @@ pub(crate) fn conversation(inner: &Inner, session: Id, user_turn: Id) -> Convers
         .as_ref()
         .and_then(|r| evorag_memory::session_turns(r, session).ok())
         .unwrap_or_default();
-    // 忘れるの指示と合わないターンの本文は送らず、伏せ字の印だけにする (04 §7.2)。確かめられなければ、忘れるの
-    // 指示の掛かるターンを確かめられないので、本文を送らない側に倒す。
+    // 忘れるの指示と合わないターンの本文は送らず、伏せ字の印だけにする (04 §7.2)。伏せ字にしないで忘れた範囲は
+    // `[非表示]` にする (04 §7.1 の「今のセッションの履歴」。private は残す)。確かめられなければ、忘れるの指示の
+    // 掛かるターンを確かめられないので、本文を送らない側に倒す。
     match rtx
         .as_ref()
         .and_then(|r| masking::Hide::load(r, inner.language))
     {
         Some(hide) => {
             for t in &mut turns {
-                hide.withhold(t);
+                if !hide.withhold(t) {
+                    hide.hide_forgotten(t);
+                }
             }
         }
         None => {
@@ -3502,12 +4150,12 @@ async fn generate(
     let n_ctx = server.n_ctx as usize;
     let reserve = context::reserve_for_output(n_ctx, inner.reserve);
     let conv = conversation(inner, session, user_turn);
-    // システムプロンプトは凍結の核・選べる既定・事実の表だけ。日時と引用は今の発話の側に置く (ADR-0017)。
+    // システムプロンプトは凍結の核・選べる既定・順 4 (プロファイル) だけ。日時と引用は今の発話の側に置く
+    // (ADR-0017)。
     let defaults = *inner.answer.lock().unwrap_or_else(|e| e.into_inner());
-    // 事実の表は、差し替えの時機が来たときだけ新しい表にする (05 §4.1、FR-419)。
-    let new_table = fact_table::for_turn(inner, session).await;
-    let mut table = choose_table(inner, session, new_table.clone(), history_estimate(&conv));
-    let budgets = context::frame_budgets(n_ctx, reserve, table.is_some());
+    // 順 4 は、差し替えの時機が来たときだけ新しいものにする (05 §4.1、FR-419)。
+    let mut frame = Frame::of(inner, session, &conv).await;
+    let budgets = context::frame_budgets(n_ctx, reserve, frame.text().is_some());
     let (text, at) = conv
         .current
         .clone()
@@ -3516,6 +4164,8 @@ async fn generate(
     // 当たりを判定する (05 §4.5): (a) 本文が下書きと同じ、(b) 本文は違うが枠が同じ、(c) 枠が違う。
     let prefetched = inner.pre.take(session).filter(|_| extra.is_empty());
     let (memory, prefetch_kind) = if memory_on(inner, session) {
+        // v0.5 の根で、後継の値がまだ単位になっていないかもしれない往復を除くため (04 §7.5)。
+        let units_check = units_check(inner);
         let attach = async |large: bool| {
             recall::attach(
                 &inner.store,
@@ -3532,12 +4182,18 @@ async fn generate(
                 &inner.rerank_mode(),
                 inner.vector_query().as_ref(),
                 &extra,
+                units_check.as_ref(),
             )
             .await
         };
         // 添える直前のふるい分け (05 §3.4): 先読みの枠のターンが今も添えられるか。
         let usable = |p: &precompute::Prefetched| {
-            recall::still_attachable(&inner.store, &p.attached.attached, inner.language)
+            recall::still_attachable(
+                &inner.store,
+                &p.attached.attached,
+                inner.language,
+                units_check.as_ref(),
+            )
         };
         match prefetched {
             Some(p) if p.draft == text && usable(&p) => (Some(p.attached), "a"),
@@ -3558,16 +4214,19 @@ async fn generate(
     } else {
         (None, evorag_memory::PREFETCH_NONE)
     };
+    if matches!(prefetch_kind, "a" | "b") {
+        inner.points.mark("prefetch_used");
+    }
     let quote = memory.as_ref().and_then(|m| m.quote.clone());
     let current = stamped(inner.language, at, &text);
-    let assemble = async |table: Option<&evorag_memory::FactTable>| {
+    let assemble = async |frame: Option<&str>| {
         context::assemble(
             &*llm,
             &inner.tokens,
             &server.model_key,
             n_ctx,
             reserve,
-            system_with(inner, &defaults, table),
+            system_with(inner, &defaults, frame),
             conv.past.clone(),
             quote.clone().map(|q| ChatMessage::new(Role::User, q)),
             (user_turn, ChatMessage::new(Role::User, current.clone())),
@@ -3575,30 +4234,14 @@ async fn generate(
         )
         .await
     };
-    let mut assembled = assemble(table.as_ref()).await;
-    // 古い発言をまとめて省いたターンでは、どのみち処理し直すので、新しい表に差し替える (05 §4.1)。
+    let mut assembled = assemble(frame.text()).await;
+    // 古い発言をまとめて省いたターンでは、どのみち処理し直すので、新しいものに差し替える (05 §4.1)。
     let compacted = conv.from.is_some_and(|f| assembled.history_from != f);
-    let version = |t: &Option<evorag_memory::FactTable>| t.as_ref().map(|t| t.version.clone());
-    if compacted && version(&table) != version(&new_table) {
-        table = new_table;
-        assembled = assemble(table.as_ref()).await;
+    if compacted && frame.compacted() {
+        assembled = assemble(frame.text()).await;
     }
-    // 置いた表を覚える。表を差し替えたら、先読みの世代を上げる (05 §4.5)。
-    let swapped = {
-        let mut placed = inner.placed.lock().unwrap_or_else(|e| e.into_inner());
-        let before = placed.get(&session).map(|p| version(&p.table));
-        placed.insert(
-            session,
-            Placed {
-                table: table.clone(),
-                invalidations: fact_table::invalidations(inner),
-            },
-        );
-        before.is_some_and(|b| b != version(&table))
-    };
-    if swapped {
-        drop(inner.pre.bump());
-    }
+    // 置いたものを覚える。差し替えたら、先読みの世代を上げる (05 §4.5)。
+    frame.commit(inner, session);
     let recall_obs = memory.as_ref().map(|m| m.obs.clone()).unwrap_or_default();
     let obs = evorag_memory::TurnObs {
         source_base: Some(conv.next_source),
@@ -3613,7 +4256,8 @@ async fn generate(
         band: recall_obs.band,
         user_attached: recall_obs.user_attached,
         degraded: recall_obs.degraded,
-        fact_table: table.map(|t| t.version),
+        fact_table: None,
+        profile: frame.profile_version(),
         candidates: recall_obs.candidates,
         query: recall_obs.query,
         packed: recall_obs.packed,

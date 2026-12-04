@@ -3,7 +3,9 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
+
+mod common;
 use std::sync::Arc;
 
 use evorag_store::testutil::TempDir;
@@ -13,10 +15,7 @@ use evorag_types::{Clock, SystemClock, UuidV7Gen};
 fn evorag(dir: &Path, config: &str) -> Output {
     let cfg = dir.join("config.toml");
     std::fs::write(&cfg, config).unwrap();
-    // 実行時の値を先に見る (no-network の CI は、試験を別の場所に写して走らせる)。
-    let exe = std::env::var_os("NEXTEST_BIN_EXE_evorag")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into());
-    Command::new(exe)
+    common::evorag_command(dir)
         .arg("--config")
         .arg(&cfg)
         .arg("--data-root")
@@ -160,14 +159,14 @@ fn evorag_with_stdin(dir: &Path, config: &str, args: &[&str], stdin: &str) -> Ou
     use std::process::Stdio;
     let cfg = dir.join("config.toml");
     std::fs::write(&cfg, config).unwrap();
-    let exe = std::env::var_os("NEXTEST_BIN_EXE_evorag")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into());
-    let mut child = Command::new(exe)
+    let mut child = common::evorag_command(dir)
         .arg("--config")
         .arg(&cfg)
         .arg("--data-root")
         .arg(dir.join("data"))
         .args(args)
+        // setup の既定の探索 (8080〜8082) をしない。手元の llama-server に繋がない。
+        .env("EVORAG_TEST_SETUP_CANDIDATES", "")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -182,16 +181,21 @@ fn evorag_with_stdin(dir: &Path, config: &str, args: &[&str], stdin: &str) -> Ou
     child.wait_with_output().unwrap()
 }
 
+/// v0.5 の根 (製品が開く形式、03 §12.4) を作り、日次の退避を 1 つ作る。
 fn make_data_root_with_backup(root: &Path) -> std::path::PathBuf {
     let clock = Arc::new(SystemClock);
-    let (store, _) = Store::open(OpenOptions {
-        data_root: root.to_path_buf(),
-        evorag_version: "0.0.5".into(),
-        kinds: Vec::new(),
-        clock: clock.clone(),
-        ids: Arc::new(UuidV7Gen::new(clock)),
-        config_file: None,
-    })
+    let (kinds, plan) = evorag_memory::v05_root();
+    let (store, _) = Store::open_with(
+        OpenOptions {
+            data_root: root.to_path_buf(),
+            evorag_version: "0.0.5".into(),
+            kinds,
+            clock: clock.clone(),
+            ids: Arc::new(UuidV7Gen::new(clock)),
+            config_file: None,
+        },
+        plan,
+    )
     .unwrap();
     store.daily_backup(None).unwrap().unwrap()
 }
@@ -310,6 +314,12 @@ fn doctor_reports_without_writing_anything() {
         );
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("quarantine の記録: 1 件"), "{text}");
+        // v0.4 の形式の根は、読むだけで点検し、取り込みを案内する (03 §12.4)。
+        assert!(
+            text.contains("v0.4 の形式 (形式の版 0.3) のデータ根です"),
+            "{text}"
+        );
+        assert!(text.contains("evorag import-v04"), "{text}");
         assert!(text.contains("壊れた記録 1 件"), "{text}");
         // 日次と、その週の最初の日次を残す週次の 2 個。
         assert!(text.contains("退避: 2 個"), "{text}");
@@ -338,14 +348,18 @@ fn backups_list_shows_the_backups() {
 /// データ根を書き込みで開いて持つ (TUI が動いている状態をまねる)。
 fn hold_data_root(root: &Path) -> Store {
     let clock = Arc::new(SystemClock);
-    Store::open(OpenOptions {
-        data_root: root.to_path_buf(),
-        evorag_version: "0.0.5".into(),
-        kinds: Vec::new(),
-        clock: clock.clone(),
-        ids: Arc::new(UuidV7Gen::new(clock)),
-        config_file: None,
-    })
+    let (kinds, plan) = evorag_memory::v05_root();
+    Store::open_with(
+        OpenOptions {
+            data_root: root.to_path_buf(),
+            evorag_version: "0.0.5".into(),
+            kinds,
+            clock: clock.clone(),
+            ids: Arc::new(UuidV7Gen::new(clock)),
+            config_file: None,
+        },
+        plan,
+    )
     .unwrap()
     .0
 }
@@ -490,21 +504,28 @@ fn export_writes_records_and_the_config_without_api_keys() {
         h.submit_wait(WriteRequest::conversation(ops)).unwrap();
         // 派生の記録: ノートは書き出し、チャンクと job は書き出さない (03 §11)。出典の往復が DB にあるノート
         // だけを書き出す (出典の無い派生の記録は書き出さない、03 §4.2 の規則 12)。
-        let (_, ops) = writes
-            .note(
-                &[],
-                &[],
-                &evorag_memory::NoteBody {
-                    session,
-                    exchanges: vec![turn],
-                    keys: vec!["鍵".into()],
-                    model_key: "k".into(),
-                    rules: 1,
-                    src_revs: Vec::new(),
-                    forgets_seen: None,
-                },
-            )
-            .unwrap();
+        // v0.4 の根のノート (旧エンジンが書いていた形。書き出しは v0.4 の根を読むだけで扱う、03 §8)。
+        let note = store.ids().next_id();
+        let mut e = evorag_store::Envelope::new(note, evorag_memory::KIND_NOTE, 1, clock.now(), "");
+        e.set_body(&evorag_memory::NoteBody {
+            session,
+            exchanges: vec![turn],
+            keys: vec!["鍵".into()],
+            model_key: "k".into(),
+            rules: 1,
+            src_revs: Vec::new(),
+            forgets_seen: None,
+        })
+        .unwrap();
+        let ops = vec![
+            evorag_store::WriteOp::Put(e),
+            evorag_store::WriteOp::PutLink {
+                from: note,
+                rel: evorag_memory::REL_NOTE_OF.into(),
+                to: turn,
+                attrs: Vec::new(),
+            },
+        ];
         h.submit_wait(WriteRequest::background(ops)).unwrap();
         let (_, ops) = writes
             .chunks(
@@ -573,9 +594,7 @@ fn export_writes_records_and_the_config_without_api_keys() {
 
 fn evorag_raw(dir: &Path, args: &[&str], stdin: &str) -> Output {
     use std::process::Stdio;
-    let exe = std::env::var_os("NEXTEST_BIN_EXE_evorag")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into());
-    let mut child = Command::new(exe)
+    let mut child = common::evorag_command(dir)
         .arg("--config")
         .arg(dir.join("config.toml"))
         .arg("--data-root")
@@ -694,21 +713,25 @@ fn version_shows_the_build_and_how_it_was_installed() {
     }
 }
 
-/// 03 §10: `evorag rebuild --facts` は、llama-server に繋がらなければ、退避も作らずに終了コード 3 で止める
-/// (事実と派生データは変えない)。`--index` とは一緒に使えない。
+/// 03 §10 (v0.5 の根): `evorag rebuild --facts` は v0.5 では受け付けず、データ根を開かずに (退避も作らずに) 終了
+/// コード 1 で止める (OQ-55 の 5)。`--index` とは一緒に使えない。旧エンジンの `--facts` は比較の台
+/// (`evorag-core` の試験) で確かめる。
 #[test]
-fn rebuild_facts_stops_with_3_when_llama_server_is_unreachable() {
+fn rebuild_facts_is_refused_in_v05_without_opening_the_data_root() {
     let dir = TempDir::new("cli-rebuild-facts");
-    make_data_root_with_backup(&dir.path().join("data"));
+    let data = dir.path().join("data");
+    make_data_root_with_backup(&data);
+    let db_before = mtime_and_len(&data.join("evorag.redb"));
     let url = closed_port();
     let config = format!("[llm.chat]\nurl = \"{url}\"\n");
     let out = evorag_with_stdin(dir.path(), &config, &["rebuild", "--facts"], "");
     let err = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(3), "{err}");
-    assert!(err.contains("前のまま変えていません"), "{err}");
-    assert!(err.contains("evorag rebuild --facts"), "{err}");
-    let pre = dir.path().join("data").join("backups").join("pre-op");
-    assert!(!pre.exists(), "no backup is made before the checks pass");
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("--facts を受け付けません"), "{err}");
+    assert!(err.contains("何も変えていません"), "{err}");
+    let pre = data.join("backups").join("pre-op");
+    assert!(!pre.exists(), "no backup is made");
+    assert_eq!(mtime_and_len(&data.join("evorag.redb")), db_before);
 
     let out = evorag_with_stdin(dir.path(), &config, &["rebuild", "--index", "--facts"], "");
     assert_ne!(out.status.code(), Some(0));
@@ -721,19 +744,13 @@ fn rebuild_facts_stops_with_3_when_llama_server_is_unreachable() {
 /// `NO_PROXY` を消す (通信に進んでも、プロキシへの接続で失敗する)。
 fn evorag_update(dir: &Path, config: &str, args: &[&str]) -> Output {
     std::fs::write(dir.join("config.toml"), config).unwrap();
-    let exe = std::env::var_os("NEXTEST_BIN_EXE_evorag")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into());
-    let mut cmd = Command::new(exe);
+    let mut cmd = common::evorag_command(dir);
     cmd.arg("--config")
         .arg(dir.join("config.toml"))
         .arg("--data-root")
         .arg(dir.join("data"))
         .arg("update")
-        .args(args)
-        .env("LOCALAPPDATA", dir.join("local"))
-        .env("XDG_STATE_HOME", dir.join("state"))
-        .env("XDG_CONFIG_HOME", dir.join("config"))
-        .env("XDG_DATA_HOME", dir.join("share"));
+        .args(args);
     for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
         cmd.env(var, "http://127.0.0.1:1");
     }
@@ -752,10 +769,7 @@ fn update_apply_and_rollback_refuse_a_non_zip_build() {
         return;
     }
     let dir = TempDir::new("cli-update-channel");
-    let exe = std::path::PathBuf::from(
-        std::env::var_os("NEXTEST_BIN_EXE_evorag")
-            .unwrap_or_else(|| env!("CARGO_BIN_EXE_evorag").into()),
-    );
+    let exe = std::path::PathBuf::from(common::evorag_exe());
     let install = exe.parent().unwrap();
     let names = |d: &Path| -> Vec<std::ffi::OsString> {
         let mut v: Vec<_> = std::fs::read_dir(d)
@@ -844,6 +858,56 @@ allow_unsafe_location = false
             !dir.path().join("config.toml.bak-v0").exists(),
             "{args:?}: a migration backup was made"
         );
+    }
+}
+
+/// 設定を移行するのは `setup` と、v0.5 の根を開けた後の TUI だけ。ほかの命令は、版 1・版 0 の設定を読んでも
+/// 書き換えない (07 §4.1 の「移行の細目」。v0.4 に戻しても、その設定のまま起動できるように)。
+///
+/// verifies: 07 §4.1 (移行しない命令)
+#[test]
+fn commands_other_than_setup_and_the_tui_never_migrate_the_config() {
+    let dir = TempDir::new("cli-no-migrate");
+    let cfg = dir.path().join("config.toml");
+    // 接続先を書かないと、`doctor` が既定の 127.0.0.1:8080 (利用者の llama-server かもしれない) に繋ぐ。
+    for old in [
+        "version = 1\n[storage]\nallow_unsafe_location = false\n[llm.chat]\nurl = \"http://127.0.0.1:9\"\n",
+        "[storage]\nallow_unsafe_location = false\n[llm.chat]\nurl = \"http://127.0.0.1:9\"\n",
+    ] {
+        for args in [
+            &["backups", "list"][..],
+            &["doctor"],
+            &["export"],
+            &["rebuild"],
+            &["repair"],
+            &["reset"],
+        ] {
+            std::fs::write(&cfg, old).unwrap();
+            let mut cmd = common::evorag_command(dir.path());
+            cmd.arg("--config")
+                .arg(&cfg)
+                .arg("--data-root")
+                .arg(dir.path().join("data"))
+                .args(args);
+            if args[0] == "export" {
+                let _ = std::fs::remove_dir_all(dir.path().join("out"));
+                cmd.arg(dir.path().join("out"));
+            }
+            let out = cmd.stdin(std::process::Stdio::null()).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                std::fs::read_to_string(&cfg).unwrap(),
+                old,
+                "{args:?}: the config was rewritten: {err}"
+            );
+            for v in [
+                "config.toml.bak-v0",
+                "config.toml.bak-v1",
+                "config.toml.tmp",
+            ] {
+                assert!(!dir.path().join(v).exists(), "{args:?}: {v} was made");
+            }
+        }
     }
 }
 

@@ -17,6 +17,10 @@ pub enum MemoryError {
     /// 書き込みの入口から足せない指示 (忘れるは、伏せ字とともに `apply_forget` で足す。知らない指示は書かない)。
     #[error("this fact directive cannot be added here: {0}")]
     UnsupportedDirective(&'static str),
+    /// 忘れるの鍵 (`memory.forget_key`) が使えないので、`vks` だけを持つ指示の値を本文の中で探せない (伏せる値を
+    /// 確かめられない。呼び手は本文を添えない・出さない、04 §7.5)。
+    #[error("memory.forget_key is unusable, so values of the directives cannot be located")]
+    KeyUnavailable,
 }
 
 /// 読んだセッション。
@@ -265,6 +269,23 @@ pub fn embeddings_of_chunk(
                 .is_ok_and(|b| b.model_key == model_key)
         {
             out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+/// 記録 `target` (チャンク・ノート・台帳) を指す埋め込みの記録 (ID と本体。読めない記録は ID だけで本体を
+/// `None` にする)。台帳を消すときに、その区切りの鍵の埋め込みを同じ依頼で消すため (04 §5.5)。
+pub fn embeddings_of(
+    tx: &ReadTxn<'_>,
+    target: Id,
+) -> Result<Vec<(Id, Option<EmbeddingBody>)>, MemoryError> {
+    let mut out = Vec::new();
+    for (id, _) in tx.links_to(target, REL_EMBEDDING_OF)? {
+        match tx.get(KIND_EMBEDDING, id)? {
+            Some(Read::Ok(e)) => out.push((id, e.body_as::<EmbeddingBody>().ok())),
+            Some(_) => out.push((id, None)),
+            None => {}
         }
     }
     Ok(out)

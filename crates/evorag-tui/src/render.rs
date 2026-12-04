@@ -2,7 +2,8 @@
 
 use evorag_types::MessageKey;
 use evorag_types::api::{
-    BackgroundState, RecallState, Role, StyleItem, TurnMark, TurnMarkKind, TurnStatus, TurnView,
+    BackgroundState, MemoryState, RecallState, Role, StyleItem, TurnMark, TurnMarkKind, TurnStatus,
+    TurnView,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Position, Rect};
@@ -41,6 +42,55 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
 /// 地方時の `HH:MM` (ずれが分からなければ `HH:MM UTC`、07 §2.1)。
 fn hhmm(ms: i64) -> String {
     evorag_core::localtime::hhmm(ms)
+}
+
+/// 古い根の処分を求める窓: 本文 `body` を `scroll` 行飛ばして示し、`footer` (打つ欄と選択肢) を下端に固定する (07 §3)。
+/// 窓が低くて両方が入らないときは、下端の側を残す。
+fn old_root_dialog(
+    f: &mut Frame,
+    app: &App,
+    r: Rect,
+    title: MessageKey,
+    body: &str,
+    footer: &[String],
+    scroll: usize,
+) {
+    let (w, h) = (
+        usize::from(r.width.saturating_sub(2)),
+        usize::from(r.height.saturating_sub(2)),
+    );
+    let mut footer: Vec<String> = footer.iter().flat_map(|l| wrap(l, w)).collect();
+    footer.drain(..footer.len().saturating_sub(h));
+    let body = wrap(body, w);
+    // 本文と下端の欄の間に 1 行空ける (入りきらなければ、そこに読み進めるキーを示す)。
+    let rows = h.saturating_sub(footer.len() + 1);
+    let max = body.len().saturating_sub(rows);
+    app.ask_max_scroll.set(max);
+    let mut lines: Vec<Line> = body
+        .into_iter()
+        .skip(scroll.min(max))
+        .take(rows)
+        .map(Line::raw)
+        .collect();
+    if footer.len() < h {
+        lines.resize(rows, Line::raw(""));
+        lines.push(if max > 0 {
+            let hint = app.catalog.key(MessageKey::UiOldRootScroll);
+            Line::styled(hint, Style::new().add_modifier(Modifier::DIM))
+        } else {
+            Line::raw("")
+        });
+    }
+    lines.extend(footer.into_iter().map(Line::raw));
+    f.render_widget(Clear, r);
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::new()
+                .borders(Borders::ALL)
+                .title(format!(" {} ", app.catalog.key(title))),
+        ),
+        r,
+    );
 }
 
 fn header<'a>(app: &App, role: Role, time: Option<i64>, mark: Option<MessageKey>) -> Line<'a> {
@@ -243,11 +293,13 @@ fn band_lines(app: &App, t: &TurnView, width: usize, lines: &mut Vec<Line<'stati
 /// `/private` の確認の画面の本文 (07 §3): 消しはしないこと、今のセッションのこれまでのやり取りには残ること、
 /// llama-server には今の値を送らなくなるだけであること、多値の属性では兄弟の値が対象にならないこと、
 /// `llm.allow_remote` の構成では発話の本文が外の機械に出うること。効く範囲を選べ、既定のまま Enter で実行する。
+/// 示す範囲は `scopes` (単位の参照の選べる範囲。「後継まで」は辞書の属性の `world` だけ、04 §7.5) だけ。
 pub fn private_confirm_text(
     app: &App,
     label: &str,
     multi: bool,
     scope: evorag_types::api::PrivateScope,
+    scopes: &[evorag_types::api::PrivateScope],
 ) -> String {
     use evorag_types::api::PrivateScope;
     let c = &app.catalog;
@@ -268,6 +320,9 @@ pub fn private_confirm_text(
         ),
         (PrivateScope::ValueOnly, MessageKey::UiPrivateScopeValueOnly),
     ] {
+        if !scopes.contains(&s) {
+            continue;
+        }
         let cursor = if s == scope { "▶" } else { " " };
         text.push_str(&format!("\n{cursor} {}", c.key(k)));
     }
@@ -372,15 +427,20 @@ pub fn draw(app: &App, f: &mut Frame) {
             _ => MessageKey::UiStatusIdle,
         });
         // 残っている裏の処理の手順の数 (07 §2.1、v0.4)。切っているときは出さない。
+        // 区切りの呼び出しの手順が残っているときは、残りの区切りの数も添える (v0.5)。
         let pending = app.status.background_pending;
         if pending > 0 && app.status.background != Some(BackgroundState::Off) {
-            s = format!(
-                "{s} ({})",
-                app.catalog.with(
-                    MessageKey::UiStatusPending,
-                    &[("count", &pending.to_string())]
-                )
-            );
+            let count = pending.to_string();
+            let text = match app.status.background_segments.filter(|n| *n > 0) {
+                Some(n) => app.catalog.with(
+                    MessageKey::UiStatusPendingSegments,
+                    &[("count", &count), ("segments", &n.to_string())],
+                ),
+                None => app
+                    .catalog
+                    .with(MessageKey::UiStatusPending, &[("count", &count)]),
+            };
+            s = format!("{s} ({text})");
         }
         s
     };
@@ -412,6 +472,18 @@ pub fn draw(app: &App, f: &mut Frame) {
     } else {
         String::new()
     };
+    // 区切りの呼び出しを chat で代行している・止めている (06 §2.1)。
+    match st.memory {
+        Some(MemoryState::Fallback(_)) => {
+            limited.push_str(" │ ");
+            limited.push_str(&app.catalog.key(MessageKey::UiStatusMemoryFallback));
+        }
+        Some(MemoryState::Stopped) => {
+            limited.push_str(" │ ");
+            limited.push_str(&app.catalog.key(MessageKey::UiStatusMemoryStopped));
+        }
+        _ => {}
+    }
     // 忘れるの指示と合わないターンと、ジャーナルの書き直しの残り (04 §7.2・§7.8)。
     if let Some(fs) = st.forget {
         if fs.mismatched > 0 {
@@ -466,21 +538,27 @@ pub fn draw(app: &App, f: &mut Frame) {
             );
         }
         Mode::ConfirmPrivate {
+            target,
             label,
             multi,
             scope,
-            ..
         } => {
             let r = centered(area, 78, 20);
             f.render_widget(Clear, r);
             f.render_widget(
-                Paragraph::new(private_confirm_text(app, label, *multi, *scope))
-                    .wrap(Wrap { trim: false })
-                    .block(
-                        Block::new()
-                            .borders(Borders::ALL)
-                            .title(app.catalog.key(MessageKey::UiPrivateTitle)),
-                    ),
+                Paragraph::new(private_confirm_text(
+                    app,
+                    label,
+                    *multi,
+                    *scope,
+                    target.private_scopes(),
+                ))
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::new()
+                        .borders(Borders::ALL)
+                        .title(app.catalog.key(MessageKey::UiPrivateTitle)),
+                ),
                 r,
             );
         }
@@ -511,17 +589,43 @@ pub fn draw(app: &App, f: &mut Frame) {
                 area.width.saturating_sub(4).min(100),
                 area.height.saturating_sub(2),
             );
-            f.render_widget(Clear, r);
-            f.render_widget(
-                Paragraph::new(app.forget_text(fc))
-                    .wrap(Wrap { trim: false })
-                    .scroll((u16::try_from(fc.scroll).unwrap_or(u16::MAX), 0))
-                    .block(
-                        Block::new()
-                            .borders(Borders::ALL)
-                            .title(format!(" {} ", app.catalog.key(MessageKey::UiForgetTitle))),
-                    ),
+            if fc.old_root.is_some() {
+                old_root_dialog(
+                    f,
+                    app,
+                    r,
+                    MessageKey::UiForgetTitle,
+                    &app.forget_body(fc),
+                    &app.forget_footer(fc),
+                    fc.scroll,
+                );
+            } else {
+                f.render_widget(Clear, r);
+                f.render_widget(
+                    Paragraph::new(app.forget_text(fc))
+                        .wrap(Wrap { trim: false })
+                        .scroll((u16::try_from(fc.scroll).unwrap_or(u16::MAX), 0))
+                        .block(
+                            Block::new()
+                                .borders(Borders::ALL)
+                                .title(format!(" {} ", app.catalog.key(MessageKey::UiForgetTitle))),
+                        ),
+                    r,
+                );
+            }
+        }
+        Mode::ConfirmDeleteOldRoot(ask) => {
+            // `/delete` の前に古い根の処分を求める (04 §7.1、07 §3)。
+            let r = centered(area, 78, area.height.saturating_sub(2).min(22));
+            old_root_dialog(
+                f,
+                app,
                 r,
+                MessageKey::UiOldRootTitle,
+                &app.old_root_body(ask, crate::old_root::OldRootThen::Delete)
+                    .join("\n"),
+                &app.old_root_footer(ask, crate::old_root::OldRootThen::Delete),
+                ask.scroll,
             );
         }
         Mode::ConfirmBroken { n } => {
@@ -684,6 +788,84 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
+    /// memory の役割の縮退と、区切りの呼び出しを止めたことを、知らせと状態の行に出す (06 §2.1)。
+    /// verifies: AC-FR-515-1 (状態の行に縮退が出る)
+    #[test]
+    fn the_status_line_shows_the_memory_role_fallback() {
+        use evorag_types::api::MemoryFallback;
+        let line = |app: &App| {
+            let mut term = Terminal::new(TestBackend::new(120, 8)).unwrap();
+            term.draw(|f| draw(app, f)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..buf.area.height)
+                .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+                .map(|(x, y)| buf[(x, y)].symbol().to_owned())
+                .collect::<String>()
+                .replace(' ', "")
+        };
+        let mut app = App::new(
+            Catalog::load("ja"),
+            Status {
+                endpoint: "127.0.0.1:8080".into(),
+                memory: Some(MemoryState::Own),
+                ..Status::default()
+            },
+        );
+        assert!(!line(&app).contains("代行"));
+        app.on_event(Event::MemoryRole {
+            state: MemoryState::Fallback(MemoryFallback::Waiting),
+            by_probe: false,
+        });
+        assert!(line(&app).contains("memory:chatで代行"), "{}", line(&app));
+        let last = app.notices.last().unwrap();
+        assert!(
+            last.contains("繋がらない") && last.contains("chat のサーバとモデル"),
+            "{last}"
+        );
+        app.on_event(Event::MemoryRole {
+            state: MemoryState::Own,
+            by_probe: false,
+        });
+        assert!(!line(&app).contains("代行"));
+        assert!(
+            app.notices
+                .last()
+                .unwrap()
+                .contains("使えるようになりました")
+        );
+        app.on_event(Event::MemoryRole {
+            state: MemoryState::Stopped,
+            by_probe: false,
+        });
+        assert!(
+            line(&app).contains("区切りの呼び出し:停止"),
+            "{}",
+            line(&app)
+        );
+        app.on_event(Event::MemoryRole {
+            state: MemoryState::SameAsChat,
+            by_probe: false,
+        });
+        assert!(app.notices.last().unwrap().contains("再び"));
+        // 点検に通らないことで変わったときは、点検の知らせに任せて重ねない (状態の行は変える)。
+        let before = app.notices.len();
+        app.on_event(Event::MemoryRole {
+            state: MemoryState::Fallback(MemoryFallback::ProbeFailed),
+            by_probe: true,
+        });
+        assert_eq!(app.notices.len(), before);
+        assert!(line(&app).contains("memory:chatで代行"));
+        // memory の点検の知らせは、型縛りの補助の呼び出しを止めたこと (状態の行の「一部の機能を止めています」)
+        // にしない。思考を切れないときは --reasoning-budget 0 を案内する。
+        app.on_event(Event::ProbeIssues {
+            role: "memory".into(),
+            thinking_not_off: true,
+            structured_broken: false,
+        });
+        assert!(!app.status.limited);
+        assert!(app.notices.last().unwrap().contains("--reasoning-budget 0"));
+    }
+
     #[test]
     fn wrap_counts_wide_characters() {
         assert_eq!(wrap("あいうえ", 5), ["あい", "うえ"]);
@@ -703,8 +885,10 @@ mod tests {
                 recall: None,
                 background: None,
                 background_pending: 0,
+                background_segments: None,
                 remote_llm: false,
                 forget: None,
+                memory: None,
             },
         );
         let sid = Id::from_bytes([1; 16]);
@@ -785,6 +969,44 @@ mod tests {
         };
         assert!(draw_with(3).contains("整理中(残り3)"), "{}", draw_with(3));
         assert!(!draw_with(0).contains("残り"));
+    }
+
+    /// verifies: 07 §2.1 (状態の行: 区切りの呼び出しの手順が残っているときだけ、残りの区切りの数を添える),
+    /// AC-FR-421-1 (状態の行に、残っている裏の処理の手順の数を出す)
+    #[test]
+    fn the_status_line_adds_the_remaining_segments_only_while_segment_calls_remain() {
+        let draw_with = |lang: &str, steps: u32, segments: Option<u32>| {
+            let app = App::new(
+                Catalog::load(lang),
+                Status {
+                    endpoint: "127.0.0.1:8080".into(),
+                    background: Some(BackgroundState::Working),
+                    background_pending: steps,
+                    background_segments: segments,
+                    ..Status::default()
+                },
+            );
+            let mut term = Terminal::new(TestBackend::new(100, 8)).unwrap();
+            term.draw(|f| draw(&app, f)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..buf.area.height)
+                .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+                .map(|(x, y)| buf[(x, y)].symbol().to_owned())
+                .collect::<String>()
+                .replace(' ', "")
+        };
+        let ja = draw_with("ja", 3, Some(12));
+        assert!(ja.contains("整理中(残り3・区切り12)"), "{ja}");
+        for segments in [None, Some(0)] {
+            let ja = draw_with("ja", 3, segments);
+            assert!(ja.contains("整理中(残り3)"), "{ja}");
+            assert!(!ja.contains("区切り"), "{ja}");
+        }
+        let en = draw_with("en", 3, Some(12));
+        assert!(en.contains("Organizing(3left·12segment(s))"), "{en}");
+        let en = draw_with("en", 3, None);
+        assert!(en.contains("Organizing(3left)"), "{en}");
+        assert!(!en.contains("segment"), "{en}");
     }
 
     /// verifies: AC-FR-412-1 (画面の層: 応答の下に帯を薄く出し、印を付けたものに印を出す)

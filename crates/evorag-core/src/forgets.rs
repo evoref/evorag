@@ -1,14 +1,15 @@
-//! 忘れるの当て直し・実行・退避の写し直しと、忘れるの指示と合わないターン (04 §7.2・§7.7、03 §4.2 の規則 12・
+//! 忘れるの当て直し・退避の写し直しと、忘れるの指示と合わないターン (04 §7.2・§7.7、03 §4.2 の規則 12・
 //! §6・§7.3)。
 //!
 //! - 起動時 ([`startup`]): 書き手を作った後、照会と命令を受け付ける前に当て直す (`Core::start` は、これを終えて
 //!   から `Core` を返すので、照会と命令はその後にしか届かない)。`meta` の `forget.recheck` (前回書いた版が 0.3.0
-//!   より古いデータ根を開いた、restore の後、03 §4.2 の規則 12) が立っていれば、事実への指示の関係と副索引を
-//!   作り直し、すべての忘れるの指示の `forget_backups` の job を書いて、同じ依頼で印を消す。
+//!   より古いデータ根を開いた、restore の後、03 §4.2 の規則 12) が立っていれば、すべての忘れるの指示の
+//!   `forget_backups` の job を書き、当て直しを済ませてから印を消す。
 //! - 当て直し ([`recheck`]): 索引の鍵 → 事実を書く経路のロックの順に取り、DB の層 ([`replay_forgets`]) を当てて
 //!   書き、消した ID を索引から除き、ジャーナルの層 ([`journal_cuts`]) を書き直す。書き直しの入れ替えに失敗したら
 //!   (Windows でほかのプロセスが開いている)、sleep-time のほかの手順の前に試し直す (`Step::Forget`)。
-//! - 実行 ([`execute`]): 計画をロックの下で作り直して書く (`/forget` の命令は、これを呼ぶ)。
+//! - 単位の忘れるの後 ([`after_unit_forget`]): 索引から除き、キャッシュを捨て、退避の写し直しを始める
+//!   (`/forget` の実行は `ledgers/forget.rs`・`unit_ops.rs`)。
 //! - 退避 ([`run_backup_jobs`]): 残っている `forget_backups` の job をまとめて 1 回の写し直しにし、すべての退避を
 //!   写し終えたら job を消す。
 //! - 合わないターン ([`check_turn`]): 本文が忘れるの指示と合わないターンは、想起・候補の帯・裏の LLM の呼び出し・
@@ -18,25 +19,17 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use evorag_memory::{
-    ChunkBody, CorrectionBody, Directives, EmbeddingBody, FactBody, FactDirectiveBody, ForgetAbort,
-    ForgetEnv, ForgetOptions, ForgetPreview, JOB_FORGET_BACKUPS, JobBody, KIND_CHUNK,
-    KIND_CORRECTION, KIND_EMBEDDING, KIND_FACT, KIND_FACT_DIRECTIVE, KIND_JOB, KIND_NOTE,
-    KIND_TURN, NoteBody, OP_FORGET, PlanHash, TurnBody, TurnForgets, TurnRole, ValueKey,
-    attributes, block_mark, hidden_marker, journal_cuts, load_directives, loose_key, plan_forget,
-    redaction_marker, replay_forgets, turn_rev_checked,
+    ChunkBody, CorrectionBody, EmbeddingBody, FactBody, FactDirectiveBody, ForgetEnv, ForgetKey,
+    JOB_FORGET_BACKUPS, JobBody, KIND_CHUNK, KIND_CORRECTION, KIND_EMBEDDING, KIND_FACT, KIND_JOB,
+    KIND_NOTE, KIND_TURN, NoteBody, OP_FORGET, TurnBody, TurnForgets, TurnRole, ValueKey,
+    journal_cuts, redaction_marker, replay_forgets, turn_rev_checked,
 };
 use evorag_store::forget::{Redaction, TurnOutcome, apply_to_turn};
-use evorag_store::key::OwnedPart;
-use evorag_store::recopy::{ForgetRecopy, LookupProbe, RecopyView, TurnInCopy};
+use evorag_store::recopy::{ForgetRecopy, RecopyView, TurnInCopy};
 use evorag_store::{Envelope, Read, ReadTxn, WriteOp, WriteRequest, meta};
 use evorag_types::Id;
-use evorag_types::api::FactKey;
 
 use crate::Inner;
-
-/// 事実の副索引の項目: 値の鍵の 16 進 (`evorag-memory` の `fact` の副索引と同じ名前)。退避を飛ばすかの判定で、
-/// 忘れた値の事実がありうるかを引く (03 §7.3 の「飛ばす退避」)。
-const FACT_VK_LOOKUP: &str = "vk";
 
 /// 忘れるの状態 (状態の行と sleep-time の手順)。
 #[derive(Debug, Default)]
@@ -168,8 +161,8 @@ pub(crate) async fn startup(inner: &Arc<Inner>) {
     state(inner).recheck = true;
 }
 
-/// `meta` の `forget.recheck` が立っていれば (03 §4.2 の規則 12 の (1) と restore の後)、事実への指示の関係と
-/// 副索引を作り直し、忘れるの指示の `forget_backups` の job を書く (job の残っている指示には書き足さない。印が
+/// `meta` の `forget.recheck` が立っていれば (03 §4.2 の規則 12 の (1) と restore の後)、忘れるの指示の
+/// `forget_backups` の job を書く (job の残っている指示には書き足さない。印が
 /// 残って次の起動でまた呼ばれても、job を重ねないため)。印は消さない (当て直しの後に [`startup`] が消す)。
 /// 印が立っていて、job を書けたときだけ真。
 async fn recreate_backup_jobs(inner: &Arc<Inner>) -> bool {
@@ -186,7 +179,7 @@ async fn recreate_backup_jobs(inner: &Arc<Inner>) -> bool {
     let now = inner.clock.now();
     let planned = tokio::task::spawn_blocking(move || -> Result<Vec<WriteOp>, String> {
         let r = store.read().map_err(|e| e.to_string())?;
-        let mut ops = evorag_memory::rebuild_directive_indexes(&r).map_err(|e| e.to_string())?;
+        let mut ops = Vec::new();
         let mut queued: BTreeSet<Id> = BTreeSet::new();
         r.for_each(KIND_JOB, |x| {
             if let Read::Ok(e) = x
@@ -264,23 +257,19 @@ async fn recheck_locked(inner: &Arc<Inner>) -> Outcome {
     let mut failed = false;
     let lang = inner.language.as_str();
     let marker = redaction_marker(lang);
-    // 再び覚えない印の鍵が使えなければ (03 §3.1.1)、鍵に頼る層 (印に当たる事実の取り消し) だけを飛ばし、ほかの層
-    // (ターンの本文・span・消す派生の記録・ジャーナル) は当てる。印は鍵で作る HMAC なので、どの印にも当たらない
-    // 置き換えの鍵 (すべて 0) で当て直すと、取り消しだけが起きない。
+    // 忘れるの鍵が使えなければ (03 §3.1.1)、値の鍵で当てる部分だけを飛ばして当て直す。鍵に頼らない層 (ターンの
+    // 本文・消す派生の記録・ジャーナル・封筒を読めない台帳と隔離した台帳) は当てる。
     let key = inner.facts_key.key().cloned();
     let key_missing = key.is_none();
     {
-        let key = key.unwrap_or_else(|| evorag_memory::ForgetKey::from_bytes([0; 32]));
         let store = inner.store.clone();
         let ids = inner.ids.clone();
         let now = inner.clock.now();
         let planned = tokio::task::spawn_blocking(move || {
             let r = store.read().map_err(|e| e.to_string())?;
             let env = ForgetEnv {
-                key: &key,
-                attributes: attributes(),
+                key: key.as_ref(),
                 marker,
-                hidden_marker: hidden_marker(lang),
                 ids: &*ids,
                 now,
             };
@@ -305,19 +294,24 @@ async fn recheck_locked(inner: &Arc<Inner>) -> Outcome {
                 // 先に済ませる処理を、書く前に止める (04 §7.2 の「捨てるキャッシュ」)。
                 drop(inner.pre.stop());
                 // 伏せ字にするターンの `Patch` は、書き手が伏せ字の後の `put` の行を先にジャーナルに書く。
-                match crate::write(inner, replay.ops).await {
-                    Ok(()) => {
+                inner.points.mark("reapply_before_write");
+                match crate::write_outcome(inner, WriteRequest::conversation(replay.ops)).await {
+                    Ok(o) => {
+                        inner.points.mark("reapply_commit");
+                        if o.quarantined > 0 {
+                            purge_quarantined_ledgers(inner).await;
+                        }
                         out.changed = true;
                         tracing::info!(
                             patched = replay.patched.len(),
-                            retracted = replay.retracted.len(),
                             deleted = replay.deleted.len(),
+                            ledgers = replay.ledgers.len(),
                             "forgets replayed"
                         );
                         let gone: HashSet<Id> = replay
                             .deleted
                             .iter()
-                            .chain(&replay.retracted)
+                            .chain(&replay.segment_keys)
                             .copied()
                             .collect();
                         after_change(inner, gone).await;
@@ -391,17 +385,65 @@ pub(crate) fn emit_state(inner: &Inner) {
 
 /// 記録を消した・書き換えた後: 知らせる前に、消した ID を今と前の世代のすべての索引から除き (除けなかった分は
 /// `purge_indexes` の job から試し直す)、先に済ませた処理の結果と問いの埋め込みのキャッシュを捨て (04 §7.2 の
-/// 「捨てるキャッシュ」)、事実の表とノートと抽出を見直させる。呼び手は `index_lock` を持ち、書く前に先に済ませる
+/// 「捨てるキャッシュ」)、プロファイルと区切り・導出・鍵の手順を見直させる。呼び手は `index_lock` を持ち、書く前に先に済ませる
 /// 処理を止めてある。
 async fn after_change(inner: &Arc<Inner>, gone: HashSet<Id>) {
     let worker = inner.clone();
     let _ = tokio::task::spawn_blocking(move || crate::remove_from_indexes(&worker, &gone)).await;
+    inner.points.mark("index_purged");
     crate::flag_cleanup(inner);
     inner.query_cache.clear();
     inner.rerank_cache.clear();
-    crate::fact_table::invalidate(inner);
-    crate::notes::touch(inner);
-    crate::extraction::touch(inner);
+    crate::profile::invalidate(inner);
+    crate::ledgers::touch(inner);
+    crate::ledgers::derive::touch(inner);
+    crate::ledgers::keys::touch(inner);
+    crate::ledgers::unit_keys::touch(inner);
+}
+
+/// v0.5 の根の単位の忘れるのコミットの後 (04 §7.2 の表): 索引から除き、キャッシュを捨て、退避の写し直しを
+/// 始める。呼ぶ側は、索引から除くまでロックを持つ。ジャーナルの書き直しが済んでいなければ真 (裏の処理で
+/// やり直す)。
+pub(crate) async fn after_unit_forget(
+    inner: &Arc<Inner>,
+    outcome: &evorag_store::WriteOutcome,
+    gone: HashSet<Id>,
+) -> bool {
+    let journal_pending = rewrite_failed(outcome.journal_rewrite.as_ref());
+    if outcome.quarantined > 0 {
+        purge_quarantined_ledgers(inner).await;
+    }
+    after_change(inner, gone).await;
+    if journal_pending {
+        let mut st = state(inner);
+        st.journal_pending = true;
+        st.recheck = true;
+    }
+    schedule_backups(inner);
+    journal_pending
+}
+
+/// 書き手が忘れるか当て直しの依頼の前に隔離した壊れた台帳 (隔離の記録) を消す (04 §7.2 の「掃除できない台帳」)。
+/// 書けなければ、次の起動の当て直しが消す。
+async fn purge_quarantined_ledgers(inner: &Arc<Inner>) {
+    let store = inner.store.clone();
+    let marker = redaction_marker(inner.language.as_str());
+    let ops = tokio::task::spawn_blocking(move || {
+        let r = store.read().map_err(|e| e.to_string())?;
+        evorag_memory::quarantined_ledger_deletes(&r, marker).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+    match ops {
+        Ok(ops) if ops.is_empty() => {}
+        Ok(ops) => {
+            if let Err(e) = crate::write(inner, ops).await {
+                tracing::warn!(error = %e, "quarantined ledgers could not be deleted");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "quarantined ledgers could not be read"),
+    }
 }
 
 /// ジャーナルの層 (04 §7.2): 伏せ字の後の行のあるターンの、それより前の行を除く書き直し。書き直しが済んで
@@ -446,137 +488,6 @@ fn rewrite_failed(
             true
         }
         _ => false,
-    }
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// 実行
-// ---------------------------------------------------------------------------------------------------------------
-
-/// 忘れるを実行した結果。
-#[derive(Debug, Clone)]
-pub(crate) enum Executed {
-    /// 書いた。
-    Done {
-        directive: Id,
-        /// 伏せ字か `[非表示]` の範囲を足したターン (ID の順。開いているセッションにあれば、画面に読み直させる)。
-        turns: Vec<Id>,
-        /// ジャーナルの書き直しが済んでいない (sleep-time に試し直す)。
-        journal_pending: bool,
-    },
-    /// 計画のハッシュが見本と違った。実行せず、新しい見本を返す (04 §7.1 の「見本と計画」)。
-    Changed {
-        preview: Box<ForgetPreview>,
-        hash: PlanHash,
-    },
-    /// 操作の全体を中止した (04 §7.1 の「中止」)。何も書いていない。
-    Aborted(ForgetAbort),
-    /// 応答を生成している (04 §7.1 の「受け付けないとき」)。
-    Busy,
-    /// 記録を読めない・書けない、事実の機能を止めている。
-    Failed(String),
-}
-
-/// 忘れるを実行する (04 §7.1〜§7.3)。索引の鍵 → 事実を書く経路のロックの順に取り、その下で計画を作り直し、
-/// `expect` (見本の計画のハッシュの 16 進) があればハッシュを比べてから書く。書いた後に、知らせる前に、消した
-/// ID を索引から除き、キャッシュを捨てる。退避の写し直しは、続けてした操作をまとめるため、少し待ってから始める
-/// ([`schedule_backups`])。
-pub(crate) async fn execute(
-    inner: &Arc<Inner>,
-    target: FactKey,
-    options: ForgetOptions,
-    expect: Option<String>,
-) -> Executed {
-    if crate::is_running(inner) {
-        return Executed::Busy;
-    }
-    let Some(key) = inner.facts_key.key().cloned() else {
-        return Executed::Failed("facts are disabled: memory.forget_key is not usable".into());
-    };
-    let index = inner.index_lock.clone().lock_owned().await;
-    let facts = inner.facts_lock.clone().lock_owned().await;
-    let worker = inner.clone();
-    tokio::spawn(async move {
-        let _guards = (index, facts);
-        // ロックを待つ間に生成が始まっていたら受け付けない (04 §7.1 の「受け付けないとき」)。
-        if crate::is_running(&worker) {
-            return Executed::Busy;
-        }
-        // 先に済ませる処理を、ロックを取った直後に止める (書いた後に捨てるキャッシュに、書く前の結果を足させない)。
-        drop(worker.pre.stop());
-        execute_locked(&worker, key, target, options, expect).await
-    })
-    .await
-    .unwrap_or_else(|e| Executed::Failed(e.to_string()))
-}
-
-async fn execute_locked(
-    inner: &Arc<Inner>,
-    key: evorag_memory::ForgetKey,
-    target: FactKey,
-    options: ForgetOptions,
-    expect: Option<String>,
-) -> Executed {
-    let store = inner.store.clone();
-    let ids = inner.ids.clone();
-    let now = inner.clock.now();
-    let lang = inner.language.as_str();
-    let planned = tokio::task::spawn_blocking(move || {
-        let r = store.read().map_err(|e| e.to_string())?;
-        let env = ForgetEnv {
-            key: &key,
-            attributes: attributes(),
-            marker: redaction_marker(lang),
-            hidden_marker: hidden_marker(lang),
-            ids: &*ids,
-            now,
-        };
-        plan_forget(&r, &env, &target, options).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())
-    .and_then(|r| r);
-    let plan = match planned {
-        Ok(Ok(p)) => p,
-        Ok(Err(abort)) => return Executed::Aborted(abort),
-        Err(e) => return Executed::Failed(e),
-    };
-    if expect.is_some_and(|h| h != plan.hash.to_string()) {
-        return Executed::Changed {
-            preview: Box::new(plan.preview),
-            hash: plan.hash,
-        };
-    }
-    let outcome = match crate::write_outcome(inner, WriteRequest::conversation(plan.ops)).await {
-        Ok(o) => o,
-        Err(e) => return Executed::Failed(e),
-    };
-    let journal_pending = rewrite_failed(outcome.journal_rewrite.as_ref());
-    let gone: HashSet<Id> = plan
-        .derived
-        .iter()
-        .chain(&plan.retracted)
-        .copied()
-        .collect();
-    after_change(inner, gone).await;
-    {
-        let mut st = state(inner);
-        if journal_pending {
-            st.journal_pending = true;
-            st.recheck = true;
-        }
-    }
-    schedule_backups(inner);
-    let turns: BTreeSet<Id> = plan
-        .redacted_turns
-        .iter()
-        .chain(&plan.hidden_turns)
-        .copied()
-        .collect();
-    Executed::Done {
-        directive: plan.directive,
-        turns: turns.into_iter().collect(),
-        journal_pending,
     }
 }
 
@@ -704,25 +615,41 @@ fn recopy_backups(inner: &Inner) -> Result<Recopied, String> {
                 complete: true,
             });
         }
-        // 鍵が使えなければ、鍵の要らない判定 (伏せ字・ID・出典の改訂の番号) だけで写し、job は残す
-        // (印に当たる事実は、鍵が使えるようになってから除く、03 §3.1.1)。
-        RecopyRules::load(&r, inner.facts_key.key().cloned(), jobs)?
+        // 鍵が使えなければ、鍵の要らない判定 (伏せ字・ID・出典の改訂の番号・記録した値の鍵) だけで写し、job は残す
+        // (照合の鍵で当たる訂正と写しの台帳は、鍵が使えるようになってから除く、03 §3.1.1)。
+        RecopyRules::load(&r, inner.facts_key.key().cloned(), inner.language, jobs)?
     };
     if !crate::enough_space(inner) {
         return Err("not enough free space to rewrite backups".into());
     }
     let marker = redaction_marker(inner.language.as_str());
     let drop = |e: &Envelope, v: &RecopyView<'_>| rules.drops(e, v);
+    // v0.5 の根: 写しの台帳を、生きている DB のすべての忘れるの指示で掃除する (03 §7.3)。
+    let rewrite = |e: &Envelope, _: &RecopyView<'_>| {
+        if e.kind == evorag_memory::KIND_PROPOSAL {
+            // 試験の観測の点: 写しの中の台帳を掃除している途中。
+            inner.points.mark("backup_rewrite_scrub");
+        }
+        rules.ledger_scrub.as_ref().and_then(|s| s.rewrite(e))
+    };
     let plan = ForgetRecopy {
         remove: rules.remove.clone(),
         turns: rules.turns.clone(),
         drop_turns: rules.drop_turns.clone(),
         marker: marker.into(),
-        candidates: rules.candidates.clone(),
+        candidates: Vec::new(),
         scan_from: rules.scan_from,
         drop: &drop,
+        rewrite: rules.ledger_scrub.is_some().then_some(&rewrite),
+        drop_quarantined: if rules.v05 {
+            std::iter::once(evorag_memory::KIND_PROPOSAL.to_owned()).collect()
+        } else {
+            BTreeSet::new()
+        },
     };
+    // 試験の観測の点: 退避を 1 つ写すたびの前 (2 回目は 1 つ目を写した後)。
     let stop = || {
+        inner.points.mark("backup_rewrite_next");
         inner
             .shutting_down
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -747,10 +674,38 @@ fn recopy_backups(inner: &Inner) -> Result<Recopied, String> {
             complete: false,
         });
     }
+    if rules.v05 && rules.ledger_scrub.is_none() {
+        tracing::warn!(
+            "the directives could not be read; the forget backup jobs are kept until the ledgers in backups can be scrubbed"
+        );
+        return Ok(Recopied {
+            jobs: Vec::new(),
+            complete: false,
+        });
+    }
     Ok(Recopied {
         complete: rules.kept.is_empty(),
         jobs: rules.jobs,
     })
+}
+
+/// v0.4 の事実 `b` (共有の退避の置き場所に残った v0.4 の退避の写しの中のもの) が、忘れるの指示の `vks` に当たるか
+/// (03 §7.3)。記録した値の鍵 (`vk`) か、値から `key` で求めた照合の鍵が `vks` にあれば当たる (印は見ない。v0.5 の
+/// 指示は v0.4 の印を持たないため)。`Retracted` の事実 (値を持たない) は当たらない。鍵が無く、記録した値の鍵が当たらず、
+/// 値の文字列を持つ事実は、照合の鍵で当たるかを確かめられないので `None`。退避の写し直し ([`RecopyRules::drops`]) と
+/// `doctor --deep` の退避の走査が同じ判定を使う。
+pub(crate) fn fact_forgotten(
+    b: &FactBody,
+    key: Option<&ForgetKey>,
+    vks: &BTreeSet<ValueKey>,
+) -> Option<bool> {
+    if b.value_keys(key).iter().any(|v| vks.contains(v)) {
+        return Some(true);
+    }
+    if key.is_none() && b.holds_value() {
+        return None;
+    }
+    Some(false)
 }
 
 /// 伏せ字にしないで忘れた指示 1 つの、写しで除くノートと訂正の材料。
@@ -769,39 +724,62 @@ struct RecopyRules {
     jobs: Vec<Id>,
     /// 指示を読めないので残す job (写しは、読める材料の分だけ行う)。
     kept: Vec<Id>,
-    /// 再び覚えない印の鍵。無ければ、印に当たる事実を判定しない。
+    /// 忘れるの鍵。無ければ、job を残す (訂正は記録した値の鍵だけで比べる)。
     key: Option<evorag_memory::ForgetKey>,
+    /// v0.5 の根か (写しの台帳を掃除する)。
+    v05: bool,
+    /// 写しの台帳を掃除する材料 (v0.5 の根で、鍵と指示を読めたとき)。
+    ledger_scrub: Option<crate::ledgers::backup::BackupScrub>,
     remove: BTreeSet<Id>,
     turns: BTreeMap<Id, Vec<Redaction>>,
     /// 指示の記録が形として正しくない伏せ字のターン (写しから記録だけを除く)。
     drop_turns: BTreeSet<Id>,
-    candidates: Vec<LookupProbe>,
-    /// この ID 以上の記録を持つ退避は飛ばさない (副索引で引けない訂正・ノートと、照合の鍵だけで印に当たる事実を
-    /// 除きうるため。値を忘れた指示の job では最小の ID にして、記録のある退避をすべて調べる)。
+    /// この ID 以上の記録を持つ退避は飛ばさない (副索引で引けない訂正・ノートを除きうるため。値を忘れた指示の job
+    /// では最小の ID にして、記録のある退避をすべて調べる)。
     scan_from: Option<Id>,
-    dirs: Directives,
     /// すべての忘れるの指示の `vks`。
     vks: BTreeSet<ValueKey>,
     /// 伏せ字にするターンのセッション (出典の改訂の番号を持たない古いノートを除く)。
     sessions: BTreeSet<Id>,
     unredacted: Vec<Unredacted>,
+    /// v0.4 の記録 (事実・訂正・ノート) を除いてよい退避の根の ID: この根の `data_root.id` と、`import.source` の
+    /// 取り込み元の古い根の ID (読めたものだけ)。
+    v04_owners: BTreeSet<String>,
 }
 
 impl RecopyRules {
     fn load(
         r: &ReadTxn<'_>,
         key: Option<evorag_memory::ForgetKey>,
+        lang: evorag_types::PromptLanguage,
         jobs: Vec<(Id, JobBody)>,
     ) -> Result<Self, String> {
+        // v0.4 の根の `fact_directive` と、v0.5 の根の `directive` の忘れるの指示 (04 §7.2、03 §7.3)。v0.5 の根では、
+        // 退避の写しの中の台帳も、生きている DB のすべての忘れるの指示で掃除する (`ledgers/backup.rs`)。
+        let v05 = r.is_v05_root();
+        // 共有の退避の置き場所には、ほかの根の退避もある (03 §7.1)。v0.4 の記録を除くのは、この根と取り込み元の
+        // 古い根の退避だけにする (無関係の根の同じ値の記録を消さない、P1)。
+        let v04_owners: BTreeSet<String> = [
+            r.meta(meta::DATA_ROOT_ID).map_err(|e| e.to_string())?,
+            r.meta(meta::IMPORT_SOURCE)
+                .map_err(|e| e.to_string())?
+                .and_then(|s| evorag_store::reset::ImportSource::parse(&s))
+                .map(|s| s.data_root_id),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let ledger_scrub = if v05 {
+            key.clone()
+                .and_then(|k| crate::ledgers::backup::BackupScrub::load(r, lang, k))
+        } else {
+            None
+        };
         let mut bodies: Vec<(Id, FactDirectiveBody)> = Vec::new();
-        r.for_each(KIND_FACT_DIRECTIVE, |x| {
-            if let Read::Ok(e) = x
-                && let Ok(b) = e.body_as::<FactDirectiveBody>()
-                && b.op == OP_FORGET
-            {
-                bodies.push((e.id, b));
+        evorag_memory::for_each_forget_body(r, |id, b| {
+            if b.op == OP_FORGET {
+                bodies.push((id, b));
             }
-            true
         })
         .map_err(|e| e.to_string())?;
         let forgets = TurnForgets::from_directives(bodies.clone());
@@ -838,11 +816,11 @@ impl RecopyRules {
                 }
             }
         }
-        // 訂正とノートは副索引で引けないので、job の指示より後の記録を持つ退避は飛ばさない。
+        // 訂正・ノート・v0.4 の退避の事実は副索引で引けないので、job の指示より後の記録を持つ退避は飛ばさない。
         let scan_from = directives.iter().copied().min();
-        // 事実は照合の鍵 (04 §5.6) でも印に当たる (「7月22日」を忘れたときの「7 月 22 日」)。照合の鍵で当たる事実の
-        // 値の鍵は `vks` に無く、副索引 (`candidates`) では引けないので、値を忘れた指示の job があれば、記録のある
-        // 退避は飛ばさずにすべて調べる (安全の側。変えるものが無ければ書き直さない)。
+        // 訂正と v0.4 の退避の事実は照合の鍵 (04 §5.6) でも忘れた値に当たる (「7月22日」を忘れたときの「7 月 22 日」)。
+        // 照合の鍵は副索引では引けないので、値を忘れた指示の job があれば、記録のある退避は飛ばさずにすべて調べる
+        // (安全の側。変えるものが無ければ書き直さない)。
         let forgets_values = bodies
             .iter()
             .any(|(id, b)| directives.contains(id) && !b.vks.is_empty());
@@ -865,14 +843,6 @@ impl RecopyRules {
         let vks: BTreeSet<ValueKey> = bodies
             .iter()
             .flat_map(|(_, b)| b.vks.iter().filter_map(|h| ValueKey::from_hex(h)))
-            .collect();
-        let candidates = vks
-            .iter()
-            .map(|vk| LookupProbe {
-                kind: KIND_FACT.into(),
-                field: FACT_VK_LOOKUP.into(),
-                value: OwnedPart::Str(vk.to_hex()),
-            })
             .collect();
         let unredacted = bodies
             .iter()
@@ -899,15 +869,16 @@ impl RecopyRules {
             jobs: ok_jobs.into_iter().map(|(id, _)| *id).collect(),
             kept: kept.into_iter().map(|(id, _)| *id).collect(),
             key,
+            v05,
+            ledger_scrub,
             remove,
             turns,
             drop_turns,
-            candidates,
             scan_from,
-            dirs: load_directives(r).map_err(|e| e.to_string())?,
             vks,
             sessions,
             unredacted,
+            v04_owners,
         })
     }
 
@@ -919,30 +890,21 @@ impl RecopyRules {
             None => false,
         };
         match e.kind.as_str() {
-            // 印 (印を解く指示の相手でない指示のもの) に当たる事実。取り消さずに消す (04 §7.5)。
-            // 鍵が無ければ判定しない (job を残し、鍵が使えるようになってから除く)。
-            KIND_FACT => {
-                let Some(key) = &self.key else {
-                    return false;
-                };
-                // 値の鍵の印と照合の鍵の印の両方で引く (当て直しの取り消しと同じ、04 §7.2)。
-                e.body_as::<FactBody>().is_ok_and(|b| {
-                    b.state != "retracted"
-                        && b.vk
-                            .as_deref()
-                            .and_then(ValueKey::from_hex)
-                            .into_iter()
-                            .chain(b.value.as_deref().map(|v| loose_key(key, v)))
-                            .any(|vk| {
-                                self.dirs.is_blocked(&block_mark(
-                                    key,
-                                    &b.subject,
-                                    &b.attribute,
-                                    &vk,
-                                ))
-                            })
-                })
+            // v0.4 の記録は、この根か取り込み元の古い根の退避でだけ除く。ほかの根の退避と、`data_root.id` を読めない
+            // 退避 (どの根のものか分からない) の記録は、同じ値・同じ ID でも消さない (P1。v0.5 の記録の除き方は変えない、
+            // 03 §7.3)。
+            KIND_FACT | KIND_CORRECTION | KIND_NOTE
+                if !view
+                    .root_id()
+                    .is_some_and(|id| self.v04_owners.contains(id)) =>
+            {
+                false
             }
+            // 忘れた値の事実 (共有の退避の置き場所に残った v0.4 の退避のもの、03 §7.1・§7.3)。値の鍵か、値から求めた
+            // 照合の鍵が `vks` に当たれば、印を見ずに除く (鍵が無ければ記録した値の鍵だけで比べ、job を残す)。
+            KIND_FACT => e
+                .body_as::<FactBody>()
+                .is_ok_and(|b| fact_forgotten(&b, self.key.as_ref(), &self.vks) == Some(true)),
             // 伏せ字にしたターンの訂正、忘れた値の訂正、伏せ字にしないで忘れた指示より前の対象のターンの訂正。
             KIND_CORRECTION => e.body_as::<CorrectionBody>().is_ok_and(|b| {
                 self.turns.contains_key(&b.turn)
@@ -969,6 +931,11 @@ impl RecopyRules {
             KIND_EMBEDDING => e
                 .body_as::<EmbeddingBody>()
                 .is_ok_and(|b| view.is_dropped(b.target)),
+            // 掃除できない台帳のうち、本体を生のまま走査して忘れた値に当たるもの (04 §7.2 の「掃除の補い」、v0.5 の根)。
+            evorag_memory::KIND_PROPOSAL => self
+                .ledger_scrub
+                .as_ref()
+                .is_some_and(|s| s.unscrubbable_hit(e)),
             KIND_NOTE => e.body_as::<NoteBody>().is_ok_and(|b| {
                 let recorded = |t: Id| b.src_revs.iter().find(|s| s.turn == t).map(|s| s.rev);
                 b.src_revs.iter().any(|s| stale(s.turn, s.rev))

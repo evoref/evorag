@@ -1,10 +1,13 @@
 //! 事実の想起の評価 (09 §5.2 の「事実の想起」、08 §2.4 の v0.3 の合格条件 (3))。`cargo xtask live-llm` で、
 //! `EVORAG_LIVE_LLM_URL` を置いたときだけ流す。
 //!
-//! - 事例は `tests/facts/recall-v0.3.toml` (埋め込んで読む)。1 件ずつ新しいデータ根を作り、以前のセッションの
+//! - 事例は `tests/facts/recall-v0.3.toml` (埋め込んで読む)。1 件ずつ新しい v0.5 の根を作り、以前のセッションの
 //!   会話を書き込みの入口で書く (応答は事例に書いた固定の文)。
-//! - コアを実際の llama-server で開き、sleep-time の手順 (点検・抽出・訂正の検証・事実の表。埋め込みと
-//!   リランカーを置けば埋め込みと較正も) が済むまで待ってから、新しいセッションで問う。
+//! - コアを実際の llama-server で開き、sleep-time の手順 (点検・区切りの呼び出し・導出・区切りと単位の鍵・
+//!   プロファイル。埋め込みとリランカーを置けば埋め込みと較正も) が済むまで待ってから、新しいセッションで問う。
+//! - 事実の一覧は、v0.5 の事実の一覧 (09 §5.3: 単位の一覧のうち辞書の属性の `world` の単位を、v0.4 の事実の一覧と
+//!   同じ `"<entity>/<属性>=<値> (<状態>, <時制>)"` の行にしたもの、`eval::fact_lines`)。結果の形は起点
+//!   (v0.4.0 のエンジン、`03ad9ac`) の `EVAL-facts.json` と同じ。起点との比べは `cargo xtask facts-compare`。
 //! - 判定は決定論 (LLM で判定しない): 答えを NFKC・小文字にして、期待する値をすべて含めば合格。答えの無い
 //!   問い (abstain) は、断った印 (`eval::judge::ABSTAIN_MARKERS`) があれば合格。
 //! - 合格の条件は、事実を答える事例 (abstain 以外) の 9 割以上 (20 件なら 18 件)。abstain は記録だけする。
@@ -16,6 +19,7 @@
 mod eval;
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,6 +35,9 @@ const CASES: &str = include_str!("../../../tests/facts/recall-v0.3.toml");
 /// 日本語の想起の評価の事例 (09 §5.2、v0.4。記録だけで合否には使わない)。
 const JA_FILE: &str = "tests/memory-eval/ja-v0.4.toml";
 const JA_CASES: &str = include_str!("../../../tests/memory-eval/ja-v0.4.toml");
+
+/// 結果に書く、事実の一覧の作り方 (09 §5.3)。
+const FACTS_LIST: &str = "v0.5 units list: dictionary-attribute world units as \"<entity>/<attribute>=<value> (<state>, <tense>)\" (the same lines as the v0.4 /memory fact list)";
 
 /// 裏の処理を待つ上限 (1 件あたり。初めの事例は点検と較正を含む)。
 const SETTLE: Duration = Duration::from_secs(900);
@@ -252,13 +259,35 @@ fn judge_case(case: &Case, answer: &str) -> Verdict {
     }
 }
 
-/// 1 件を流す。
+/// 1 件の流し方。
+#[derive(Debug, Clone, Copy)]
+struct RunOpts {
+    /// 入力が止まったことを知らせてから問う (05 §4.5)。
+    typing: bool,
+    /// 裏の処理を待つ上限。
+    settle: Duration,
+    /// 答えを待つ上限。
+    answer: Duration,
+}
+
+impl RunOpts {
+    fn live(typing: bool) -> Self {
+        Self {
+            typing,
+            settle: SETTLE,
+            answer: ANSWER,
+        }
+    }
+}
+
+/// 1 件を流す: 新しい v0.5 の根を作って以前の会話を書き、裏の処理が済むまで待って事実の一覧を読み、新しい
+/// セッションで問う。結果の行 (`EVAL-facts.json` の `cases` の 1 つ) を返す。
 async fn run_case(
     case: &Case,
-    servers: &Servers,
+    config: &eval::ConfigFn<'_>,
     checks: &mut Checks,
     chat: &Arc<dyn evorag_llm::LlmClient>,
-    typing: bool,
+    opts: RunOpts,
 ) -> serde_json::Value {
     let started = Instant::now();
     let dir = TempDir::new("live-facts");
@@ -269,22 +298,20 @@ async fn run_case(
     eval::write_sessions(dir.path(), &clock, &sessions);
     checks.seed(dir.path());
     let system: Arc<dyn Clock> = Arc::new(SystemClock);
-    let (core, mut rx, _) = Core::start(
-        eval::config(dir.path(), case.lang.prompt(), servers, system),
-        chat.clone(),
-    )
-    .await
-    .expect("the core starts against the live llama-server");
+    let (core, mut rx, _) =
+        Core::start(config(dir.path(), case.lang.prompt(), system), chat.clone())
+            .await
+            .expect("the core starts against the llama-server");
     core.settle().await;
-    let settled = eval::settle(&core, SETTLE).await;
+    let settled = eval::settle(&core, opts.settle).await;
     checks.capture(&core);
     let facts = eval::facts(&core, &mut rx).await;
-    let turn = if typing {
-        eval::ask_timed(&core, &mut rx, &case.question, ANSWER, true)
+    let turn = if opts.typing {
+        eval::ask_timed(&core, &mut rx, &case.question, opts.answer, true)
             .await
             .map(|t| t.turn)
     } else {
-        eval::ask_in_new_session(&core, &mut rx, &case.question, ANSWER).await
+        eval::ask_in_new_session(&core, &mut rx, &case.question, opts.answer).await
     };
     core.shutdown().await;
     let (answer, sources) = turn.map_or_else(|| (String::new(), 0), |t| (t.text, t.sources));
@@ -317,12 +344,64 @@ async fn run_case(
         "missing": verdict.missing,
         "sources": sources,
         "facts": facts,
+        // 誤った事実の率 (09 §5.3) の分母と、誤った Live の行の数え (`cargo xtask facts-compare`)。
+        "facts_forbid": case.facts_forbid,
         "facts_checked": facts_verdict.is_some(),
         "facts_correct": facts_verdict.as_ref().map(FactsVerdict::correct),
         "facts_missing": facts_verdict.as_ref().map(|f| f.missing.clone()),
         "facts_live_forbidden": facts_verdict.as_ref().map(|f| f.live_forbidden.clone()),
         "settled": settled,
         "seconds": started.elapsed().as_secs_f64(),
+    })
+}
+
+/// `EVAL-facts.json` の全体 (09 §5.2 の「結果」)。`results` は [`run_case`] の行。起点 (`03ad9ac`) の形の項目に、
+/// データ根の形式 (`root_format`) と事実の一覧の作り方 (`facts_list`) を足す。
+fn eval_facts_json(
+    results: Vec<serde_json::Value>,
+    setup: &str,
+    models: serde_json::Value,
+    partial: bool,
+) -> serde_json::Value {
+    let count = |abstain: bool, passed: bool| {
+        results
+            .iter()
+            .filter(|r| (r["kind"] == "abstain") == abstain && (!passed || r["passed"] == true))
+            .count()
+    };
+    let (facts_n, facts_ok) = (count(false, false), count(false, true));
+    let (abstain_n, abstain_ok) = (count(true, false), count(true, true));
+    let need = needed(facts_n);
+    // 事実の正しさ (合否には使わない、09 §5.2)。
+    let checked = results
+        .iter()
+        .filter(|r| r["facts_checked"] == true)
+        .count();
+    let wrong = results
+        .iter()
+        .filter(|r| r["facts_correct"] == false)
+        .count();
+    serde_json::json!({
+        "id": "EVAL-facts",
+        "evorag": env!("CARGO_PKG_VERSION"),
+        "date": eval::today(),
+        "root_format": eval::ROOT_FORMAT_NAME,
+        "facts_list": FACTS_LIST,
+        "cases_file": CASE_FILE,
+        "setup": setup,
+        "models": models,
+        "judge": "answer contains every expected value after NFKC + lowercase (abstain: contains an abstention marker)",
+        "fact_cases": facts_n,
+        "fact_passed": facts_ok,
+        "fact_needed": need,
+        "abstain_cases": abstain_n,
+        "abstain_passed": abstain_ok,
+        "facts_judge": "facts_expect lines are in the fact list and no facts_forbid pair is Live (after the same normalization); not part of the gate",
+        "facts_checked_cases": checked,
+        "facts_correct": checked - wrong,
+        "partial": partial,
+        "passed": facts_ok >= need,
+        "cases": results,
     })
 }
 
@@ -347,60 +426,38 @@ async fn live_facts_are_recalled_in_a_new_session() {
     let models = eval::models(&servers).await;
     let mut checks = Checks::default();
     let mut results = Vec::new();
+    let config = |root: &Path, lang, clock| eval::config(root, lang, &servers, clock);
     for c in &cases {
-        results.push(run_case(c, &servers, &mut checks, &chat, false).await);
+        results.push(run_case(c, &config, &mut checks, &chat, RunOpts::live(false)).await);
     }
-    let count = |abstain: bool, passed: bool| {
-        results
-            .iter()
-            .filter(|r| (r["kind"] == "abstain") == abstain && (!passed || r["passed"] == true))
-            .count()
-    };
-    let (facts_n, facts_ok) = (count(false, false), count(false, true));
-    let (abstain_n, abstain_ok) = (count(true, false), count(true, true));
-    let need = needed(facts_n);
-    let failed: Vec<&str> = results
-        .iter()
+    let v = eval_facts_json(results, servers.setup(), models, only.is_some());
+    let (facts_n, facts_ok, need) = (
+        v["fact_cases"].as_u64().unwrap_or(0),
+        v["fact_passed"].as_u64().unwrap_or(0),
+        v["fact_needed"].as_u64().unwrap_or(0),
+    );
+    let failed: Vec<&str> = v["cases"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter(|r| r["passed"] == false)
         .filter_map(|r| r["id"].as_str())
         .collect();
-    // 事実の正しさ (合否には使わない、09 §5.2)。
-    let checked = results
-        .iter()
-        .filter(|r| r["facts_checked"] == true)
-        .count();
-    let wrong_facts: Vec<&str> = results
-        .iter()
+    let wrong_facts: Vec<&str> = v["cases"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter(|r| r["facts_correct"] == false)
         .filter_map(|r| r["id"].as_str())
         .collect();
-    let facts_correct = checked - wrong_facts.len();
     println!(
-        "live facts: {facts_ok}/{facts_n} facts recalled (need {need}); abstained on {abstain_ok}/{abstain_n}; failed {failed:?}"
+        "live facts: {facts_ok}/{facts_n} facts recalled (need {need}); abstained on {}/{}; failed {failed:?}",
+        v["abstain_passed"], v["abstain_cases"]
     );
     println!(
-        "live facts: stored facts correct in {facts_correct}/{checked} cases; wrong {wrong_facts:?}"
+        "live facts: stored facts correct in {}/{} cases; wrong {wrong_facts:?}",
+        v["facts_correct"], v["facts_checked_cases"]
     );
-    let v = serde_json::json!({
-        "id": "EVAL-facts",
-        "evorag": env!("CARGO_PKG_VERSION"),
-        "date": eval::today(),
-        "cases_file": CASE_FILE,
-        "setup": servers.setup(),
-        "models": models,
-        "judge": "answer contains every expected value after NFKC + lowercase (abstain: contains an abstention marker)",
-        "fact_cases": facts_n,
-        "fact_passed": facts_ok,
-        "fact_needed": need,
-        "abstain_cases": abstain_n,
-        "abstain_passed": abstain_ok,
-        "facts_judge": "facts_expect lines are in the fact list and no facts_forbid pair is Live (after the same normalization); not part of the gate",
-        "facts_checked_cases": checked,
-        "facts_correct": facts_correct,
-        "partial": only.is_some(),
-        "passed": facts_ok >= need,
-        "cases": results,
-    });
     eval::write_json(&eval::out_dir().join("EVAL-facts.json"), &v);
     if only.is_some() {
         println!("live facts: partial run (EVORAG_LIVE_FACTS_ONLY); the gate is not judged");
@@ -426,10 +483,9 @@ async fn live_japanese_recall_is_recorded() {
     let models = eval::models(&servers).await;
     let mut checks = Checks::default();
     let mut results = Vec::new();
+    let config = |root: &Path, lang, clock| eval::config(root, lang, &servers, clock);
     for c in &ja_cases() {
-        let mut cfg_checks = std::mem::take(&mut checks);
-        results.push(run_case(c, &servers, &mut cfg_checks, &chat, true).await);
-        checks = cfg_checks;
+        results.push(run_case(c, &config, &mut checks, &chat, RunOpts::live(true)).await);
     }
     let passed = results.iter().filter(|r| r["passed"] == true).count();
     let mut per: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
@@ -444,6 +500,7 @@ async fn live_japanese_recall_is_recorded() {
         "id": "EVAL-ja",
         "evorag": env!("CARGO_PKG_VERSION"),
         "date": eval::today(),
+        "root_format": eval::ROOT_FORMAT_NAME,
         "cases_file": JA_FILE,
         "setup": servers.setup(),
         "models": models,
@@ -586,7 +643,7 @@ fn the_fact_cases_are_well_formed() {
         if c.kind == Kind::Correction {
             assert!(
                 said.iter()
-                    .any(|t| evorag_memory::find_correction("chat", t).is_some()),
+                    .any(|t| evorag_memory::corrections::find_holes("chat", t).is_some()),
                 "{}: no utterance matches a correction pattern",
                 c.id
             );
@@ -804,5 +861,237 @@ async fn live_facts_appear_without_a_thinking_off_setting() {
             .iter()
             .any(|f| f.contains("residence") && f.contains("仙台")),
         "the residence fact appears: {facts:?}"
+    );
+}
+
+/// v0.5 の事実の一覧の行 (09 §5.3): 辞書の属性の `world` の単位だけを、v0.4 の事実の一覧と同じ
+/// `"<entity>/<属性>=<値> (<状態>, <時制>)"` の行にする。自由記述の属性と出来事は入れず、今の値の消えた属性と
+/// 指示だけが残る属性は状態の無い行にする。
+///
+/// verifies: 09 §5.3 (EVAL-facts の「v0.5 の事実の一覧」)
+#[test]
+fn v05_fact_lines_take_dictionary_world_units_in_the_v04_form() {
+    use evorag_types::api::{
+        FactGroupKey, FactStatus, FactSubject, FactTense, OldRootState, UnitAspect, UnitGroup,
+        UnitLayer, UnitList, UnitRef, UnitRow, UnitsNote,
+    };
+    let value =
+        |layer, entity: &FactSubject, aspect: &UnitAspect, v: &str, state, tense| UnitRow::Value {
+            key: UnitRef {
+                unit: evorag_types::Id::from_bytes([1; 16]),
+                layer,
+                entity: entity.clone(),
+                aspect: aspect.clone(),
+                vk: "0".repeat(64),
+                state,
+                tense,
+            },
+            value: v.into(),
+            when: None,
+            private: None,
+        };
+    let group = |layer, entity: &FactSubject, aspect: &UnitAspect, rows| UnitGroup {
+        layer,
+        entity: entity.clone(),
+        aspect: aspect.clone(),
+        multi: false,
+        rows,
+        history: 1,
+        private_history: Vec::new(),
+    };
+    let me = FactSubject::User;
+    let sister = FactSubject::Named("妹".into());
+    let residence = UnitAspect::Dict("residence".into());
+    let occupation = UnitAspect::Dict("occupation".into());
+    let free = UnitAspect::Free("好きな季節".into());
+    let event = UnitAspect::Dict("event".into());
+    let key = |attribute: &str| FactGroupKey {
+        subject: FactSubject::User,
+        attribute: attribute.into(),
+    };
+    let list = UnitList {
+        groups: vec![
+            group(
+                UnitLayer::World,
+                &me,
+                &residence,
+                vec![
+                    value(
+                        UnitLayer::World,
+                        &me,
+                        &residence,
+                        "福岡",
+                        Some(FactStatus::Live),
+                        FactTense::Current,
+                    ),
+                    value(
+                        UnitLayer::World,
+                        &me,
+                        &residence,
+                        "札幌",
+                        Some(FactStatus::Contested),
+                        FactTense::Planned,
+                    ),
+                ],
+            ),
+            group(
+                UnitLayer::World,
+                &sister,
+                &occupation,
+                vec![value(
+                    UnitLayer::World,
+                    &sister,
+                    &occupation,
+                    "看護師",
+                    Some(FactStatus::Live),
+                    FactTense::Past,
+                )],
+            ),
+            group(
+                UnitLayer::World,
+                &me,
+                &UnitAspect::Dict("hobby".into()),
+                vec![UnitRow::Vacant {
+                    group: key("hobby"),
+                }],
+            ),
+            group(
+                UnitLayer::World,
+                &me,
+                &UnitAspect::Dict("pet".into()),
+                vec![UnitRow::RuleOnly {
+                    group: key("pet"),
+                    directives: Vec::new(),
+                }],
+            ),
+            // 自由記述の属性と出来事は、事実の一覧に入れない。
+            group(
+                UnitLayer::World,
+                &me,
+                &free,
+                vec![value(
+                    UnitLayer::World,
+                    &me,
+                    &free,
+                    "秋",
+                    Some(FactStatus::Live),
+                    FactTense::Current,
+                )],
+            ),
+            group(
+                UnitLayer::Episode,
+                &me,
+                &event,
+                vec![value(
+                    UnitLayer::Episode,
+                    &me,
+                    &event,
+                    "金沢へ一人旅",
+                    None,
+                    FactTense::Planned,
+                )],
+            ),
+        ],
+        notes: vec![UnitsNote::Deriving],
+        pending_segments: 0,
+        old_root: OldRootState::NotImported,
+        unmatched_imported_privates: 0,
+    };
+    let lines = eval::fact_lines(&list);
+    assert_eq!(
+        lines,
+        [
+            "self/residence=福岡 (Live, Current)",
+            "self/residence=札幌 (Contested, Planned)",
+            "妹/occupation=看護師 (Live, Past)",
+            "self/hobby=(vacant)",
+            "self/pet=(private rule only)",
+        ]
+    );
+    // 行は事実の判定 (09 §5.2) の書式に合う。状態の無い行は判定に入らない。
+    assert_eq!(
+        fact_line(&lines[0]),
+        Some(("self/residence=福岡", "Live", "Current"))
+    );
+    assert_eq!(fact_line(&lines[3]), None);
+}
+
+/// 評価の台が、v0.5 の根で 1 つの事例を流す (サーバなし。llama-server は記録の再生で置き換える): 書き込みの入口で
+/// 書いた会話から、区切りの呼び出しと導出で単位ができ、v0.5 の事実の一覧の行になり、事実の判定と答えの判定を経て、
+/// 起点 (`docs/perf/0.4.0/EVAL-facts.json`) と同じ項目の結果になる。
+///
+/// verifies: 09 §5.3 (EVAL-facts を v0.5 の根で流す), 09 §5.2 (事実の想起の流し方・結果)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fact_case_runs_on_a_v05_root_with_a_replayed_server() {
+    let case: Case = toml::from_str::<CaseFile>(
+        r#"
+[[case]]
+id = "T01"
+kind = "fact"
+attributes = ["residence"]
+sessions = [["U: 私は仙台に住んでいます。", "A: 仙台はいい街ですね。"]]
+question = "私が住んでいる街はどこ？"
+expect = ["仙台"]
+facts_expect = ["self/residence=仙台 (Live, Current)"]
+facts_forbid = ["self/residence=東京"]
+"#,
+    )
+    .expect("a case")
+    .case
+    .remove(0);
+    let b2 = r#"{"keys": ["仙台の暮らし"], "units": [{"s": 1, "l": "world", "e": "self", "a": "residence", "v": "仙台", "m": "fact", "tn": "current", "old": "", "when": ""}], "corrections": []}"#;
+    let fake = Arc::new(eval::FakeServer::new(b2, "仙台にお住まいです。"));
+    let chat: Arc<dyn evorag_llm::LlmClient> = fake.clone();
+    // 点検を済ませた根にする (点検の要求を再生に出さない)。
+    let mut checks = Checks::default();
+    checks.add_probe(eval::FakeServer::probe());
+    let opts = RunOpts {
+        typing: false,
+        settle: Duration::from_secs(60),
+        answer: Duration::from_secs(60),
+    };
+    let row = run_case(&case, &eval::FakeServer::config, &mut checks, &chat, opts).await;
+    let (b2_calls, _) = fake.calls();
+    assert!(b2_calls >= 1, "the segment was called: {row}");
+    assert_eq!(
+        row["facts"],
+        serde_json::json!(["self/residence=仙台 (Live, Current)"]),
+        "{row}"
+    );
+    assert_eq!(row["passed"], true, "{row}");
+    assert_eq!(row["facts_correct"], true, "{row}");
+    assert_eq!(row["facts_live_forbidden"], serde_json::json!([]));
+    assert_eq!(
+        row["facts_forbid"],
+        serde_json::json!(["self/residence=東京"])
+    );
+    assert_eq!(row["settled"], true);
+
+    // 全体の形は起点の EVAL-facts.json と同じ項目を持つ (足した項目だけが増える)。
+    let v = eval_facts_json(vec![row], "chat", serde_json::json!({}), true);
+    let base: serde_json::Value =
+        serde_json::from_str(include_str!("../../../docs/perf/0.4.0/EVAL-facts.json"))
+            .expect("the v0.4.0 results");
+    let keys = |o: &serde_json::Value| -> BTreeSet<String> {
+        o.as_object().expect("an object").keys().cloned().collect()
+    };
+    let added = |a: &serde_json::Value, b: &serde_json::Value| -> Vec<String> {
+        keys(a).difference(&keys(b)).cloned().collect()
+    };
+    assert_eq!(added(&v, &base), ["facts_list", "root_format"]);
+    assert!(added(&base, &v).is_empty(), "{:?}", added(&base, &v));
+    assert_eq!(added(&v["cases"][0], &base["cases"][0]), ["facts_forbid"]);
+    assert!(added(&base["cases"][0], &v["cases"][0]).is_empty());
+    assert_eq!(v["root_format"], "0.5");
+    assert_eq!(
+        (v["fact_cases"].as_u64(), v["fact_passed"].as_u64()),
+        (Some(1), Some(1))
+    );
+    assert_eq!(
+        (
+            v["facts_checked_cases"].as_u64(),
+            v["facts_correct"].as_u64()
+        ),
+        (Some(1), Some(1))
     );
 }

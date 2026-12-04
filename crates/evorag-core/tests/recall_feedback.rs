@@ -66,6 +66,7 @@ fn rr_key() -> String {
 fn config(root: &Path, seed: u64) -> CoreConfig {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_650_000_000)));
     CoreConfig {
+        root_format: evorag_core::RootFormat::V05,
         data_root: root.to_path_buf(),
         config_file: None,
         evorag_version: "0.0.6".into(),
@@ -81,6 +82,7 @@ fn config(root: &Path, seed: u64) -> CoreConfig {
         ignored_config: Vec::new(),
         embed: None,
         rerank: Some(reranker() as Arc<dyn LlmClient>),
+        memory: Default::default(),
         aux_request_extra: Default::default(),
         probe_models: false,
         sleep: evorag_core::SleepConfig::immediate(),
@@ -100,6 +102,7 @@ fn prepare(root: &Path) {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_640_000_000)));
     let m = DataRootModels::open(
         root,
+        evorag_core::RootFormat::V05,
         "0.0.6",
         clock.clone(),
         Arc::new(UuidV7Gen::with_seed(clock, 3)),
@@ -158,20 +161,26 @@ async fn finished(core: &Core, rx: &mut UnboundedReceiver<Event>) -> TurnView {
 }
 
 async fn say(core: &Core, rx: &mut UnboundedReceiver<Event>, text: &str) -> TurnView {
-    core.command(Command::Send { text: text.into() });
+    core.command(Command::Send {
+        text: text.into(),
+        long_inputs: Vec::new(),
+    });
     finished(core, rx).await
 }
 
 fn open_store(root: &Path) -> evorag_store::Store {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
-    evorag_store::Store::open(evorag_store::OpenOptions {
-        data_root: root.to_path_buf(),
-        evorag_version: "0.0.6".into(),
-        kinds: evorag_memory::kinds(),
-        clock: clock.clone(),
-        ids: Arc::new(UuidV7Gen::with_seed(clock, 1)),
-        config_file: None,
-    })
+    evorag_store::Store::open_with(
+        evorag_store::OpenOptions {
+            data_root: root.to_path_buf(),
+            evorag_version: "0.0.6".into(),
+            kinds: evorag_memory::kinds_v05(),
+            clock: clock.clone(),
+            ids: Arc::new(UuidV7Gen::with_seed(clock, 1)),
+            config_file: None,
+        },
+        evorag_store::migrate::FormatPlan::v05(),
+    )
     .unwrap()
     .0
 }

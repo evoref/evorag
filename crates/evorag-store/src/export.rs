@@ -2,7 +2,9 @@
 //!
 //! - `<出力先>/<kind>.jsonl`。先頭の行は形式名 `evorag-export` と形式の版、以降の行は封筒
 //!   (`body` は JSON に写す。JSON にそのまま写せない値は `{"$cbor": …}`)。
-//! - 含めないもの: `quarantine` の記録、呼ぶ側が挙げた作り直せる種類 (点検の結果など、03 §11)、
+//! - 含めないもの: `quarantine` の記録、導き直せる派生 ([`crate::backup::UNCOPIED_KINDS`]。v0.5 の単位と、
+//!   [`crate::backup::UNCOPIED_EMBEDDING_UNITS`] の単位の鍵の埋め込み)、
+//!   呼ぶ側が挙げた作り直せる種類 (点検の結果など、03 §11)、
 //!   [`ExportChecks::include`] が外した記録 (出典の無い派生の記録など)、DB の外にある索引。読めない記録は数えて
 //!   飛ばす。
 //! - 断るとき: 取り込んでいないジャーナルの行があるとき ([`ExportError::PendingJournal`])、当て直しの済んで
@@ -13,16 +15,16 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::ops::Bound;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use evorag_types::Id;
 use redb::{ReadOnlyDatabase, ReadableDatabase, ReadableTable};
 
 use crate::envelope::Envelope;
 use crate::fsutil;
-use crate::journal;
+use crate::journal::{self, JOURNAL_DIR};
 use crate::key::{self, KeyBuf};
-use crate::lock::DataRootLock;
+use crate::lock::{DataRootLock, LOCK_FILE};
 use crate::meta;
 use crate::store::{
     DB_FILE, KIND_QUARANTINE, OpenError, RECORDS, Read, classify, read_meta_db_any, record_key,
@@ -154,6 +156,9 @@ pub enum ExportError {
     Open(#[from] OpenError),
     #[error("{0} is not empty")]
     NotEmpty(PathBuf),
+    /// 出力先がデータ根 `root` の中にある (`reset` や古い根の処分で一緒に消えるため、03 §11)。
+    #[error("{} is inside the data root {}", out.display(), root.display())]
+    InsideDataRoot { out: PathBuf, root: PathBuf },
     /// ジャーナルに、まだ DB に取り込んでいない行がある (evorag を一度起動すると取り込む、03 §11)。
     #[error("the journal has {lines} line(s) not yet in the database")]
     PendingJournal { lines: usize },
@@ -183,10 +188,43 @@ fn file_name(kind: &str) -> String {
     format!("{s}.jsonl")
 }
 
+/// 出力先 `out` (かその祖先) のうち、書き出す根 `root` かほかのデータ根であるフォルダ。リンクを解いた実際のパスで見る。
+///
+/// # Errors
+/// 実際のパスを調べられないとき (無いフォルダは、ある祖先から見る)。
+fn data_root_around(root: &Path, out: &Path) -> io::Result<Option<PathBuf>> {
+    let out = std::path::absolute(out)?;
+    let mut at = out.as_path();
+    let real = loop {
+        match std::fs::canonicalize(at) {
+            Ok(p) => break p,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                at = at.parent().ok_or(e)?;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    // まだ無いフォルダの後ろの `..` は、作るとデータ根の中へ戻りうる。
+    if out
+        .strip_prefix(at)
+        .is_ok_and(|rest| rest.components().any(|c| c == Component::ParentDir))
+    {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let root = std::fs::canonicalize(root)?;
+    let is_root = |p: &Path| {
+        p == root
+            || p.join(DB_FILE).is_file()
+            // DB の無い・壊れて移された根。
+            || (p.join(JOURNAL_DIR).is_dir() && p.join(LOCK_FILE).is_file())
+    };
+    Ok(real.ancestors().find(|p| is_root(p)).map(Path::to_path_buf))
+}
+
 /// データ根 `root` を `out` に書き出す。使っているプロセスがあれば断る。
 ///
 /// # Errors
-/// 使っているプロセスがあるとき、`out` が空でないとき、取り込んでいないジャーナルの行か当て直しの済んでいない
+/// 使っているプロセスがあるとき、`out` がデータ根の中にあるとき、`out` が空でないとき、取り込んでいないジャーナルの行か当て直しの済んでいない
 /// 忘れるがあるとき (どれも出力先に何も作らない)、読み書きに失敗したとき。
 pub fn export(
     root: &Path,
@@ -194,6 +232,14 @@ pub fn export(
     opts: &ExportOptions<'_>,
 ) -> Result<ExportReport, ExportError> {
     let _lock = DataRootLock::acquire_quiet(root).map_err(OpenError::from)?;
+    if root.exists()
+        && let Some(around) = data_root_around(root, out)?
+    {
+        return Err(ExportError::InsideDataRoot {
+            out: out.to_path_buf(),
+            root: around,
+        });
+    }
     if out.exists() && std::fs::read_dir(out)?.next().is_some() {
         return Err(ExportError::NotEmpty(out.to_path_buf()));
     }
@@ -203,12 +249,13 @@ pub fn export(
     } else {
         None
     };
-    let last_seq = database
+    let meta_map = database.as_ref().and_then(|d| read_meta_db_any(d).ok());
+    let last_seq = meta_map
         .as_ref()
-        .and_then(|d| read_meta_db_any(d).ok())
         .and_then(|m| m.get(meta::JOURNAL_LAST_SEQ)?.parse().ok())
         .unwrap_or(0);
-    let pending = journal::summarize(root, last_seq)?.pending;
+    let tail = journal::Tail::of(meta_map.as_ref());
+    let pending = journal::summarize(root, last_seq, tail)?.pending;
     if pending > 0 {
         return Err(ExportError::PendingJournal { lines: pending });
     }
@@ -247,7 +294,12 @@ fn write_records(
             report.skipped_corrupt += 1;
             continue;
         };
-        if kind == KIND_QUARANTINE || opts.exclude.contains(&kind.as_str()) {
+        // 導き直せる派生 (v0.5 の単位) は、呼ぶ側の指定に関わらず書かない (03 §11)。
+        if kind == KIND_QUARANTINE
+            || opts.exclude.contains(&kind.as_str())
+            || crate::backup::UNCOPIED_KINDS.contains(&kind.as_str())
+            || crate::backup::uncopied_embedding(&kind, k.value(), v.value())
+        {
             continue;
         }
         let env = match classify(&kind, id, k.value(), v.value()) {

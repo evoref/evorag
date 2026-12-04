@@ -6,13 +6,19 @@
 //! - 問いの組 (`EVORAG_LME_SET`): `dev` (既定。開発の組 `tests/longmemeval/subset-v0.3.toml`、調整に使う) か、
 //!   `holdout:<切片>` (保留の問い `tests/longmemeval/holdout-v0.4.toml`、判定にだけ使う)。封をした切片
 //!   (`opened` が空) は、取り込みだけ (`EVORAG_LME_INGEST_ONLY`) を許す。
-//! - 問いごとに新しいデータ根を作り、以前のセッションのターン (利用者と応答の両方、データのまま) を、各
-//!   セッションの日時で書き込みの入口から書く。コアは問いの日時の時計で開き、sleep-time の手順 (点検・抽出・
-//!   訂正の検証・事実の表。埋め込みとリランカーを置けば埋め込みと較正も) が済むまで待ち (上限は
-//!   `EVORAG_LME_SETTLE_SECS`)、いったん閉じる。開き直して、新しいセッションで、入力が止まったことを知らせて
-//!   (05 §4.5。`EVORAG_LME_TYPING=0` で省く) から問う。
+//! - 問いごとに新しい v0.5 の根を作り、以前のセッションのターン (利用者と応答の両方、データのまま) を、各
+//!   セッションの日時で書き込みの入口から書く。コアは問いの日時の時計で開き、sleep-time の手順 (点検・区切りの
+//!   呼び出し・導出・区切りと単位の鍵・プロファイル。埋め込みとリランカーを置けば埋め込みと較正も) が済むまで待ち
+//!   (上限は `EVORAG_LME_SETTLE_SECS`)、いったん閉じる。開き直して、新しいセッションで、入力が止まったことを
+//!   知らせて (05 §4.5。`EVORAG_LME_TYPING=0` で省く) から問う。
 //! - `EVORAG_LME_ROOTS` を置くと、閉じた時点のデータ根を問いごとに保存し、次からは取り込みを省いて使い回す
-//!   (取り込みの手順の版 `WRITE_PATH` とモデルが同じときだけ)。想起と文脈だけを変える比べ方で使う。
+//!   (取り込みの手順の版 `WRITE_PATH` とモデルが同じときだけ)。想起と文脈だけを変える比べ方で使う。v0.5 は
+//!   書き込みの経路を変えた版なので `WRITE_PATH` を 2 にし、v0.4 で保存したデータ根は使わずに取り込み直す
+//!   (09 §5.3)。
+//! - 根拠のターンの被覆率 (09 §5.3、記録だけ): 問いに答えさせる前のデータ根で、データの根拠の印 (`has_answer`)
+//!   の付いた利用者のターンのうち、そのターンを `anchors` に持つ単位があるものを数える。根拠の印の付いた応答の
+//!   ターンは別に数える。保留の切片は `EVAL-coverage.json` に切片ごとに並べ (開けた切片の累積)、ほかの組は
+//!   `EVAL-coverage-<組>.json`。封をした切片 (取り込みだけ) は数えない。
 //! - 判定は決定論 (LLM で判定しない。元の評価は GPT-4o の判定なので、値は元の論文の値と比べられない)。
 //!   答えと正解を NFKC・小文字にして語に分け (数詞は数字に)、正解の語の並びがそのまま含まれるか、正解の内容語が
 //!   すべて含まれれば正しい。`_abs` の問いは、断った印があれば正しい。内容語の再現率の平均と、照合で解ける
@@ -257,6 +263,9 @@ struct Entry {
 struct Message {
     role: String,
     content: String,
+    /// データの根拠の印 (答えの根拠のターン)。根拠のターンの被覆率 (09 §5.3) にだけ使う。
+    #[serde(default)]
+    has_answer: bool,
 }
 
 impl Entry {
@@ -385,6 +394,10 @@ struct Ingest {
     dropped: usize,
     /// 同じ話し手が続いたので、前のターンにつないだもの。
     merged: usize,
+    /// 書くセッションごと・ターンごとの、根拠の印 (`has_answer`) の有無 (つないだターンは、どれかに印があれば有り)。
+    evidence: Vec<Vec<bool>>,
+    /// 書かなかったセッションの頭の応答のうち、根拠の印の付いたもの。
+    dropped_evidence: usize,
 }
 
 /// 1 問の以前の会話を、書き込む形にする (日時の順に並べ、交互にする)。
@@ -404,6 +417,7 @@ fn sessions_of(e: &Entry) -> (Vec<Session>, Ingest) {
     let mut out = Vec::new();
     for (at, i) in dated {
         let mut turns: Vec<(Speaker, String)> = Vec::new();
+        let mut evidence: Vec<bool> = Vec::new();
         for m in &e.haystack_sessions[i] {
             let speaker = match m.role.as_str() {
                 "user" => Speaker::User,
@@ -411,18 +425,28 @@ fn sessions_of(e: &Entry) -> (Vec<Session>, Ingest) {
                 other => panic!("{}: unknown role {other:?}", e.question_id),
             };
             match turns.last_mut() {
-                None if speaker == Speaker::Assistant => n.dropped += 1,
+                None if speaker == Speaker::Assistant => {
+                    n.dropped += 1;
+                    n.dropped_evidence += usize::from(m.has_answer);
+                }
                 Some((last, text)) if *last == speaker => {
                     text.push_str("\n\n");
                     text.push_str(&m.content);
                     n.merged += 1;
+                    if let Some(ev) = evidence.last_mut() {
+                        *ev |= m.has_answer;
+                    }
                 }
-                _ => turns.push((speaker, m.content.clone())),
+                _ => {
+                    turns.push((speaker, m.content.clone()));
+                    evidence.push(m.has_answer);
+                }
             }
         }
         if turns.is_empty() {
             continue;
         }
+        n.evidence.push(evidence);
         n.sessions += 1;
         n.user_turns += turns.iter().filter(|t| t.0 == Speaker::User).count();
         n.assistant_turns += turns.iter().filter(|t| t.0 == Speaker::Assistant).count();
@@ -623,9 +647,14 @@ fn plan(subset: &Subset) -> Plan {
     }
 }
 
-/// 取り込みの手順の版。抽出・ノート・埋め込みなど、保存したデータ根の中身を変える変更で上げる (上げると、
-/// 保存したデータ根を使わずに取り込み直す)。
-const WRITE_PATH: u32 = 1;
+/// 取り込みの手順の版 (09 §5.2 の「データ根の保存」)。保存したデータ根の中身を変える変更 (書き込みの経路・
+/// 裏の処理の手順・データ根の形式) で上げる (上げると、保存したデータ根を使わずに取り込み直す)。
+///
+/// - 1: v0.3〜v0.4 (v0.4 の形式の根。ノート・事実の抽出と統合・訂正の検証・事実の表・埋め込み)。
+/// - 2: v0.5 (v0.5 の根。区切りの呼び出しと台帳・全件の導出と単位・区切りと単位の鍵・プロファイル・埋め込み。
+///   発話のターンに UTC からのずれを書く)。v0.5 は書き込みの経路を変えた版なので、v0.4 で保存したデータ根は
+///   使わずに取り込み直す (09 §5.3)。
+const WRITE_PATH: u32 = 2;
 
 /// 保存したデータ根 (`EVORAG_LME_ROOTS`)。問いごとに `<dir>/<id>/data` と `<dir>/<id>/ingest.json`。
 /// 取り込み (書き込みと裏の処理) を済ませ、問いを送る前の状態を保存し、想起と文脈だけを変える比べ方で使い回す
@@ -724,6 +753,176 @@ fn tuning_from_env() -> Option<evorag_core::RecallTuning> {
     Some(t)
 }
 
+/// 1 問の取り込み: 新しい v0.5 の根 `root` に以前の会話を書き込みの入口で書き (09 §5.2 の「流し方」)、問いの
+/// 時刻の時計でコアを開いて裏の処理を済ませ、閉じる。保存するデータ根の記録 (`ingest.json` の中身。
+/// `fingerprint` は呼ぶ側が足す) を返す。根拠の印 (`has_answer`) の付いた利用者のターンの ID と、根拠の印の
+/// 付いた応答のターンの数も書く (根拠のターンの被覆率、09 §5.3)。
+async fn ingest(
+    e: &Entry,
+    root: &Path,
+    config: &eval::ConfigFn<'_>,
+    chat: &Arc<dyn evorag_llm::LlmClient>,
+    checks: &mut Checks,
+    settle_limit: Duration,
+) -> serde_json::Value {
+    let t0 = Instant::now();
+    let (sessions, ingest) = sessions_of(e);
+    let first = sessions
+        .first()
+        .map_or(Timestamp::from_millis(0), |s| s.start);
+    let asked = parse_date(&e.question_date)
+        .unwrap_or_else(|| panic!("{}: unreadable question date", e.question_id));
+    let clock = Arc::new(ManualClock::new(first));
+    let (last, ids) = eval::write_sessions_ids(root, &clock, &sessions);
+    // 問いは、以前の会話の後に問う (データで同じ日の後の時刻に会話があっても、順を保つ)。
+    let at = asked.as_millis().max(last.as_millis() + 60_000);
+    checks.seed(root);
+    let core_clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
+    let (core, mut rx, _) = Core::start(config(root, PromptLanguage::En, core_clock), chat.clone())
+        .await
+        .expect("the core starts against the llama-server");
+    core.settle().await;
+    let settled = eval::settle(&core, settle_limit).await;
+    checks.capture(&core);
+    let facts = eval::facts(&core, &mut rx).await;
+    core.shutdown().await;
+    let mut evidence_user = Vec::new();
+    let mut evidence_assistant = 0usize;
+    for ((s, ids), marks) in sessions.iter().zip(&ids).zip(&ingest.evidence) {
+        for (((speaker, _), id), marked) in s.turns.iter().zip(ids).zip(marks) {
+            match (speaker, marked) {
+                (Speaker::User, true) => evidence_user.push(id.to_string()),
+                (Speaker::Assistant, true) => evidence_assistant += 1,
+                _ => {}
+            }
+        }
+    }
+    serde_json::json!({
+        "evorag": env!("CARGO_PKG_VERSION"),
+        "root_format": eval::ROOT_FORMAT_NAME,
+        "asked_at_ms": at,
+        "settled": settled,
+        "facts": facts,
+        "sessions": ingest.sessions,
+        "user_turns": ingest.user_turns,
+        "assistant_turns": ingest.assistant_turns,
+        "dropped_turns": ingest.dropped,
+        "merged_turns": ingest.merged,
+        "evidence_user_turns": evidence_user,
+        "evidence_assistant_turns": evidence_assistant,
+        "dropped_evidence_turns": ingest.dropped_evidence,
+        "ingest_seconds": t0.elapsed().as_secs_f64(),
+    })
+}
+
+/// 根拠のターン `evidence` のうち、そのターンを `anchors` に持つ単位が 1 つ以上あるものの数 (09 §5.3 の「根拠の
+/// ターンの被覆率」の分子)。単位は層・属性・状態・private を問わない。
+fn covered_turns(evidence: &[evorag_types::Id], units: &[evorag_memory::UnitBody]) -> usize {
+    let anchored: std::collections::HashSet<evorag_types::Id> = units
+        .iter()
+        .flat_map(|u| u.anchors.iter().map(|a| a.turn))
+        .collect();
+    evidence.iter().filter(|t| anchored.contains(t)).count()
+}
+
+/// 1 問の根拠のターンの被覆 (09 §5.3): 取り込みの記録 `marker` の根拠の印の付いた利用者のターンと、データ根
+/// `root` の単位から数える。
+fn coverage_of(root: &Path, marker: &serde_json::Value) -> serde_json::Value {
+    let evidence: Vec<evorag_types::Id> = marker["evidence_user_turns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str()?.parse().ok())
+        .collect();
+    let units = eval::units(root);
+    serde_json::json!({
+        "evidence_user_turns": evidence.len(),
+        "covered_user_turns": covered_turns(&evidence, &units),
+        "evidence_assistant_turns": marker["evidence_assistant_turns"].as_u64().unwrap_or(0),
+        "dropped_evidence_turns": marker["dropped_evidence_turns"].as_u64().unwrap_or(0),
+        "units": units.len(),
+    })
+}
+
+/// 被覆の行の集まり (問いの種類ごとと全体) の数え。率は、根拠の印の付いた利用者のターンの和に対する、覆われた
+/// ターンの和 (ターンで数える)。根拠の印の付いた利用者のターンが無ければ `null`。
+fn coverage_tally<'a>(rows: impl Iterator<Item = &'a serde_json::Value>) -> serde_json::Value {
+    let (mut n, mut with, mut ev, mut cov, mut asst, mut dropped) = (0u64, 0u64, 0, 0, 0, 0);
+    for r in rows {
+        let e = r["evidence_user_turns"].as_u64().unwrap_or(0);
+        n += 1;
+        with += u64::from(e > 0);
+        ev += e;
+        cov += r["covered_user_turns"].as_u64().unwrap_or(0);
+        asst += r["evidence_assistant_turns"].as_u64().unwrap_or(0);
+        dropped += r["dropped_evidence_turns"].as_u64().unwrap_or(0);
+    }
+    serde_json::json!({
+        "questions": n,
+        "questions_with_evidence": with,
+        "evidence_user_turns": ev,
+        "covered_user_turns": cov,
+        "coverage": (ev > 0).then(|| cov as f64 / ev as f64),
+        "evidence_assistant_turns": asst,
+        "dropped_evidence_turns": dropped,
+    })
+}
+
+/// `EVAL-coverage*.json` の中身 (09 §5.3)。`rows` は組 `set` の問いごとの被覆 ([`coverage_of`] に `id`・`stratum`
+/// を足したもの)。`prev` (同じファイルの前の中身) が `header` と同じ版・取り込みの手順・元のデータ・モデルなら、
+/// ほかの組の行を残して並べる (保留の切片を開けた順に流して、開けた切片の累積にする)。同じ組の前の行は置き換える。
+fn coverage_file(
+    prev: Option<&serde_json::Value>,
+    header: &serde_json::Value,
+    set: &str,
+    rows: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let same = |p: &serde_json::Value| {
+        ["evorag", "write_path", "source_sha256", "models"]
+            .iter()
+            .all(|k| p[k] == header[k])
+    };
+    let mut results: Vec<serde_json::Value> = match prev {
+        Some(p) if same(p) => p["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["set"] != set)
+            .cloned()
+            .collect(),
+        Some(_) => {
+            println!(
+                "longmemeval: the earlier coverage file is from another run; starting a new one"
+            );
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
+    results.extend(rows.into_iter().map(|mut r| {
+        r["set"] = serde_json::json!(set);
+        r
+    }));
+    let sets: std::collections::BTreeSet<&str> =
+        results.iter().filter_map(|r| r["set"].as_str()).collect();
+    let mut strata: BTreeMap<&str, Vec<&serde_json::Value>> = BTreeMap::new();
+    for r in &results {
+        strata
+            .entry(r["stratum"].as_str().unwrap_or("?"))
+            .or_default()
+            .push(r);
+    }
+    let per_type: serde_json::Map<String, serde_json::Value> = strata
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), coverage_tally(v.iter().copied())))
+        .collect();
+    let mut v = header.clone();
+    v["sets"] = serde_json::json!(sets);
+    v["all"] = coverage_tally(results.iter());
+    v["per_type"] = serde_json::Value::Object(per_type);
+    v["results"] = serde_json::json!(results);
+    v
+}
+
 /// LongMemEval の問いの組を流し、結果を記録する (合否には使わない。版の間の比較は `cargo xtask lme-compare`)。
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a real llama-server and the LongMemEval data (cargo xtask longmemeval --data <path>)"]
@@ -782,8 +981,10 @@ async fn live_longmemeval_baseline() {
         "embed": models.get("embed").map(|m| m["model_fp"].clone()),
         "rerank": models.get("rerank").map(|m| m["model_fp"].clone()),
     });
+    let config = |root: &Path, lang, clock| eval::config(root, lang, &servers, clock);
     let mut checks = Checks::default();
     let mut rows = Vec::new();
+    let mut coverage_rows = Vec::new();
     let mut details = Vec::new();
     let started = Instant::now();
     for (stratum, id) in plan.ids.iter().take(limit.unwrap_or(usize::MAX)) {
@@ -792,13 +993,7 @@ async fn live_longmemeval_baseline() {
             .get(id)
             .unwrap_or_else(|| panic!("{id} is not in {}", path.display()));
         let t0 = Instant::now();
-        let (sessions, ingest) = sessions_of(e);
         let dir = TempDir::new("live-lme");
-        let first = sessions
-            .first()
-            .map_or(Timestamp::from_millis(0), |s| s.start);
-        let asked = parse_date(&e.question_date)
-            .unwrap_or_else(|| panic!("{id}: unreadable question date"));
         let saved = roots
             .as_ref()
             .and_then(|r| r.load(id, &fingerprint, dir.path()));
@@ -813,7 +1008,7 @@ async fn live_longmemeval_baseline() {
                 let core_clock: Arc<dyn Clock> =
                     Arc::new(ManualClock::new(Timestamp::from_millis(at)));
                 let (core, mut rx, _) = Core::start(
-                    eval::config(dir.path(), PromptLanguage::En, &servers, core_clock),
+                    config(dir.path(), PromptLanguage::En, core_clock),
                     chat.clone(),
                 )
                 .await
@@ -831,36 +1026,8 @@ async fn live_longmemeval_baseline() {
             }
             m
         } else {
-            let clock = Arc::new(ManualClock::new(first));
-            let last = eval::write_sessions(dir.path(), &clock, &sessions);
-            // 問いは、以前の会話の後に問う (データで同じ日の後の時刻に会話があっても、順を保つ)。
-            let at = asked.as_millis().max(last.as_millis() + 60_000);
-            checks.seed(dir.path());
-            let core_clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
-            let (core, mut rx, _) = Core::start(
-                eval::config(dir.path(), PromptLanguage::En, &servers, core_clock),
-                chat.clone(),
-            )
-            .await
-            .expect("the core starts against the live llama-server");
-            core.settle().await;
-            let settled = eval::settle(&core, settle_limit).await;
-            checks.capture(&core);
-            let facts = eval::facts(&core, &mut rx).await;
-            core.shutdown().await;
-            let m = serde_json::json!({
-                "fingerprint": fingerprint,
-                "evorag": env!("CARGO_PKG_VERSION"),
-                "asked_at_ms": at,
-                "settled": settled,
-                "facts": facts,
-                "sessions": ingest.sessions,
-                "user_turns": ingest.user_turns,
-                "assistant_turns": ingest.assistant_turns,
-                "dropped_turns": ingest.dropped,
-                "merged_turns": ingest.merged,
-                "ingest_seconds": t0.elapsed().as_secs_f64(),
-            });
+            let mut m = ingest(e, dir.path(), &config, &chat, &mut checks, settle_limit).await;
+            m["fingerprint"] = fingerprint.clone();
             if let Some(r) = &roots {
                 r.save(id, dir.path(), &m);
             }
@@ -881,11 +1048,17 @@ async fn live_longmemeval_baseline() {
             }));
             continue;
         }
+        // 根拠のターンの被覆率 (09 §5.3、記録だけ)。問いに答えさせる前のデータ根の単位で数える (封をした切片は
+        // 取り込みだけなので数えない)。
+        let mut coverage = coverage_of(dir.path(), &marker);
+        coverage["id"] = serde_json::json!(id);
+        coverage["stratum"] = serde_json::json!(stratum);
+        coverage_rows.push(coverage);
         let at = marker["asked_at_ms"]
             .as_i64()
             .expect("the saved data root records when to ask");
         let core_clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
-        let mut cfg = eval::config(dir.path(), PromptLanguage::En, &servers, core_clock);
+        let mut cfg = config(dir.path(), PromptLanguage::En, core_clock);
         // 実際の使い方に合わせ、入力が止まったときの処理 (05 §4.5) を済ませてから送る。
         cfg.precompute = typing;
         let (core, mut rx, _) = Core::start(cfg, chat.clone())
@@ -1016,7 +1189,9 @@ async fn live_longmemeval_baseline() {
         "tuning": tuning.map(|t| format!("{t:?}")),
         "setup": servers.setup(),
         "models": models,
-        "ingest": "haystack turns (user and assistant, as in the data) written through the store's write path at the session dates; facts, notes and embeddings by evorag's own sleep-time steps",
+        "root_format": eval::ROOT_FORMAT_NAME,
+        "write_path": WRITE_PATH,
+        "ingest": "haystack turns (user and assistant, as in the data) written through the store's write path at the session dates into a new v0.5 root; segments, ledgers, the derivation (units), keys and embeddings by evorag's own sleep-time steps",
         "judge": "deterministic: NFKC + lowercase word tokens (number words to digits); correct if the gold answer's word sequence appears in the response or all its content words do; _abs: an abstention marker. Not comparable with the official GPT-4o judge",
         "questions": n,
         "correct": correct,
@@ -1035,6 +1210,47 @@ async fn live_longmemeval_baseline() {
         &PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(file.replace(".json", ".details.json")),
         &serde_json::json!({ "id": "EVAL-longmemeval", "set": plan.name, "details": details }),
     );
+    // 根拠のターンの被覆率 (09 §5.3、記録だけ)。保留の切片 (タグなし・全問) は `EVAL-coverage.json` に切片ごとに
+    // 並べて、開けた切片の累積にする。ほかの組・タグ付き・一部だけの流しは `EVAL-coverage-<組>[-<タグ>].json`。
+    let partial = limit.is_some_and(|l| l < plan.ids.len());
+    let cumulative = plan.name.starts_with("holdout-") && tag.is_none() && !partial;
+    let cov_name = if cumulative {
+        "EVAL-coverage.json".to_owned()
+    } else {
+        format!(
+            "EVAL-coverage-{}{}.json",
+            plan.name,
+            tag.as_ref().map_or_else(String::new, |t| format!("-{t}"))
+        )
+    };
+    let cov_path = eval::out_dir().join(&cov_name);
+    let prev: Option<serde_json::Value> = if cumulative {
+        std::fs::read(&cov_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+    } else {
+        None
+    };
+    let header = serde_json::json!({
+        "id": "EVAL-coverage",
+        "evorag": env!("CARGO_PKG_VERSION"),
+        "date": eval::today(),
+        "root_format": eval::ROOT_FORMAT_NAME,
+        "write_path": WRITE_PATH,
+        "subset_file": plan.file,
+        "source": subset.source,
+        "source_sha256": subset.source_sha256,
+        "partial": partial,
+        "setup": servers.setup(),
+        "models": models,
+        "definition": "per question: user turns with has_answer in the data (merged turns count once), and those that some unit (any layer, attribute, state) has in its anchors, counted in the data root before the question is asked; assistant turns with has_answer are counted apart (units are not made from answers). coverage = covered / evidence user turns, summed over the questions",
+    });
+    let cov = coverage_file(prev.as_ref(), &header, &plan.name, coverage_rows);
+    println!(
+        "longmemeval ({}): evidence turn coverage {}/{} (sets {})",
+        plan.name, cov["all"]["covered_user_turns"], cov["all"]["evidence_user_turns"], cov["sets"]
+    );
+    eval::write_json(&cov_path, &cov);
 }
 
 /// 一部の定義が、データから選び直したものと一致する (データを置いたときだけ。サーバは要らない)。
@@ -1303,4 +1519,227 @@ fn longmemeval_sessions_alternate_from_the_user() {
     assert_eq!(s[1].turns, vec![(Speaker::User, "later".to_owned())]);
     assert!(s[0].start < s[1].start);
     assert_eq!((n.dropped, n.merged, n.user_turns), (1, 1, 2));
+}
+
+/// 根拠の印 (`has_answer`) は、書くターンの並びに沿って写す: つないだ発話は、どれかに印があれば根拠のターン、
+/// 書かなかったセッションの頭の応答の印は別に数える。
+///
+/// verifies: 09 §5.3 (根拠のターンの被覆率: `has_answer` の付いた利用者のターンと応答のターン)
+#[test]
+fn evidence_marks_follow_the_written_turns() {
+    let e: Entry = serde_json::from_value(serde_json::json!({
+        "question_id": "q2",
+        "question_type": "single-session-user",
+        "question": "?",
+        "answer": "x",
+        "question_date": "2023/05/21 (Sun) 10:00",
+        "haystack_dates": ["2023/05/20 (Sat) 12:00", "2023/05/19 (Fri) 12:00"],
+        "haystack_sessions": [
+            [
+                {"role": "user", "content": "later"},
+                {"role": "assistant", "content": "noted", "has_answer": true}
+            ],
+            [
+                {"role": "assistant", "content": "hello", "has_answer": true},
+                {"role": "user", "content": "one", "has_answer": true},
+                {"role": "user", "content": "two"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "three"}
+            ]
+        ]
+    }))
+    .expect("an entry");
+    let (s, n) = sessions_of(&e);
+    assert_eq!(s.len(), 2);
+    // 日時の順: 05/19 のセッションが先。
+    assert_eq!(s[0].turns[0], (Speaker::User, "one\n\ntwo".to_owned()));
+    assert_eq!(
+        n.evidence,
+        vec![vec![true, false, false], vec![false, true]]
+    );
+    assert_eq!(n.dropped_evidence, 1);
+}
+
+/// 被覆の数え方: 根拠のターンのうち、そのターンを `anchors` に持つ単位 (層・属性・状態を問わない) が 1 つ以上
+/// あるものを数える。
+///
+/// verifies: 09 §5.3 (根拠のターンの被覆率の分子)
+#[test]
+fn covered_turns_are_those_anchored_by_some_unit() {
+    use evorag_memory::{Anchor, AnchorKind, UnitBody, UnitLayer, UnitState, UnitTense};
+    use evorag_types::Id;
+    let t = |n: u8| Id::from_bytes([n; 16]);
+    let unit = |layer, free, anchors: &[u8]| UnitBody {
+        layer,
+        entity: "self".into(),
+        aspect: "residence".into(),
+        free,
+        value: "Portland".into(),
+        vk: "0".repeat(64),
+        norm: 1,
+        when: None,
+        tense: UnitTense::Current,
+        state: (layer == UnitLayer::World).then_some(UnitState::Superseded),
+        against: None,
+        by: None,
+        state_at: None,
+        private: true,
+        anchors: anchors
+            .iter()
+            .map(|n| Anchor {
+                turn: t(*n),
+                rev: 0,
+                start: 0,
+                end: 1,
+                s_start: 0,
+                s_end: 1,
+                kind: AnchorKind::Said,
+                when: None,
+            })
+            .collect(),
+    };
+    let units = [
+        unit(UnitLayer::World, false, &[1, 2]),
+        unit(UnitLayer::Episode, false, &[4]),
+        unit(UnitLayer::World, true, &[2]),
+    ];
+    assert_eq!(covered_turns(&[t(1), t(3), t(4), t(5)], &units), 2);
+    assert_eq!(covered_turns(&[], &units), 0);
+    assert_eq!(covered_turns(&[t(1)], &[]), 0);
+}
+
+/// 被覆率の記録 (`EVAL-coverage.json`): 問いの種類ごとと全体を、ターンの和で数える。同じ版・取り込みの手順・
+/// 元のデータ・モデルの前の記録があれば、ほかの切片の行を残して並べ (開けた切片の累積)、同じ切片の行は置き換える。
+/// 違う流しの記録は捨てる。
+///
+/// verifies: 09 §5.3 (根拠のターンの被覆率: 問いの種類ごとと全体、開けた切片の累積、`EVAL-coverage.json`)
+#[test]
+fn the_coverage_file_sums_turns_and_accumulates_slices() {
+    let row = |id: &str, stratum: &str, ev: u64, cov: u64, asst: u64| {
+        serde_json::json!({
+            "id": id, "stratum": stratum, "evidence_user_turns": ev, "covered_user_turns": cov,
+            "evidence_assistant_turns": asst, "dropped_evidence_turns": 0, "units": 3,
+        })
+    };
+    let header = serde_json::json!({
+        "id": "EVAL-coverage", "evorag": "0.5.0", "write_path": WRITE_PATH,
+        "source_sha256": "ab", "models": {"chat": {"model_fp": "x"}},
+    });
+    let a = coverage_file(
+        None,
+        &header,
+        "holdout-A",
+        vec![
+            row("q1", "multi-session", 3, 2, 1),
+            row("q2", "multi-session", 1, 1, 0),
+            row("q3", "abstention", 0, 0, 0),
+        ],
+    );
+    assert_eq!(a["sets"], serde_json::json!(["holdout-A"]));
+    assert_eq!(a["all"]["questions"], 3);
+    assert_eq!(a["all"]["questions_with_evidence"], 2);
+    assert_eq!(a["all"]["evidence_user_turns"], 4);
+    assert_eq!(a["all"]["covered_user_turns"], 3);
+    assert_eq!(a["all"]["coverage"], 0.75);
+    assert_eq!(a["all"]["evidence_assistant_turns"], 1);
+    assert_eq!(a["per_type"]["multi-session"]["coverage"], 0.75);
+    assert_eq!(
+        a["per_type"]["abstention"]["coverage"],
+        serde_json::Value::Null
+    );
+    assert!(
+        a["results"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .all(|r| r["set"] == "holdout-A")
+    );
+
+    // 切片 B を足す (A の行は残る)。A を流し直すと A の行だけを置き換える。
+    let ab = coverage_file(
+        Some(&a),
+        &header,
+        "holdout-B",
+        vec![row("q4", "temporal-reasoning", 4, 1, 2)],
+    );
+    assert_eq!(ab["sets"], serde_json::json!(["holdout-A", "holdout-B"]));
+    assert_eq!(ab["all"]["questions"], 4);
+    assert_eq!(ab["all"]["evidence_user_turns"], 8);
+    assert_eq!(ab["all"]["covered_user_turns"], 4);
+    assert_eq!(ab["all"]["coverage"], 0.5);
+    let again = coverage_file(
+        Some(&ab),
+        &header,
+        "holdout-A",
+        vec![row("q1", "multi-session", 3, 3, 1)],
+    );
+    assert_eq!(again["all"]["questions"], 2);
+    assert_eq!(again["all"]["covered_user_turns"], 4);
+
+    // ほかの版の記録は使わない。
+    let mut other = header.clone();
+    other["evorag"] = serde_json::json!("0.5.1");
+    let fresh = coverage_file(
+        Some(&ab),
+        &other,
+        "holdout-B",
+        vec![row("q4", "temporal-reasoning", 4, 1, 2)],
+    );
+    assert_eq!(fresh["sets"], serde_json::json!(["holdout-B"]));
+    assert_eq!(fresh["all"]["questions"], 1);
+}
+
+/// 取り込みが v0.5 の根で動き、根拠のターンの被覆を数える (サーバなし。llama-server は記録の再生で置き換える):
+/// 区切りの呼び出しの答えの単位が根拠に持つ利用者のターンだけが覆われ、根拠の印の付いた応答のターンは別に数える。
+///
+/// verifies: 09 §5.3 (保留の問いを v0.5 の根で取り込む・根拠のターンの被覆率), 09 §5.2 (LongMemEval の流し方)
+#[tokio::test(flavor = "multi_thread")]
+async fn ingest_on_a_v05_root_counts_the_covered_evidence_turns() {
+    let e: Entry = serde_json::from_value(serde_json::json!({
+        "question_id": "q3",
+        "question_type": "single-session-user",
+        "question": "Where do I live?",
+        "answer": "Portland",
+        "question_date": "2023/05/22 (Mon) 10:00",
+        "haystack_dates": ["2023/05/20 (Sat) 12:00"],
+        "haystack_sessions": [[
+            {"role": "user", "content": "I live in Portland.", "has_answer": true},
+            {"role": "assistant", "content": "Portland is a nice city."},
+            {"role": "user", "content": "My sister plays the violin.", "has_answer": true},
+            {"role": "assistant", "content": "That sounds lovely.", "has_answer": true}
+        ]]
+    }))
+    .expect("an entry");
+    let b2 = r#"{"keys": ["Portland home"], "units": [{"s": 1, "l": "world", "e": "self", "a": "residence", "v": "Portland", "m": "fact", "tn": "current", "old": "", "when": ""}], "corrections": []}"#;
+    let fake = Arc::new(eval::FakeServer::new(b2, "You live in Portland."));
+    let chat: Arc<dyn evorag_llm::LlmClient> = fake.clone();
+    let mut checks = Checks::default();
+    checks.add_probe(eval::FakeServer::probe());
+    let dir = TempDir::new("lme-ingest");
+    let marker = ingest(
+        &e,
+        dir.path(),
+        &eval::FakeServer::config,
+        &chat,
+        &mut checks,
+        Duration::from_secs(60),
+    )
+    .await;
+    assert!(fake.calls().0 >= 1, "the segment was called: {marker}");
+    assert_eq!(marker["settled"], true, "{marker}");
+    assert_eq!(marker["root_format"], "0.5");
+    assert_eq!(
+        marker["facts"],
+        serde_json::json!(["self/residence=Portland (Live, Current)"]),
+        "{marker}"
+    );
+    assert_eq!(
+        marker["evidence_user_turns"].as_array().map(Vec::len),
+        Some(2)
+    );
+    let c = coverage_of(dir.path(), &marker);
+    assert_eq!(c["evidence_user_turns"], 2, "{c}");
+    assert_eq!(c["covered_user_turns"], 1, "{c}");
+    assert_eq!(c["evidence_assistant_turns"], 1, "{c}");
+    assert_eq!(c["dropped_evidence_turns"], 0, "{c}");
 }

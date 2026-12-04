@@ -11,6 +11,12 @@
 //!   04 §7.2 の「ジャーナルの層の見つけ方」)。
 //! - 削除の行がある ID の `put` の行が残っていれば (除く前に止まった)、起動時に除く。入れ替えの前に止まった
 //!   一時のファイル (`*.jsonl.tmp`) は、起動時に消す。
+//! - 組の行 (v0.5、03 §6): 1 つの操作を成す複数の行 (忘れる・削除の 1 回の追記) は、同じ `grp` (`{"id": <組の
+//!   最初の行の連番>, "n": <行数>, "ids": [<行ごとの put の記録の ID か null>]}`) を持つ。取り込み (起動時・
+//!   `restore`・`repair`) は、組の行がすべてそろった組だけを当てる。欠けた行が、後に削除の行か同じ記録の `put` の
+//!   行がある `put` の行 (削除と忘れるの書き直しで正しく除いた行) だけなら、そろった組とみなす。末尾で組がそろわない
+//!   (書きかけの追記の途中で止まった) ときは、その組の行を当てずに捨てる (ファイルから切り詰める)。末尾でない場所の
+//!   欠けた組は、当てずに数える (`doctor` が報告する)。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
@@ -41,11 +47,63 @@ pub enum LineOp {
     Meta { key: String, value: String },
 }
 
+/// 組の行の印 (03 §6 の「組の行」、v0.5)。同じ組の行は、同じ `id`・`n` を持つ。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Group {
+    /// 組の ID。組の最初の行の連番 (組の行は 1 回の追記で、続いた連番で書く。行の組の中の位置は `連番 - id`)。
+    pub id: u64,
+    /// 組の行の数。
+    pub n: u64,
+    /// 組の最初の行 (位置 0) だけが持つ、位置の順の `put` の行の封筒の ID (`put` でない行は `None`。長さは `n`)。
+    /// 欠けた行が何だったかを決めるのに使う (書き直しで正しく除いた `put` の行か、03 §6)。ほかの行は持たない
+    /// (ジャーナルを組の行の数の 2 乗で太らせないため)。
+    pub ids: Option<Vec<Option<Id>>>,
+    /// 組の最初の行 (位置 0) だけが持つ、位置 1 以降の `put` の行のうち、単調に増える項目の無い種類 (v0.5 では
+    /// 指示の `end`・`private`) の封筒の写し (位置の順)。その行が欠けたときに、写しから同じ ID で当てる (03 §6 の
+    /// 「写しで戻す行」)。写すものが無ければ `None`。ターンの `put` は写さない (伏せ字の後の本文を 2 か所に書かない)。
+    pub copies: Option<Vec<Envelope>>,
+}
+
+impl Group {
+    /// `ops` を 1 つの組にするときの、`i` 番目の行の印。`first` は組の最初の行の連番、`monotonic` は単調に増える
+    /// 項目を持つ種類 (写さない)。
+    fn line(first: u64, ops: &[LineOp], i: usize, monotonic: &Monotonic) -> Self {
+        let copies = (i == 0)
+            .then(|| {
+                ops.iter()
+                    .skip(1)
+                    .filter_map(|op| match op {
+                        LineOp::Put(e) if !monotonic.contains_key(e.kind.as_str()) => {
+                            Some(e.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|c| !c.is_empty());
+        Self {
+            id: first,
+            n: ops.len() as u64,
+            ids: (i == 0).then(|| {
+                ops.iter()
+                    .map(|op| match op {
+                        LineOp::Put(e) => Some(e.id),
+                        _ => None,
+                    })
+                    .collect()
+            }),
+            copies,
+        }
+    }
+}
+
 /// 読んだ行。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Line {
     pub seq: u64,
     pub op: LineOp,
+    /// 組の行なら、その組 (v0.5、03 §6)。
+    pub grp: Option<Group>,
 }
 
 /// 起動時に読んだ結果。
@@ -67,6 +125,14 @@ pub struct Scan {
     /// 削除の行のある ID の `put` の行を除く書き直しが、開くときに済まなかった理由 (次に開くとき、または
     /// 次の削除の書き直しで、もう一度試す)。
     pub rewrite_failed: Option<RewriteError>,
+    /// 末尾で組の行がそろわず、当てずに捨てた組の数 (03 §6 の「組の行」)。切り詰めたバイト数は `truncated` に足す。
+    pub torn_groups: usize,
+    /// 行の欠けた組 (末尾の書きかけを除く) の数。読める行は当てる (`doctor` が報告する)。
+    pub incomplete_groups: usize,
+    /// 組の欠けた行のうち、組の最初の行の写しから戻して当てる行の数 (03 §6 の「写しで戻す行」)。
+    pub restored: usize,
+    /// 行の欠けた組のうち、`last_seq` より後の組の `put` の行の記録の ID (当て直しの印、03 §6)。
+    pub partial: Vec<Id>,
 }
 
 /// 書き直しで、1 つの ID の `put` の行のうち何を除くか (03 §6 の「削除と忘れる」)。
@@ -240,18 +306,332 @@ fn seal(body: String) -> Vec<u8> {
     line
 }
 
-fn encode(seq: u64, op: &LineOp) -> Vec<u8> {
+fn encode(seq: u64, op: &LineOp, grp: Option<&Group>) -> Vec<u8> {
     let (name, env) = match op {
         LineOp::Put(e) => ("put", envelope_to_json(e)),
         LineOp::Delete { kind, id } => ("delete", json!({"kind": kind, "id": id.to_string()})),
         LineOp::Meta { key, value } => ("meta", json!({"key": key, "value": value})),
     };
-    seal(json!({"seq": seq, "op": name, "env": env}).to_string())
+    let mut line = json!({"seq": seq, "op": name, "env": env});
+    if let Some(g) = grp {
+        let mut grp = json!({"id": g.id, "n": g.n});
+        if let Some(ids) = &g.ids {
+            let ids: Vec<Json> = ids
+                .iter()
+                .map(|id| id.map_or(Json::Null, |id| Json::String(id.to_string())))
+                .collect();
+            grp["ids"] = Json::Array(ids);
+        }
+        if let Some(copies) = &g.copies {
+            grp["copies"] = Json::Array(copies.iter().map(envelope_to_json).collect());
+        }
+        line["grp"] = grp;
+    }
+    seal(line.to_string())
+}
+
+/// 行の `grp` を読む。無ければ `Some(None)`。あるのに形が違う (新しい版の形) なら `None`。
+fn decode_group(v: &Json) -> Option<Option<Group>> {
+    let Some(g) = v.get("grp") else {
+        return Some(None);
+    };
+    let id = g.get("id").and_then(Json::as_u64)?;
+    let n = g.get("n").and_then(Json::as_u64).filter(|n| *n >= 1)?;
+    let ids = match g.get("ids") {
+        None => None,
+        Some(ids) => {
+            let ids = ids
+                .as_array()?
+                .iter()
+                .map(|x| match x {
+                    Json::Null => Some(None),
+                    Json::String(s) => s.parse().ok().map(Some),
+                    _ => None,
+                })
+                .collect::<Option<Vec<Option<Id>>>>()?;
+            if ids.len() as u64 != n {
+                return None;
+            }
+            Some(ids)
+        }
+    };
+    // 写しは、読めない封筒を飛ばす (写しが読めなくても、行そのものの操作は当てる。戻せない欠けは、そろわない組に
+    // なる)。
+    let copies = g
+        .get("copies")
+        .and_then(Json::as_array)
+        .map(|c| {
+            c.iter()
+                .filter_map(|e| envelope_from_json(e).ok())
+                .collect::<Vec<_>>()
+        })
+        .filter(|c| !c.is_empty());
+    Some(Some(Group { id, n, ids, copies }))
+}
+
+/// 追記する行を組にするか ([`Journal::append_group`])。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grouping {
+    /// 行ごとに独り立ちさせる。
+    Lines,
+    /// 1 つの組にする。
+    Group,
+}
+
+/// 末尾の書きかけの組を、まだコミットしていないものとして捨ててよいか (03 §6 の「組の行」)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tail {
+    /// DB は、書き手が使っていたもの: `journal.last_seq` より後の書きかけの組は、まだコミットしていない。
+    Uncommitted,
+    /// DB を restore で戻した・失って新しく作った・repair で作り直した (または読むだけで数える): 末尾の組を
+    /// コミットしたか分からないので、切り詰めずに読める行を当てる。
+    Unknown,
+}
+
+impl Tail {
+    /// DB の `meta` (DB が無ければ `None`) から決める (03 §6)。`journal.last_seq` が無いか 0 の DB は、作ってからジャーナルを
+    /// 取り込む前に止まったもので、失った DB のコミットを知らない (開くときと同じ判定)。
+    pub(crate) fn of(meta: Option<&BTreeMap<String, String>>) -> Self {
+        match meta {
+            Some(m) if m.contains_key(crate::meta::JOURNAL_TAIL_UNKNOWN) => Tail::Unknown,
+            Some(m)
+                if m.get(crate::meta::JOURNAL_LAST_SEQ)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .is_some_and(|s| s > 0) =>
+            {
+                Tail::Uncommitted
+            }
+            _ => Tail::Unknown,
+        }
+    }
+}
+
+/// 組の判定に使う 1 行の要約 (本文を持たない)。
+#[derive(Debug)]
+struct Row {
+    /// ファイルの番号 (同じファイルの行を見分ける)。
+    file: usize,
+    /// 読める行 (新しい版の行を含む) の連番。
+    seq: Option<u64>,
+    /// この版が読める行か (新しい版の行でない)。
+    known: bool,
+    grp: Option<Group>,
+    bad: bool,
+    delete: Option<Id>,
+    put: Option<Id>,
+}
+
+impl Row {
+    fn of(file: usize, seen: &Seen) -> Self {
+        let mut row = Self {
+            file,
+            seq: None,
+            known: false,
+            grp: None,
+            bad: false,
+            delete: None,
+            put: seen.put.map(|(id, _)| id),
+        };
+        match &seen.decoded {
+            Decoded::Line(line) => {
+                row.seq = Some(line.seq);
+                row.known = true;
+                row.grp = line.grp.clone();
+                if let LineOp::Delete { id, .. } = &line.op {
+                    row.delete = Some(*id);
+                }
+            }
+            Decoded::Newer(seq) => row.seq = *seq,
+            Decoded::Bad => {
+                row.bad = true;
+                row.put = None;
+            }
+        }
+        row
+    }
+}
+
+/// 組の欠けた行を、書き直しで正しく除いた行と見分ける材料 (03 §6 の「組の行」)。当てる行の、ID ごとの削除の行と
+/// `put` の行の連番の最大。
+#[derive(Debug, Default)]
+struct Later {
+    deleted: BTreeMap<Id, u64>,
+    put: BTreeMap<Id, u64>,
+}
+
+impl Later {
+    fn note(map: &mut BTreeMap<Id, u64>, id: Id, seq: u64) {
+        let e = map.entry(id).or_insert(seq);
+        *e = (*e).max(seq);
+    }
+
+    /// 連番 `at` の `put` の行 (記録 `id`) が無いのは、書き直しで正しく除いたものか: その後に `id` の削除の行がある
+    /// (削除の書き直し) か、その後に `id` の `put` の行がある (忘れるの書き直しで前の版を除いた)。
+    fn explains(&self, id: Id, at: u64) -> bool {
+        self.deleted.get(&id).is_some_and(|&s| s > at) || self.put.get(&id).is_some_and(|&s| s > at)
+    }
+}
+
+/// 組の行のそろい方 (03 §6 の「組の行」)。
+#[derive(Debug, Default)]
+struct GroupCheck {
+    /// 当てずに切り詰める、末尾の書きかけの組の ID と、その最初の行 (`rows` の添字)。
+    torn: Option<(u64, usize)>,
+    /// 行の欠けた組 (書きかけを除く)。読める行は当てる。
+    partial: BTreeSet<u64>,
+    /// 写しで戻す行 (03 §6 の「写しで戻す行」): 欠けた位置の連番と、組の最初の行の写しの封筒の `put` の行。
+    /// 書きかけの組と、形の崩れた組からは戻さない。
+    restored: Vec<Line>,
+}
+
+impl GroupCheck {
+    /// `rows` はすべての行の要約 (ファイルと行の順)、`max_seq` はすべての読める行 (新しい版の行を含む) の連番の最大、
+    /// `last_seq` は DB が取り込んだ最後の連番。
+    ///
+    /// - 組の行がすべてあるか、欠けた行がどれも書き直しで正しく除いた `put` の行 ([`Later::explains`]) なら、そろった組。
+    /// - 末尾の書きかけ (`tail` が [`Tail::Uncommitted`] で、組がファイルの末尾にあり、読める行が位置 0 から続き、
+    ///   間にチェックサムの合わない行が無く、すべての行の中の最後で、`last_seq` より後) は、当てずに切り詰める組。
+    /// - それ以外の欠けた組は、読める行を当てる組 ([`GroupCheck::is_partial`])。
+    fn new(rows: &[Row], max_seq: u64, last_seq: u64, tail: Tail) -> Self {
+        struct Seen<'r> {
+            first: usize,
+            n: u64,
+            ids: Option<&'r [Option<Id>]>,
+            copies: Option<&'r [Envelope]>,
+            at: BTreeSet<u64>,
+            mixed: bool,
+            min: u64,
+            max: u64,
+        }
+        let mut seen: BTreeMap<u64, Seen<'_>> = BTreeMap::new();
+        for (i, row) in rows.iter().enumerate() {
+            let (Some(seq), Some(g)) = (row.seq, &row.grp) else {
+                continue;
+            };
+            let e = seen.entry(g.id).or_insert(Seen {
+                first: i,
+                n: g.n,
+                ids: None,
+                copies: None,
+                at: BTreeSet::new(),
+                mixed: false,
+                min: seq,
+                max: seq,
+            });
+            let pos = seq.checked_sub(g.id).filter(|p| *p < g.n);
+            // 組の印の食い違い・組の外の連番・同じ位置の 2 行・位置 0 でない行の `ids` は、形の崩れた組とする。
+            e.mixed |= e.n != g.n || pos.is_none_or(|p| !e.at.insert(p));
+            if let Some(ids) = &g.ids {
+                e.mixed |= e.ids.is_some() || pos != Some(0);
+                e.ids = Some(ids);
+            }
+            if let Some(copies) = &g.copies {
+                e.mixed |= e.copies.is_some() || pos != Some(0);
+                e.copies = Some(copies);
+            }
+            e.min = e.min.min(seq);
+            e.max = e.max.max(seq);
+        }
+        let mut out = Self::default();
+        if tail == Tail::Uncommitted {
+            out.torn = seen
+                .iter()
+                .find(|(id, e)| {
+                    let prefix = e.at.iter().copied().eq(0..e.at.len() as u64);
+                    !e.mixed
+                        && (e.at.len() as u64) < e.n
+                        && prefix
+                        && e.max == max_seq
+                        && e.min > last_seq
+                        && Self::ends_its_file(rows, e.first, **id)
+                })
+                .map(|(id, e)| (*id, e.first));
+        }
+        let torn = out.torn.map(|(id, _)| id);
+        let mut later = Later::default();
+        for row in rows {
+            if row.grp.as_ref().is_some_and(|g| Some(g.id) == torn) {
+                continue;
+            }
+            if let Some(seq) = row.seq {
+                if let Some(id) = row.delete {
+                    Later::note(&mut later.deleted, id, seq);
+                }
+                if let Some(id) = row.put {
+                    Later::note(&mut later.put, id, seq);
+                }
+            }
+        }
+        for (id, e) in seen {
+            if Some(id) == torn {
+                continue;
+            }
+            if e.mixed {
+                out.partial.insert(id);
+                continue;
+            }
+            let mut explained = true;
+            for p in (0..e.n).filter(|p| !e.at.contains(p)) {
+                let rec = e
+                    .ids
+                    .and_then(|ids| ids.get(usize::try_from(p).ok()?).copied().flatten());
+                let (Some(rec), Some(at)) = (rec, id.checked_add(p)) else {
+                    explained = false;
+                    continue;
+                };
+                if later.explains(rec, at) {
+                    continue;
+                }
+                // 写しで戻す (03 §6 の「写しで戻す行」)。戻した行も欠けを説明する。
+                match e.copies.and_then(|c| c.iter().find(|x| x.id == rec)) {
+                    Some(copy) => out.restored.push(Line {
+                        seq: at,
+                        op: LineOp::Put(copy.clone()),
+                        grp: Some(Group {
+                            id,
+                            n: e.n,
+                            ids: None,
+                            copies: None,
+                        }),
+                    }),
+                    None => explained = false,
+                }
+            }
+            if !explained {
+                out.partial.insert(id);
+            }
+        }
+        out
+    }
+
+    /// 組 `id` の最初の行 `first` から、そのファイルの終わりまでが、その組の行だけか。
+    fn ends_its_file(rows: &[Row], first: usize, id: u64) -> bool {
+        let file = rows[first].file;
+        rows[first..]
+            .iter()
+            .take_while(|r| r.file == file)
+            .all(|r| !r.bad && r.grp.as_ref().is_some_and(|g| g.id == id))
+    }
+
+    /// その行を当てるか (末尾の書きかけの組の行だけを当てない)。
+    fn applies(&self, grp: Option<&Group>) -> bool {
+        !grp.is_some_and(|g| self.torn.is_some_and(|(t, _)| t == g.id))
+    }
+
+    /// その行が、行の欠けた組 (読める行を当てる) の行か。
+    fn is_partial(&self, grp: Option<&Group>) -> bool {
+        grp.is_some_and(|g| self.partial.contains(&g.id))
+    }
+
+    /// 行の欠けた組の数 (書きかけを除く)。
+    fn incomplete(&self) -> usize {
+        self.partial.len()
+    }
 }
 
 /// 行の読み方の結果。
 enum Decoded {
-    Line(Line),
+    Line(Box<Line>),
     /// チェックサムは合うが読めない (新しい版の行)。分かれば連番。
     Newer(Option<u64>),
     Bad,
@@ -284,19 +664,10 @@ fn decode_value(v: &Json) -> Decoded {
         },
         _ => None,
     };
-    match op {
-        Some(op) => Decoded::Line(Line { seq, op }),
-        None => Decoded::Newer(Some(seq)),
-    }
-}
-
-fn decode(line: &[u8]) -> Decoded {
-    let Some(body) = verified_body(line) else {
-        return Decoded::Bad;
-    };
-    match serde_json::from_slice::<Json>(&body) {
-        Ok(v) => decode_value(&v),
-        Err(_) => Decoded::Newer(None),
+    match (op, decode_group(v)) {
+        (Some(op), Some(grp)) => Decoded::Line(Box::new(Line { seq, op, grp })),
+        // 知らない操作と、読めない形の組の印の行は、新しい版の行として当てない。
+        _ => Decoded::Newer(Some(seq)),
     }
 }
 
@@ -402,90 +773,357 @@ pub struct Summary {
     /// 書きかけの末尾のバイト数 (次の起動で切り詰める)。
     pub partial: usize,
     pub max_seq: u64,
-    /// `last_seq` より後の行 (次の起動で取り込む)。
+    /// `last_seq` より後の行 (次の起動で取り込む)。組がそろわずに当てない行は数えない。
     pub pending: usize,
+    /// 末尾で組の行がそろわない組 (次の起動で捨てる、03 §6 の「組の行」)。
+    pub torn_groups: usize,
+    /// 行の欠けた組 (末尾の書きかけを除く。読める行は当てる)。
+    pub incomplete_groups: usize,
 }
 
-/// ジャーナルを、何も書かずに数える (`doctor`、AC-FR-207-1)。
-pub fn summarize(root: &Path, last_seq: u64) -> io::Result<Summary> {
-    let mut s = Summary::default();
-    for path in files(&root.join(JOURNAL_DIR))? {
-        s.files += 1;
+/// ジャーナルの全体を読んだ結果 (書き換えない)。`lines` には `keep` が残した行だけを持つ。
+struct Pass {
+    rows: Vec<Row>,
+    lines: Vec<Line>,
+    files: usize,
+    bad: usize,
+    newer: usize,
+    known: usize,
+    partial_bytes: usize,
+    max_seq: u64,
+}
+
+/// すべてのファイルを、書き換えずに行の順に読む。書きかけの末尾 (改行で終わらない最後の行) は数えるだけにする。
+fn read_pass(root: &Path, keep: &dyn Fn(&LineOp) -> bool) -> io::Result<Pass> {
+    let mut p = Pass {
+        rows: Vec::new(),
+        lines: Vec::new(),
+        files: 0,
+        bad: 0,
+        newer: 0,
+        known: 0,
+        partial_bytes: 0,
+        max_seq: 0,
+    };
+    let none = Monotonic::new();
+    for (file, path) in files(&root.join(JOURNAL_DIR))?.into_iter().enumerate() {
+        p.files += 1;
         let bytes = std::fs::read(&path)?;
-        let keep = if bytes.is_empty() || bytes.last() == Some(&b'\n') {
+        let full = if bytes.is_empty() || bytes.last() == Some(&b'\n') {
             bytes.len()
         } else {
-            bytes.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1)
+            bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
         };
-        s.partial += bytes.len() - keep;
-        for raw in bytes[..keep].split_inclusive(|&b| b == b'\n') {
+        p.partial_bytes += bytes.len() - full;
+        for raw in bytes[..full].split_inclusive(|&b| b == b'\n') {
             let l = trim_newline(raw);
             if l.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            match decode(l) {
+            let seen = inspect(l, &none);
+            p.rows.push(Row::of(file, &seen));
+            match seen.decoded {
                 Decoded::Line(line) => {
-                    s.lines += 1;
-                    s.max_seq = s.max_seq.max(line.seq);
-                    if line.seq > last_seq {
-                        s.pending += 1;
+                    p.known += 1;
+                    p.max_seq = p.max_seq.max(line.seq);
+                    if keep(&line.op) {
+                        p.lines.push(*line);
                     }
                 }
                 Decoded::Newer(seq) => {
-                    s.newer += 1;
-                    s.max_seq = s.max_seq.max(seq.unwrap_or(0));
+                    p.newer += 1;
+                    p.max_seq = p.max_seq.max(seq.unwrap_or(0));
                 }
-                Decoded::Bad => s.bad += 1,
+                Decoded::Bad => p.bad += 1,
             }
         }
     }
-    Ok(s)
+    Ok(p)
 }
 
-/// 書き換えずに、すべての `meta` の行を連番の順に集める (読むだけで開いたとき、03 §3.1.1)。
-pub fn scan_metas(root: &Path) -> io::Result<Vec<(String, String)>> {
-    let dir = root.join(JOURNAL_DIR);
-    if !dir.exists() {
-        return Ok(Vec::new());
+/// ジャーナルから見た、データ根の形式 (03 §6 の `format.version` の `meta` の行、03 §8)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalMark {
+    /// 行が 1 つも無い (ジャーナルのフォルダが無いときを含む)。
+    Empty,
+    /// v0.5 の根の印 (値が v0.5 以上の `format.version` の `meta` の行) があり、v0.4 の指示 (`fact_directive`) の行が
+    /// 無い。
+    V05,
+    /// 行があるのに v0.5 の根の印が無いか、v0.4 の指示の行がある (v0.4 以前の根とみなす)。
+    Older,
+}
+
+/// v0.4 の根の指示の種類 (v0.5 の根では書かない、03 §3.3)。
+const V04_DIRECTIVE_KIND: &str = "fact_directive";
+
+/// ジャーナルを書き換えずに読み、根の形式を見分ける (DB が無い・空・読めないときに、v0.4 の根のジャーナルから
+/// v0.5 の DB を作らないため、03 §8)。読めない行も「行がある」と数える (安全の側)。
+pub(crate) fn format_mark(root: &Path) -> io::Result<JournalMark> {
+    let keep = |op: &LineOp| match op {
+        LineOp::Meta { key, .. } => key == crate::meta::FORMAT_VERSION,
+        LineOp::Put(e) => e.kind == V04_DIRECTIVE_KIND,
+        LineOp::Delete { .. } => false,
+    };
+    let p = read_pass(root, &keep)?;
+    if p.rows.is_empty() && p.partial_bytes == 0 {
+        return Ok(JournalMark::Empty);
     }
-    let mut metas: Vec<(u64, String, String)> = Vec::new();
-    for path in files(&dir)? {
-        let bytes = std::fs::read(&path)?;
-        for raw in bytes.split_inclusive(|&b| b == b'\n') {
-            if raw.last() != Some(&b'\n') {
-                continue; // 書きかけの末尾
+    let v05: crate::version::Version = crate::store::FORMAT_V05
+        .parse()
+        .expect("FORMAT_V05 is a version");
+    let mut marked = false;
+    for line in &p.lines {
+        match &line.op {
+            LineOp::Put(_) => return Ok(JournalMark::Older),
+            LineOp::Meta { value, .. } => {
+                marked |= value
+                    .parse::<crate::version::Version>()
+                    .is_ok_and(|v| v >= v05);
             }
-            if let Decoded::Line(line) = decode(trim_newline(raw))
-                && let LineOp::Meta { key, value } = line.op
-            {
-                metas.push((line.seq, key, value));
-            }
+            LineOp::Delete { .. } => {}
         }
     }
-    metas.sort_by_key(|m| m.0);
-    Ok(metas.into_iter().map(|(_, k, v)| (k, v)).collect())
+    Ok(if marked {
+        JournalMark::V05
+    } else {
+        JournalMark::Older
+    })
+}
+
+/// ジャーナルを、何も書かずに数える (`doctor`、AC-FR-207-1)。`tail` は、DB が末尾の書きかけの組をコミットして
+/// いないと分かるか (03 §6)。
+pub(crate) fn summarize(root: &Path, last_seq: u64, tail: Tail) -> io::Result<Summary> {
+    let p = read_pass(root, &|_| false)?;
+    let groups = GroupCheck::new(&p.rows, p.max_seq, last_seq, tail);
+    Ok(Summary {
+        files: p.files,
+        lines: p.known,
+        bad: p.bad,
+        newer: p.newer,
+        partial: p.partial_bytes,
+        max_seq: p.max_seq,
+        pending: p
+            .rows
+            .iter()
+            .filter(|r| r.known && r.seq.is_some_and(|s| s > last_seq))
+            .filter(|r| groups.applies(r.grp.as_ref()))
+            .count(),
+        torn_groups: usize::from(groups.torn.is_some()),
+        incomplete_groups: groups.incomplete(),
+    })
+}
+
+/// 書き換えずに、すべての `meta` の行を連番の順に集める (読むだけで開いたとき、03 §3.1.1)。ほかの行の本文は持たない。
+pub fn scan_metas(root: &Path) -> io::Result<Vec<(String, String)>> {
+    let p = read_pass(root, &|op| matches!(op, LineOp::Meta { .. }))?;
+    let groups = GroupCheck::new(&p.rows, p.max_seq, 0, Tail::Unknown);
+    let mut lines: Vec<Line> = p
+        .lines
+        .into_iter()
+        .filter(|l| groups.applies(l.grp.as_ref()))
+        .collect();
+    lines.sort_by_key(|l| l.seq);
+    Ok(lines
+        .into_iter()
+        .filter_map(|line| match line.op {
+            LineOp::Meta { key, value } => Some((key, value)),
+            _ => None,
+        })
+        .collect())
+}
+
+/// 書き換えずに、すべての削除の行の ID と種類を集める (`import-v04` が、v0.4 が開くときに消すものを取り込まない
+/// ため、03 §12.4)。チェックサムの合わない行と書きかけの末尾は飛ばす。
+pub(crate) fn scan_deleted(root: &Path) -> io::Result<BTreeMap<Id, String>> {
+    let p = read_pass(root, &|op| matches!(op, LineOp::Delete { .. }))?;
+    Ok(p.lines
+        .into_iter()
+        .filter_map(|line| match line.op {
+            LineOp::Delete { kind, id } => Some((id, kind)),
+            _ => None,
+        })
+        .collect())
+}
+
+/// 書き換えずに、ジャーナルの様子を読む (`import-v04` が、新しい根を消す前に、照合の後に書いていないことを確かめる、
+/// 03 §12.4 の (d)〜(f))。
+pub(crate) fn progress(root: &Path) -> io::Result<crate::import_v04::JournalProgress> {
+    let p = read_pass(root, &|_| false)?;
+    let damaged = p.rows.iter().any(|r| r.bad || r.seq.is_none());
+    Ok(crate::import_v04::JournalProgress {
+        max_seq: p.max_seq,
+        unreadable: damaged || p.partial_bytes > 0 || has_rewrite_leftover(root)?,
+        damaged,
+    })
+}
+
+/// [`tail_state`] の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TailState {
+    /// 最も大きい連番 (行が無ければ 0)。
+    pub max_seq: u64,
+    /// 書きかけの末尾 (改行で終わらない行) か、書き直しの一時のファイルがある。
+    pub unfinished: bool,
+    /// 封筒の `updated_at` が `since` (ミリ秒) より後の、読める `put` の行の数。
+    pub newer: u64,
+}
+
+/// 古い根の処分の判定 (03 §10.2 の「足したかの判定」) のために、書き換えずに読む。チェックサムの合わない行は見ない
+/// (取り込みのときからある行を、足した行と数えないため。コミットした行は DB の連番で捕まえる)。
+///
+/// # Errors
+/// ジャーナルのフォルダが無い・フォルダの項目かファイルを読めないとき (空とはみなさない)。
+pub(crate) fn tail_state(root: &Path, since: Option<i64>) -> io::Result<TailState> {
+    let mut rewriting = false;
+    for e in std::fs::read_dir(root.join(JOURNAL_DIR))? {
+        rewriting |= e?.file_name().to_string_lossy().ends_with(TMP_SUFFIX);
+    }
+    let newer = std::cell::Cell::new(0u64);
+    // 本文は持たずに数えるだけにする。
+    let p = read_pass(root, &|op| {
+        if let LineOp::Put(e) = op
+            && since.is_some_and(|s| e.updated_at.as_millis() > s)
+        {
+            newer.set(newer.get() + 1);
+        }
+        false
+    })?;
+    Ok(TailState {
+        max_seq: p.max_seq,
+        unfinished: p.partial_bytes > 0 || rewriting,
+        newer: newer.get(),
+    })
+}
+
+/// 会話の記録の種類 ([`old_root_traces`] の手がかり。ID は時刻と乱数で作り、`import-v04` は変えずに写す)。
+pub(crate) const CONVERSATION_KINDS: [&str; 2] = ["session", "turn"];
+
+/// v0.4 の根の、会話と利用者の明示の操作の記録の種類 (03 §10.2 の「古い根にだけある会話」)。`import-v04` は ID を変えずに
+/// 写す。
+pub(crate) const OLD_ROOT_KINDS: [&str; 3] = ["session", "turn", FACT_DIRECTIVE_KIND];
+
+/// v0.4 の根だけが持つ指示の種類。`import-v04` が同じ ID の [`V05_DIRECTIVE_KIND`] に写す (03 §12.4)。
+pub(crate) const FACT_DIRECTIVE_KIND: &str = "fact_directive";
+
+/// v0.5 の根だけが書く指示の種類 (03 §3.3)。
+pub(crate) const V05_DIRECTIVE_KIND: &str = "directive";
+
+/// `import-v04` で作った根だけが持つ `meta` のキーの頭 (03 §3.1.1)。
+const IMPORT_META_PREFIX: &str = "import.";
+
+/// 古い根の [`OLD_ROOT_KINDS`] の記録の `put` の行のうち、封筒の `updated_at` が `since` (ミリ秒) より後のものの (種類, ID)。書き換えずに、本文を
+/// 持たずに集める (03 §10.2 の「古い根にだけある会話」)。読めない行は見ない。
+///
+/// # Errors
+/// フォルダ・ファイルを読めないとき。
+pub(crate) fn old_root_put_since(root: &Path, since: i64) -> io::Result<BTreeSet<(String, Id)>> {
+    let found = std::cell::RefCell::new(BTreeSet::new());
+    read_pass(root, &|op| {
+        if let LineOp::Put(e) = op
+            && OLD_ROOT_KINDS.contains(&e.kind.as_str())
+            && e.updated_at.as_millis() > since
+        {
+            found.borrow_mut().insert((e.kind.clone(), e.id));
+        }
+        false
+    })?;
+    Ok(found.into_inner())
+}
+
+/// [`old_root_traces`] の結果。
+#[derive(Debug, Default)]
+pub(crate) struct OldRootTraces {
+    /// v0.5 (か、より新しい版) が書いた跡がある。
+    pub v05: bool,
+    /// チェックサムの合わない行がある (v0.5 の跡が無いとは言い切れない)。
+    pub bad: bool,
+    /// `put` の行の会話の記録 (`session`・`turn`) の (種類, ID)。
+    pub conversation: BTreeSet<(String, Id)>,
+}
+
+/// DB の無い・壊れている古い根を、ジャーナルから見分ける手がかりを、書き換えずに集める (03 §10.2 の「古い根の読み方」)。
+/// チェックサムの合わない行と書きかけの末尾は見ない。ジャーナルのフォルダが無ければ、手がかりは無い。
+///
+/// # Errors
+/// フォルダ・ファイルを読めないとき。
+pub(crate) fn old_root_traces(root: &Path) -> io::Result<OldRootTraces> {
+    let v05: crate::version::Version = crate::store::FORMAT_V05
+        .parse()
+        .expect("FORMAT_V05 is a version");
+    let since_v05 = |s: &str| s.parse::<crate::version::Version>().is_ok_and(|v| v >= v05);
+    let found = std::cell::RefCell::new(OldRootTraces::default());
+    // 本文は持たずに、種類と ID だけを集める。
+    let p = read_pass(root, &|op| {
+        let mut t = found.borrow_mut();
+        match op {
+            LineOp::Put(e) => {
+                t.v05 |= e.kind == V05_DIRECTIVE_KIND || since_v05(&e.writer);
+                if CONVERSATION_KINDS.contains(&e.kind.as_str()) {
+                    t.conversation.insert((e.kind.clone(), e.id));
+                }
+            }
+            LineOp::Meta { key, value } => {
+                t.v05 |= key.starts_with(IMPORT_META_PREFIX)
+                    || (key == crate::meta::FORMAT_VERSION && since_v05(value));
+            }
+            LineOp::Delete { .. } => {}
+        }
+        false
+    })?;
+    let mut out = found.into_inner();
+    out.v05 |= p.newer > 0;
+    out.bad = p.bad > 0;
+    Ok(out)
+}
+
+/// 書き直しの一時のファイル (`*.jsonl.tmp`) が残っているか (次に書き込みで開いたときに片付ける、03 §6)。
+pub(crate) fn has_rewrite_leftover(root: &Path) -> io::Result<bool> {
+    match std::fs::read_dir(root.join(JOURNAL_DIR)) {
+        Ok(rd) => Ok(rd
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().ends_with(TMP_SUFFIX))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`read_all`] の結果。
+#[derive(Debug, Default)]
+pub(crate) struct ReadAll {
+    /// 当てる行 (連番の順)。
+    pub lines: Vec<Line>,
+    /// チェックサムの合わない行の数。
+    pub bad: usize,
+    /// 行の欠けた組の数 (読める行は `lines` に入れた)。
+    pub incomplete_groups: usize,
+    /// 写しから戻した行の数 (`lines` に入れた、03 §6 の「写しで戻す行」)。
+    pub restored: usize,
+    /// 行の欠けた組の `put` の行の記録の ID (`journal.partial_groups`、03 §6)。
+    pub partial: Vec<Id>,
 }
 
 /// 書き換えずに、読めるすべての行を連番の順に読む (`repair`、03 §10)。書きかけの末尾、チェックサムの合わない行、
-/// 新しい版の行は飛ばす。チェックサムの合わない行の数も返す。
-pub(crate) fn read_all(root: &Path) -> io::Result<(Vec<Line>, usize)> {
-    let mut lines = Vec::new();
-    let mut bad = 0;
-    for path in files(&root.join(JOURNAL_DIR))? {
-        let bytes = std::fs::read(&path)?;
-        for raw in bytes.split_inclusive(|&b| b == b'\n') {
-            if raw.last() != Some(&b'\n') {
-                continue; // 書きかけの末尾
-            }
-            match decode(trim_newline(raw)) {
-                Decoded::Line(line) => lines.push(line),
-                Decoded::Bad => bad += 1,
-                Decoded::Newer(_) => {}
-            }
+/// 新しい版の行は飛ばす。DB が末尾の組をコミットしたか分からないので、行の欠けた組も読める行を当てる (03 §6)。
+pub(crate) fn read_all(root: &Path) -> io::Result<ReadAll> {
+    let p = read_pass(root, &|_| true)?;
+    let groups = GroupCheck::new(&p.rows, p.max_seq, 0, Tail::Unknown);
+    let mut out = ReadAll {
+        bad: p.bad,
+        incomplete_groups: groups.incomplete(),
+        ..ReadAll::default()
+    };
+    for line in p.lines {
+        if groups.is_partial(line.grp.as_ref())
+            && let LineOp::Put(e) = &line.op
+        {
+            out.partial.push(e.id);
         }
+        out.lines.push(line);
     }
-    lines.sort_by_key(|l| l.seq);
-    Ok((lines, bad))
+    out.restored = groups.restored.len();
+    out.lines.extend(groups.restored);
+    out.lines.sort_by_key(|l| l.seq);
+    Ok(out)
 }
 
 /// 書き換えずに、種類 `kind` の `put` の行の単調に増える項目 `field` の値を、ID ごとに行の数だけ集める (`doctor`、
@@ -514,7 +1152,12 @@ pub(crate) fn put_revs(
 impl Journal {
     /// 開いて読む。`last_seq` より大きい行を返す。書きかけの末尾を切り詰め、残っている一時のファイルを消し、
     /// 削除の後始末をする。`monotonic` は、種類ごとの単調に増える項目 (集める値)。
-    pub fn open(root: &Path, last_seq: u64, monotonic: Monotonic) -> io::Result<(Self, Scan)> {
+    pub fn open(
+        root: &Path,
+        last_seq: u64,
+        monotonic: Monotonic,
+        tail: Tail,
+    ) -> io::Result<(Self, Scan)> {
         let dir = root.join(JOURNAL_DIR);
         fsutil::create_private_dir(&dir)?;
         // 残っている一時のファイル (03 §6)。元のファイルがあれば、入れ替えの前に止まったので要らない。元のファイルが
@@ -533,11 +1176,21 @@ impl Journal {
                 fsutil::rename_durable(&tmp, &original)?;
             }
         }
+        /// 1 つの行の、ファイルの中の位置と、要る中身 (削除・`meta` と、`last_seq` より後の行)。
+        struct Entry {
+            path: usize,
+            file: u32,
+            start: usize,
+            op: Option<LineOp>,
+            /// `put` の行なら、封筒の `id` と単調に増える項目の値 (書き直しのために集める)。
+            put: Option<(Id, Option<u64>)>,
+        }
         let mut scan = Scan::default();
         let mut max_seq = last_seq;
-        let mut deleted: BTreeMap<Id, String> = BTreeMap::new();
         let mut index = PutIndex::default();
-        let mut metas: Vec<(u64, String, String)> = Vec::new();
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut rows: Vec<Row> = Vec::new();
         for path in files(&dir)? {
             let file = index.file(&path.file_name().unwrap_or_default().to_string_lossy());
             let mut bytes = std::fs::read(&path)?;
@@ -549,50 +1202,116 @@ impl Journal {
                 f.set_len(keep as u64)?;
                 f.sync_all()?;
             }
+            let at = paths.len();
+            paths.push(path);
+            let mut start = 0;
             for raw in bytes.split_inclusive(|&b| b == b'\n') {
+                let here = start;
+                start += raw.len();
                 let l = trim_newline(raw);
                 if l.iter().all(u8::is_ascii_whitespace) {
                     continue;
                 }
                 let seen = inspect(l, &monotonic);
-                if let Some((id, rev)) = seen.put {
-                    index.add(id, PutRef { file, rev });
-                }
-                match seen.decoded {
+                rows.push(Row::of(at, &seen));
+                let op = match seen.decoded {
                     Decoded::Line(line) => {
                         max_seq = max_seq.max(line.seq);
-                        match &line.op {
-                            LineOp::Delete { id, kind } => {
-                                deleted.insert(*id, kind.clone());
-                            }
-                            LineOp::Put(_) => {}
-                            LineOp::Meta { key, value } => {
-                                metas.push((line.seq, key.clone(), value.clone()));
-                            }
-                        }
-                        if line.seq > last_seq {
-                            scan.lines.push(line);
-                        }
+                        let keep = line.seq > last_seq || !matches!(line.op, LineOp::Put(_));
+                        keep.then_some(line.op)
                     }
                     Decoded::Newer(seq) => {
                         scan.newer += 1;
                         if let Some(s) = seq {
                             max_seq = max_seq.max(s);
                         }
+                        None
                     }
                     Decoded::Bad => {
                         scan.bad += 1;
                         index.bad.insert(file);
+                        None
                     }
-                }
+                };
+                entries.push(Entry {
+                    path: at,
+                    file,
+                    start: here,
+                    op,
+                    put: seen.put,
+                });
             }
         }
+        // 組の行のそろい方 (03 §6)。末尾の書きかけの組は、DB にコミットしていないので、ファイルから切り詰めて捨てる。
+        let groups = GroupCheck::new(&rows, max_seq, last_seq, tail);
+        let mut cut_from: Option<(usize, usize)> = None;
+        if let Some((_, first)) = groups.torn {
+            let (path, cut) = (entries[first].path, entries[first].start);
+            let f = OpenOptions::new().write(true).open(&paths[path])?;
+            let len = f.metadata()?.len();
+            f.set_len(cut as u64)?;
+            f.sync_all()?;
+            scan.truncated += usize::try_from(len).unwrap_or(usize::MAX) - cut;
+            cut_from = Some((path, cut));
+            scan.torn_groups = 1;
+        }
+        scan.incomplete_groups = groups.incomplete();
+        let mut deleted: BTreeMap<Id, String> = BTreeMap::new();
+        let mut metas: Vec<(u64, String, String)> = Vec::new();
+        for (e, row) in entries.into_iter().zip(rows) {
+            // 切り詰めた行は、書き直しのために集めない (無い行の改訂の番号で、前の行を除かないため)。
+            let gone = cut_from.is_some_and(|(path, cut)| e.path == path && e.start >= cut);
+            if let (Some((id, rev)), false) = (e.put, gone) {
+                index.add(id, PutRef { file: e.file, rev });
+            }
+            let (Some(op), Some(seq)) = (e.op, row.seq) else {
+                continue;
+            };
+            if !groups.applies(row.grp.as_ref()) {
+                continue;
+            }
+            match &op {
+                // 組の中の削除の行も、いつも削除として扱う (行の欠けた組でも、消したものを蘇らせない)。
+                LineOp::Delete { id, kind } => {
+                    deleted.insert(*id, kind.clone());
+                }
+                LineOp::Put(_) => {}
+                LineOp::Meta { key, value } => {
+                    metas.push((seq, key.clone(), value.clone()));
+                }
+            }
+            if seq > last_seq {
+                if groups.is_partial(row.grp.as_ref())
+                    && let LineOp::Put(env) = &op
+                {
+                    scan.partial.push(env.id);
+                }
+                scan.lines.push(Line {
+                    seq,
+                    op,
+                    grp: row.grp,
+                });
+            }
+        }
+        // 写しで戻す行 (03 §6)。DB がまだ取り込んでいない連番の分だけ当てる。
+        let restored: Vec<Line> = groups
+            .restored
+            .into_iter()
+            .filter(|l| l.seq > last_seq)
+            .collect();
+        scan.restored = restored.len();
+        // 戻した行の連番は、ファイルに無い (欠けた) 連番。組の最後の行を戻すと、読める行のどれより大きくなりうる
+        // ので、次に振る連番をその後にする (取り込んだ最後の連番より後の行を、次の取り込みが飛ばさないため)。
+        for l in &restored {
+            max_seq = max_seq.max(l.seq);
+        }
+        scan.lines.extend(restored);
         scan.lines.sort_by_key(|l| l.seq);
         metas.sort_by_key(|m| m.0);
         scan.metas = metas.into_iter().map(|(_, k, v)| (k, v)).collect();
         let mut journal = Self {
             dir,
-            next_seq: max_seq + 1,
+            next_seq: max_seq.saturating_add(1),
             monotonic,
             index,
             stopped: None,
@@ -616,9 +1335,30 @@ impl Journal {
         Ok((journal, scan))
     }
 
+    /// 次に追記する行の連番。
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
     /// 行を追記して書き切る。最後の行の連番を返す。失敗したらファイルを追記の前の長さに戻し、
     /// 連番を進めない。
     pub fn append(&mut self, now: Timestamp, ops: &[LineOp]) -> io::Result<u64> {
+        self.append_lines(now, ops, Grouping::Lines)
+    }
+
+    /// 1 つの操作を成す行 (忘れる・削除の 1 回の追記、03 §6 の「組の行」) を、組の行として追記する。行が 2 つ以上
+    /// なら、どの行にも同じ `grp` (組の最初の行の連番・行の数・行ごとの `put` の記録の ID) を付ける。1 行なら組にしない (1 行の追記は、行の
+    /// 単位で書き切るか切り詰めるかなので、そろわないことが無い)。
+    pub fn append_group(&mut self, now: Timestamp, ops: &[LineOp]) -> io::Result<u64> {
+        self.append_lines(now, ops, Grouping::Group)
+    }
+
+    fn append_lines(
+        &mut self,
+        now: Timestamp,
+        ops: &[LineOp],
+        grouping: Grouping,
+    ) -> io::Result<u64> {
         if let Some(reason) = &self.stopped {
             return Err(io::Error::other(format!(
                 "journal appends are stopped: {reason}"
@@ -629,8 +1369,11 @@ impl Journal {
         }
         let mut data = Vec::new();
         let mut seq = self.next_seq;
-        for op in ops {
-            data.extend_from_slice(&encode(seq, op));
+        let first = seq;
+        let grouped = grouping == Grouping::Group && ops.len() >= 2;
+        for (i, op) in ops.iter().enumerate() {
+            let grp = grouped.then(|| Group::line(first, ops, i, &self.monotonic));
+            data.extend_from_slice(&encode(seq, op, grp.as_ref()));
             seq += 1;
         }
         let name = format!("{}.jsonl", month(now));
@@ -655,8 +1398,13 @@ impl Journal {
         }
         let written = f.write_all(&data).and_then(|()| f.sync_data());
         if let Err(e) = written {
-            // 追記の前の長さに戻す (書きかけの断片を残さない)。
-            let _ = f.set_len(len).and_then(|()| f.sync_all());
+            // 追記の前の長さに戻す (書きかけの断片を残さない)。戻せなければ、以後は追記しない (断片の後ろに同じ連番と
+            // 組の ID の行を書かないため)。
+            if let Err(undo) = f.set_len(len).and_then(|()| f.sync_all()) {
+                self.stopped = Some(format!(
+                    "a failed append could not be undone ({undo}); the next start cleans up"
+                ));
+            }
             return Err(e);
         }
         drop(f);
@@ -1005,7 +1753,7 @@ mod tests {
     #[test]
     fn appends_and_reads_back_in_order_with_exact_floats() {
         let dir = TempDir::new("journal");
-        let (mut j, scan) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, scan) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         assert!(scan.lines.is_empty());
         assert_eq!(j.append(NOW, &[LineOp::Put(env(1, "一"))]).unwrap(), 1);
         let meta = LineOp::Meta {
@@ -1017,18 +1765,18 @@ mod tests {
             3
         );
         drop(j);
-        let (_, scan) = Journal::open(dir.path(), 1, mono()).unwrap();
+        let (_, scan) = Journal::open(dir.path(), 1, mono(), Tail::Uncommitted).unwrap();
         assert_eq!(scan.lines.iter().map(|l| l.seq).collect::<Vec<_>>(), [2, 3]);
         assert_eq!(scan.lines[0].op, LineOp::Put(env(2, "二")));
         assert_eq!((scan.bad, scan.newer), (0, 0));
-        let (j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         assert_eq!(j.next_seq, 4);
     }
 
     #[test]
     fn a_partial_tail_is_truncated_and_a_changed_line_is_bad() {
         let dir = TempDir::new("journal-partial");
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         j.append(NOW, &[LineOp::Put(env(1, "a")), LineOp::Put(env(2, "b"))])
             .unwrap();
         drop(j);
@@ -1036,7 +1784,7 @@ mod tests {
         text = text.replacen("\"a\"", "\"X\"", 1);
         text.push_str("{\"seq\":10,\"op\":\"pu");
         std::fs::write(path(&dir), &text).unwrap();
-        let (_, scan) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (_, scan) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         assert_eq!(scan.lines.len(), 1);
         assert_eq!(scan.bad, 1);
         assert_eq!(scan.truncated, "{\"seq\":10,\"op\":\"pu".len());
@@ -1049,7 +1797,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join(JOURNAL_DIR)).unwrap();
         let line = seal(json!({"seq": 41, "op": "future", "env": {}}).to_string());
         std::fs::write(path(&dir), &line).unwrap();
-        let (mut j, scan) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, scan) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         assert_eq!((scan.bad, scan.newer), (0, 1));
         assert_eq!(j.append(NOW, &[LineOp::Put(env(1, "x"))]).unwrap(), 42);
     }
@@ -1057,14 +1805,14 @@ mod tests {
     #[test]
     fn appending_after_a_partial_line_does_not_break_the_new_line() {
         let dir = TempDir::new("journal-append-after-partial");
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         j.append(NOW, &[LineOp::Put(env(1, "a"))]).unwrap();
         let mut f = OpenOptions::new().append(true).open(path(&dir)).unwrap();
         f.write_all(b"{\"seq\":2,\"op\"").unwrap();
         drop(f);
         j.append(NOW, &[LineOp::Put(env(2, "b"))]).unwrap();
         drop(j);
-        let (_, scan) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (_, scan) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         assert_eq!(scan.lines.len(), 2, "the new line must survive");
         assert_eq!(
             scan.bad, 1,
@@ -1075,7 +1823,7 @@ mod tests {
     #[test]
     fn removing_ids_drops_their_lines_keeps_the_delete_line_and_survives_bad_bytes() {
         let dir = TempDir::new("journal-remove");
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         j.append(
             NOW,
             &[LineOp::Put(env(1, "消す")), LineOp::Put(env(2, "残す"))],
@@ -1099,7 +1847,7 @@ mod tests {
         let text = String::from_utf8_lossy(&std::fs::read(path(&dir)).unwrap()).into_owned();
         assert!(!text.contains("消す"));
         assert!(text.contains("残す"));
-        let (_, scan) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (_, scan) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         assert!(matches!(
             scan.lines.last().unwrap().op,
             LineOp::Delete { .. }
@@ -1109,7 +1857,7 @@ mod tests {
     #[test]
     fn a_delete_whose_lines_were_not_removed_is_cleaned_up_at_startup() {
         let dir = TempDir::new("journal-cleanup");
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         let gone = Id::from_bytes([1; 16]);
         j.append(NOW, &[LineOp::Put(env(1, "残ってはいけない"))])
             .unwrap();
@@ -1122,18 +1870,228 @@ mod tests {
         )
         .unwrap();
         drop(j); // 書き直しの前に止まった
-        Journal::open(dir.path(), 0, mono()).unwrap();
+        Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         let text = std::fs::read_to_string(path(&dir)).unwrap();
         assert!(!text.contains("残ってはいけない"));
+    }
+
+    /// 古い根の見分けで、v0.5 が書いた跡はどれか 1 つだけでも跡とする。v0.4 の行だけなら、跡は無い。
+    ///
+    /// verifies: AC-FR-220-2 (ストアの層: 別の根は消さない), 03 §10.2 (古い根の読み方の 2)
+    #[test]
+    fn each_trace_of_v05_is_enough_to_tell_the_old_root_apart() {
+        let dir = TempDir::new("journal-v05-traces");
+        let root = |name: &str, op: Option<LineOp>| {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            let (mut j, _) = Journal::open(&root, 0, mono(), Tail::Uncommitted).unwrap();
+            j.append(NOW, &[LineOp::Put(env(1, "a"))]).unwrap();
+            if let Some(op) = op {
+                j.append(NOW, &[op]).unwrap();
+            }
+            root
+        };
+        let traces = |root: &Path| old_root_traces(root).unwrap();
+        let plain = traces(&root("v0.4", None));
+        assert!(!plain.v05 && !plain.bad);
+        assert_eq!(plain.conversation.len(), 1);
+
+        let mut written_by = env(2, "b");
+        written_by.writer = "0.5.0".into();
+        let mut directive = env(2, "b");
+        directive.kind = "directive".into();
+        let m = |key: &str, value: &str| LineOp::Meta {
+            key: key.into(),
+            value: value.into(),
+        };
+        for (name, op) in [
+            ("writer", LineOp::Put(written_by)),
+            ("directive", LineOp::Put(directive)),
+            ("import", m("import.report", "{}")),
+            ("format", m(crate::meta::FORMAT_VERSION, "0.5")),
+        ] {
+            assert!(traces(&root(name, Some(op))).v05, "{name}");
+        }
+        let newer = root("newer", None);
+        let file = newer.join(JOURNAL_DIR).join(
+            path(&dir)
+                .file_name()
+                .expect("the name of the journal file"),
+        );
+        push_raw(
+            &file,
+            &seal(json!({"seq": 2, "op": "future", "env": {}}).to_string()),
+        );
+        let t = traces(&newer);
+        assert!(t.v05 && !t.bad, "newer");
+        let bad = root("bad", None);
+        push_raw(
+            &bad.join(JOURNAL_DIR).join(file.file_name().unwrap()),
+            b"{\"seq\":2,\"sum\":\"0000000000000000\"}\n",
+        );
+        let t = traces(&bad);
+        assert!(t.bad && !t.v05, "bad");
     }
 
     #[test]
     fn an_injected_failure_does_not_advance_the_sequence() {
         let dir = TempDir::new("journal-fail");
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         j.fail_next_append();
         assert!(j.append(NOW, &[LineOp::Put(env(1, "x"))]).is_err());
         assert_eq!(j.append(NOW, &[LineOp::Put(env(1, "x"))]).unwrap(), 1);
+    }
+
+    /// verifies: 03 §6 (組の行がそろわない組は、`repair` の読み方でも当てない。1 行の組は作らない)
+    #[test]
+    fn groups_missing_a_line_are_left_out_of_every_reading() {
+        let dir = TempDir::new("journal-groups");
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
+        j.append_group(NOW, &[LineOp::Put(env(1, "a")), LineOp::Put(env(2, "b"))])
+            .unwrap();
+        j.append_group(NOW, &[LineOp::Put(env(3, "1 行"))]).unwrap();
+        j.append_group(NOW, &[LineOp::Put(env(4, "c")), LineOp::Put(env(5, "d"))])
+            .unwrap();
+        j.append(NOW, &[LineOp::Put(env(6, "e"))]).unwrap();
+        drop(j);
+        let all = std::fs::read_to_string(path(&dir)).unwrap();
+        let lines: Vec<&str> = all.lines().collect();
+        // `ids` は組の最初の行だけが持つ。1 行の追記は組にしない。
+        assert!(lines[0].contains("\"ids\":[") && !lines[1].contains("\"ids\""));
+        assert!(!lines[2].contains("\"grp\""));
+        // 最初の組の 2 行目を、理由なく失う。
+        let kept: String = all
+            .split_inclusive('\n')
+            .enumerate()
+            .filter(|(i, _)| *i != 1)
+            .map(|(_, l)| l)
+            .collect();
+        std::fs::write(path(&dir), kept).unwrap();
+        // 行の欠けた組も、読める行を当てる (どの読み方でも)。
+        let read = read_all(dir.path()).unwrap();
+        assert_eq!(read.bad, 0);
+        assert_eq!(
+            read.lines.iter().map(|l| l.seq).collect::<Vec<_>>(),
+            [1, 3, 4, 5, 6]
+        );
+        assert_eq!(
+            (read.incomplete_groups, read.partial.as_slice()),
+            (1, &[Id::from_bytes([1; 16])][..])
+        );
+        let s = summarize(dir.path(), 0, Tail::Uncommitted).unwrap();
+        assert_eq!((s.incomplete_groups, s.torn_groups, s.pending), (1, 0, 5));
+        let (_, scan) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
+        assert_eq!((scan.incomplete_groups, scan.torn_groups), (1, 0));
+        assert_eq!(scan.lines.len(), 5);
+        assert_eq!(scan.partial, [Id::from_bytes([1; 16])]);
+    }
+
+    /// 単調に増える項目の無い種類の封筒 (指示の例)。
+    fn directive(n: u8) -> Envelope {
+        let mut e = env(n, "");
+        e.kind = "directive".into();
+        e.body = ciborium::Value::Map(vec![("op".into(), "end".into())]);
+        e
+    }
+
+    /// 忘れるの組の形 (指示 → 指示 → 指示 → ターン) を書き、位置 `drop` の行を除いた読み方。
+    fn group_without(dir: &TempDir, drop: &[usize]) {
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
+        j.append_group(
+            NOW,
+            &[
+                LineOp::Put(directive(1)),
+                LineOp::Put(directive(2)),
+                LineOp::Put(directive(3)),
+                LineOp::Put(turn(4, "伏せ字の後", 1)),
+            ],
+        )
+        .unwrap();
+        drop_lines(dir, drop);
+    }
+
+    fn drop_lines(dir: &TempDir, drop: &[usize]) {
+        let all = std::fs::read_to_string(path(dir)).unwrap();
+        let kept: String = all
+            .split_inclusive('\n')
+            .enumerate()
+            .filter(|(i, _)| !drop.contains(i))
+            .map(|(_, l)| l)
+            .collect();
+        std::fs::write(path(dir), kept).unwrap();
+    }
+
+    /// 組の最初の行は、位置 1 以降の単調な項目の無い種類の封筒の写しを持ち (ターンは写さない)、その行が欠けると
+    /// 写しから同じ連番・同じ封筒で当てて、そろった組に数える。写しの無い行 (ターン) の欠けは、そろわない組のまま。
+    /// 組の最後の行を戻したときは、次に振る連番がその後になる。
+    ///
+    /// verifies: 03 §6 (組の印の形の `copies`、写しで戻す行)
+    #[test]
+    fn missing_directive_lines_are_restored_from_the_copies_of_the_first_line() {
+        let dir = TempDir::new("journal-copies");
+        group_without(&dir, &[]);
+        let all = std::fs::read_to_string(path(&dir)).unwrap();
+        let lines: Vec<&str> = all.lines().collect();
+        assert!(lines[0].contains("\"copies\":["), "{}", lines[0]);
+        assert!(!lines[0].contains("伏せ字の後"), "turns are not copied");
+        assert!(lines[1..].iter().all(|l| !l.contains("\"copies\"")));
+
+        // 2 行目と 3 行目 (指示) が欠けた: 写しから戻し、そろった組。
+        let dir = TempDir::new("journal-copies-directives");
+        group_without(&dir, &[1, 2]);
+        let read = read_all(dir.path()).unwrap();
+        assert_eq!((read.incomplete_groups, read.restored), (0, 2));
+        assert!(read.partial.is_empty());
+        assert_eq!(
+            read.lines.iter().map(|l| l.seq).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(read.lines[1].op, LineOp::Put(directive(2)));
+        assert_eq!(
+            summarize(dir.path(), 0, Tail::Uncommitted)
+                .unwrap()
+                .incomplete_groups,
+            0
+        );
+        let (_, scan) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
+        assert_eq!((scan.incomplete_groups, scan.restored), (0, 2));
+        assert_eq!(scan.lines[2].op, LineOp::Put(directive(3)));
+        // DB が取り込み済みの連番は、戻さない。
+        let (_, scan) = Journal::open(dir.path(), 3, mono(), Tail::Uncommitted).unwrap();
+        assert_eq!(scan.restored, 0);
+        assert_eq!(scan.lines.iter().map(|l| l.seq).collect::<Vec<_>>(), [4]);
+
+        // ターンの行が欠けた: 写しが無いので、そろわない組。
+        let dir = TempDir::new("journal-copies-turn");
+        group_without(&dir, &[3]);
+        let read = read_all(dir.path()).unwrap();
+        assert_eq!((read.incomplete_groups, read.restored), (1, 0));
+
+        // 最初の行が欠けた: 写しも無いので、そろわない組 (読める行は当てる)。
+        let dir = TempDir::new("journal-copies-first");
+        group_without(&dir, &[0]);
+        let read = read_all(dir.path()).unwrap();
+        assert_eq!((read.incomplete_groups, read.restored), (1, 0));
+        assert_eq!(read.lines.len(), 3);
+    }
+
+    /// 組の最後の行を写しから戻すと、次に追記する行の連番は戻した行より後になる (取り込んだ最後の連番より後の行を
+    /// 次の取り込みが飛ばさないため)。
+    ///
+    /// verifies: 03 §6 (写しで戻す行)
+    #[test]
+    fn restoring_the_last_line_of_a_group_moves_the_next_sequence_past_it() {
+        let dir = TempDir::new("journal-copies-last");
+        {
+            let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Unknown).unwrap();
+            j.append_group(NOW, &[LineOp::Put(directive(1)), LineOp::Put(directive(2))])
+                .unwrap();
+        }
+        drop_lines(&dir, &[1]);
+        let (mut j, scan) = Journal::open(dir.path(), 0, mono(), Tail::Unknown).unwrap();
+        assert_eq!(scan.restored, 1);
+        assert_eq!(scan.lines.last().map(|l| l.seq), Some(2));
+        assert_eq!(j.append(NOW, &[LineOp::Put(env(9, "次"))]).unwrap(), 3);
     }
 
     #[test]
@@ -1202,7 +2160,7 @@ mod tests {
         let dir = TempDir::new("journal-rewrite-delete");
         let gone = Id::from_bytes([1; 16]);
         let g = gone.to_string();
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         j.append(NOW, &[LineOp::Put(env(1, "消す本文"))]).unwrap();
         j.append(
             NOW,
@@ -1223,7 +2181,7 @@ mod tests {
         );
         push_raw(&p, broken.as_bytes());
         push_raw(&p, b"{\"seq\":13,\"broken\":true,\"sum\":\"0\"}\n");
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         j.append(
             NOW,
             &[LineOp::Delete {
@@ -1248,7 +2206,7 @@ mod tests {
         assert!(after.iter().any(|l| has(l, "\"delete\"")));
         assert!(tmp_files(&dir).is_empty());
         // 開き直しても、もう除く行は無い。
-        let (_, scan) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (_, scan) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         assert_eq!(scan.rewrite_failed, None);
         assert_eq!(raw_lines(&p), expected);
     }
@@ -1261,7 +2219,7 @@ mod tests {
         let dir = TempDir::new("journal-rewrite-forget");
         let id = Id::from_bytes([1; 16]);
         let i = id.to_string();
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         j.append(NOW, &[LineOp::Put(env(1, "伏せる前・番号なし"))])
             .unwrap();
         j.append(NOW, &[LineOp::Put(turn(1, "伏せる前・確定", 0))])
@@ -1290,7 +2248,7 @@ mod tests {
             "id": i, "kind": "turn", "v": "new", "body": {"rev": "x", "text": "番号を読めない"}
         }});
         push_raw(&p, &seal(odd_rev.to_string()));
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         assert_eq!(j.rev_span(id), Some(RevSpan { min: 0, max: 1 }));
         let report = j.rewrite(&cut(id, JournalCut::Below(1))).unwrap();
         assert_eq!(report.removed, 3);
@@ -1319,7 +2277,7 @@ mod tests {
     fn a_forget_rewrite_keeps_everything_without_a_line_at_the_revision() {
         let dir = TempDir::new("journal-rewrite-no-after");
         let id = Id::from_bytes([1; 16]);
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         j.append(NOW, &[LineOp::Put(turn(1, "伏せる前", 0))])
             .unwrap();
         let before = raw_lines(&path(&dir));
@@ -1336,7 +2294,7 @@ mod tests {
     fn a_rewrite_that_does_not_verify_leaves_the_file_as_it_was() {
         let dir = TempDir::new("journal-rewrite-verify");
         let id = Id::from_bytes([1; 16]);
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         j.append(NOW, &[LineOp::Put(turn(1, "伏せる前", 0))])
             .unwrap();
         j.append(NOW, &[LineOp::Put(turn(1, "[伏せ字]", 1))])
@@ -1361,7 +2319,7 @@ mod tests {
     fn a_failed_swap_is_retryable_and_the_retry_finishes() {
         let dir = TempDir::new("journal-rewrite-swap");
         let id = Id::from_bytes([1; 16]);
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         j.append(NOW, &[LineOp::Put(turn(1, "伏せる前", 0))])
             .unwrap();
         j.append(NOW, &[LineOp::Put(turn(1, "[伏せ字]", 1))])
@@ -1387,7 +2345,7 @@ mod tests {
     fn a_stop_after_the_temporary_file_leaves_the_original_and_the_tmp_is_removed_at_open() {
         let dir = TempDir::new("journal-rewrite-stop-tmp");
         let id = Id::from_bytes([1; 16]);
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         j.append(NOW, &[LineOp::Put(turn(1, "伏せる前", 0))])
             .unwrap();
         j.append(NOW, &[LineOp::Put(turn(1, "[伏せ字]", 1))])
@@ -1405,7 +2363,7 @@ mod tests {
             );
         }
         assert_eq!(raw_lines(&path(&dir)), before);
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         assert!(
             tmp_files(&dir).is_empty(),
             "a leftover tmp is removed at open"
@@ -1422,7 +2380,7 @@ mod tests {
     fn a_stop_after_the_swap_opens_fine_next_time() {
         let dir = TempDir::new("journal-rewrite-stop-swap");
         let id = Id::from_bytes([1; 16]);
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         j.append(NOW, &[LineOp::Put(turn(1, "伏せる前", 0))])
             .unwrap();
         j.append(NOW, &[LineOp::Put(turn(1, "[伏せ字]", 1))])
@@ -1430,7 +2388,7 @@ mod tests {
         j.inject_rewrite_fault(RewriteFault::StopAfterSwap);
         assert!(j.rewrite(&cut(id, JournalCut::Below(1))).is_err());
         drop(j);
-        let (mut j, scan) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, scan) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         assert_eq!((scan.bad, scan.lines.len()), (0, 1));
         assert_eq!(j.rev_span(id), Some(RevSpan { min: 1, max: 1 }));
         assert_eq!(j.append(NOW, &[LineOp::Put(env(2, "次"))]).unwrap(), 3);
@@ -1445,7 +2403,7 @@ mod tests {
     fn a_partly_rewritten_set_of_months_is_finished_after_reopening() {
         let dir = TempDir::new("journal-rewrite-months");
         let id = Id::from_bytes([1; 16]);
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         j.append(NOW, &[LineOp::Put(turn(1, "伏せる前・11月", 0))])
             .unwrap();
         // 古い版が後の月に足した、同じターンの伏せ字の前の行。
@@ -1464,7 +2422,7 @@ mod tests {
                 .any(|l| has(l, "伏せる前・12月"))
         );
         drop(j);
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         let span = j.rev_span(id).unwrap();
         assert!(span.min < 1 && 1 <= span.max, "unfinished: {span:?}");
         let report = j.rewrite(&cut(id, JournalCut::Below(1))).unwrap();
@@ -1479,7 +2437,7 @@ mod tests {
     #[test]
     fn a_leftover_tmp_is_renamed_back_only_when_the_original_is_missing() {
         let dir = TempDir::new("journal-tmp-recover");
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         j.append(NOW, &[LineOp::Put(env(1, "一"))]).unwrap();
         j.append(LATER, &[LineOp::Put(env(2, "二"))]).unwrap();
         drop(j);
@@ -1488,7 +2446,7 @@ mod tests {
         std::fs::rename(jdir.join("2025-11.jsonl"), jdir.join("2025-11.jsonl.tmp")).unwrap();
         // 12 月: 元のファイルも一時のファイルもある。
         std::fs::write(jdir.join("2025-12.jsonl.tmp"), b"stale").unwrap();
-        let (_, scan) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (_, scan) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         assert!(tmp_files(&dir).is_empty());
         assert_eq!(scan.lines.len(), 2, "the November line is read back");
         assert!(raw_lines(&path(&dir)).iter().any(|l| has(l, "一")));
@@ -1506,7 +2464,7 @@ mod tests {
     fn a_bad_line_naming_a_deleted_id_is_removed_at_the_next_open() {
         let dir = TempDir::new("journal-bad-after-partial");
         let gone = Id::from_bytes([1; 16]);
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         j.append(NOW, &[LineOp::Put(env(1, "消す本文"))]).unwrap();
         j.append(LATER, &[LineOp::Put(env(2, "残す"))]).unwrap();
         drop(j);
@@ -1515,7 +2473,7 @@ mod tests {
             "{{\"seq\":9,\"op\":\"put\",\"env\":{{\"id\":\"{gone}\",\"body\":{{\"text\":\"壊れた本文\"}}}},\"sum\":\"0\"}}\n"
         );
         push_raw(&december, broken.as_bytes());
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         j.append(
             LATER,
             &[LineOp::Delete {
@@ -1530,7 +2488,7 @@ mod tests {
         assert!(!raw_lines(&path(&dir)).iter().any(|l| has(l, "消す本文")));
         assert!(raw_lines(&december).iter().any(|l| has(l, "壊れた本文")));
         drop(j);
-        let (_, scan) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (_, scan) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         assert_eq!(scan.rewrite_failed, None);
         let after = raw_lines(&december);
         assert!(!after.iter().any(|l| has(l, "壊れた本文")));
@@ -1544,7 +2502,7 @@ mod tests {
     fn appends_stop_when_the_current_month_cannot_be_reopened() {
         let dir = TempDir::new("journal-reopen-fails");
         let id = Id::from_bytes([1; 16]);
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         let other = Id::from_bytes([3; 16]);
         j.append(NOW, &[LineOp::Put(turn(3, "11月だけ", 0))])
             .unwrap();
@@ -1576,7 +2534,7 @@ mod tests {
     fn a_transient_reopen_failure_is_retried() {
         let dir = TempDir::new("journal-reopen-busy");
         let id = Id::from_bytes([1; 16]);
-        let (mut j, _) = Journal::open(dir.path(), 0, mono()).unwrap();
+        let (mut j, _) = Journal::open(dir.path(), 0, mono(), Tail::Uncommitted).unwrap();
         j.append(NOW, &[LineOp::Put(turn(1, "伏せる前", 0))])
             .unwrap();
         j.append(NOW, &[LineOp::Put(turn(1, "[伏せ字]", 1))])

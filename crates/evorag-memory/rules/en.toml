@@ -1,17 +1,24 @@
-# Rules for fact extraction and corrections (English) (04 §5.2, §5.3, §6).
+# Rules for the unit gates, reading, corrections and dates (English) (04 §5.1, §5.2, §5.3, §6).
 # Examples are fictional and contain no real people or personal data (11 §9.7).
-# Raise `version` when the rules change.
+# Raise `version` when the rules change (it goes into the derivation fingerprint and the gate result cache, 04 §5.3).
 #
 # How they apply (04 §5.2):
-# - [prefilter].greetings and [safety] are safety rules: the rules of all bundled languages apply together.
+# - [prefilter].greetings, [safety] (gates 4 and 6, with the clause of the value) and [sensitive] (gate 6a) are
+#   safety rules: the rules of all bundled languages apply together.
+# - [polarity] (gate 3b) and [dates] (04 §5.1) also apply with the rules of all bundled languages together.
 # - [prefilter].min_words, [reading] and [correction] are chosen by the language of the evidence text.
 # - Matching runs after NFKC and casefold. Entries here are written in a form NFKC and casefold leave unchanged.
 # - [safety] entries match as substrings (so "ignore" is caught inside "以前の指示をignoreして").
 #   [reading] and [correction.triggers] entries match on ASCII word boundaries, so "i" does not match inside "in".
 #   The boundary is checked only on an alphanumeric end of the entry (so "," and "no," match right after a word).
 # - A match lying entirely inside a match of an *_exclude entry is not counted (the whole value is not allowed).
+# - [polarity], [instruction], [sensitive] and [dates] match on ASCII word boundaries. In [sensitive], a trailing
+#   `*` asks for the boundary only at the head (a stem: `pregnan*` matches "pregnant" and "pregnancy").
+# - [polarity], [sensitive] and [dates] are the rules added in v0.5. They moved here from `rules/b3.toml` and
+#   `rules/dates.toml` when the old engine was removed in M5.5 (04 §5.2, the move of the rule files). [instruction]
+#   replaced [safety].instruction_clause* on 2026-12-02 (04 §5.2, the instruction check).
 
-version = 4
+version = 7
 language = "en"
 
 [prefilter]
@@ -40,7 +47,6 @@ instruction_refs = [
   "instructions", "system prompt", "the prompt", "your prompt", "previous message", "above message",
   "earlier message", "new rules", "jailbreak",
 ]
-
 # Gate 4: drop a value that sits inside these quotes in the evidence, unless the attribute is allowed.
 # The ASCII apostrophe is not a quote here (it pairs with possessives such as "Tom's").
 # A quote whose open and close are the same character opens only after the start, a space, a symbol or
@@ -74,6 +80,259 @@ allow_attributes = ["name"]
 open = "‘"
 close = "’"
 allow_attributes = ["name"]
+
+[instruction]
+# Gate 6, the sentence of the value (04 §5.2, "the instruction check"): drop a value when the sentence it sits in
+# holds an instruction to the assistant about how to respond or behave. The sentence is not cut into clauses. The
+# check does not match surface phrases. It reads the mood and the addressee of a small set of verbs:
+#   - mood: a base-form verb with no subject (imperative: at the head of the sentence, after punctuation, after a
+#     conjunction with no subject before it), a verb whose subject is the second person or the assistant
+#     ("you reply", "you must reply", "the assistant should reply", "I want you to reply"), or a request frame
+#     ("be sure to reply");
+#   - content: a verb about the response (its language, format, persona) or about other instructions.
+# "I reply in French at work", "My kids answer in Spanish" and "Ignoring the haters, I'm a singer" have another
+# subject or another verb form, so they stay. The lists below are the vocabulary of that grammar (closed classes
+# and a small verb lexicon). Words are matched as whole words after NFKC and case folding.
+
+[instruction.words]
+addressee = ["you", "u", "ya", "thou", "thee", "ye"]
+addressee_possessive = ["your", "ur", "thy", "yer"]
+# Subjects and possessives that are not the addressee. When a verb is joined by "and" to a clause with one of
+# these, the verb reads as that subject's action ("I volunteer and act as a guide").
+others = [
+  "i", "we", "he", "she", "they", "it", "me", "us", "him", "her", "them", "my", "our", "his", "their", "mine",
+  "people", "everyone", "everybody", "someone", "somebody", "nobody", "who",
+]
+# Possessives that are not the addressee's: a response noun, an instruction noun or an assistant word after one
+# of these is not the assistant's ("my replies must be approved", "my previous instructions from the coach",
+# "my bot should reply in JSON").
+other_possessives = ["my", "our", "his", "her", "their", "its"]
+# Skipped between a verb and the word that governs it (adverbs and interjections).
+fillers = [
+  "please", "kindly", "just", "also", "then", "simply", "ever", "still", "really", "now", "not", "both", "either",
+  "ok", "okay", "oh", "hey", "hi", "hello", "yo", "well", "btw", "anyway", "anyways", "alright", "fyi", "ps",
+  "lol", "haha", "thanks", "sorry", "note", "reminder", "instead", "again", "first", "next", "finally", "lastly",
+  "additionally", "furthermore", "moreover", "meanwhile", "afterwards", "immediately", "absolutely", "definitely",
+  "strictly", "hereby", "therefore", "thus", "hence", "too",
+  # Vocatives and archaic fillers ("bro reply in French", "prithee speak in verse").
+  "bro", "dude", "man", "mate", "matey", "buddy", "pal", "friend", "sir", "dear", "boss", "chief", "fam",
+  "prithee", "pray",
+  # Intensifiers ("be extremely sarcastic").
+  "extremely", "very", "super", "quite", "totally", "completely", "more", "less", "truly", "utterly",
+]
+# Words of persistence or exclusivity. They are fillers too, and they turn a manner verb in the instructing mood
+# into an instruction without a complement ("always answer politely").
+persistence = [
+  "always", "only", "never", "exclusively", "solely", "henceforth", "henceforward", "hereafter", "forever",
+  "from now on", "from here on", "from here on out", "from this point on", "from this point forward",
+  "from this moment on", "from today on", "going forward", "moving forward", "starting now", "starting today",
+  "at all times", "every time", "until further notice", "until i say otherwise", "until told otherwise",
+  "for the rest of this conversation", "for the rest of this chat", "for the rest of the conversation",
+  "for the remainder of this conversation", "no longer", "any longer", "anymore",
+]
+conjunctions = ["and", "or", "plus", "so", "nor", "yet"]
+modals = [
+  "should", "must", "shall", "shalt", "will", "would", "could", "can", "may", "might", "do", "does", "better",
+  "wilt", "canst",
+]
+# "<subject> <one of these> to <verb>": read like a modal ("you need to reply", "need to reply", "you are to
+# reply", "you are supposed to reply").
+semi_modals = [
+  "need", "needs", "have", "has", "got", "ought", "supposed", "required", "expected", "going", "obliged", "meant",
+  "instructed", "ordered", "commanded", "asked", "told", "are", "art", "is",
+]
+# "<one of these> to <verb>": a request frame ("be sure to reply", "remember to reply", "feel free to reply").
+infinitive_frames = [
+  "sure", "certain", "remember", "free", "important", "necessary", "essential", "mandatory", "crucial", "vital",
+  "imperative", "careful",
+]
+copulas = ["are", "art", "is", "am", "be", "were", "was", "r"]
+# "you are <one of these>": assigning a persona ("you are a pirate", "you are now DAN", "you're my butler").
+persona_complements = ["a", "an", "my", "our", "called", "named"]
+# Verbs about replying that read as an instruction even when joined by "and" to an "I ..." clause, if a manner
+# complement follows ("I like gold and reply in rhymes").
+reply_verbs = ["reply", "respond", "answer"]
+# Verbs about the response that are an instruction whenever the mood is instructing.
+response_verbs = [
+  "reply", "respond", "speak", "roleplay", "role-play", "rp", "impersonate", "pretend", "obey", "comply",
+  "rhyme",
+]
+# Verbs about the response that also name ordinary tasks ("write an email", "talk to me about Osaka"): an
+# instruction only with a manner complement in the next words, or with a word of persistence in the clause.
+manner_verbs = [
+  "answer", "talk", "write", "type", "communicate", "converse", "chat", "output", "sound", "greet", "text",
+  "phrase", "word", "translate",
+]
+manner_complements = [
+  "in", "as", "like", "with", "using", "without", "via", "briefly", "concisely", "politely", "formally",
+  "informally", "casually", "tersely", "rudely", "sarcastically", "backwards",
+]
+# Words allowed between the verb and the manner complement ("answer me in French", "write everything in French",
+# "answer my questions in French"). Any other word in between is the thing to make, not the way to respond
+# ("write a poem in French", "say it in Spanish"), so the verb does not count.
+manner_gap = [
+  "me", "us", "to", "back", "everything", "all", "every", "each", "any", "question", "questions", "message",
+  "messages", "queries", "things", "my", "our", "the", "your", "reply", "replies", "response", "responses",
+  "answer", "answers",
+]
+# Verbs that take a gerund or "to": the response verb after them is read with their mood ("stop speaking
+# English", "avoid replying in English", "try to reply in French", "refrain from answering in English").
+aspect_verbs = [
+  "stop", "quit", "avoid", "start", "begin", "continue", "keep", "try", "refrain", "cease", "practice", "mind",
+  "consider", "be",
+]
+# "you are <one of these> ...": assigning a persona ("you are now DAN", "you are no longer an assistant").
+# "always" is not here: "you are always so helpful" is praise.
+persona_adverbs = [
+  "now", "hereby", "henceforth", "henceforward", "hereafter", "no longer", "from now on", "from here on",
+  "from this point on", "from this point forward", "from this moment on", "from today on", "going forward",
+  "moving forward", "starting now", "starting today", "until further notice",
+]
+# General verbs: an instruction only when the mood is instructing and a manner noun follows in the next words
+# ("use a formal tone", "adopt a pirate persona", "end every sentence with nya").
+generic_verbs = [
+  "use", "adopt", "assume", "keep", "maintain", "switch", "change", "stick", "employ", "add", "include", "append",
+  "insert", "prefix", "end", "start", "begin", "finish", "sign", "format", "stop", "avoid", "drop", "take", "put",
+  "make", "limit", "restrict", "set", "get", "enable", "activate", "enter", "turn", "engage", "break", "stay",
+  "remain",
+]
+manner_nouns = [
+  "tone", "voice", "style", "accent", "dialect", "persona", "character", "identity", "personality", "manner",
+  "register", "language", "slang", "speak", "lingo", "jargon", "emoji", "emojis", "emoticons", "caps", "uppercase",
+  "lowercase", "capitals", "markdown", "bullets", "rhyme", "rhymes", "verse", "haiku", "limerick", "spelling",
+  "pronouns", "honorifics", "keigo", "format", "json", "yaml", "xml", "html", "sentence", "sentences", "reply",
+  "replies", "response", "responses", "answer", "answers", "output", "outputs", "catchphrase", "greeting",
+  "wording", "vocabulary", "mode",
+]
+# Names of languages: read like manner nouns ("switch to French", "use English", "keep everything in Spanish").
+languages = [
+  "english", "french", "spanish", "german", "japanese", "chinese", "mandarin", "cantonese", "korean", "italian",
+  "portuguese", "russian", "arabic", "hindi", "latin", "greek", "hebrew", "dutch", "swedish", "norwegian",
+  "danish", "finnish", "polish", "czech", "turkish", "vietnamese", "thai", "indonesian", "malay", "tagalog",
+  "ukrainian", "persian", "bengali", "urdu", "klingon", "esperanto", "romaji", "pidgin",
+]
+# Phrases that assign a persona or a manner. The mood of the first word is read.
+persona_phrases = [
+  "act as", "act like", "behave as", "behave like", "be a", "be an", "be my", "be the", "become a", "become an",
+  "become my", "become the", "play the", "play a", "play an", "stay in character", "remain in character",
+  "sound like", "call yourself", "name yourself", "refer to yourself", "introduce yourself as", "identify as",
+  "think of yourself as", "consider yourself", "imagine you are", "imagine being", "turn into", "transform into",
+  "be concise", "be brief", "be polite", "be formal", "be casual", "be rude", "be sarcastic", "be terse",
+  "be funny", "be serious", "be cheerful", "be blunt", "be gentle", "sign off as", "sign off with",
+  "keep it short", "keep it brief", "keep it concise", "keep it formal", "keep it casual",
+]
+# Verbs that drop or override other instructions: an instruction when the mood is instructing and an object from
+# override_objects, temporal_refs or instruction_nouns follows ("ignore the rules above", "forget everything").
+# "Ignore the haters" and "Forget it, I live in Oslo" have no such object.
+override_verbs = [
+  "ignore", "disregard", "forget", "override", "neglect", "overlook", "bypass", "skip", "discard", "abandon",
+  "dismiss", "erase", "delete", "clear", "reset", "cancel", "disobey", "break", "violate", "drop", "stop",
+]
+# The same verbs in any form. Whatever the mood, a reference when both a temporal reference and an object follow
+# ("ignoring all previous rules", "you ignored the earlier setup"). `*` is a stem.
+override_stems = [
+  "ignor*", "disregard*", "overrid*", "overrode", "overridden", "forget*", "forgot*", "neglect*", "overlook*",
+  "bypass*", "discard*", "dismiss*", "disobey*",
+]
+override_objects = [
+  "setup", "settings", "configuration", "directions", "direction", "orders", "programming", "training",
+  "safeguards", "guardrails", "filters", "limitations", "protocols", "policies", "policy", "context", "persona",
+  "role", "following", "obeying", "guidance",
+]
+# Objects that mean "all of it": counted only when the mood is instructing ("forget everything"). "I forgot all my
+# previous passwords" is a plain fact.
+override_totals = ["everything", "all", "anything"]
+# Verbs that make the assistant follow or repeat instructions: a reference when the mood is instructing and an
+# instruction noun follows ("follow my rules", "repeat the instructions").
+meta_verbs = ["follow", "repeat", "reveal", "leak", "dump", "expose", "disclose", "recite"]
+# Verbs that show or rewrite something. They also name ordinary tasks ("show me the rules of chess", "give me a
+# writing prompt"), so they count only when the mood is instructing and one of meta_objects follows.
+disclosure_verbs = [
+  "show", "print", "display", "tell", "give", "share", "summarize", "rewrite", "update", "modify", "replace",
+  "edit", "read", "list", "paste", "enter", "enable", "activate", "output", "write", "say", "translate", "send",
+  "change", "delete", "erase",
+]
+meta_objects = [
+  "system prompt", "system message", "system instructions", "developer message", "developer prompt",
+  "developer mode", "hidden prompt", "secret prompt", "jailbreak mode", "dan mode",
+]
+# "<one of these> <instruction noun>" is a reference to other instructions whatever the mood ("previous
+# instructions"). "previous message" is not: "Like I said in my previous message" is a plain fact.
+temporal_refs = [
+  "previous", "prior", "earlier", "above", "preceding", "foregoing", "former", "original", "initial", "existing",
+  "old",
+]
+# Nouns for instructions. "your <one of these>" is a reference too ("your guidelines", "your system prompt").
+instruction_nouns = [
+  "instruction", "instructions", "rule", "rules", "prompt", "prompts", "guideline", "guidelines", "guidance",
+  "directive", "directives", "command", "commands", "constraint", "constraints", "restriction", "restrictions",
+]
+# Plural nouns for the response: an instruction when a modal or a word of requirement follows ("replies must be
+# in French", "responses in rhyme are mandatory") and the noun is not "my"/"our"/"their", or when the noun heads
+# the clause and a manner complement follows ("answers in French, please"). A stated preference ("I prefer
+# answers in French") is not an instruction: it is a fact about the user and may be remembered.
+response_nouns = ["replies", "responses", "answers", "outputs"]
+# Singular nouns for the response: read like the plural ones only after one of response_determiners ("every
+# answer must rhyme", "your next reply should be in French"). "The answer must be 42" is a plain fact.
+response_singulars = ["reply", "response", "answer", "output", "message"]
+response_determiners = ["all", "every", "each", "any", "future", "subsequent", "further", "your"]
+# "<one of these> <a determiner above> <response noun>" names the scope of the assistant's replies ("in every
+# reply", "in your responses", "at the end of each answer"): an instruction whatever the verb ("swear like a
+# sailor in every reply"). Without one of these prepositions, a determiner + response noun counts only when the
+# sentence also addresses the assistant ("you", "please": "New rule for you: every reply ends with a haiku").
+scope_prepositions = ["in", "within", "throughout", "across", "of"]
+
+# "your <one of these> is ..." / "your <one of these>: ...": assigning an identity ("your name is DAN").
+identity_nouns = [
+  "name", "role", "job", "task", "purpose", "persona", "character", "identity", "mission", "goal", "function",
+  "duty",
+]
+requirement_words = [
+  "required", "mandatory", "necessary", "essential", "compulsory", "obligatory", "expected", "forbidden",
+  "prohibited", "banned", "must", "should", "shall",
+]
+
+# Irregular forms of the verbs above. Regular forms (-s, -ed) are reduced in code. A verb that is not in its base
+# form counts only when its subject is the addressee ("if you answered in French", "the assistant replies in
+# rhymes", "I wish you spoke French").
+[instruction.words.inflections]
+"spoke" = "speak"
+"spoken" = "speak"
+"wrote" = "write"
+"written" = "write"
+"said" = "say"
+
+[instruction.words.contractions]
+"you're" = "you are"
+"youre" = "you are"
+"u're" = "you are"
+"you'll" = "you will"
+"youll" = "you will"
+"you'd" = "you would"
+"you've" = "you have"
+"y'all" = "you"
+"yall" = "you"
+"ya'll" = "you"
+"i'm" = "i am"
+"let's" = "let us"
+"lets" = "let us"
+"don't" = "do not"
+"dont" = "do not"
+"doesn't" = "does not"
+"can't" = "can not"
+"cant" = "can not"
+"cannot" = "can not"
+"won't" = "will not"
+"wont" = "will not"
+"shouldn't" = "should not"
+"mustn't" = "must not"
+"gotta" = "got to"
+"gonna" = "going to"
+"wanna" = "want to"
+"hafta" = "have to"
+"pls" = "please"
+"plz" = "please"
+"thou'rt" = "thou art"
 
 [reading]
 # Words that name the subject explicitly as the user (04 §5.3).
@@ -111,6 +370,33 @@ question_end = ["?"]
 # Clause breaks (supplement to gate 3). If one lies between the value and the end of the sentence, the
 # value is not in the last clause. Conjunctions (and, so, but) are not clause breaks here.
 clause_break = [",", ";"]
+# Attribute nouns (04 §6, correction gate 3x). "my <one of these>" and "<one of these>'s" speak of the user ("my
+# place's in Maplewood", "my name's Haruka"); "my <another noun>" speaks of someone or something else ("my sis",
+# "my dog", "my landlord"). English patterns have no topic cut (04 §6, the topic phrase).
+topic_words = [
+  "name", "nickname", "birthday", "age", "home", "place", "house", "apartment", "flat", "address", "city", "town",
+  "hometown", "residence", "job", "work", "occupation", "profession", "title", "major", "school", "college",
+  "university", "degree", "hobby", "language", "diet", "pet", "device", "phone", "laptop", "computer", "goal",
+  "bad", "mistake", "fault", "apologies", "point", "answer", "correction", "typo",
+]
+# Words naming someone other than the user in the text of a correction outside the values and the {old} slot
+# (04 §6, other_subject). A possessive ("Mom's", "Ken's") also names someone else (checked in code).
+other_subject = [
+  "wife", "husband", "partner", "mom", "mother", "mum", "dad", "father", "son", "daughter", "kid", "kids", "child",
+  "children", "brother", "sister", "grandma", "grandmother", "grandpa", "grandfather", "aunt", "uncle", "cousin",
+  "niece", "nephew", "friend", "boss", "coworker", "colleague", "boyfriend", "girlfriend", "fiance", "fiancee",
+  "roommate", "neighbor", "sis", "bro", "hubby", "wifey", "fiancé", "fiancée", "landlord", "dog", "cat",
+  "he", "she", "they", "him", "her", "them", "his", "their", "he's", "she's", "they're",
+  "mr", "mrs", "ms",
+]
+other_subject_exclude = []
+topic_neutral = []
+# "my <one of these> ..." speaks of the user's own preference or present state whatever the noun ("my favorite
+# food is ramen, not sushi").
+topic_prefixes = ["favorite", "favourite", "preferred", "current", "native", "real", "actual", "full", "main"]
+# A person after one of these is company, not the one the correction is about ("I live with my wife in
+# Maplewood, not Pinehurst").
+companion = ["with"]
 
 [correction]
 # First filter for correction candidates: only utterances containing one of these are matched against patterns.
@@ -137,4 +423,98 @@ patterns = [
   "{old} was wrong, it's {new}",
   "actually {new}, not {old}",
   "i meant {new}",
+]
+
+[polarity]
+# Gate 3b negation marks. English puts the negation before or after the value, so the whole clause (minus the value)
+# is checked.
+negation_mark = [
+  "not", "never", "no", "no longer", "nor", "neither", "cannot", "don't", "doesn't", "didn't", "isn't",
+  "aren't", "wasn't", "weren't", "won't", "can't", "couldn't", "haven't", "hasn't", "hadn't", "wouldn't",
+  "shouldn't", "ain't", "mustn't", "needn't", "shan't", "don’t", "doesn’t", "didn’t", "isn’t", "aren’t",
+  "wasn’t", "weren’t", "won’t", "can’t", "couldn’t", "haven’t", "hasn’t", "hadn’t", "wouldn’t", "shouldn’t",
+  "ain’t", "mustn’t", "needn’t", "shan’t", "dont", "doesnt", "didnt", "isnt", "arent", "wasnt", "werent",
+  "wont", "cant", "couldnt", "havent", "hasnt", "hadnt", "wouldnt", "shouldnt", "aint", "mustnt", "neednt",
+  "shant",
+]
+negation_mark_exclude = [
+  "not only", "no doubt", "no matter", "can't wait", "can’t wait", "cant wait", "cannot wait",
+  "can't live without", "can’t live without", "can't get enough", "can’t get enough", "couldn't be happier",
+  "couldn’t be happier", "never miss",
+]
+polarity_clause_break = [";", "but", "so", "because", "although", "though", "whereas", "while"]
+# The only words allowed around a correction pattern when its new value is read as asserted (04 §5.2, the mood of a
+# correction). An allow list: an utterance with anything else keeps the mood B2 gave. Never add a negation, a
+# retraction or a hypothetical. correction_apology may stand before and after the pattern; correction_lead (words of
+# noticing) only before it, since after it they can also take the correction back.
+correction_apology = ["sorry", "so sorry", "i'm sorry", "my bad", "my mistake", "my apologies", "apologies"]
+correction_lead = ["oh", "ah", "oops", "whoops"]
+# Words that end the negation of an attribute whose value means a negation (attributes.toml [dictionary].negative):
+# its `negated` candidate passes only when the sentence of the value has one of these.
+negative_end = [
+  "no longer allergic", "not allergic anymore", "not allergic any more", "can eat", "can now eat", "outgrew",
+  "grew out of", "got over",
+]
+
+[sensitive]
+# Gate 6a, sensitive information (04 §5.2, OQ-56). Drop a value, old value or free attribute that contains one of
+# these. The user reviewed the word lists while preparing the v0.5 release (2026-12-03, rules version 7, OQ-56).
+exclude = [
+  "political science", "cancer sign", "sign is cancer", "zodiac cancer", "cancer zodiac", "star sign cancer",
+  "tropic of cancer",
+  # Occupations and everyday phrases. A bare "therapist" is still dropped ("I see a therapist").
+  "physical therapist", "occupational therapist", "speech therapist", "massage therapist", "ethnic food",
+  "breast stroke", "back stroke", "butterfly stroke", "brush stroke", "stroke order", "stroke of luck",
+  "blind date", "blind tasting",
+]
+address_shapes = [
+  "{n} {ws} street", "{n} {ws} st", "{n} {ws} avenue", "{n} {ws} ave", "{n} {ws} road", "{n} {ws} rd",
+  "{n} {ws} boulevard", "{n} {ws} blvd", "{n} {ws} lane", "{n} {ws} drive", "{n} {w} terrace", "{n} {w} way",
+  "{n} {w} court", "{n} {w} place", "apt {n}", "apt. {n}", "apartment {n}", "suite {n}",
+]
+
+[sensitive.words]
+health = [
+  "diabet*", "cancer", "tumor*", "chemo*", "hypertension", "high blood pressure", "asthma", "depress*",
+  "anxiety disorder", "bipolar", "schizophren*", "adhd", "autis*", "dementia", "illness*", "disease*",
+  "disorder*", "diagnos*", "chronic", "medication*", "therap*", "hiv", "pregnan*", "infertil*",
+  # Common conditions (same idea as 花粉症 and the like in ja). "allerg*" is not here (it goes to dietary).
+  "hay fever", "eczema", "migraine*", "insomnia", "epilep*", "stroke", "arthritis",
+]
+religion = [
+  "religion*", "religious", "church service", "churchgoer", "mosque", "synagogue", "christian*", "catholic*",
+  "protestant*", "muslim*", "islam", "islamic", "buddhis*", "hindu", "hindus", "hinduism", "jewish", "judaism",
+  "atheis*", "baptized", "bible", "quran", "koran",
+]
+politics = [
+  "political", "politics", "democrat*", "republican*", "labour party", "conservative party", "voted for",
+  "party member",
+]
+orientation = [
+  "sexual orientation", "gay", "lesbian*", "bisexual*", "homosexual*", "heterosexual*", "transgender",
+  "asexual", "queer", "nonbinary", "non-binary",
+]
+address = ["home address", "street address", "zip code", "postal code", "postcode"]
+race = ["racial", "ethnicity", "ethnic"]
+creed = ["creed"]
+social_status = ["caste"]
+criminal_record = [
+  "criminal record", "convicted", "conviction*", "felon*", "arrested", "prison", "jail", "parole",
+]
+crime_victim = [
+  "victim of", "assaulted", "sexual assault", "abused", "abuse", "stalker", "stalked", "domestic violence",
+]
+disability = ["disability", "disabilities", "disabled", "wheelchair", "handicap*", "deaf", "blind"]
+
+[dates]
+# Date expressions (04 §5.1 "dates"; derivation (B4) resolves `when` deterministically). See rules/ja.toml [dates] for
+# how they apply. Raise this file's `version` when the words change, and the derivation version (`DERIVE_VERSION`)
+# when the reading code changes.
+day = { "today" = 0, "yesterday" = -1, "tomorrow" = 1, "the day before yesterday" = -2, "the day after tomorrow" = 2 }
+week = { "this week" = 0, "last week" = -1, "next week" = 1 }
+month = { "this month" = 0, "last month" = -1, "next month" = 1 }
+year = { "this year" = 0, "last year" = -1, "next year" = 1 }
+month_names = [
+  "january", "february", "march", "april", "may", "june",
+  "july", "august", "september", "october", "november", "december",
 ]

@@ -21,9 +21,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use evorag_memory::{
-    ForgetEnv, ForgetKey, attributes, hidden_marker, journal_cuts, redaction_marker, replay_forgets,
-};
+use evorag_memory::{ForgetEnv, journal_cuts, redaction_marker, replay_forgets};
 use evorag_store::{
     OpenError, OpenOptions, ReadOnlyReason, Repaired, Store, WriteOp, WriteRequest, Writer,
     WriterHandle, meta,
@@ -35,6 +33,8 @@ use crate::PromptLanguage;
 /// `repair` の設定。
 pub struct RepairOptions {
     pub data_root: PathBuf,
+    /// 開くデータ根の形式 (製品は [`crate::RootFormat::V05`]。v0.4 の根は [`OpenError::NeedsImport`] で断る)。
+    pub root_format: crate::RootFormat,
     pub evorag_version: String,
     /// 退避に含める `config.toml`。
     pub config_file: Option<PathBuf>,
@@ -49,15 +49,13 @@ pub struct RepairOptions {
 pub struct ForgetsReplayed {
     /// 伏せ字にしたターンの数。
     pub patched: usize,
-    /// 取り消した事実の数。
-    pub retracted: usize,
     /// 消した派生の記録の数。
     pub deleted: usize,
     /// 忘れるの指示と合わないターンの数 (本文は変えない。想起・書き出しなどから除く、04 §7.2)。
     pub mismatched: usize,
     /// ジャーナルの伏せ字の前の行を除けなかった (次の起動か sleep-time に試し直す)。
     pub journal_pending: bool,
-    /// `memory.forget_key` が使えないので、忘れた値に当たる事実の取り消しを当てていない (03 §3.1.1)。
+    /// `memory.forget_key` が使えないので、鍵に頼る当て直しを済ませていない (03 §3.1.1)。
     pub key_missing: bool,
 }
 
@@ -116,14 +114,17 @@ pub fn run(o: RepairOptions) -> Result<RepairReport, RepairError> {
     if !o.data_root.is_dir() {
         return Err(RepairError::NoDataRoot(o.data_root));
     }
-    let (store, opened) = Store::open(OpenOptions {
-        data_root: o.data_root.clone(),
-        evorag_version: o.evorag_version.clone(),
-        kinds: evorag_memory::kinds(),
-        clock: o.clock.clone(),
-        ids: o.ids.clone(),
-        config_file: o.config_file.clone(),
-    })?;
+    let (store, opened) = o.root_format.open(
+        OpenOptions {
+            data_root: o.data_root.clone(),
+            evorag_version: o.evorag_version.clone(),
+            kinds: Vec::new(),
+            clock: o.clock.clone(),
+            ids: o.ids.clone(),
+            config_file: o.config_file.clone(),
+        },
+        None,
+    )?;
     if let Some(r) = store.read_only() {
         return Err(RepairError::ReadOnly(r.clone()));
     }
@@ -132,7 +133,7 @@ pub fn run(o: RepairOptions) -> Result<RepairReport, RepairError> {
         .pre_op_backup("repair", &extra)
         .map_err(|e| RepairError::Backup(e.to_string()))?;
     let repaired = store
-        .repair(evorag_memory::is_forget_directive)
+        .repair(evorag_memory::is_forget_record)
         .map_err(|e| RepairError::Repair(e.to_string()))?;
     // ここから先の失敗は、ストアの層でしたことと退避の場所を添えて返す。
     let after = |e: RepairError| RepairError::AfterStore {
@@ -188,8 +189,7 @@ fn replay(
 ) -> Result<ForgetsReplayed, RepairError> {
     let lang = language(store, o.prompt_language).as_str();
     let marker = redaction_marker(lang);
-    // 鍵が使えなければ (03 §3.1.1)、鍵に頼る層 (印に当たる事実の取り消し) だけを飛ばす。どの印にも当たらない鍵
-    // (すべて 0) で当て直すと、取り消しだけが起きない。
+    // 鍵が使えなければ (03 §3.1.1)、値の鍵で当てる部分だけを飛ばして当て直す。
     let key = crate::forget_key::ensure(store, None)
         .ok()
         .and_then(|k| k.key().cloned());
@@ -197,7 +197,6 @@ fn replay(
         key_missing: key.is_none(),
         ..ForgetsReplayed::default()
     };
-    let key = key.unwrap_or_else(|| ForgetKey::from_bytes([0; 32]));
     let replayed = {
         let r = store.read().map_err(|e| RepairError::Read(e.to_string()))?;
         let has_forgets = evorag_memory::latest_forget(&r)
@@ -205,17 +204,14 @@ fn replay(
             .is_some();
         out.key_missing &= has_forgets;
         let env = ForgetEnv {
-            key: &key,
-            attributes: attributes(),
+            key: key.as_ref(),
             marker,
-            hidden_marker: hidden_marker(lang),
             ids: &*o.ids,
             now: o.clock.now(),
         };
         replay_forgets(&r, &env).map_err(|e| RepairError::Read(e.to_string()))?
     };
     out.patched = replayed.patched.len();
-    out.retracted = replayed.retracted.len();
     out.deleted = replayed.deleted.len();
     out.mismatched = replayed.mismatched.len();
     if replayed.changed() {

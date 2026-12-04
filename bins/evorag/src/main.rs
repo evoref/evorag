@@ -1,12 +1,15 @@
-//! サブコマンドの入口 (07 §5)。v0.1 の M1.4 は、TUI を開く `evorag` だけ。
+//! サブコマンドの入口 (07 §5)。
 //!
 //! 終了コード: 0 正常、1 一般のエラー、2 データ根が使えない (ロック・新しい形式)、
-//! 3 llama-server に繋がらない、4 設定の誤り (07 §5)。
+//! 3 llama-server に繋がらない、4 設定の誤り、6 応答のモデルが記録と違う (07 §5)。
 
 mod config;
 mod doctor;
 mod export;
+mod import;
+mod reset;
 mod setup;
+mod sleep;
 mod update;
 
 use std::ffi::OsString;
@@ -15,15 +18,14 @@ use std::process::ExitCode;
 use std::sync::{Arc, LazyLock};
 
 use clap::{FromArgMatches, Parser};
-use evorag_core::{Core, CoreConfig, PromptLanguage, StartError};
+use evorag_core::{Core, CoreConfig, PromptLanguage, RootFormat, StartError};
 use evorag_llm::{Endpoint, Generation, HttpClient, RetryPolicy};
 use evorag_store::lock::LockError;
+use evorag_store::restore::BackupOf;
 use evorag_store::{OpenError, ReadOnlyReason};
 use evorag_tui::app::{App, Status};
 use evorag_tui::catalog::{Catalog, Language};
 use evorag_types::{Clock, MessageKey, SystemClock, UuidV7Gen};
-
-const DEFAULT_URL: &str = "http://127.0.0.1:8080";
 
 /// `--version` (FR-906、07 §5): 版・作りの情報・入れ方・書く DB の形式の版。1 行目 (`evorag <版>`) の形は
 /// 変えない (`evorag update` が読む、12 §7.2)。通信せず、データ根・設定・`update/` に触れない。
@@ -40,7 +42,7 @@ db format: {}",
         env!("EVORAG_TARGET"),
         env!("EVORAG_RUSTC"),
         env!("EVORAG_CHANNEL"),
-        evorag_store::FORMAT_VERSION,
+        evorag_store::FORMAT_V05,
     )
 });
 
@@ -73,7 +75,11 @@ enum Sub {
         yes: bool,
     },
     // 設定・接続・データ根・ジャーナル・退避を、読むだけで点検する
-    Doctor,
+    Doctor {
+        // 全記録を深く調べる (v0.5 の根。導出のし直しの照合)
+        #[arg(long)]
+        deep: bool,
+    },
     // 退避の操作
     Backups {
         #[command(subcommand)]
@@ -92,6 +98,12 @@ enum Sub {
         // 事実も会話から抽出し直す
         #[arg(long)]
         facts: bool,
+        // 台帳を消さずに、すべての区切りを今のモデルで呼び直すことを頼む (v0.5)
+        #[arg(long, conflicts_with_all = ["index", "facts"])]
+        ledgers: bool,
+        // --ledgers で、尋ねずに頼む (`--index`・`--facts` と一緒なら、`requires` だけでは断られないので明示する)
+        #[arg(long, requires = "ledgers", conflicts_with_all = ["index", "facts"])]
+        yes: bool,
     },
     // 退避から戻す (その後の会話はジャーナルから足す)
     Restore {
@@ -104,6 +116,28 @@ enum Sub {
     Update {
         #[command(subcommand)]
         action: UpdateAction,
+    },
+    // v0.4 のデータ根を新しいデータ根へ取り込み、古い根を改名して残す
+    #[command(name = "import-v04")]
+    ImportV04 {
+        // 取り込む v0.4 のデータ根 (省くと、今のデータ根)
+        #[arg(long, value_name = "PATH")]
+        from: Option<PathBuf>,
+    },
+    // データ根を丸ごと消す (確認あり。設定は残す)
+    Reset {
+        // import-v04 で取り込んだ後の古い根と、その退避を消す
+        #[arg(long)]
+        old: bool,
+        // 尋ねずに消す
+        #[arg(long)]
+        yes: bool,
+    },
+    // 裏の処理を前景で最後まで流す
+    Sleep {
+        // 電池で動いていても尋ねずに流す
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -149,7 +183,10 @@ fn localized_command(c: &Catalog) -> clap::Command {
                 })
                 .mut_arg("yes", |a| a.help(h(MessageKey::CliHelpSetupYes)))
         })
-        .mut_subcommand("doctor", |s| s.about(h(MessageKey::CliHelpDoctor)))
+        .mut_subcommand("doctor", |s| {
+            s.about(h(MessageKey::CliHelpDoctor))
+                .mut_arg("deep", |a| a.help(h(MessageKey::CliHelpDoctorDeep)))
+        })
         .mut_subcommand("backups", |s| {
             s.about(h(MessageKey::CliHelpBackups))
                 .mut_subcommand("list", |s| s.about(h(MessageKey::CliHelpBackupsList)))
@@ -166,6 +203,8 @@ fn localized_command(c: &Catalog) -> clap::Command {
             s.about(h(MessageKey::CliHelpRebuild))
                 .mut_arg("index", |a| a.help(h(MessageKey::CliHelpRebuildIndex)))
                 .mut_arg("facts", |a| a.help(h(MessageKey::CliHelpRebuildFacts)))
+                .mut_arg("ledgers", |a| a.help(h(MessageKey::CliHelpRebuildLedgers)))
+                .mut_arg("yes", |a| a.help(h(MessageKey::CliHelpRebuildYes)))
         })
         .mut_subcommand("restore", |s| {
             s.about(h(MessageKey::CliHelpRestore))
@@ -184,6 +223,19 @@ fn localized_command(c: &Catalog) -> clap::Command {
                 .mut_subcommand("rollback", |s| {
                     s.about(h(MessageKey::CliHelpUpdateRollback))
                 })
+        })
+        .mut_subcommand("import-v04", |s| {
+            s.about(h(MessageKey::CliHelpImportV04))
+                .mut_arg("from", |a| a.help(h(MessageKey::CliHelpImportV04From)))
+        })
+        .mut_subcommand("reset", |s| {
+            s.about(h(MessageKey::CliHelpReset))
+                .mut_arg("old", |a| a.help(h(MessageKey::CliHelpResetOld)))
+                .mut_arg("yes", |a| a.help(h(MessageKey::CliHelpResetYes)))
+        })
+        .mut_subcommand("sleep", |s| {
+            s.about(h(MessageKey::CliHelpSleep))
+                .mut_arg("yes", |a| a.help(h(MessageKey::CliHelpSleepYes)))
         })
 }
 
@@ -210,12 +262,6 @@ enum RebuildScope {
     Index,
     /// 派生データの全体。
     Derived,
-    /// 事実も抽出し直す (`--facts`)。llama-server の接続先と API キーの環境変数 (案内に示す) と使い方を持つ。
-    Facts {
-        url: String,
-        api_key_env: Option<String>,
-        source: evorag_core::rebuild::FactsSource,
-    },
 }
 
 /// llama-server の失敗のうち、起動と作り直しで同じ案内にするもの (API キーの誤り・ルーターモード、06 §2)。
@@ -256,41 +302,8 @@ fn llm_setup_failure(
     })
 }
 
-/// 事実を作り直せない理由の文言 (07 §5。値の鍵の理由は、理由ごとの文言を `detail` に入れる)。
-fn facts_unavailable(
-    catalog: &Catalog,
-    why: evorag_core::rebuild::FactsUnavailable,
-) -> (MessageKey, Vec<(&'static str, String)>) {
-    use evorag_core::forget_key::FactsKeyProblem;
-    use evorag_core::rebuild::FactsUnavailable;
-    match why {
-        FactsUnavailable::NotProbed => (MessageKey::CliRebuildFactsNoProbe, Vec::new()),
-        FactsUnavailable::ProbeFailed => (MessageKey::CliRebuildFactsProbeFailed, Vec::new()),
-        FactsUnavailable::ContextTooSmall { n_ctx } => (
-            MessageKey::CliRebuildFactsContextTooSmall,
-            vec![("n_ctx", n_ctx.to_string())],
-        ),
-        FactsUnavailable::Key(problem) => {
-            let cause = match problem {
-                FactsKeyProblem::Conflict => MessageKey::CliFactsKeyConflict,
-                FactsKeyProblem::MissingWithDirectives => MessageKey::CliFactsKeyMissing,
-                FactsKeyProblem::Malformed => MessageKey::CliFactsKeyMalformed,
-                FactsKeyProblem::ReadOnly => MessageKey::CliFactsKeyReadOnly,
-            };
-            (
-                MessageKey::CliRebuildFactsKeyUnusable,
-                vec![("detail", catalog.key(cause))],
-            )
-        }
-        FactsUnavailable::ForgetPending => (MessageKey::CliRebuildFactsForgetPending, Vec::new()),
-        FactsUnavailable::NewerFacts { count } => (
-            MessageKey::CliRebuildFactsNewer,
-            vec![("count", count.to_string())],
-        ),
-    }
-}
-
-/// `evorag rebuild [--index] [--facts]` (03 §10、FR-212)。
+/// `evorag rebuild [--index]` (03 §10、FR-212)。`--facts` は v0.5 では受け付けない (呼ぶ側がデータ根を開く前に
+/// 断る、03 §10)。
 fn rebuild(
     catalog: &Catalog,
     data_root: &std::path::Path,
@@ -299,64 +312,25 @@ fn rebuild(
     rt: &tokio::runtime::Runtime,
     clock: Arc<dyn evorag_types::Clock>,
 ) -> ExitCode {
-    use evorag_core::rebuild::{ExtractionStop, RebuildError};
+    use evorag_core::rebuild::RebuildError;
 
     let ids = Arc::new(UuidV7Gen::new(clock.clone()));
     let index_only = matches!(scope, RebuildScope::Index);
-    let (url, api_key_env, facts) = match scope {
-        RebuildScope::Facts {
-            url,
-            api_key_env,
-            source,
-        } => {
-            eprintln!("{}", catalog.key(MessageKey::CliRebuildingFacts));
-            (url, api_key_env, Some(source))
-        }
-        RebuildScope::Index | RebuildScope::Derived => (String::new(), None, None),
-    };
-    // 繋がらない・断られたときの案内 (API キーとルーターモードは起動と同じ案内にする)。
-    let llm_failed = |key: MessageKey, e: &evorag_llm::LlmError| {
-        llm_setup_failure(catalog, &url, api_key_env.as_deref(), e).unwrap_or_else(|| {
-            fail(
-                catalog,
-                3,
-                key,
-                &[("url", &url), ("detail", &e.to_string())],
-            )
-        })
-    };
     match rt.block_on(evorag_core::rebuild::run(
         evorag_core::rebuild::RebuildOptions {
             data_root: data_root.to_path_buf(),
+            root_format: RootFormat::V05,
             // semver だけを書く (`VERSION` は作りの情報を含み、`meta` の版として読めない)。
             evorag_version: env!("CARGO_PKG_VERSION").to_owned(),
             config_file: Some(config_file.to_path_buf()),
             index_only,
-            facts,
             clock,
             ids,
         },
     )) {
         Ok(r) => {
             let backup = r.backup.display().to_string();
-            let m = if let Some(f) = &r.facts {
-                catalog.with(
-                    MessageKey::CliRebuiltFacts,
-                    &[
-                        ("backup", &backup),
-                        ("removed", &r.removed.to_string()),
-                        ("docs", &r.docs.to_string()),
-                        ("utterances", &f.utterances.to_string()),
-                        ("facts", &f.facts.to_string()),
-                        ("old", &f.removed.to_string()),
-                        ("skipped", &f.not_sent().to_string()),
-                        ("filtered", &f.filtered().to_string()),
-                        ("too_long", &f.skipped_for("too_long").to_string()),
-                        ("mismatch", &f.skipped_for("forget_mismatch").to_string()),
-                        ("corrections", &f.corrections.to_string()),
-                    ],
-                )
-            } else if index_only {
+            let m = if index_only {
                 catalog.with(
                     MessageKey::CliRebuiltIndex,
                     &[("backup", &backup), ("docs", &r.docs.to_string())],
@@ -372,70 +346,19 @@ fn rebuild(
                 )
             };
             eprintln!("{m}");
-            // 抽出できずに飛ばした発話があれば、作り直しが部分的だったことを理由ごとに示す。
-            if let Some(f) = r.facts.as_ref().filter(|f| f.lost() > 0) {
-                let n = |reason: &str| f.skipped_for(reason).to_string();
-                let m = catalog.with(
-                    MessageKey::CliRebuiltFactsPartial,
-                    &[
-                        ("lost", &f.lost().to_string()),
-                        ("truncated", &n("truncated")),
-                        ("invalid", &n("invalid_output")),
-                    ],
-                );
-                eprintln!("{}", m.replace("\\n", "\n"));
-            }
             ExitCode::SUCCESS
         }
         Err(RebuildError::Open(OpenError::Lock(LockError::InUse { pid }))) => {
             data_root_in_use(catalog, data_root, pid)
         }
-        // 事実の作り直しを、何も書かずに止めた (07 §5 の終了コード: 3 は llama-server、4 はルーターの設定、6 は
-        // モデルの違い)。
-        Err(
-            RebuildError::LlmUnreachable(e)
-            | RebuildError::Extraction(ExtractionStop::Unreachable(e)),
-        ) => llm_failed(MessageKey::CliRebuildFactsUnreachable, &e),
-        Err(RebuildError::Extraction(ExtractionStop::Rejected(e))) => {
-            llm_failed(MessageKey::CliRebuildFactsRejected, &e)
+        Err(RebuildError::Open(OpenError::NeedsImport { format })) => {
+            import::needs_import(catalog, data_root, &format)
         }
-        Err(RebuildError::Extraction(ExtractionStop::Failed { attempts, detail })) => fail(
-            catalog,
-            3,
-            MessageKey::CliRebuildFactsFailed,
-            &[
-                ("url", &url),
-                ("attempts", &attempts.to_string()),
-                ("detail", &detail),
-            ],
-        ),
-        Err(RebuildError::AfterFacts { backup, source, .. }) => fail(
-            catalog,
-            1,
-            MessageKey::CliRebuildFailedAfterFacts,
-            &[
-                ("backup", &backup.display().to_string()),
-                ("detail", &source.to_string()),
-            ],
-        ),
-        Err(RebuildError::ModelMismatch {
-            recorded,
-            connected,
-        }) => fail(
-            catalog,
-            6,
-            MessageKey::CliRebuildFactsModelMismatch,
-            &[("recorded", &recorded), ("connected", &connected)],
-        ),
-        Err(RebuildError::FactsUnavailable(why)) => {
-            // 新しい版のデータは、データ根が使えないときと同じ終了コード 2 (07 §5)。
-            let code = match why {
-                evorag_core::rebuild::FactsUnavailable::NewerFacts { .. } => 2,
-                _ => 1,
-            };
-            let (key, args) = facts_unavailable(catalog, why);
-            let args: Vec<(&str, &str)> = args.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            fail(catalog, code, key, &args)
+        Err(RebuildError::Open(OpenError::NeedsV04Open { format })) => {
+            import::needs_v04_open(catalog, data_root, format.as_deref())
+        }
+        Err(RebuildError::Open(OpenError::UnfinishedImport)) => {
+            import::unfinished_import(catalog, data_root)
         }
         Err(e) => fail(
             catalog,
@@ -443,6 +366,108 @@ fn rebuild(
             MessageKey::CliRebuildFailed,
             &[("detail", &e.to_string())],
         ),
+    }
+}
+
+/// `evorag rebuild --ledgers [--yes]` (03 §10、04 §5.2.1 の「呼び直しの job」、OQ-55 の 8)。台帳を消さずに、すべての
+/// 区切りを今の選択で呼び直す job を書いて 0 で終わる。llama-server には繋がない (接続先を作らない)。区切りの数と、
+/// 点検で測った生成の速さからの時間の目安を示して確かめる (`--yes` で尋ねない。断れば何も変えずに 1)。データ根の
+/// ロックと開き方は、ほかの `rebuild` と同じ (v0.4 の根は `import-v04` を案内する)。
+fn rebuild_ledgers(
+    catalog: &Catalog,
+    data_root: &std::path::Path,
+    config_file: &std::path::Path,
+    memory_configured: bool,
+    yes: bool,
+    clock: Arc<dyn evorag_types::Clock>,
+) -> ExitCode {
+    use evorag_core::rebuild::{LedgerRedo, LedgersOptions, RebuildError};
+
+    let failed = |e: RebuildError| match e {
+        RebuildError::Open(OpenError::Lock(LockError::InUse { pid })) => {
+            data_root_in_use(catalog, data_root, pid)
+        }
+        RebuildError::Open(OpenError::NeedsImport { format }) => {
+            import::needs_import(catalog, data_root, &format)
+        }
+        RebuildError::Open(OpenError::NeedsV04Open { format }) => {
+            import::needs_v04_open(catalog, data_root, format.as_deref())
+        }
+        RebuildError::Open(OpenError::UnfinishedImport) => {
+            import::unfinished_import(catalog, data_root)
+        }
+        e => fail(
+            catalog,
+            1,
+            MessageKey::CliRebuildFailed,
+            &[("detail", &e.to_string())],
+        ),
+    };
+    let redo = match LedgerRedo::open(LedgersOptions {
+        data_root: data_root.to_path_buf(),
+        root_format: RootFormat::V05,
+        // semver だけを書く (`VERSION` は作りの情報を含み、`meta` の版として読めない)。
+        evorag_version: env!("CARGO_PKG_VERSION").to_owned(),
+        config_file: Some(config_file.to_path_buf()),
+        memory_configured,
+        ids: Arc::new(UuidV7Gen::new(clock.clone())),
+        clock,
+    }) {
+        Ok(r) => r,
+        Err(e) => return failed(e),
+    };
+    let count = redo.segments();
+    if count == 0 {
+        eprintln!("{}", catalog.key(MessageKey::CliRebuildLedgersNone));
+        return ExitCode::SUCCESS;
+    }
+    let mut lines = vec![catalog.with(
+        MessageKey::CliRebuildLedgersPlan,
+        &[("count", &count.to_string())],
+    )];
+    lines.push(match redo.estimate() {
+        Some(d) => {
+            // 分に切り上げ、2 時間からは時間に切り上げて示す (目安なので細かくしない)。
+            let minutes = d.as_secs().div_ceil(60).max(1);
+            if minutes < 120 {
+                catalog.with(
+                    MessageKey::CliRebuildLedgersEstimateMinutes,
+                    &[("minutes", &minutes.to_string())],
+                )
+            } else {
+                catalog.with(
+                    MessageKey::CliRebuildLedgersEstimateHours,
+                    &[("hours", &minutes.div_ceil(60).to_string())],
+                )
+            }
+        }
+        None => catalog.key(MessageKey::CliRebuildLedgersNoEstimate),
+    });
+    let text = lines.join("\n");
+    if yes {
+        eprintln!("{text}");
+    } else if !ask_yes(&format!(
+        "{text}\n{}",
+        catalog.key(MessageKey::CliRebuildLedgersAsk)
+    )) {
+        eprintln!("{}", catalog.key(MessageKey::CliRebuildLedgersDeclined));
+        return ExitCode::from(1);
+    }
+    match redo.write() {
+        Ok(r) => {
+            eprintln!(
+                "{}",
+                catalog.with(
+                    MessageKey::CliRebuiltLedgers,
+                    &[
+                        ("backup", &r.backup.display().to_string()),
+                        ("count", &r.segments.to_string()),
+                    ],
+                )
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => failed(e),
     }
 }
 
@@ -459,6 +484,7 @@ fn repair(
     let ids = Arc::new(UuidV7Gen::new(clock.clone()));
     match evorag_core::repair::run(RepairOptions {
         data_root: data_root.to_path_buf(),
+        root_format: RootFormat::V05,
         // semver だけを書く (`VERSION` は作りの情報を含み、`meta` の版として読めない)。
         evorag_version: env!("CARGO_PKG_VERSION").to_owned(),
         config_file: Some(config_file.to_path_buf()),
@@ -488,12 +514,11 @@ fn repair(
             );
             eprintln!("{}", m.replace("\\n", "\n"));
             let f = &r.forgets;
-            if f.patched + f.retracted + f.deleted + f.mismatched > 0 {
+            if f.patched + f.deleted + f.mismatched > 0 {
                 let m = catalog.with(
                     MessageKey::CliRepairedForgets,
                     &[
                         ("patched", &n(f.patched)),
-                        ("retracted", &n(f.retracted)),
                         ("deleted", &n(f.deleted)),
                         ("mismatched", &n(f.mismatched)),
                     ],
@@ -510,6 +535,15 @@ fn repair(
         }
         Err(RepairError::Open(OpenError::Lock(LockError::InUse { pid }))) => {
             data_root_in_use(catalog, data_root, pid)
+        }
+        Err(RepairError::Open(OpenError::NeedsImport { format })) => {
+            import::needs_import(catalog, data_root, &format)
+        }
+        Err(RepairError::Open(OpenError::NeedsV04Open { format })) => {
+            import::needs_v04_open(catalog, data_root, format.as_deref())
+        }
+        Err(RepairError::Open(OpenError::UnfinishedImport)) => {
+            import::unfinished_import(catalog, data_root)
         }
         Err(RepairError::NoDataRoot(path)) => fail(
             catalog,
@@ -600,6 +634,10 @@ fn purge_backups(
         Ok(l) => l,
         Err(code) => return code,
     };
+    // v0.4 の根には書かない (03 §12.4)。退避の整理も、取り込んだ後の古い根の処分 (`reset --old`) に任せる。
+    if let Some(code) = import::refuse_v04_root(catalog, data_root) {
+        return code;
+    }
     let count = list_backups(data_root, backup_dir).len();
     // 消す退避が無くても、作りかけの退避は消す (尋ねない。戻せるものを消さないため)。
     if count > 0 {
@@ -657,7 +695,7 @@ fn lock_data_root(
 
 /// y / n を尋ねる。標準入力から 1 行を読み、`y`・`yes` (大文字・小文字を問わない) のときだけ真。ほかの答え・空の
 /// 行・入力の終わり (端末でないときなど)・読めないときは偽 (n)。
-fn ask_yes(prompt: &str) -> bool {
+pub(crate) fn ask_yes(prompt: &str) -> bool {
     use std::io::{BufRead, Write};
     eprint!("{prompt} [y/N] ");
     let _ = std::io::stderr().flush();
@@ -665,7 +703,8 @@ fn ask_yes(prompt: &str) -> bool {
     match std::io::stdin().lock().read_line(&mut line) {
         Ok(0) | Err(_) => false,
         Ok(_) => {
-            let answer = line.trim();
+            // IME がオンのまま打った全角の y も受ける (03 §10.2)。
+            let answer: String = line.trim().chars().map(evorag_types::half_width).collect();
             answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
         }
     }
@@ -703,6 +742,227 @@ fn config_migrated(catalog: &Catalog, config_file: &std::path::Path, backup: &st
 fn fail(catalog: &Catalog, code: u8, key: MessageKey, args: &[(&str, &str)]) -> ExitCode {
     eprintln!("{}", catalog.with(key, args).replace("\\n", "\n"));
     ExitCode::from(code)
+}
+
+/// 開いたコア (TUI と `evorag sleep` の開き方は同じ、07 §5)。
+struct Opened {
+    core: Core,
+    events: tokio::sync::mpsc::UnboundedReceiver<evorag_types::api::Event>,
+    report: evorag_core::StartReport,
+    /// 更新の片付けで示すこと (TUI の知らせ)。
+    update_notices: Vec<String>,
+}
+
+/// TUI の起動と同じ手順でデータ根を開く (03 §8・§9・§12.4、06 §3、12 §7.3): 止まった取り込みを続け、更新の片付けで
+/// ロックを取り、ストアを開き (ジャーナルの取り込み・compact・忘れるの当て直し・モデルの照合)、壊れた DB は戻すかを、
+/// v0.4 の根は取り込むかを尋ねる。開けなければ、理由を示して終了コードを返す (2・3・6 など、07 §5)。
+#[allow(clippy::too_many_arguments)]
+fn open_core(
+    catalog: &Catalog,
+    cfg: &config::Config,
+    data_root: &std::path::Path,
+    config_file: &std::path::Path,
+    backup_dir: Option<&std::path::Path>,
+    places: Option<&config::Places>,
+    rt: &tokio::runtime::Runtime,
+    llm: &Arc<dyn evorag_llm::LlmClient>,
+    url: &str,
+    clock: Arc<dyn Clock>,
+    make_cfg: &dyn Fn() -> CoreConfig,
+) -> Result<Opened, ExitCode> {
+    // 止まった import-v04 の入れ替えを続け、作りかけを片付ける (03 §12.4)。ストアを開く前に行う (2 つの改名の間で
+    // 止まると元の名前のフォルダが無く、開くと空の新しい根を作ってしまうため)。
+    import::resume_before_start(catalog, data_root)?;
+    // 更新の続きと片付け (12 §7.3)。データ根のロックを取って持ったまま、設定の移行とストアを開く前に行う。
+    // 動いている evorag が置いてあるものと違えば、設定にもデータにも触れずに止める。片付けに失敗しても起動
+    // する。取ったロックは放さずにストアを開くのに渡す。
+    let (update_notices, held_lock) =
+        match places.map(|p| update::startup_cleanup(catalog, data_root, &p.state_dir)) {
+            Some(update::StartupCleanup::Restart(m)) => {
+                eprintln!("{m}");
+                return Err(ExitCode::from(1));
+            }
+            Some(update::StartupCleanup::Continue { notices, lock }) => (notices, lock),
+            None => (Vec::new(), None),
+        };
+    let mut started = rt.block_on(Core::start_locked(make_cfg(), llm.clone(), held_lock));
+    // DB のファイルが壊れていたら、退避とジャーナルから戻すかを尋ねる (03 §8、FR-205)。
+    if let Err(StartError::Store(OpenError::Broken { moved_to, reason })) = &started {
+        eprintln!(
+            "{}",
+            catalog.with(
+                MessageKey::CliBroken,
+                &[
+                    ("moved_to", &moved_to.display().to_string()),
+                    ("reason", reason)
+                ]
+            )
+        );
+        if !ask_yes(&catalog.key(MessageKey::CliAskRestore)) {
+            return Err(ExitCode::from(2));
+        }
+        // 戻す候補は、この根の退避 (と ID の分からない退避) だけ。`storage.backup_dir` を import-v04 の古い根と
+        // 共有していても、古い根の退避を戻さない (03 §7.1 の「退避と根の ID」)。
+        let owner = evorag_store::restore::BackupOwner::of(data_root, Some(moved_to));
+        // v0.5 より古い形式の退避は戻さない (03 §8。v0.4 の退避は v0.4 で戻してから取り込む)。
+        let latest: Vec<_> =
+            evorag_store::restore::restore_candidates(data_root, backup_dir, &owner)
+                .into_iter()
+                .filter(|(_, b)| !import::backup_older_than_v05(&b.dir))
+                .collect();
+        // この根の退避だと確かめられなければ、会話が混ざりうることを示して尋ねる (03 §7.1)。
+        let chosen = latest.first().filter(|(of, b)| {
+            *of == BackupOf::ThisRoot || import::confirm_restore(catalog, data_root, &b.dir)
+        });
+        if let Some((_, b)) = chosen {
+            if let Err(e) = evorag_store::restore::restore(
+                data_root,
+                &b.dir,
+                clock.now().as_millis(),
+                Some(config_file),
+                &evorag_memory::carried_on_restore,
+            ) {
+                return Err(fail(
+                    catalog,
+                    1,
+                    MessageKey::CliError,
+                    &[("detail", &e.to_string())],
+                ));
+            }
+            eprintln!(
+                "{}",
+                catalog.with(
+                    MessageKey::CliRestored,
+                    &[("from", &b.dir.display().to_string())]
+                )
+            );
+        } else {
+            // 退避が無ければ、ジャーナルだけから作り直す (開くと全部の行が取り込まれる)。
+            eprintln!("{}", catalog.key(MessageKey::CliRestoredFromJournal));
+        }
+        started = rt.block_on(Core::start(make_cfg(), llm.clone()));
+    }
+    // v0.4 の根は、在り場所で移行せずに、取り込むかを尋ねる (03 §12.4)。y なら取り込んで、新しい根のロックを
+    // 持ったまま新しい根で続ける。y 以外は何も変えずに 2 で終わる。
+    if let Err(StartError::Store(OpenError::NeedsImport { format })) = &started {
+        let lock = import::import_at_startup(
+            catalog,
+            data_root,
+            format,
+            cfg.storage.allow_unsafe_location.unwrap_or(false),
+            clock.clone(),
+        )?;
+        started = rt.block_on(Core::start_locked(make_cfg(), llm.clone(), Some(lock)));
+    }
+    let (core, events, report) = match started {
+        Ok(v) => v,
+        Err(StartError::LlmUnreachable(e)) => {
+            // API キーの誤りとルーターモードは、それぞれの案内にする。ほかは、TUI を開かずに案内を出して終わる
+            // (AC-FR-503-1)。
+            return Err(
+                llm_setup_failure(catalog, url, cfg.llm.chat.api_key_env.as_deref(), &e)
+                    .unwrap_or_else(|| {
+                        fail(
+                            catalog,
+                            3,
+                            MessageKey::CliLlmUnreachable,
+                            &[("url", url), ("detail", &e.to_string())],
+                        )
+                    }),
+            );
+        }
+        Err(StartError::ModelMismatch {
+            recorded,
+            connected,
+        }) => {
+            // 画面を開かずに、違いと取れる手を示して終わる (06 §3、終了コード 6)。
+            let hint = if evorag_core::same_meta(&recorded, &connected) {
+                catalog.key(MessageKey::CliModelMismatchSameMeta)
+            } else {
+                String::new()
+            };
+            return Err(fail(
+                catalog,
+                6,
+                MessageKey::CliModelMismatch,
+                &[
+                    ("recorded", &recorded.file_name),
+                    ("connected", &connected.file_name),
+                    ("hint", &hint),
+                ],
+            ));
+        }
+        Err(StartError::UnsafeLocation(d)) => {
+            return Err(fail(
+                catalog,
+                2,
+                MessageKey::CliUnsafeLocation,
+                &[("detail", &d)],
+            ));
+        }
+        Err(StartError::Store(OpenError::Lock(LockError::InUse { pid }))) => {
+            return Err(data_root_in_use(catalog, data_root, pid));
+        }
+        Err(StartError::Store(OpenError::NeedsV04Open { format })) => {
+            return Err(import::needs_v04_open(
+                catalog,
+                data_root,
+                format.as_deref(),
+            ));
+        }
+        Err(StartError::Store(OpenError::UnfinishedImport)) => {
+            return Err(import::unfinished_import(catalog, data_root));
+        }
+        Err(StartError::Store(OpenError::ImportPending { new_root })) => {
+            return Err(fail(
+                catalog,
+                2,
+                MessageKey::CliImportPending,
+                &[("new", &new_root.display().to_string())],
+            ));
+        }
+        Err(
+            e @ (StartError::Store(OpenError::DatabaseInUse)
+            | StartError::Store(OpenError::TooNew { .. })
+            | StartError::ReadOnly(_)),
+        ) => {
+            return Err(fail(
+                catalog,
+                2,
+                MessageKey::CliDataRootUnusable,
+                &[("detail", &e.to_string())],
+            ));
+        }
+        Err(e) => {
+            return Err(fail(
+                catalog,
+                1,
+                MessageKey::CliError,
+                &[("detail", &e.to_string())],
+            ));
+        }
+    };
+    Ok(Opened {
+        core,
+        events,
+        report,
+        update_notices,
+    })
+}
+
+/// OS の一時のフォルダに残ったデータ根の写しを消す (03 §2.3)。結果はログに書き、`show` なら消せなかった数を
+/// stderr に 1 行で示す (パスは示さない、NFR-502)。
+fn remove_temp_copies(catalog: &Catalog, show: bool) {
+    let done = evorag_store::temp_copy::remove_leftovers();
+    if show && done.failed > 0 {
+        eprintln!(
+            "{}",
+            catalog.with(
+                MessageKey::CliTempCopiesLeft,
+                &[("count", &done.failed.to_string())]
+            )
+        );
+    }
 }
 
 fn main() -> ExitCode {
@@ -775,9 +1035,9 @@ fn main() -> ExitCode {
             },
         );
     }
-    // doctor は読むだけ (設定の移行もしない)。TUI は、更新の片付けの後に移行する (動いている evorag が
-    // 置いてあるものと違えば、設定に触れずに止めるため、12 §7.3)。
-    let migrate = !matches!(args.command, None | Some(Sub::Doctor));
+    // 設定を読むときに移行するのは setup だけ (07 §4.1)。TUI は、v0.5 の根を開けた後に移行する (更新の片付けで
+    // 止めたとき (12 §7.3)、取り込みを断ったとき、起動が止まったときは設定に触れない)。ほかの命令は移行しない。
+    let migrate = matches!(args.command, Some(Sub::Setup { .. }));
     let loaded = match config::load(&config_file, migrate) {
         Ok(l) => l,
         Err(e) => {
@@ -805,6 +1065,15 @@ fn main() -> ExitCode {
     if let Some(b) = &loaded.migrated {
         config_migrated(&catalog, &config_file, b);
     }
+    if let Some(e) = &loaded.migrate_failed {
+        eprintln!(
+            "{}",
+            catalog.with(MessageKey::CliConfigMigrateFailed, &[("detail", e)])
+        );
+    }
+    if loaded.memory_extra_unused {
+        eprintln!("{}", catalog.key(MessageKey::CliConfigMemoryExtraUnused));
+    }
     for k in &loaded.ignored {
         eprintln!(
             "{}",
@@ -825,20 +1094,14 @@ fn main() -> ExitCode {
             &[("detail", "no home directory")],
         );
     };
+    // 前に強制終了・電源断で OS の一時のフォルダに残った、データ根の写しを消す (03 §2.3)。消せなくても止めない。
+    // TUI と sleep は、ログを始めた後に消す (結果をログに書くため)。
+    if !matches!(args.command, None | Some(Sub::Sleep { .. })) {
+        remove_temp_copies(&catalog, true);
+    }
 
-    let url = cfg
-        .llm
-        .chat
-        .url
-        .clone()
-        .unwrap_or_else(|| DEFAULT_URL.to_owned());
-    let api_key = cfg.llm.chat.api_key.clone().or_else(|| {
-        cfg.llm
-            .chat
-            .api_key_env
-            .as_ref()
-            .and_then(|v| std::env::var(v).ok())
-    });
+    let url = cfg.chat_url();
+    let api_key = cfg.chat_api_key();
     let endpoint = match Endpoint::new(&url, api_key, cfg.llm.allow_remote) {
         Ok(e) => e,
         Err(e) => {
@@ -912,16 +1175,13 @@ fn main() -> ExitCode {
             },
         );
     }
-    if let Some(Sub::Doctor) = &args.command {
-        return doctor::run(
-            &catalog,
-            &config_file,
-            &data_root,
-            backup_dir.as_deref(),
-            &url,
-            &rt,
-            llm,
-        );
+    if let Some(Sub::Doctor { deep }) = &args.command {
+        let code = doctor::run(&catalog, &cfg, &config_file, &data_root, &rt, llm);
+        // 読むだけの点検でロックを取れなかった・失敗したときは、深く調べない。
+        if !*deep || code != ExitCode::SUCCESS {
+            return code;
+        }
+        return doctor::run_deep(&catalog, &cfg, &data_root);
     }
     if let Some(Sub::Backups { action }) = &args.command {
         return match action {
@@ -933,6 +1193,31 @@ fn main() -> ExitCode {
                 purge_backups(&catalog, &data_root, backup_dir.as_deref(), *yes)
             }
         };
+    }
+    if let Some(Sub::ImportV04 { from }) = &args.command {
+        return import::run(
+            &catalog,
+            from.as_deref().unwrap_or(&data_root),
+            cfg.storage.allow_unsafe_location.unwrap_or(false),
+            clock.clone(),
+        );
+    }
+    if let Some(Sub::Reset { old, yes }) = &args.command {
+        let state_dir = places.as_ref().map(|p| p.state_dir.as_path());
+        let keep: Vec<&std::path::Path> = std::iter::once(config_file.as_path())
+            .chain(state_dir)
+            .collect();
+        return reset::run(
+            &catalog,
+            &reset::Places {
+                data_root: &data_root,
+                backup_dir: backup_dir.as_deref(),
+                keep: &keep,
+            },
+            *old,
+            *yes,
+            clock.clone(),
+        );
     }
     if let Some(Sub::Export { out }) = &args.command {
         return export::run(
@@ -952,18 +1237,25 @@ fn main() -> ExitCode {
         .and_then(|t| serde_json::to_value(t).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    if let Some(Sub::Rebuild { index, facts }) = &args.command {
-        let scope = if *facts {
-            RebuildScope::Facts {
-                url: url.clone(),
-                api_key_env: cfg.llm.chat.api_key_env.clone(),
-                source: evorag_core::rebuild::FactsSource {
-                    llm: llm.clone(),
-                    aux_request_extra: aux_request_extra.clone(),
-                    prompt_language,
-                },
-            }
-        } else if *index {
+    if let Some(Sub::Rebuild {
+        ledgers: true, yes, ..
+    }) = &args.command
+    {
+        return rebuild_ledgers(
+            &catalog,
+            &data_root,
+            &config_file,
+            cfg.memory_role().is_some(),
+            *yes,
+            clock.clone(),
+        );
+    }
+    if let Some(Sub::Rebuild { index, facts, .. }) = &args.command {
+        // v0.5 は事実を抽出し直さない。データ根を開く前に断る (03 §10、OQ-55 の 5)。
+        if *facts {
+            return fail(&catalog, 1, MessageKey::CliRebuildFactsV05, &[]);
+        }
+        let scope = if *index {
             RebuildScope::Index
         } else {
             RebuildScope::Derived
@@ -978,6 +1270,9 @@ fn main() -> ExitCode {
         );
     }
     if let Some(Sub::Restore { backup }) = &args.command {
+        if let Some(code) = import::check_restore(&catalog, &data_root, backup) {
+            return code;
+        }
         return match evorag_store::restore::restore(
             &data_root,
             backup,
@@ -1056,9 +1351,31 @@ fn main() -> ExitCode {
         aux.push(client);
     }
     let (embed, rerank) = (aux[0].clone(), aux[1].clone());
+    // memory の役割 (06 §2.1)。書かなければ chat のサーバとモデルで区切りの呼び出しを行う。
+    let memory_client = match cfg.memory_role() {
+        None => None,
+        Some(r) => match Endpoint::new(&r.url, r.api_key, cfg.llm.allow_remote)
+            .and_then(|e| HttpClient::new(e, RetryPolicy::default()))
+        {
+            Ok(c) => Some(Arc::new(c.with_model(r.model)) as Arc<dyn evorag_llm::LlmClient>),
+            Err(e) => {
+                return fail(
+                    &catalog,
+                    4,
+                    MessageKey::CliConfigError,
+                    &[("detail", &format!("llm.memory: {e}"))],
+                );
+            }
+        },
+    };
+    let memory = evorag_core::MemoryConfig {
+        client: memory_client,
+        request_extra: cfg.memory_request_extra(),
+    };
     let model_name = cfg.llm.chat.model.clone().unwrap_or_else(|| url.clone());
     let make_cfg = || CoreConfig {
         data_root: data_root.clone(),
+        root_format: RootFormat::V05,
         config_file: Some(config_file.clone()),
         evorag_version: env!("CARGO_PKG_VERSION").to_owned(),
         prompt_language,
@@ -1073,6 +1390,7 @@ fn main() -> ExitCode {
         ignored_config: ignored_config.clone(),
         embed: embed.clone(),
         rerank: rerank.clone(),
+        memory: memory.clone(),
         aux_request_extra: aux_request_extra.clone(),
         probe_models: true,
         sleep: cfg.sleep(),
@@ -1085,138 +1403,35 @@ fn main() -> ExitCode {
     if let Some(p) = &places {
         let _ = evorag_core::logging::init(&p.state_dir.join("logs"), clock.now().as_millis());
     }
-    // 更新の続きと片付け (12 §7.3)。データ根のロックを取って持ったまま、設定の移行とストアを開く前に行う。
-    // 動いている evorag が置いてあるものと違えば、設定にもデータにも触れずに止める。片付けに失敗しても起動
-    // する。取ったロックは放さずにストアを開くのに渡す。
-    let (update_notices, held_lock) = match places
-        .as_ref()
-        .map(|p| update::startup_cleanup(&catalog, &data_root, &p.state_dir))
-    {
-        Some(update::StartupCleanup::Restart(m)) => {
-            eprintln!("{m}");
-            return ExitCode::from(1);
-        }
-        Some(update::StartupCleanup::Continue { notices, lock }) => (notices, lock),
-        None => (Vec::new(), None),
+    // TUI は画面に出さずにログだけに書く (sleep は CLI と同じく示す)。
+    remove_temp_copies(&catalog, args.command.is_some());
+    let llm: Arc<dyn evorag_llm::LlmClient> = llm;
+    let open = || {
+        open_core(
+            &catalog,
+            &cfg,
+            &data_root,
+            &config_file,
+            backup_dir.as_deref(),
+            places.as_ref(),
+            &rt,
+            &llm,
+            &url,
+            clock.clone(),
+            &make_cfg,
+        )
     };
-    // 設定の移行 (03 §12.3)。
-    match config::migrate(&config_file) {
-        Ok(Some(b)) => config_migrated(&catalog, &config_file, &b),
-        Ok(None) => {}
-        Err(e) => return fail(&catalog, 4, MessageKey::CliConfigError, &[("detail", &e)]),
+    if let Some(Sub::Sleep { yes }) = &args.command {
+        return sleep::run(&catalog, &rt, *yes, open);
     }
-    let mut started = rt.block_on(Core::start_locked(make_cfg(), llm.clone(), held_lock));
-    // DB のファイルが壊れていたら、退避とジャーナルから戻すかを尋ねる (03 §8、FR-205)。
-    if let Err(StartError::Store(OpenError::Broken { moved_to, reason })) = &started {
-        eprintln!(
-            "{}",
-            catalog.with(
-                MessageKey::CliBroken,
-                &[
-                    ("moved_to", &moved_to.display().to_string()),
-                    ("reason", reason)
-                ]
-            )
-        );
-        if !ask_yes(&catalog.key(MessageKey::CliAskRestore)) {
-            return ExitCode::from(2);
-        }
-        let latest = evorag_store::restore::list_backups(&data_root, backup_dir.as_deref());
-        if let Some(b) = latest.first() {
-            if let Err(e) = evorag_store::restore::restore(
-                &data_root,
-                &b.dir,
-                clock.now().as_millis(),
-                Some(&config_file),
-                &evorag_memory::carried_on_restore,
-            ) {
-                return fail(
-                    &catalog,
-                    1,
-                    MessageKey::CliError,
-                    &[("detail", &e.to_string())],
-                );
-            }
-            eprintln!(
-                "{}",
-                catalog.with(
-                    MessageKey::CliRestored,
-                    &[("from", &b.dir.display().to_string())]
-                )
-            );
-        } else {
-            // 退避が無ければ、ジャーナルだけから作り直す (開くと全部の行が取り込まれる)。
-            eprintln!("{}", catalog.key(MessageKey::CliRestoredFromJournal));
-        }
-        started = rt.block_on(Core::start(make_cfg(), llm));
-    }
-    let (core, events, report) = match started {
-        Ok(v) => v,
-        Err(StartError::LlmUnreachable(e)) => {
-            // API キーの誤りとルーターモードは、それぞれの案内にする。ほかは、TUI を開かずに案内を出して終わる
-            // (AC-FR-503-1)。
-            return llm_setup_failure(&catalog, &url, cfg.llm.chat.api_key_env.as_deref(), &e)
-                .unwrap_or_else(|| {
-                    fail(
-                        &catalog,
-                        3,
-                        MessageKey::CliLlmUnreachable,
-                        &[("url", &url), ("detail", &e.to_string())],
-                    )
-                });
-        }
-        Err(StartError::ModelMismatch {
-            recorded,
-            connected,
-        }) => {
-            // 画面を開かずに、違いと取れる手を示して終わる (06 §3、終了コード 6)。
-            let hint = if evorag_core::same_meta(&recorded, &connected) {
-                catalog.key(MessageKey::CliModelMismatchSameMeta)
-            } else {
-                String::new()
-            };
-            return fail(
-                &catalog,
-                6,
-                MessageKey::CliModelMismatch,
-                &[
-                    ("recorded", &recorded.file_name),
-                    ("connected", &connected.file_name),
-                    ("hint", &hint),
-                ],
-            );
-        }
-        Err(StartError::UnsafeLocation(d)) => {
-            return fail(
-                &catalog,
-                2,
-                MessageKey::CliUnsafeLocation,
-                &[("detail", &d)],
-            );
-        }
-        Err(StartError::Store(OpenError::Lock(LockError::InUse { pid }))) => {
-            return data_root_in_use(&catalog, &data_root, pid);
-        }
-        Err(
-            e @ (StartError::Store(OpenError::DatabaseInUse)
-            | StartError::Store(OpenError::TooNew { .. })
-            | StartError::ReadOnly(_)),
-        ) => {
-            return fail(
-                &catalog,
-                2,
-                MessageKey::CliDataRootUnusable,
-                &[("detail", &e.to_string())],
-            );
-        }
-        Err(e) => {
-            return fail(
-                &catalog,
-                1,
-                MessageKey::CliError,
-                &[("detail", &e.to_string())],
-            );
-        }
+    let Opened {
+        core,
+        events,
+        report,
+        update_notices,
+    } = match open() {
+        Ok(o) => o,
+        Err(code) => return code,
     };
 
     let mut app = App::new(
@@ -1232,15 +1447,38 @@ fn main() -> ExitCode {
             recall: Some(report.recall),
             background: None,
             background_pending: 0,
+            background_segments: None,
             remote_llm: cfg.llm.allow_remote,
             forget: Some(evorag_types::api::ForgetState {
                 mismatched: report.forget.mismatched.len(),
                 journal_pending: report.forget.journal_pending,
                 key_missing: report.forget.key_missing,
             }),
+            memory: Some(report.memory),
         },
     );
     app.notices.extend(update_notices);
+    // 設定の移行 (03 §12.3、07 §4.1): v0.5 の根を開けた後 (取り込みを終えた後を含む) にだけ行う。書き換えられ
+    // なければ警告して、古い版の設定のまま続ける。
+    match config::migrate(&config_file) {
+        Ok(Some(b)) => {
+            let m = app.catalog.with(
+                MessageKey::CliConfigMigrated,
+                &[
+                    ("path", &config_file.display().to_string()),
+                    ("backup", &b.display().to_string()),
+                ],
+            );
+            app.notices.push(m);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            let m = app
+                .catalog
+                .with(MessageKey::CliConfigMigrateFailed, &[("detail", &e)]);
+            app.notices.push(m);
+        }
+    }
     for w in &report.location_warnings {
         let m = app
             .catalog
@@ -1275,6 +1513,26 @@ fn main() -> ExitCode {
         if let Some(m) = evorag_tui::app::role_notice(&app.catalog, r) {
             app.notices.push(m);
         }
+    }
+    // 前の点検で、区切りの呼び出しを chat で代行・止めると分かっている (06 §2.1。繋がらない・記録と違うは上の
+    // 役割の知らせで示した)。
+    match report.memory {
+        evorag_types::api::MemoryState::Fallback(
+            evorag_types::api::MemoryFallback::ProbeFailed,
+        ) => {
+            let reason = app.catalog.key(evorag_tui::app::memory_reason_key(
+                evorag_types::api::MemoryFallback::ProbeFailed,
+            ));
+            let m = app
+                .catalog
+                .with(MessageKey::UiMemoryFallback, &[("reason", &reason)]);
+            app.notices.push(m);
+        }
+        evorag_types::api::MemoryState::Stopped => {
+            let m = app.catalog.key(MessageKey::UiMemoryStopped);
+            app.notices.push(m);
+        }
+        _ => {}
     }
     for key in &report.ignored_config {
         let m = app
@@ -1328,10 +1586,14 @@ fn main() -> ExitCode {
     }
     let state_dir = places.as_ref().map(|p| p.state_dir.clone());
     let result = evorag_tui::run::run(&core, events, app, state_dir.as_deref());
+    // 区切りの呼び出しが残っていれば、端末を戻した後に `evorag sleep` で済ませられると知らせる (07 §2.1)。
+    if let Ok(Some(line)) = &result {
+        eprintln!("{line}");
+    }
     // 生成中なら中断として書き、会話の追記を書き切ってから終わる (02 §5)。
     rt.block_on(core.shutdown());
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
             ExitCode::from(1)
@@ -1393,6 +1655,7 @@ mod tests {
             let clock: Arc<dyn evorag_types::Clock> = Arc::new(SystemClock);
             let core_cfg = CoreConfig {
                 data_root: root.to_path_buf(),
+                root_format: RootFormat::V05,
                 config_file: None,
                 evorag_version: env!("CARGO_PKG_VERSION").to_owned(),
                 prompt_language: cfg.prompt_language(),
@@ -1407,6 +1670,7 @@ mod tests {
                 ignored_config: Vec::new(),
                 embed: None,
                 rerank: None,
+                memory: Default::default(),
                 aux_request_extra: Default::default(),
                 probe_models: false,
                 sleep: evorag_core::SleepConfig::immediate(),

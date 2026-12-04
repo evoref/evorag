@@ -25,7 +25,7 @@ fn check_rel(rel: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn link_key(a: Id, rel: &str, b: Id) -> Vec<u8> {
+pub(crate) fn link_key(a: Id, rel: &str, b: Id) -> Vec<u8> {
     let mut k = KeyBuf::new();
     k.id(a).str(rel).id(b);
     k.into_bytes()
@@ -41,7 +41,7 @@ fn reverse(rel: &str) -> String {
     format!("{REVERSE}{rel}")
 }
 
-fn lookup_key(kind: &str, field: &str, value: &Part<'_>, id: Id) -> Vec<u8> {
+pub(crate) fn lookup_key(kind: &str, field: &str, value: &Part<'_>, id: Id) -> Vec<u8> {
     let mut k = KeyBuf::new();
     k.str(kind).str(field).push(value).id(id);
     k.into_bytes()
@@ -333,6 +333,36 @@ impl WriteTxn<'_> {
         Ok(t.remove(lookup_key(kind, field, value, id).as_slice())
             .map_err(db)?
             .is_some())
+    }
+
+    /// 種類 `kind` の副索引の項目 `fields` のうち、記録 `id` を指すものをすべて消す (本体を読めない記録を消すとき。
+    /// 項目ごとに副索引を走査する)。消した数を返す。
+    pub fn delete_lookups_of(
+        &mut self,
+        kind: &str,
+        fields: &[&str],
+        id: Id,
+    ) -> Result<usize, StoreError> {
+        let mut t = self.tx.open_table(LOOKUP).map_err(db)?;
+        let mut keys = Vec::new();
+        for field in fields {
+            let start = lookup_prefix(kind, field).into_bytes();
+            let range = match key::prefix_end(&start) {
+                Some(end) => t.range::<&[u8]>(start.as_slice()..end.as_slice()),
+                None => t.range::<&[u8]>(start.as_slice()..),
+            }
+            .map_err(db)?;
+            for item in range {
+                let (k, _) = item.map_err(db)?;
+                if parse_lookup(k.value()).is_some_and(|e| e.id == id) {
+                    keys.push(k.value().to_vec());
+                }
+            }
+        }
+        for k in &keys {
+            t.remove(k.as_slice()).map_err(db)?;
+        }
+        Ok(keys.len())
     }
 
     /// 大きなデータの 1 つの部分を書く。

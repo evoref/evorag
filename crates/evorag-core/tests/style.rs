@@ -30,6 +30,7 @@ fn cassette(replies: usize) -> ReplayClient {
 async fn start(root: &Path, llm: &ReplayClient, seed: u64) -> (Core, UnboundedReceiver<Event>) {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_650_000_000)));
     let config = CoreConfig {
+        root_format: evorag_core::RootFormat::V05,
         data_root: root.to_path_buf(),
         config_file: None,
         evorag_version: "0.0.6".into(),
@@ -45,6 +46,7 @@ async fn start(root: &Path, llm: &ReplayClient, seed: u64) -> (Core, UnboundedRe
         ignored_config: Vec::new(),
         embed: None,
         rerank: None,
+        memory: Default::default(),
         aux_request_extra: Default::default(),
         probe_models: false,
         sleep: evorag_core::SleepConfig::immediate(),
@@ -90,7 +92,10 @@ async fn style(
 }
 
 async fn say(core: &Core, rx: &mut UnboundedReceiver<Event>, text: &str) {
-    core.command(Command::Send { text: text.into() });
+    core.command(Command::Send {
+        text: text.into(),
+        long_inputs: Vec::new(),
+    });
     until(rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
 }
 
@@ -175,14 +180,17 @@ async fn an_unknown_stored_value_reads_as_auto() {
     // 新しい版が書いたことにして、値を知らないものに替える。
     {
         let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_650_100_000)));
-        let (store, _) = evorag_store::Store::open(evorag_store::OpenOptions {
-            data_root: dir.path().to_path_buf(),
-            evorag_version: "0.0.6".into(),
-            kinds: evorag_memory::kinds(),
-            clock: clock.clone(),
-            ids: Arc::new(UuidV7Gen::with_seed(clock.clone(), 32)),
-            config_file: None,
-        })
+        let (store, _) = evorag_store::Store::open_with(
+            evorag_store::OpenOptions {
+                data_root: dir.path().to_path_buf(),
+                evorag_version: "0.0.6".into(),
+                kinds: evorag_memory::kinds_v05(),
+                clock: clock.clone(),
+                ids: Arc::new(UuidV7Gen::with_seed(clock.clone(), 32)),
+                config_file: None,
+            },
+            evorag_store::migrate::FormatPlan::v05(),
+        )
         .unwrap();
         let store = Arc::new(store);
         let settings = evorag_memory::load_settings(&store.read().unwrap()).unwrap();

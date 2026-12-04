@@ -1,0 +1,1747 @@
+{
+  "id": "EVAL-coverage",
+  "evorag": "0.5.0",
+  "date": "2026-12-04",
+  "root_format": "0.5",
+  "write_path": 2,
+  "subset_file": "tests/longmemeval/holdout-v0.4.toml",
+  "source": "longmemeval_oracle.json",
+  "source_sha256": "821a2034d219ab45846873dd14c14f12cfe7776e73527a483f9dac095d38620c",
+  "partial": false,
+  "setup": "chat+embed+rerank",
+  "models": {
+    "chat": {
+      "model_file": "Qwen3.5-9B-Q4_K_M.gguf",
+      "model_name": "Qwen3.5-9B-Q4_K_M.gguf",
+      "model_fp": "04e555181c24",
+      "build_info": "b1-5d17261",
+      "n_ctx": 16384
+    },
+    "embed": {
+      "model_file": "qwen3-embedding-8b-q4_k_m.gguf",
+      "model_name": "qwen3-embedding-8b-q4_k_m.gguf",
+      "model_fp": "0c044acef127",
+      "build_info": "b1-5d17261",
+      "n_ctx": 8192
+    },
+    "rerank": {
+      "model_file": "bge-reranker-v2-m3-q8_0.gguf",
+      "model_name": "bge-reranker-v2-m3-q8_0.gguf",
+      "model_fp": "cb952a6c3a57",
+      "build_info": "b1-5d17261",
+      "n_ctx": 8192
+    }
+  },
+  "definition": "per question: user turns with has_answer in the data (merged turns count once), and those that some unit (any layer, attribute, state) has in its anchors, counted in the data root before the question is asked; assistant turns with has_answer are counted apart (units are not made from answers). coverage = covered / evidence user turns, summed over the questions",
+  "sets": [
+    "holdout-A",
+    "holdout-B"
+  ],
+  "all": {
+    "questions": 164,
+    "questions_with_evidence": 140,
+    "evidence_user_turns": 280,
+    "covered_user_turns": 217,
+    "coverage": 0.775,
+    "evidence_assistant_turns": 17,
+    "dropped_evidence_turns": 2
+  },
+  "per_type": {
+    "abstention": {
+      "questions": 10,
+      "questions_with_evidence": 4,
+      "evidence_user_turns": 5,
+      "covered_user_turns": 5,
+      "coverage": 1.0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0
+    },
+    "knowledge-update": {
+      "questions": 25,
+      "questions_with_evidence": 25,
+      "evidence_user_turns": 50,
+      "covered_user_turns": 36,
+      "coverage": 0.72,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0
+    },
+    "multi-session": {
+      "questions": 42,
+      "questions_with_evidence": 42,
+      "evidence_user_turns": 109,
+      "covered_user_turns": 87,
+      "coverage": 0.7981651376146789,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0
+    },
+    "single-session-assistant": {
+      "questions": 20,
+      "questions_with_evidence": 2,
+      "evidence_user_turns": 2,
+      "covered_user_turns": 0,
+      "coverage": 0.0,
+      "evidence_assistant_turns": 16,
+      "dropped_evidence_turns": 2
+    },
+    "single-session-user": {
+      "questions": 23,
+      "questions_with_evidence": 23,
+      "evidence_user_turns": 23,
+      "covered_user_turns": 18,
+      "coverage": 0.782608695652174,
+      "evidence_assistant_turns": 1,
+      "dropped_evidence_turns": 0
+    },
+    "temporal-reasoning": {
+      "questions": 44,
+      "questions_with_evidence": 44,
+      "evidence_user_turns": 91,
+      "covered_user_turns": 71,
+      "coverage": 0.7802197802197802,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0
+    }
+  },
+  "results": [
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 19,
+      "id": "gpt4_372c3eed_abs",
+      "stratum": "abstention",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 16,
+      "id": "982b5123_abs",
+      "stratum": "abstention",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 20,
+      "id": "edced276_abs",
+      "stratum": "abstention",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 5,
+      "id": "0ddfec37_abs",
+      "stratum": "abstention",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 11,
+      "id": "f685340e_abs",
+      "stratum": "abstention",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 15,
+      "id": "2133c1b5_abs",
+      "stratum": "abstention",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 6,
+      "id": "031748ae",
+      "stratum": "knowledge-update",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 15,
+      "id": "2133c1b5",
+      "stratum": "knowledge-update",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 6,
+      "id": "22d2cb42",
+      "stratum": "knowledge-update",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 13,
+      "id": "07741c45",
+      "stratum": "knowledge-update",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 4,
+      "id": "a1eacc2a",
+      "stratum": "knowledge-update",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 1,
+      "id": "0f05491a",
+      "stratum": "knowledge-update",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 4,
+      "id": "3ba21379",
+      "stratum": "knowledge-update",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 14,
+      "id": "c4ea545c",
+      "stratum": "knowledge-update",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 5,
+      "id": "10e09553",
+      "stratum": "knowledge-update",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 8,
+      "id": "18bc8abd",
+      "stratum": "knowledge-update",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 6,
+      "id": "69fee5aa",
+      "stratum": "knowledge-update",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 9,
+      "id": "6a27ffc2",
+      "stratum": "knowledge-update",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 4,
+      "id": "852ce960",
+      "stratum": "knowledge-update",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 7,
+      "id": "01493427",
+      "stratum": "knowledge-update",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 5,
+      "id": "5831f84d",
+      "stratum": "knowledge-update",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 12,
+      "id": "efc3f7c2",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 15,
+      "id": "3fdac837",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 3,
+      "covered_user_turns": 3,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 21,
+      "id": "1a8a66a6",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 8,
+      "id": "6cb6f249",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 3,
+      "id": "3fe836c9",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 15,
+      "id": "6c49646a",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 8,
+      "id": "1f2b8d4f",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 10,
+      "id": "c18a7dc8",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 20,
+      "id": "a3332713",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 3,
+      "id": "099778bb",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 9,
+      "id": "f35224e0",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 19,
+      "id": "2318644b",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 11,
+      "id": "7024f17c",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 13,
+      "id": "60bf93ed",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 10,
+      "id": "3a704032",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 2,
+      "id": "09ba9854",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 3,
+      "covered_user_turns": 3,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 16,
+      "id": "36b9f61e",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 14,
+      "id": "77eafa52",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 5,
+      "covered_user_turns": 5,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 13,
+      "id": "gpt4_f2262a51",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 3,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 6,
+      "id": "129d1232",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 12,
+      "id": "720133ac",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 3,
+      "covered_user_turns": 3,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 11,
+      "id": "bf659f65",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 8,
+      "id": "80ec1f4f",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 4,
+      "covered_user_turns": 3,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 9,
+      "id": "d851d5ba",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 4,
+      "covered_user_turns": 4,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 13,
+      "id": "gpt4_2ba83207",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 4,
+      "covered_user_turns": 3,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 19,
+      "id": "6d550036",
+      "stratum": "multi-session",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 1,
+      "dropped_evidence_turns": 0,
+      "units": 0,
+      "id": "cc539528",
+      "stratum": "single-session-assistant",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 1,
+      "dropped_evidence_turns": 0,
+      "units": 0,
+      "id": "c8f1aeed",
+      "stratum": "single-session-assistant",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 1,
+      "dropped_evidence_turns": 0,
+      "units": 0,
+      "id": "e982271f",
+      "stratum": "single-session-assistant",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 1,
+      "dropped_evidence_turns": 0,
+      "units": 0,
+      "id": "4c36ccef",
+      "stratum": "single-session-assistant",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 1,
+      "dropped_evidence_turns": 0,
+      "units": 2,
+      "id": "ac031881",
+      "stratum": "single-session-assistant",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 1,
+      "dropped_evidence_turns": 0,
+      "units": 0,
+      "id": "e8a79c70",
+      "stratum": "single-session-assistant",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 1,
+      "dropped_evidence_turns": 0,
+      "units": 0,
+      "id": "18dcd5a5",
+      "stratum": "single-session-assistant",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 1,
+      "dropped_evidence_turns": 0,
+      "units": 2,
+      "id": "488d3006",
+      "stratum": "single-session-assistant",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 1,
+      "dropped_evidence_turns": 0,
+      "units": 0,
+      "id": "1568498a",
+      "stratum": "single-session-assistant",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 1,
+      "dropped_evidence_turns": 0,
+      "units": 0,
+      "id": "e3fc4d6e",
+      "stratum": "single-session-assistant",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 1,
+      "dropped_evidence_turns": 0,
+      "units": 0,
+      "id": "6ae235be",
+      "stratum": "single-session-assistant",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 1,
+      "units": 0,
+      "id": "352ab8bd",
+      "stratum": "single-session-assistant",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 1,
+      "dropped_evidence_turns": 0,
+      "units": 3,
+      "id": "e47becba",
+      "stratum": "single-session-user",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 3,
+      "id": "86b68151",
+      "stratum": "single-session-user",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 5,
+      "id": "e01b8e2f",
+      "stratum": "single-session-user",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 2,
+      "id": "c5e8278d",
+      "stratum": "single-session-user",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 4,
+      "id": "21436231",
+      "stratum": "single-session-user",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 2,
+      "id": "a82c026e",
+      "stratum": "single-session-user",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 5,
+      "id": "d52b4f67",
+      "stratum": "single-session-user",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 3,
+      "id": "ec81a493",
+      "stratum": "single-session-user",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 2,
+      "id": "58ef2f1c",
+      "stratum": "single-session-user",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 6,
+      "id": "29f2956b",
+      "stratum": "single-session-user",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 4,
+      "id": "95bcc1c8",
+      "stratum": "single-session-user",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 11,
+      "id": "7527f7e2",
+      "stratum": "single-session-user",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 2,
+      "id": "caf9ead2",
+      "stratum": "single-session-user",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 4,
+      "id": "51a45a95",
+      "stratum": "single-session-user",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 3,
+      "id": "gpt4_8279ba02",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 3,
+      "id": "f0853d11",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 12,
+      "id": "4dfccbf7",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 6,
+      "id": "bbf86515",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 12,
+      "id": "eac54adc",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 8,
+      "id": "2a1811e2",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 5,
+      "id": "gpt4_b5700ca0",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 5,
+      "id": "gpt4_e414231e",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 3,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 11,
+      "id": "gpt4_9a159967",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 3,
+      "id": "08f4fc43",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 14,
+      "id": "gpt4_fe651585",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 7,
+      "id": "gpt4_385a5000",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 5,
+      "covered_user_turns": 4,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 21,
+      "id": "b46e15ed",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 6,
+      "id": "gpt4_e414231f",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 12,
+      "id": "c8090214",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 3,
+      "covered_user_turns": 3,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 17,
+      "id": "gpt4_65aabe59",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 6,
+      "id": "5e1b23de",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 3,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 8,
+      "id": "gpt4_f49edff3",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 11,
+      "id": "gpt4_e061b84g",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 12,
+      "id": "gpt4_74aed68e",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 12,
+      "id": "gpt4_213fd887",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 7,
+      "id": "gpt4_68e94287",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 14,
+      "id": "gpt4_1d4ab0c9",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 14,
+      "id": "gpt4_88806d6e",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 2,
+      "id": "gpt4_8279ba03",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 3,
+      "covered_user_turns": 3,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 11,
+      "id": "gpt4_e061b84f",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 6,
+      "id": "8077ef71",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-A"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 6,
+      "id": "29f2956b_abs",
+      "stratum": "abstention",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 12,
+      "id": "c8090214_abs",
+      "stratum": "abstention",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 13,
+      "id": "gpt4_70e84552_abs",
+      "stratum": "abstention",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 4,
+      "id": "bc8a6e93_abs",
+      "stratum": "abstention",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 1,
+      "id": "184da446",
+      "stratum": "knowledge-update",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 10,
+      "id": "e66b632c",
+      "stratum": "knowledge-update",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 11,
+      "id": "08e075c7",
+      "stratum": "knowledge-update",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 6,
+      "id": "ed4ddc30",
+      "stratum": "knowledge-update",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 12,
+      "id": "ce6d2d27",
+      "stratum": "knowledge-update",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 3,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 12,
+      "id": "830ce83f",
+      "stratum": "knowledge-update",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 13,
+      "id": "07741c44",
+      "stratum": "knowledge-update",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 7,
+      "id": "c7dc5443",
+      "stratum": "knowledge-update",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 7,
+      "id": "5c40ec5b",
+      "stratum": "knowledge-update",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 3,
+      "id": "e493bb7c",
+      "stratum": "knowledge-update",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 6,
+      "covered_user_turns": 4,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 16,
+      "id": "gpt4_a56e767c",
+      "stratum": "multi-session",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 7,
+      "id": "55241a1f",
+      "stratum": "multi-session",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 8,
+      "id": "ef66a6e5",
+      "stratum": "multi-session",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 10,
+      "id": "61f8c8f8",
+      "stratum": "multi-session",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 11,
+      "id": "91b15a6e",
+      "stratum": "multi-session",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 4,
+      "covered_user_turns": 4,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 24,
+      "id": "2e6d26dc",
+      "stratum": "multi-session",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 10,
+      "id": "8979f9ec",
+      "stratum": "multi-session",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 4,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 17,
+      "id": "88432d0a",
+      "stratum": "multi-session",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 10,
+      "id": "a346bb18",
+      "stratum": "multi-session",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 0,
+      "id": "37f165cf",
+      "stratum": "multi-session",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 3,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 12,
+      "id": "46a3abf7",
+      "stratum": "multi-session",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 7,
+      "id": "a11281a2",
+      "stratum": "multi-session",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 3,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 12,
+      "id": "0a995998",
+      "stratum": "multi-session",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 6,
+      "id": "e25c3b8d",
+      "stratum": "multi-session",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 7,
+      "id": "4f54b7c9",
+      "stratum": "multi-session",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 4,
+      "covered_user_turns": 4,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 18,
+      "id": "2ce6a0f2",
+      "stratum": "multi-session",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 1,
+      "dropped_evidence_turns": 0,
+      "units": 0,
+      "id": "70b3e69b",
+      "stratum": "single-session-assistant",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 1,
+      "dropped_evidence_turns": 0,
+      "units": 0,
+      "id": "0e5e2d1a",
+      "stratum": "single-session-assistant",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 0,
+      "id": "dc439ea3",
+      "stratum": "single-session-assistant",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 1,
+      "dropped_evidence_turns": 0,
+      "units": 3,
+      "id": "d596882b",
+      "stratum": "single-session-assistant",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 1,
+      "dropped_evidence_turns": 0,
+      "units": 0,
+      "id": "65240037",
+      "stratum": "single-session-assistant",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 1,
+      "dropped_evidence_turns": 0,
+      "units": 1,
+      "id": "e9327a54",
+      "stratum": "single-session-assistant",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 0,
+      "id": "5809eb10",
+      "stratum": "single-session-assistant",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 0,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 1,
+      "units": 0,
+      "id": "7a8d0b71",
+      "stratum": "single-session-assistant",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 4,
+      "id": "545bd2b5",
+      "stratum": "single-session-user",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 8,
+      "id": "19b5f2b3",
+      "stratum": "single-session-user",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 4,
+      "id": "118b2229",
+      "stratum": "single-session-user",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 7,
+      "id": "f4f1d8a4",
+      "stratum": "single-session-user",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 3,
+      "id": "853b0a1d",
+      "stratum": "single-session-user",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 8,
+      "id": "a06e4cfe",
+      "stratum": "single-session-user",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 12,
+      "id": "37d43f65",
+      "stratum": "single-session-user",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 0,
+      "id": "15745da0",
+      "stratum": "single-session-user",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 3,
+      "id": "f8c5f88b",
+      "stratum": "single-session-user",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 11,
+      "id": "gpt4_0a05b494",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 6,
+      "id": "2ebe6c90",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 10,
+      "id": "eac54add",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 11,
+      "id": "6e984302",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 21,
+      "id": "0bc8ad93",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 19,
+      "id": "gpt4_b4a80587",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 10,
+      "id": "gpt4_1916e0ea",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 7,
+      "id": "2c63a862",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 9,
+      "id": "gpt4_cd90e484",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 9,
+      "id": "9a707b81",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 13,
+      "id": "6613b389",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 1,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 12,
+      "id": "4dfccbf8",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 6,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 16,
+      "id": "a3838d2b",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 5,
+      "covered_user_turns": 5,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 32,
+      "id": "gpt4_f420262c",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 1,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 2,
+      "id": "0bb5a684",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 0,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 9,
+      "id": "gpt4_93f6379c",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-B"
+    },
+    {
+      "evidence_user_turns": 2,
+      "covered_user_turns": 2,
+      "evidence_assistant_turns": 0,
+      "dropped_evidence_turns": 0,
+      "units": 19,
+      "id": "gpt4_7de946e7",
+      "stratum": "temporal-reasoning",
+      "set": "holdout-B"
+    }
+  ]
+}
