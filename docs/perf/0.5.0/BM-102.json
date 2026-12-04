@@ -1,0 +1,11 @@
+{
+  "mean_ms": 5.517823333333333,
+  "p95_ms": 7.0063,
+  "sends": 30,
+  "target_mean_ms": 100,
+  "id": "BM-102",
+  "turns": 10000,
+  "evorag": "0.5.0",
+  "target": "x86_64",
+  "os": "windows"
+}

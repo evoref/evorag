@@ -1,0 +1,36 @@
+{
+  "candidates": 10000,
+  "units": 9950,
+  "segments": 625,
+  "ends": 300,
+  "forgets": 50,
+  "privates": 50,
+  "corrections_applied": 288,
+  "cold_median_ms": 3414.3401999999996,
+  "cold_runs_ms": [
+    3406.3088000000002,
+    3414.3401999999996,
+    3416.1645
+  ],
+  "warm_median_ms": 194.7874,
+  "warm_runs_ms": [
+    193.1239,
+    194.0941,
+    194.7874,
+    198.0032,
+    200.569
+  ],
+  "warm_after_segment_median_ms": 202.0944,
+  "warm_after_segment_runs_ms": [
+    201.4015,
+    201.9061,
+    202.0944,
+    202.8775,
+    207.77970000000002
+  ],
+  "target_warm_ms": 1000.0,
+  "id": "BM-109",
+  "evorag": "0.5.0",
+  "target": "x86_64",
+  "os": "windows"
+}
