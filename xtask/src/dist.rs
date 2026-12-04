@@ -9,7 +9,9 @@
 //!   (秘密鍵を CI に置かない)。署名の命令の例を最後に示す。
 //! - `release.json` の `exe_sha256` は、できた配布物を evorag-update の読み手 (本体の更新と同じもの) で
 //!   開いて求める。`--manifest-only` (別の機械で作った配布物をまとめる) も同じ。ビルドの段では、
-//!   ビルドした実行ファイルと配布物の中の実行ファイルが同じことも確かめる。
+//!   ビルドした実行ファイルと配布物の中の実行ファイルが同じことと、その機械で動かせるターゲットなら、
+//!   実行ファイルの `--version` の行 (版・`installed via: zip`・`release.json` の `db_format` と同じ
+//!   `db format:`) も確かめる (09 §9.2 の手順 6)。
 //! - `verify-release`: `SHA256SUMS` と各配布物の SHA-256 を照らし、`release.json` を本体の更新と同じ
 //!   読み手で読んで 12 §5.3 の規則を確かめ、配布物の中の実行ファイルが `exe_sha256` と合うことを確かめる。
 //!   `.minisig` があれば、埋め込む鍵 (`minisign.pub`・`minisign.next.pub`) か `--pubkey` の鍵で署名を
@@ -65,6 +67,56 @@ fn output(cmd: &mut Command) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// `release.json` の移行の情報 (`db_format`, `db_min_write`、12 §5.3、03 §3.1.1・§12.4)。この版がデータ根に
+/// 書く形式と、移行した後の `format.min_write`。v0.5 からは新しい根の形式で、v0.4 までの形式の定数
+/// (`FORMAT_VERSION`・`FORMAT_MIN`) ではない。`db_format` は、実行ファイルの `--version` の `db format:` と
+/// 同じでなければならない ([`check_version_lines`])。
+fn db_formats() -> (String, String) {
+    let plan = evorag_store::migrate::FormatPlan::v05();
+    (plan.version, plan.min_write)
+}
+
+/// ビルドした機械で、そのターゲットの実行ファイルを動かせるか (CPU が同じで、OS が同じ。Linux の musl の
+/// 実行ファイルは静的にリンクするので、glibc の Linux でも動く)。
+fn can_run(target: &str, host: &str) -> bool {
+    let arch = |t: &str| t.split('-').next().unwrap_or_default().to_owned();
+    let os = |t: &str| {
+        if t.contains("windows") {
+            "windows"
+        } else if t.contains("linux") {
+            "linux"
+        } else if t.contains("apple") {
+            "apple"
+        } else {
+            ""
+        }
+    };
+    arch(target) == arch(host) && !os(target).is_empty() && os(target) == os(host)
+}
+
+/// 配布する実行ファイルの `--version` の出力を確かめる (09 §9.2 の手順 6、07 §5): 1 行目が
+/// `evorag <版>`、`installed via: zip` の行、`db format: <release.json の db_format>` の行がある。
+fn check_version_lines(text: &str, version: Version, db_format: &str) -> Result<(), String> {
+    let mut lines = text.lines().map(str::trim_end);
+    let first = lines.next().unwrap_or_default();
+    if first != format!("evorag {version}") {
+        return Err(format!(
+            "--version: the first line is {first:?}, not \"evorag {version}\" (07 §5)"
+        ));
+    }
+    let rest: Vec<&str> = lines.collect();
+    if !rest.contains(&"installed via: zip") {
+        return Err("--version: no \"installed via: zip\" line (EVORAG_CHANNEL, 12 §7.4)".into());
+    }
+    match rest.iter().find_map(|l| l.strip_prefix("db format: ")) {
+        Some(got) if got == db_format => Ok(()),
+        Some(got) => Err(format!(
+            "--version: db format {got}, but release.json gets db_format {db_format} (12 §5.3)"
+        )),
+        None => Err("--version: no \"db format:\" line (07 §5)".into()),
+    }
 }
 
 fn host_target() -> Result<String, String> {
@@ -267,12 +319,9 @@ fn write_manifest(out: &Path, input: &ManifestInput) -> Result<Sha256Digest, Str
         release["notes"] = notes.clone().into();
     }
     release["artifacts"] = artifacts.into();
-    // 移行の情報 (12 §5.3、03 §3.1.1・§12.4)。この版がデータ根に書く形式 (`--version` の `db format:`)
-    // と、移行した後の `format.min_write`。v0.5 からは新しい根の形式で、v0.4 までの形式の定数
-    // (`FORMAT_VERSION`・`FORMAT_MIN`) ではない。
-    let plan = evorag_store::migrate::FormatPlan::v05();
-    release["db_format"] = plan.version.into();
-    release["db_min_write"] = plan.min_write.into();
+    let (db_format, db_min_write) = db_formats();
+    release["db_format"] = db_format.into();
+    release["db_min_write"] = db_min_write.into();
     // 対応する llama-server の build 番号の下限 (06 §10)。決めたらリリースノートと合わせて書く。
     release["llama_server_min_build"] = serde_json::Value::Null;
     let release_text = serde_json::to_string_pretty(&release).map_err(|e| e.to_string())? + "\n";
@@ -486,6 +535,19 @@ pub fn dist(root: &Path, args: &[String]) -> Result<(), String> {
             "{} is {size} bytes, over the limit of {MAX_EXE_BYTES} (NFR-204)",
             built.display()
         ));
+    }
+    // `--version` の行と、release.json に書く db_format (09 §9.2 の手順 6)。
+    if can_run(&a.target, &host_target()?) {
+        let text = output(Command::new(&built).arg("--version"))?;
+        check_version_lines(&text, version, &db_formats().0)?;
+        println!(
+            "  --version: evorag {version}, installed via: zip, db format matches release.json"
+        );
+    } else {
+        println!(
+            "  --version: not checked ({} cannot run on this machine; release.yml checks it)",
+            a.target
+        );
     }
     let built_sum = Sha256Digest::of(&std::fs::read(&built).map_err(|e| e.to_string())?);
 
@@ -984,5 +1046,50 @@ mod tests {
         let notes = changelog_notes(text, "0.2.0").expect("the 0.2.0 section");
         assert!(notes.len() <= DISPLAY_MAX_BYTES);
         assert!(notes.starts_with("埋め込みとリランカー"), "{notes}");
+    }
+
+    /// 配布する実行ファイルの `--version` は、1 行目・入れ方・DB の形式の版が合っていなければ断る
+    /// (09 §9.2 の手順 6)。DB の形式の版は、release.json に書く `db_format` と比べる (v0.5.0 で食い違った)。
+    #[test]
+    fn the_version_lines_must_match_the_release() {
+        let v = Version::new(0, 6, 0);
+        let good = "evorag 0.6.0\r\ncommit: abc\r\ntarget: x\r\nrustc: y\r\ninstalled via: zip\r\ndb format: 0.5";
+        assert_eq!(check_version_lines(good, v, "0.5"), Ok(()));
+        assert_eq!(
+            check_version_lines(&good.replace('\r', ""), v, "0.5"),
+            Ok(())
+        );
+        // release.json の db_format と違う (v0.5.0 の誤り: 実行ファイルは 0.5、目録は 0.3)。
+        let err = check_version_lines(good, v, "0.3").unwrap_err();
+        assert!(
+            err.contains("db format 0.5") && err.contains("0.3"),
+            "{err}"
+        );
+        for (text, want) in [
+            (good.replace("evorag 0.6.0", "evorag 0.5.0"), "first line"),
+            (
+                good.replace("installed via: zip", "installed via: cargo"),
+                "installed via",
+            ),
+            (good.replace("db format: 0.5", ""), "no \"db format:\""),
+            (String::new(), "first line"),
+        ] {
+            let err = check_version_lines(&text, v, "0.5").unwrap_err();
+            assert!(err.contains(want), "{err}");
+        }
+    }
+
+    /// ビルドした機械で動かせるのは、CPU と OS が同じターゲット (musl は glibc の Linux でも動く)。
+    #[test]
+    fn only_a_target_of_the_same_cpu_and_os_is_run() {
+        let win = "x86_64-pc-windows-msvc";
+        let gnu = "x86_64-unknown-linux-gnu";
+        let musl = "x86_64-unknown-linux-musl";
+        assert!(can_run(win, win));
+        assert!(can_run(musl, gnu));
+        assert!(!can_run(musl, win));
+        assert!(!can_run(win, gnu));
+        assert!(!can_run("aarch64-unknown-linux-musl", gnu));
+        assert!(!can_run("x86_64-unknown-freebsd", "x86_64-unknown-freebsd"));
     }
 }
