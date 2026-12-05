@@ -3122,7 +3122,7 @@ async fn send(inner: &Arc<Inner>, text: String, long_inputs: Vec<std::ops::Range
             },
         );
     }
-    index_turns(inner, vec![uid]);
+    index_turns(inner, Some(sid), vec![uid]);
     start_generation(inner, sid, uid, Vec::new());
 }
 
@@ -3169,10 +3169,26 @@ async fn regenerate(inner: &Arc<Inner>, retry: bool) {
     start_generation(inner, sid, uid, Vec::new());
 }
 
-/// 書いたターンを裏でチャンクに分け、チャンクを記録して語彙の索引に足す (05 §2.3・§2.4)。
-fn index_turns(inner: &Arc<Inner>, ids: Vec<Id>) {
+/// ターンを確定したときに、状態の行の残りの区切りの数を、そのセッションだけで数え直して知らせる (07 §2.1 の
+/// 「会話の途中の数え直し」)。記録を読むので、応答の経路を待たせないように裏で動かす。全区切りでは数え直さない
+/// ([`ledgers::recount_turns`])。
+fn recount_after_turn(inner: &Arc<Inner>) {
+    let worker = inner.clone();
+    drop(tokio::task::spawn_blocking(move || {
+        if ledgers::recount_turns(&worker) {
+            sleep::show_pending(&worker);
+        }
+    }));
+}
+
+/// 書いたターンを裏でチャンクに分け、チャンクを記録して語彙の索引に足す (05 §2.3・§2.4)。`session` は、会話の
+/// ターンを書いたセッション (書き換えなどの、会話のほかの変化なら `None`)。
+fn index_turns(inner: &Arc<Inner>, session: Option<Id>, ids: Vec<Id>) {
     // 区切りが変わったかもしれない (04 §2)。
-    ledgers::touch(inner);
+    match session {
+        Some(sid) => ledgers::touch_turns(inner, sid),
+        None => ledgers::touch(inner),
+    }
     if inner.index.is_none() {
         return;
     }
@@ -4461,7 +4477,8 @@ async fn generate(
         .and_then(|id| read_env(inner, evorag_memory::KIND_TURN, id))
     {
         Some(env) => {
-            index_turns(inner, vec![env.id]);
+            index_turns(inner, Some(session), vec![env.id]);
+            recount_after_turn(inner);
             if let Ok(t) = env.body_as::<evorag_memory::TurnBody>() {
                 let session_turns = inner
                     .store

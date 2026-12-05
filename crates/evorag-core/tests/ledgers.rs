@@ -1393,6 +1393,61 @@ async fn the_status_line_hears_the_remaining_segments_while_segment_calls_remain
     core.shutdown().await;
 }
 
+/// 会話の途中でターンを確定したら、手順を待たずに、状態の行の残りの区切りの数を数え直す (そのセッションの末尾の
+/// 区切りだけを判定し直す)。数は `evorag sleep` の残りの区切りの数と同じ。
+///
+/// verifies: 07 §2.1 (残りの区切りの数の会話の途中の数え直し、#343), AC-FR-421-1 (裏の処理の手順が残っている間、
+/// 状態の行に残っている手順の数が出る)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_line_recounts_segments_when_a_turn_is_confirmed() {
+    let dir = TempDir::new("b2-pending-recount");
+    let root = dir.path().to_path_buf();
+    seed_sessions(&root, 3);
+    let busy = r#"{"http_error": {"status": 503, "body": "busy"}}"#.to_owned();
+    let llm = chat(&[
+        out(&ok_output()),
+        busy,
+        out("はい"),
+        out("はい"),
+        out("はい"),
+    ]);
+    let (core, mut rx, _) = Core::start(
+        config(
+            &root,
+            NOW,
+            MemoryConfig::default(),
+            evorag_core::SleepConfig::immediate(),
+        ),
+        Arc::new(llm.clone()),
+    )
+    .await
+    .expect("start");
+    // 1 つを呼び終え、2 つ目の呼び出しが混んでいて、手順は待たされたまま残る。
+    until(&mut rx, |e| shown_segments(e) == Some(Some(2))).await;
+    core.settle().await;
+    core.settle_background().await;
+    assert_eq!(llm.requests().len(), 2, "the second call was busy");
+    // 新しいセッションで 1 往復を話すと、その区切りが残りに入る (手順は待たされたままなので、手順を終えたときの数え
+    // 直しではない)。
+    core.command(Command::NewSession {
+        title: "新しい話".into(),
+    });
+    until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
+    core.command(Command::Send {
+        text: "私は京都に住んでいます。".into(),
+        long_inputs: Vec::new(),
+    });
+    until(&mut rx, |e| shown_segments(e) == Some(Some(3))).await;
+    core.settle().await;
+    assert_eq!(core.segments_to_call().len(), 3, "the same count as sleep");
+    assert_eq!(
+        llm.requests().len(),
+        3,
+        "no segment was called; only the reply"
+    );
+    core.shutdown().await;
+}
+
 /// 続けての失敗で区切りの呼び出しを止めたら、呼ぶ区切りが残っていても、状態の行に区切りの数を添えない (止めている間は
 /// 裏の処理では呼ばれない)。
 ///
