@@ -68,8 +68,28 @@ pub(crate) fn needed(inner: &Inner) -> bool {
         return false;
     }
     let generation = inner.activity.generation();
-    let st = state(inner);
-    st.clean != Some(st.version) && budget_left(&st, generation) > 0
+    {
+        let st = state(inner);
+        if st.clean == Some(st.version) || budget_left(&st, generation) == 0 {
+            return false;
+        }
+    }
+    callable(inner)
+}
+
+/// memory の役割を今呼べるか (呼ぶ先が決まり、新しい版の台帳が無く、区切りの呼び出しを止めていない)。呼べない間は
+/// 手順を要るとしない (残りの手順に数えず、`evorag sleep` を失敗で終えない。呼べるようになれば、また要る)。
+fn callable(inner: &Inner) -> bool {
+    if inner.store.creation_blocked(evorag_memory::KIND_PROPOSAL) {
+        return false;
+    }
+    match crate::memory_role::resolve(inner).1 {
+        MemoryRoute::Call(c) => !halted_for(
+            ledger_state(inner).halted.as_ref(),
+            &Target::of(&c).halt_key(),
+        ),
+        _ => false,
+    }
 }
 
 /// 呼ぶ群 1 つの材料。
@@ -91,29 +111,57 @@ fn recent_order(a: &(Id, TopicBody), b: &(Id, TopicBody)) -> std::cmp::Ordering 
     .then(a.0.cmp(&b.0))
 }
 
-/// 見出しを呼ぶか (04 §5.7 の「作り直しの時機」)。台帳が無い群は呼ぶ。最新の台帳が `failed` なら呼ばない (同じ核で
-/// 呼び直さない)。使える台帳の行の単位のうち核にあるものが、核の半分を下回れば呼ぶ。
-fn wants_title(r: &evorag_store::ReadTxn<'_>, id: Id, body: &TopicBody) -> bool {
-    let all = crate::organize::titles_of(r, id);
-    let Some((_, last)) = all.last() else {
+/// 見出しを呼ぶか (04 §5.7 の「作り直しの時機」): 台帳の無い群は呼ぶ。最新の台帳 (`complete` でも `failed` でも)
+/// の `lines` の単位のうち核にあるものが、核の数の半分を下回れば (核が入れ替わった) 呼ぶ。最新の台帳が同じ核で
+/// `failed` なら呼び直さない (`rebuild --ledgers` に任せる)。
+fn wants(core: &[Id], latest: Option<&TopicTitleBody>) -> bool {
+    let Some(latest) = latest else {
         return true;
     };
-    let Some((_, used)) = all
-        .iter()
-        .rev()
-        .find(|(_, b)| b.status() == LedgerStatus::Complete)
-    else {
-        return last.status() != LedgerStatus::Failed;
-    };
-    let lines: BTreeSet<Id> = used.inputs.lines.iter().map(|l| l.unit).collect();
-    let kept = body.core.iter().filter(|u| lines.contains(u)).count();
-    kept * 2 < body.core.len()
+    let lines: BTreeSet<Id> = latest.inputs.lines.iter().map(|l| l.unit).collect();
+    let kept = core.iter().filter(|u| lines.contains(u)).count();
+    kept * 2 < core.len()
+}
+
+fn wants_title(r: &evorag_store::ReadTxn<'_>, id: Id, body: &TopicBody) -> bool {
+    let all = crate::organize::titles_of(r, id);
+    wants(&body.core, all.last().map(|(_, b)| b))
+}
+
+/// 送る行を選ぶ (04 §5.7 の「入力」の作りの細目 (M6.5)): 群の核の単位を先に、残りをその後に、それぞれ並びの日付の
+/// 新しい順 (日付の無い単位は後ろ、同じなら単位の ID の順) に並べ、24 件までにする。要求に入らなければ末尾から
+/// 減らす (核の単位を最後まで残す。核の入れ替わりで呼び直す判定と合わせるため)。
+fn select_lines<T>(
+    mut units: Vec<(Option<String>, Id, T)>,
+    core: &[Id],
+) -> Vec<(Option<String>, Id, T)> {
+    units.sort_by(|a, b| {
+        let in_core = |x: &(Option<String>, Id, T)| !core.contains(&x.1);
+        in_core(a).cmp(&in_core(b)).then(match (&a.0, &b.0) {
+            (Some(x), Some(y)) => y.cmp(x).then(a.1.cmp(&b.1)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.1.cmp(&b.1),
+        })
+    });
+    units.truncate(LINES_MAX);
+    units
+}
+
+/// 新しい台帳と同じ依頼で消す、同じ群の前の台帳 (`complete` の台帳は、新しい台帳が `complete` のときだけ消す。
+/// 呼び直しが失敗しても、使える見出しを失わないため)。
+fn replaced(new_complete: bool, olds: &[(Id, TopicTitleBody)]) -> Vec<Id> {
+    olds.iter()
+        .filter(|(_, b)| new_complete || b.status() != LedgerStatus::Complete)
+        .map(|(id, _)| *id)
+        .collect()
 }
 
 /// 呼ぶ群を読む (最大 `max`)。
 fn jobs(inner: &Inner, max: usize) -> Option<Vec<Job>> {
     let key = inner.facts_key.key()?.clone();
     let r = inner.store.read().ok()?;
+    let gate = crate::recall::UnitGate::load(&r, inner.language);
     let mut topics: Vec<(Id, TopicBody)> = Vec::new();
     r.for_each(KIND_TOPIC, |x| {
         if let Read::Ok(e) = x
@@ -133,14 +181,14 @@ fn jobs(inner: &Inner, max: usize) -> Option<Vec<Job>> {
         if !wants_title(&r, id, &body) {
             continue;
         }
-        let mut units: Vec<(Option<String>, Id, UnitBody)> = body
+        let units: Vec<(Option<String>, Id, UnitBody)> = body
             .units
             .iter()
             .filter_map(|u| match r.get(KIND_UNIT, *u) {
                 Ok(Some(Read::Ok(e))) => e
                     .body_as::<UnitBody>()
                     .ok()
-                    .filter(|b| !b.private)
+                    .filter(|b| !gate.private(*u, b))
                     .map(|b| (order_date(&b), *u, b)),
                 _ => None,
             })
@@ -148,14 +196,7 @@ fn jobs(inner: &Inner, max: usize) -> Option<Vec<Job>> {
         if units.is_empty() {
             continue;
         }
-        // 並びの日付の新しい順 (日付の無い単位は後ろ、同じなら単位の ID の順)。
-        units.sort_by(|a, b| match (&a.0, &b.0) {
-            (Some(x), Some(y)) => y.cmp(x).then(a.1.cmp(&b.1)),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.1.cmp(&b.1),
-        });
-        units.truncate(LINES_MAX);
+        let units = select_lines(units, &body.core);
         let vks = units
             .iter()
             .map(|(_, _, b)| {
@@ -361,9 +402,12 @@ fn checked_request(inner: &Inner, body: &mut TopicTitleBody) -> Option<evorag_st
     if !matches!(r.get(KIND_TOPIC, topic), Ok(Some(Read::Ok(_)))) {
         return None;
     }
+    let gate = crate::recall::UnitGate::load(&r, inner.language);
     for l in &body.inputs.lines {
         let alive = match r.get(KIND_UNIT, l.unit) {
-            Ok(Some(Read::Ok(e))) => e.body_as::<UnitBody>().is_ok_and(|b| !b.private),
+            Ok(Some(Read::Ok(e))) => e
+                .body_as::<UnitBody>()
+                .is_ok_and(|b| !gate.private(l.unit, &b)),
             _ => false,
         };
         if !alive {
@@ -391,13 +435,15 @@ fn checked_request(inner: &Inner, body: &mut TopicTitleBody) -> Option<evorag_st
     if hit {
         return None;
     }
-    let replaces: Vec<evorag_store::Envelope> = crate::organize::titles_of(&r, topic)
-        .into_iter()
-        .filter_map(|(id, _)| match r.get(evorag_memory::KIND_PROPOSAL, id) {
-            Ok(Some(Read::Ok(e))) => Some(e),
-            _ => None,
-        })
-        .collect();
+    let complete = body.status() == LedgerStatus::Complete;
+    let replaces: Vec<evorag_store::Envelope> =
+        replaced(complete, &crate::organize::titles_of(&r, topic))
+            .into_iter()
+            .filter_map(|id| match r.get(evorag_memory::KIND_PROPOSAL, id) {
+                Ok(Some(Read::Ok(e))) => Some(e),
+                _ => None,
+            })
+            .collect();
     crate::writes(inner)
         .topic_title(body, &replaces)
         .ok()
@@ -497,4 +543,74 @@ pub(crate) async fn run(inner: &Arc<Inner>, generation: u64) -> Option<Ran> {
         }
     }
     Some(Ran::Finished(progressed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evorag_memory::TitleLine;
+
+    fn id(n: u8) -> Id {
+        Id::from_bytes([n; 16])
+    }
+
+    fn ledger(status: LedgerStatus, lines: &[Id]) -> TopicTitleBody {
+        let mut b = TopicTitleBody::new(id(200));
+        b.status = status.name().unwrap_or_default().to_owned();
+        b.inputs.lines = lines
+            .iter()
+            .map(|u| TitleLine {
+                unit: *u,
+                vks: Vec::new(),
+            })
+            .collect();
+        b
+    }
+
+    /// 核の単位は、日付が古くても無くても、送る行に先に入る (群が 24 件を超えても、書いた直後に呼び直しにならない)。
+    ///
+    /// verifies: 04 §5.7 (見出しの呼び出しの入力・作り直しの時機、作りの細目 (M6.5))
+    #[test]
+    fn core_units_come_first_in_the_lines() {
+        let core = [id(1), id(2)];
+        let mut units = vec![
+            (None, id(1), ()),
+            (Some("2020-01-01".to_owned()), id(2), ()),
+        ];
+        for n in 10..50u8 {
+            let d = format!("2026-{:02}-{:02}", 1 + n % 12, 1 + n % 28);
+            units.push((Some(d), id(n), ()));
+        }
+        let picked = select_lines(units, &core);
+        assert_eq!(picked.len(), LINES_MAX);
+        assert_eq!(picked[0].1, id(2), "dated core first");
+        assert_eq!(picked[1].1, id(1));
+        let lines: Vec<Id> = picked.iter().map(|x| x.1).collect();
+        let written = ledger(LedgerStatus::Complete, &lines);
+        assert!(
+            !wants(&core, Some(&written)),
+            "no re-call right after writing"
+        );
+    }
+
+    /// 呼び直しが失敗しても `complete` の台帳は消さず、同じ核では呼び直さない。核が入れ替われば呼ぶ。
+    ///
+    /// verifies: 04 §5.7 (作り直しの時機・選び方、作りの細目 (M6.5))
+    #[test]
+    fn a_failed_re_call_keeps_the_complete_ledger() {
+        let core = [id(1), id(2), id(3), id(4)];
+        let olds = vec![
+            (id(100), ledger(LedgerStatus::Complete, &[id(1), id(9)])),
+            (id(101), ledger(LedgerStatus::Failed, &[id(1)])),
+        ];
+        assert_eq!(replaced(false, &olds), vec![id(101)]);
+        assert_eq!(replaced(true, &olds), vec![id(100), id(101)]);
+        assert!(wants(&core, Some(&olds[0].1)), "the core moved");
+        let failed = ledger(LedgerStatus::Failed, &core);
+        assert!(
+            !wants(&core, Some(&failed)),
+            "the same core failed: no re-call"
+        );
+        assert!(wants(&core, None));
+    }
 }

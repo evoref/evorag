@@ -23,7 +23,7 @@ use evorag_types::api::{
     Command, Event, OutlineTopics, PrivateScope, Timeline, TimelineScope, UnitAspect, UnitRef,
     UnitRow,
 };
-use evorag_types::{Id, ManualClock, Timestamp, UuidV7Gen};
+use evorag_types::{Id, IdGen, ManualClock, Timestamp, UuidV7Gen};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 const NOW: i64 = 1_795_000_000_000;
@@ -591,13 +591,59 @@ async fn deleting_a_session_removes_topics_and_titles() {
     run_background(&core).await;
     assert_eq!(topics(&core).len(), 1);
     assert_eq!(title_ledgers(&core).len(), 1);
+    assert_eq!(core.indexed_title_keys().len(), 1);
     core.command(Command::OpenSession { id: a });
     until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
     core.command(Command::DeleteSession);
     until(&mut rx, |e| matches!(e, Event::SessionDeleted { .. })).await;
+    // 知らせた時点で、群の ID (見出しの鍵の ID) が索引から外れている。
+    assert!(
+        core.indexed_title_keys().is_empty(),
+        "{:?}",
+        core.indexed_title_keys()
+    );
     core.settle().await;
     assert!(topics(&core).is_empty());
     assert!(title_ledgers(&core).is_empty());
+    core.shutdown().await;
+}
+
+/// 行の単位が DB にもう無い見出しの台帳は、関係の無いセッションを消すときにも同じ依頼で消える (消した単位の ID
+/// だけでは拾えない台帳を残さない)。
+///
+/// verifies: 04 §5.7 (見出しの台帳とセッションの削除。作りの細目 (M6.5))
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_session_removes_a_title_with_a_missing_unit() {
+    let dir = TempDir::new("organize-delete-missing");
+    let root = dir.path().to_path_buf();
+    let a = {
+        let seed = Seed::open(&root, NOW - 90 * MIN, 1);
+        seed.ready();
+        let a = seed.session("犬");
+        seed.pair(a, PET, "かわいいですね。");
+        let mut body = TopicTitleBody::new(seed.ids.next_id());
+        body.inputs.lines = vec![evorag_memory::TitleLine {
+            unit: seed.ids.next_id(),
+            vks: Vec::new(),
+        }];
+        body.output.title = Some("架空の見出し".into());
+        body.status = "complete".into();
+        let (_, req) = seed.writes().topic_title(&body, &[]).expect("a title");
+        seed.handle.submit_wait(req).expect("write");
+        a
+    };
+    let llm = chat(&[]);
+    let (core, mut rx) = start(&root, &llm, false, false).await;
+    assert_eq!(title_ledgers(&core).len(), 1);
+    core.command(Command::OpenSession { id: a });
+    until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
+    core.command(Command::DeleteSession);
+    until(&mut rx, |e| matches!(e, Event::SessionDeleted { .. })).await;
+    assert!(
+        title_ledgers(&core).is_empty(),
+        "{:?}",
+        title_ledgers(&core)
+    );
     core.shutdown().await;
 }
 

@@ -606,6 +606,9 @@ fn organize_deletes(
         .collect();
     let mut ops = crate::topic::topic_deletes_for(tx, &units, &segments)?;
     ops.extend(crate::topic::title_ledger_deletes_for(tx, &units)?);
+    // 消す見出しの台帳の群も消す (群の ID の見出しの鍵を、消した ID として索引と退避から除く、04 §7.2 の「索引」)。
+    let titled = crate::topic::topic_deletes_for_titles(tx, &ops)?;
+    ops.extend(titled);
     Ok(ops)
 }
 

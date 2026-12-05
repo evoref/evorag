@@ -78,12 +78,13 @@ pub(crate) async fn sync(inner: &Arc<Inner>) -> bool {
     let Some(ix) = inner.index.clone() else {
         return false;
     };
+    // 読む前に `index_lock` を取る (読んでから当てるまでに、ほかの手順が索引を変えないため)。
+    let _lock = inner.index_lock.clone().lock_owned().await;
     let version = state(inner).version;
     let worker = inner.clone();
     let Ok(Some(want)) = tokio::task::spawn_blocking(move || desired(&worker)).await else {
         return false;
     };
-    let _lock = inner.index_lock.clone().lock_owned().await;
     let have = state(inner).indexed.clone();
     let gone: HashSet<Id> = match &have {
         Some(have) => have

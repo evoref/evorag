@@ -591,8 +591,9 @@ struct TitleUnitsBody {
 }
 
 /// 見出しの台帳 (副索引 `topic` を持つ `proposal`) のうち、`inputs` の `lines` の単位のどれかが `units` にあるものを
-/// 消す操作 (04 §5.7 の「見出しの台帳とセッションの削除」。単位は削除の前の単位の根拠で決める)。本体を読めない見出し
-/// の台帳も消す (どの単位を送ったかを確かめられないため)。
+/// 消す操作 (04 §5.7 の「見出しの台帳とセッションの削除」。単位は削除の前の単位の根拠で決める)。`lines` に今の DB に
+/// 無い単位を持つ見出しの台帳と、本体を読めない見出しの台帳も消す (出典を確かめられない言い換えを、DB と退避に
+/// 残さないため。作りの細目 (M6.5))。
 ///
 /// # Errors
 /// 副索引か記録を読めないとき。
@@ -601,9 +602,6 @@ pub fn title_ledger_deletes_for(
     units: &std::collections::BTreeSet<Id>,
 ) -> Result<Vec<WriteOp>, crate::MemoryError> {
     use evorag_store::relations::LookupRange;
-    if units.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut ledgers = std::collections::BTreeSet::new();
     for e in tx.lookup(
         crate::ledger::KIND_PROPOSAL,
@@ -620,10 +618,24 @@ pub fn title_ledger_deletes_for(
     let mut ops = Vec::new();
     for l in ledgers {
         if let Some(evorag_store::Read::Ok(e)) = tx.get(crate::ledger::KIND_PROPOSAL, l)? {
+            // 行の単位が消した単位か、もう無い単位 (導き直しで ID が変わった・消えた。言い換えの出典を確かめられ
+            // ない) なら消す。
             let hit = match e.body_as::<TitleUnitsBody>() {
-                Ok(b) => b
-                    .inputs
-                    .is_some_and(|i| i.lines.iter().any(|x| units.contains(&x.unit))),
+                Ok(b) => match b.inputs {
+                    Some(i) => {
+                        let mut hit = false;
+                        for x in &i.lines {
+                            if units.contains(&x.unit)
+                                || tx.get(crate::unit::KIND_UNIT, x.unit)?.is_none()
+                            {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        hit
+                    }
+                    None => false,
+                },
                 Err(_) => true,
             };
             if hit {

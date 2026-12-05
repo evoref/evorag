@@ -277,12 +277,29 @@ async fn recheck_locked(inner: &Arc<Inner>) -> Outcome {
                 .map_err(|e| e.to_string())?
                 .is_some();
             let mut replay = replay_forgets(&r, &env).map_err(|e| e.to_string())?;
-            // 消す見出しの台帳の群も消す (見出しの鍵を索引からすぐに除く、04 §5.7 の作りの細目 (M6.5))。
-            let titled = evorag_memory::topic_deletes_for_titles(&r, &replay.ops)
+            // 当て直しで消す単位・区切りを持つ群と、消す見出しの台帳の群も消す (04 §7.2 の当て直しの 4、見出しの鍵を
+            // 索引からすぐに除く、04 §5.7 の作りの細目 (M6.5))。
+            let mut units = std::collections::BTreeSet::new();
+            let mut segments = std::collections::BTreeSet::new();
+            for op in &replay.ops {
+                if let WriteOp::Delete { kind, id } = op {
+                    if kind == evorag_memory::KIND_UNIT {
+                        units.insert(*id);
+                    } else if kind == evorag_memory::KIND_SEGMENT {
+                        segments.insert(*id);
+                    }
+                }
+            }
+            let mut extra = evorag_memory::topic_deletes_for(&r, &units, &segments)
                 .map_err(|e| e.to_string())?;
-            if !titled.is_empty() {
-                replay.deleted.extend(evorag_memory::deleted_ids(&titled));
-                replay.ops.extend(titled);
+            let mut probe = replay.ops.clone();
+            probe.extend(extra.iter().cloned());
+            extra.extend(
+                evorag_memory::topic_deletes_for_titles(&r, &probe).map_err(|e| e.to_string())?,
+            );
+            if !extra.is_empty() {
+                replay.deleted.extend(evorag_memory::deleted_ids(&extra));
+                replay.ops.extend(extra);
             }
             Ok::<_, String>((replay, forgets))
         })

@@ -112,6 +112,8 @@ pub(crate) fn needed(inner: &Inner) -> bool {
 enum Planned {
     /// 指紋が記録と同じ (作らない)。
     Same,
+    /// 指紋は同じだが、群の無くなった見出しの台帳が残っている (前の回の後に書いた台帳など)。それだけを消す。
+    Orphans(Vec<WriteOp>),
     /// 作れない (導出が済んでいない・埋め込みのモデルが無い・読めない)。変わったら試し直す。
     Wait,
     Ready {
@@ -190,12 +192,13 @@ fn plan(inner: &Inner) -> Planned {
     let Some((_, model)) = crate::embedding::embedder(inner) else {
         return Planned::Wait;
     };
-    // 単位 (private でないもの)。
+    // 単位 (private でないもの。記録の印に加えて、今の指示の集合でも確かめる)。
+    let gate = crate::recall::UnitGate::load(&r, inner.language);
     let mut units: BTreeMap<Id, UnitBody> = BTreeMap::new();
     let read = r.for_each(KIND_UNIT, |x| {
         if let Read::Ok(e) = x
             && let Ok(b) = e.body_as::<UnitBody>()
-            && !b.private
+            && !gate.private(e.id, &b)
         {
             units.insert(e.id, b);
         }
@@ -347,6 +350,19 @@ fn plan(inner: &Inner) -> Planned {
         .flatten()
         .and_then(|v| OrganizeFingerprint::parse(&v));
     if recorded.is_some_and(|f| f.fingerprint == fingerprint) {
+        if skipped == 0 {
+            let mut alive: BTreeSet<Id> = BTreeSet::new();
+            let _ = r.for_each(KIND_TOPIC, |x| {
+                if let Read::Ok(e) = x {
+                    alive.insert(e.id);
+                }
+                true
+            });
+            let orphans = orphan_ops(&r, &alive);
+            if !orphans.is_empty() {
+                return Planned::Orphans(orphans);
+            }
+        }
         return Planned::Same;
     }
     let built = evorag_memory::build_topics(&points, &info, TOPIC_THRESHOLD_DEFAULT, &model);
@@ -410,6 +426,11 @@ fn plan(inner: &Inner) -> Planned {
             changed += 1;
         }
     }
+    // 群の無くなった見出しの台帳は、群を作り残していないときに、群と指紋と同じ依頼で消す (04 §5.7 の「作り直しの
+    // 時機」。間で止まっても、指紋と台帳の消しが揃う)。
+    if skipped == 0 {
+        ops.extend(orphan_ops(&r, &topics));
+    }
     ops.push(WriteOp::SetDerivedMeta(DerivedMeta::OrganizeFingerprint(
         Some(OrganizeFingerprint::new(
             &fingerprint,
@@ -445,13 +466,25 @@ pub(crate) async fn run(inner: &Arc<Inner>) -> bool {
             state(inner).clean = Some(version);
             false
         }
+        Planned::Orphans(ops) => {
+            if let Err(e) = crate::write_outcome(inner, WriteRequest::background_durable(ops)).await
+            {
+                tracing::warn!(error = %e, "title ledgers of gone topics could not be deleted");
+                return false;
+            }
+            state(inner).clean = Some(version);
+            crate::ledgers::title_keys::touch(inner);
+            true
+        }
         Planned::Ready {
             ops,
             complete,
             topics,
             changed,
         } => {
-            if let Err(e) = crate::write_derived(inner, ops).await {
+            // 見出しの台帳を消すことがあるので、台帳の書き込みと同じく `Immediate` で書く。
+            if let Err(e) = crate::write_outcome(inner, WriteRequest::background_durable(ops)).await
+            {
                 tracing::warn!(error = %e, "topics could not be written");
                 return false;
             }
@@ -459,40 +492,29 @@ pub(crate) async fn run(inner: &Arc<Inner>) -> bool {
                 state(inner).clean = Some(version);
             }
             tracing::info!(topics = topics.len(), changed, complete, "topics rebuilt");
-            if complete {
-                drop_orphan_titles(inner, &topics).await;
-            }
             crate::ledgers::titles::touch(inner);
+            crate::ledgers::title_keys::touch(inner);
             true
         }
     }
 }
 
-/// 群の無くなった見出しの台帳を消す (04 §5.7 の「作り直しの時機」。`Immediate`)。
-async fn drop_orphan_titles(inner: &Arc<Inner>, topics: &BTreeSet<Id>) {
-    let ops = {
-        let Ok(r) = inner.store.read() else { return };
-        let mut ops = Vec::new();
-        for (id, e) in title_ledgers(&r) {
-            let alive = e
-                .body_as::<TopicTitleBody>()
-                .ok()
-                .and_then(|b| b.topic)
-                .is_some_and(|t| topics.contains(&t));
-            if !alive {
-                ops.extend(evorag_memory::ledger_embedding_deletes(&r, id).unwrap_or_default());
-                ops.push(evorag_memory::expect_record(KIND_PROPOSAL, id));
-                ops.extend(evorag_memory::delete_segment_or_ledger(&e));
-            }
+/// 群 (`topics`) の無くなった見出しの台帳を消す操作 (04 §5.7 の「作り直しの時機」)。
+fn orphan_ops(r: &ReadTxn<'_>, topics: &BTreeSet<Id>) -> Vec<WriteOp> {
+    let mut ops = Vec::new();
+    for (id, e) in title_ledgers(r) {
+        let alive = e
+            .body_as::<TopicTitleBody>()
+            .ok()
+            .and_then(|b| b.topic)
+            .is_some_and(|t| topics.contains(&t));
+        if !alive {
+            ops.extend(evorag_memory::ledger_embedding_deletes(r, id).unwrap_or_default());
+            ops.push(evorag_memory::expect_record(KIND_PROPOSAL, id));
+            ops.extend(evorag_memory::delete_segment_or_ledger(&e));
         }
-        ops
-    };
-    if ops.is_empty() {
-        return;
     }
-    if let Err(e) = crate::write_outcome(inner, WriteRequest::background_durable(ops)).await {
-        tracing::warn!(error = %e, "title ledgers of gone topics could not be deleted");
-    }
+    ops
 }
 
 /// 見出しの台帳 (副索引 `topic` を持つ `proposal`) の記録 (ID の順)。
@@ -558,11 +580,15 @@ struct Material {
 fn material(inner: &Inner, r: &ReadTxn<'_>) -> Option<Material> {
     let key = inner.facts_key.key()?.clone();
     let set = crate::ledgers::directive_set(r, inner.language)?;
+    // private の印は、記録の印に加えて今の指示の集合で決める (想起・単位の一覧と同じ。指示を足してから導き直す
+    // までの間も、private にした単位を出さない)。
+    let gate = crate::recall::UnitGate::load(r, inner.language);
     let mut units = BTreeMap::new();
     r.for_each(KIND_UNIT, |x| {
         if let Read::Ok(e) = x
-            && let Ok(b) = e.body_as::<UnitBody>()
+            && let Ok(mut b) = e.body_as::<UnitBody>()
         {
+            b.private = gate.private(e.id, &b);
             units.insert(e.id, b);
         }
         true
@@ -831,7 +857,12 @@ fn match_entities(m: &Material, typed: &str) -> Vec<String> {
     {
         return vec!["self".to_owned()];
     }
-    let all: BTreeSet<&str> = m.units.values().map(|b| b.entity.as_str()).collect();
+    let all: BTreeSet<&str> = m
+        .units
+        .values()
+        .filter(|b| !b.private)
+        .map(|b| b.entity.as_str())
+        .collect();
     if all.contains(norm.as_str()) {
         return vec![norm];
     }

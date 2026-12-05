@@ -589,12 +589,42 @@ fn plan(inner: &Inner, req: &OpRequest) -> Result<Planned, String> {
     };
     // private になる・外れる単位を持つ話題の群を消して作り直させる (04 §7.2 の「v0.6 の置き場所の当て方」)。読むとき
     // にも、群の単位が今 private でないことを確かめる (04 §5.7 の「読むとき」)。
+    // 後継まで効く範囲と、指示を解くときは、同じ (entity, 属性) の単位すべてを対象にする (広い側。印の付く・外れる
+    // 単位を漏らさないため)。
+    let same_group = |entity: &str, aspect: &str| -> std::collections::BTreeSet<Id> {
+        units
+            .iter()
+            .filter(|u| u.body.entity == entity && u.body.aspect == aspect)
+            .map(|u| u.id)
+            .collect()
+    };
     let touched: std::collections::BTreeSet<Id> = match req {
+        OpRequest::Private {
+            target,
+            scope: ApiScope::ValueOnly,
+        } => std::iter::once(target.unit).collect(),
         OpRequest::Private { target, .. }
         | OpRequest::PrivateOff {
             target: UnitRowRef::Value(target),
             ..
-        } => std::iter::once(target.unit).collect(),
+        } => {
+            let mut t: std::collections::BTreeSet<Id> = std::iter::once(target.unit).collect();
+            if let Some(u) = find_unit(&units, target) {
+                t.extend(same_group(&u.body.entity, &u.body.aspect));
+            }
+            t
+        }
+        OpRequest::PrivateOff {
+            target: UnitRowRef::RuleOnly(group),
+            ..
+        } => units
+            .iter()
+            .filter(|u| {
+                evorag_memory::govern::unit_ref(u).entity == group.subject
+                    && u.body.aspect == group.attribute
+            })
+            .map(|u| u.id)
+            .collect(),
         _ => std::collections::BTreeSet::new(),
     };
     let organize =
