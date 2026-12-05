@@ -8,7 +8,7 @@
 //!   なのに無ければ、ビルドを失敗させる (12 §7.4)。開発のビルドでは埋め込まない
 //!   (`option_env!("EVORAG_RELEASE_DATE")` が `None`)。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn output(cmd: &str, args: &[&str]) -> Option<String> {
@@ -57,13 +57,29 @@ fn main() {
         None => {}
     }
     // コミットが変わったら作り直す (無いパスを渡すと毎回作り直すので、あるものだけ)。
-    let git = Path::new("../../.git");
-    if let Ok(head) = std::fs::read_to_string(git.join("HEAD")) {
-        println!("cargo:rerun-if-changed=../../.git/HEAD");
-        if let Some(r) = head.trim().strip_prefix("ref: ")
-            && git.join(r).exists()
+    // 見張るパスは git に解かせる (`.git` がファイルのワークツリーと、参照が `packed-refs` に
+    // しかないときも見張れるように。#400)。
+    let mut names = vec!["HEAD".to_owned(), "packed-refs".to_owned()];
+    if let Some(r) = output("git", &["symbolic-ref", "-q", "HEAD"]) {
+        names.push(r);
+    }
+    for name in &names {
+        if let Some(p) = git_path(name)
+            && p.exists()
         {
-            println!("cargo:rerun-if-changed=../../.git/{r}");
+            println!("cargo:rerun-if-changed={}", p.display());
         }
     }
+}
+
+/// `git rev-parse --git-path <name>` の絶対パス。ワークツリーでは、`HEAD` はワークツリーの
+/// git のディレクトリ、ブランチの参照と `packed-refs` は共通の git のディレクトリを指す。
+fn git_path(name: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(output("git", &["rev-parse", "--git-path", name])?);
+    if p.is_absolute() {
+        return Some(p);
+    }
+    // 相対のパスは、`git` を流したディレクトリ (このビルドスクリプトのパッケージ) から。
+    let dir = std::env::var_os("CARGO_MANIFEST_DIR")?;
+    Some(Path::new(&dir).join(p))
 }
