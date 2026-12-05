@@ -28,6 +28,12 @@ slow-timeout = { period = "60s", terminate-after = 15 }
 filter = 'test(live_facts_are_recalled_in_a_new_session)'
 slow-timeout = { period = "60s", terminate-after = 120 }
 
+# 日本語の想起の記録 (09 §5.2、合否には使わない) も事例を 1 件ずつ流すので、既定の 5 分では足りない (思考の
+# あるモデルで約 8 分 (483 秒) かかって打ち切られた、2026-12-06)。事実の想起と同じく上限を 2 時間にする。
+[[profile.default.overrides]]
+filter = 'test(=live_japanese_recall_is_recorded)'
+slow-timeout = { period = "60s", terminate-after = 120 }
+
 [[profile.default.overrides]]
 filter = 'test(live_longmemeval_baseline)'
 slow-timeout = { period = "60s", terminate-after = 240 }

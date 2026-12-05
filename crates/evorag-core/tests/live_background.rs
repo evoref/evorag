@@ -735,9 +735,13 @@ async fn bm_108_runs_to_the_end_on_a_fake_server() {
                 "mode",
                 "processed_tokens",
                 "prompt_tokens",
+                "reasoning_deltas",
+                "reasoning_ms",
                 "seed",
                 "settled",
                 "stopped",
+                "thinking_budget",
+                "thinking_exhausted",
                 "wall_ms",
             ],
             "{what}"
@@ -814,6 +818,71 @@ async fn bm_108_tells_kept_partials_from_discarded_calls() {
             "{what}: stopped calls do not wait for the pause"
         );
     }
+}
+
+/// 思考の断片は本文の断片と別の列 (`reasoning_deltas`) に数え、思考の時間・思考で上限を使い切った要求・要求に
+/// 付けた思考の予算も数える。生成トークンは思考の分を含めて数える (09 §5.1 の「v0.6 の足し」、06 §6.1)。
+///
+/// verifies: 09 §5.1 (BM-108 の思考の列), 06 §6.1 (裏の処理の数え方)
+#[tokio::test]
+async fn bm_108_counts_thinking_in_its_own_columns() {
+    let thinks = json!({ "events": [
+        { "reasoning": "a" }, { "wait_ms": 30 }, { "reasoning": "b" }, { "wait_ms": 30 },
+        { "delta": "{}" },
+        { "done": { "finish_reason": "stop", "prompt_tokens": 5, "completion_tokens": 3 } },
+    ]})
+    .to_string();
+    let exhausted = json!({ "events": [
+        { "reasoning": "a" }, { "reasoning": "b" }, { "reasoning": "c" },
+        { "done": { "finish_reason": "length", "prompt_tokens": 5, "completion_tokens": 3 } },
+    ]})
+    .to_string();
+    let plain = json!({ "events": [
+        { "delta": "はい" },
+        { "done": { "finish_reason": "stop", "prompt_tokens": 5, "completion_tokens": 1 } },
+    ]})
+    .to_string();
+    let inner: Arc<dyn LlmClient> = Arc::new(FakeLlm::cassette(&[thinks, exhausted, plain]));
+    let counter = Counter::new();
+    let llm = Counting::wrap(inner, "memory", &counter);
+    let request = |budget: Option<u64>| {
+        let mut extra = evorag_llm::RequestExtra::new();
+        if let Some(b) = budget {
+            extra.insert("thinking_budget_tokens".into(), json!(b));
+        }
+        ChatRequest {
+            messages: Vec::new(),
+            generation: evorag_llm::Generation::default(),
+            id_slot: None,
+            model: None,
+            extra,
+        }
+    };
+    for budget in [Some(128), Some(128), None] {
+        let mut stream = llm.chat(request(budget)).await.expect("a stream");
+        while let Some(ev) = stream.next().await {
+            ev.expect("an event");
+        }
+    }
+    counter.detach();
+    let s = counter.summary();
+    assert_eq!(s.calls, 3);
+    assert_eq!(s.reasoning_deltas, 5, "{s:?}");
+    assert_eq!(s.generated_tokens, 7, "the thinking counts: {s:?}");
+    assert_eq!(s.thinking_exhausted, 1, "{s:?}");
+    assert!(s.reasoning_ms >= 50, "{s:?}");
+    assert_eq!(
+        (s.thinking_budget, s.thinking_budget_calls),
+        (Some(128), 2),
+        "{s:?}"
+    );
+    let row = s.record("memory", bm108::MODE_UNINTERRUPTED, 0, true);
+    assert_eq!(row["reasoning_deltas"], 5);
+    assert_eq!(row["thinking_exhausted"], 1);
+    assert_eq!(
+        row["thinking_budget"],
+        json!({ "value": 128, "attached_calls": 2 })
+    );
 }
 
 /// 種ごとの注入の回の数えたもの (試験の記録の材料)。

@@ -274,6 +274,20 @@ pub fn aux_extra_with(config: &RequestExtra, p: Option<&ModelProbeBody>) -> Requ
     e
 }
 
+/// 思考の予算を要求に付ける項目の名前 (llama-server、06 §6.1 の「思考の予算を要求に付ける」)。
+pub const THINKING_BUDGET_KEY: &str = "thinking_budget_tokens";
+
+/// 思考の予算 `budget` が 1 以上なら、要求の付け足し `extra` に [`THINKING_BUDGET_KEY`] を足す (思考を予算で打ち切らせ、
+/// 本文に移らせる。06 §6.1)。`extra` (設定の付け足し) に同じ項目があれば、そちらを残す。0 は付けない (思考だけの
+/// モデルが壊れた出力を上限まで出し続けるため)。
+pub fn add_thinking_budget(extra: &mut RequestExtra, budget: u32) {
+    if budget > 0 {
+        extra
+            .entry(THINKING_BUDGET_KEY)
+            .or_insert_with(|| budget.into());
+    }
+}
+
 /// JSON の値をキーの順に依らない文字列にする。
 fn canonical(v: &serde_json::Value, out: &mut String) {
     match v {
@@ -507,6 +521,11 @@ async fn classify(
     let max_tokens = STRUCTURED_MAX_TOKENS.saturating_add(budget);
     let limit = LIMIT + reasoning_time(budget, None);
     let has_key = aux_extra.contains_key(THINKING_KEY);
+    // 思考の分け方を決める前に送るので、思考の型に依らず思考の予算を付ける (思考しないモデルには打ち切る思考が無い、
+    // 06 §6.1)。
+    let mut config = aux_extra.clone();
+    add_thinking_budget(&mut config, budget);
+    let aux_extra = &config;
     let mut with_off = aux_extra.clone();
     with_off.insert(THINKING_KEY.into(), thinking_off_value());
     // (1) 設定の付け足しのまま。
@@ -686,7 +705,8 @@ pub async fn add_b2(
         return;
     };
     let extra = aux_extra_with(config, Some(p));
-    let mut req = crate::ledgers::chat_request(request, &extra, slot, 0);
+    // 思考だけのモデルは、思考の予算を要求に付ける (06 §6.1)。生成の上限は B2 の型の点検のものに置き換える。
+    let mut req = crate::ledgers::chat_request(request, &extra, slot, reasoning);
     req.generation.max_tokens = Some(B2_PROBE_MAX_TOKENS.saturating_add(reasoning));
     let limit = LIMIT + reasoning_time(reasoning, p.gen_tps);
     match run_chat(llm, req, limit).await {

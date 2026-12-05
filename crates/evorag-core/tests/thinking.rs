@@ -29,6 +29,13 @@ const MIN: i64 = 60_000;
 const MARK: &str = "MARK-reasoning-Zq7xK";
 /// 思考を切る指定の項目の名前。
 const KWARGS: &str = "chat_template_kwargs";
+/// 思考の予算の項目の名前 (06 §6.1 の「思考の予算を要求に付ける」)。
+const BUDGET_KEY: &str = probe::THINKING_BUDGET_KEY;
+
+/// 要求に付けた思考の予算 (付けていなければ `None`)。
+fn budget_of(r: &ChatRequest) -> Option<u64> {
+    r.extra.get(BUDGET_KEY).and_then(serde_json::Value::as_u64)
+}
 
 // ---- 記録の再生 ----
 
@@ -141,7 +148,10 @@ async fn probe_with(
 /// 思考だけのモデルは、思考の後の本文で型縛りを確かめ、B2 の型の点検に通れば `b2_ok` が真で、B2 を止めない。
 /// 生成の上限は、型縛りの確かめが 64 + 思考の予算、思考だけのモデルの B2 の型の点検が 512 + 思考の予算。
 ///
-/// verifies: AC-FR-516-1, AC-FR-516-2 (思考を切る指定を含まない), FR-516, 06 §3.3 (思考の分け方)
+/// 思考の予算が 1 以上なら、型縛りの確かめと思考だけのモデルの B2 の型の点検に `thinking_budget_tokens` を付け、0 なら
+/// 付けない。設定の付け足しに同じ項目があれば、そちらを送る。
+///
+/// verifies: AC-FR-516-1, AC-FR-516-2 (思考を切る指定を含まない), AC-FR-516-5, FR-516, 06 §3.3 (思考の分け方)
 #[tokio::test]
 async fn the_probe_sorts_models_by_how_they_think() {
     let none = RequestExtra::new();
@@ -159,11 +169,14 @@ async fn the_probe_sorts_models_by_how_they_think() {
     let reqs = llm.requests();
     assert_eq!(reqs.len(), 3);
     assert_eq!(reqs[0].generation.max_tokens, Some(64 + BUDGET));
+    // 型縛りの確かめは思考の分け方を決める前なので予算を付ける。B2 の型の点検は思考しないモデルなので付けない。
+    assert_eq!(budget_of(&reqs[0]), Some(u64::from(BUDGET)));
     assert_eq!(
         reqs[2].generation.max_tokens,
         Some(512),
         "no thinking budget"
     );
+    assert_eq!(budget_of(&reqs[2]), None, "no thinking budget");
 
     // 思考を切れるモデル: 切る指定を足すと思考が消えて型に合う。
     let (p, llm) = probe_with(
@@ -225,6 +238,16 @@ async fn the_probe_sorts_models_by_how_they_think() {
     assert_eq!(reqs[0].generation.max_tokens, Some(64 + BUDGET));
     assert!(is_b2(&reqs[3]));
     assert_eq!(reqs[3].generation.max_tokens, Some(512 + BUDGET));
+    assert_eq!(
+        budget_of(&reqs[3]),
+        Some(u64::from(BUDGET)),
+        "the thinking budget is sent (AC-FR-516-5)"
+    );
+    assert!(
+        reqs[..2]
+            .iter()
+            .all(|r| budget_of(r) == Some(u64::from(BUDGET)))
+    );
     assert!(
         !reqs[3].extra.contains_key(KWARGS),
         "no off setting for a thinking-only model"
@@ -243,7 +266,33 @@ async fn the_probe_sorts_models_by_how_they_think() {
     );
     assert_eq!(llm.requests().len(), 3, "the B2 check is not called");
     assert_eq!(llm.requests()[0].generation.max_tokens, Some(64));
+    assert!(
+        llm.requests().iter().all(|r| budget_of(r).is_none()),
+        "a zero budget is not sent (AC-FR-516-5)"
+    );
     assert!(probe::failed(&p));
+
+    // 設定の付け足しに思考の予算があれば、そちらを送る。
+    let mut own = RequestExtra::new();
+    own.insert(BUDGET_KEY.into(), serde_json::json!(64));
+    let (p, llm) = probe_with(
+        &[
+            answer(3, N3),
+            answer(3, N3),
+            speed(5),
+            answer(6, &b2_output()),
+        ],
+        &own,
+        BUDGET,
+    )
+    .await;
+    assert_eq!(p.b2_ok, Some(true), "{p:?}");
+    let reqs = llm.requests();
+    assert_eq!(reqs.len(), 4);
+    assert!(
+        reqs.iter().all(|r| budget_of(r) == Some(64)),
+        "the settings win"
+    );
 }
 
 /// 本文が `<think>` で始まる (サーバが思考を本文に混ぜて返す) ときは、型縛りの確かめに通らないものとし、`error` に
@@ -575,7 +624,7 @@ fn assert_absent_under(dir: &Path, needle: &str) -> usize {
 /// 断片は数えて捨て、台帳の最上位に `reasoning` (予算・断片の数・時間) と `extra_hash` を書く。思考の断片に入れた
 /// 目印は、DB・ジャーナル・ログ・退避・書き出し・次の要求の本文・応答のターンのどこにも残らない。
 ///
-/// verifies: AC-FR-516-2, AC-FR-517-1, FR-517, 04 §5.2.1 (思考だけのモデル), 06 §6.1 (思考の本文の扱い)
+/// verifies: AC-FR-516-2, AC-FR-516-5, AC-FR-517-1, FR-517, 04 §5.2.1 (思考だけのモデル), 06 §6.1 (思考の本文の扱い)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thinking_only_model_is_called_with_room_for_thinking_and_its_thinking_is_dropped() {
     let logs = log_buffer();
@@ -618,6 +667,11 @@ async fn a_thinking_only_model_is_called_with_room_for_thinking_and_its_thinking
             Some(evorag_memory::b2::MAX_TOKENS + budget)
         );
         assert!(!r.extra.contains_key(KWARGS), "no off setting is added");
+        assert_eq!(
+            budget_of(r),
+            Some(u64::from(budget)),
+            "the thinking budget is sent (AC-FR-516-5)"
+        );
     }
 
     // 応答の経路: 思考の断片は表示も保存もしない。
@@ -850,7 +904,7 @@ fn reply_bodies(root: &Path) -> Vec<evorag_memory::TurnBody> {
 /// 思考の時間 (`thinking_ms`) を残す。思考しないモデルは書かない。本文が空のまま思考で上限を使い切った応答は、失敗の
 /// ターンとして記録し、理由を知らせる (再試行しない)。
 ///
-/// verifies: AC-FR-517-2, FR-517, 06 §6.1 (応答の経路の TTFT と思考で使い切った応答), 05 §3.6 (`reasoning_first_ms`・
+/// verifies: AC-FR-517-2, AC-FR-516-5, FR-517, 06 §6.1 (応答の経路の TTFT と思考で使い切った応答), 05 §3.6 (`reasoning_first_ms`・
 /// `thinking_ms`)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thinking_reply_counts_the_ttft_to_the_first_text_and_keeps_the_thinking_time() {
@@ -884,6 +938,10 @@ async fn a_thinking_reply_counts_the_ttft_to_the_first_text_and_keeps_the_thinki
     );
     core.shutdown().await;
     assert_eq!(llm.requests().len(), 3, "the used-up reply is not retried");
+    assert!(
+        llm.requests().iter().all(|r| budget_of(r).is_none()),
+        "no thinking budget on the reply requests (AC-FR-516-5)"
+    );
 
     let bodies = reply_bodies(&root);
     let by_text = |t: &str| {

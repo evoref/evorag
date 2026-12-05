@@ -697,6 +697,7 @@ v0.6 の Must は、版の列が v0.6 の FR と NFR (前の版の Must は引�
 | AC-FR-516-2 | `always`・`kept` のモデルへの B2 の要求は、生成の上限が B2 の上限 + `memory.reasoning_budget` で、思考を切る指定を含まない。`memory.reasoning_budget = 0` なら `b2_ok` が偽で、B2 を止める |
 | AC-FR-516-3 | 本文が空で `length` で終わり思考の断片がある応答が 3 区切り続くと、`thinking_exhausted` の `failed` の台帳を書いて止め、`doctor` に理由が出る。要求の数は区切りの数と同じ (分けて送り直さない) |
 | AC-FR-516-4 | `cargo xtask live-llm` で、思考しない・思考を切れる・思考だけの 3 つのモデルの点検 (`none`・`off`・`always`) と B2 の型の点検が通る (08 §2.7 の合格条件 (13)) |
+| AC-FR-516-5 | `always`・`kept` のモデルへの B2・話題の見出し・点検の B2 の型の点検の要求は、`memory.reasoning_budget` が 1 以上なら `thinking_budget_tokens` にその値を含み、0 なら `thinking_budget_tokens` を含まない。要求の付け足しに `thinking_budget_tokens` があれば、その値を送る。応答の要求には付けない (06 §6.1) |
 | AC-FR-517-1 | 再生で思考の断片に目印の文字列を入れて応答と B2 を流すと、DB・ジャーナル・ログ・退避・書き出し・次の要求の本文のどこにも目印が無い |
 | AC-FR-517-2 | 思考するモデルの TTFT が最初の本文の断片までで記録され、観測値に思考の時間 (`thinking_ms`) が残る |
 | AC-FR-517-3 | 再生で本文を `<think>` で始めて目印の文字列と `</think>` を入れた応答を流すと、表示と保存した本文に目印が無い。`</think>` が無いまま終わった応答は、失敗のターンとして記録される |
