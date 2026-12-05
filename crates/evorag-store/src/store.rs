@@ -1721,7 +1721,17 @@ impl Store {
     }
 
     /// その日の日次の退避がまだ無いか (03 §7.1)。
+    ///
+    /// 確かめるのに退避の `meta` を読むだけで開くので、退避を作る・写し直す・整理する処理と同じ順序で通す。それらが
+    /// 動いている間は待たずに偽を返す (裏の処理が見直しのたびに呼ぶので、次の見直しで確かめる)。順序を取らずに
+    /// 読むと、読んでいる間に始まった写し直しが退避を書き込みで開けずに失敗する (redb のファイルのロック。job が
+    /// 残り、整理の手順が 5 分待たされた、08 §6)。
     pub fn daily_backup_due(&self, backups: Option<&Path>) -> bool {
+        let _order = match self.backups.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
         let default = self.root.join(crate::backup::BACKUPS_DIR);
         let id = self.meta(meta::DATA_ROOT_ID).ok().flatten();
         crate::backup::daily_due(
@@ -2862,6 +2872,37 @@ mod tests {
                 b.dir.display()
             );
         }
+    }
+
+    /// 日次の退避が要るかの確かめ ([`Store::daily_backup_due`]。裏の処理が見直しのたびに呼ぶ) は、退避を読むだけで
+    /// 開くので、退避を作る・写し直す処理と同じ順序で通し、それらが動いている間は退避を開かずに偽を返す。順序を
+    /// 取らずに読むと、写し直しが退避を書き込みで開けずに失敗し、job が残って整理の手順が 5 分待たされた (08 §6 の
+    /// v0.5.0 の行の揺れる試験)。
+    /// verifies: 03 §7.3 (退避を作る処理と写し直しを同じ順序で通す)、03 §7.1 (日次の要否)
+    #[test]
+    fn checking_whether_a_daily_backup_is_due_waits_for_the_backup_order() {
+        let dir = TempDir::new("store-backup-due-order");
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_767_614_400_000)));
+        let (store, _) = Store::open(OpenOptions {
+            data_root: dir.path().to_path_buf(),
+            evorag_version: "0.0.5".into(),
+            kinds: vec![KindSpec::new("sample", 1)],
+            clock: clock.clone(),
+            ids: Arc::new(UuidV7Gen::with_seed(clock.clone(), 3)),
+            config_file: None,
+        })
+        .unwrap();
+        assert!(store.daily_backup_due(None));
+        {
+            // 退避を作る・写し直す処理が順序を持っている間は、確かめない (次の見直しで確かめる)。
+            let _order = store.backup_order();
+            assert!(!store.daily_backup_due(None));
+        }
+        assert!(store.daily_backup_due(None));
+        store.daily_backup(None).unwrap().unwrap();
+        assert!(!store.daily_backup_due(None));
+        clock.advance(86_400_000);
+        assert!(store.daily_backup_due(None), "the next day is due");
     }
 
     const NOTED: KindSpec = KindSpec {

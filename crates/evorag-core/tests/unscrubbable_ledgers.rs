@@ -644,7 +644,8 @@ async fn a_forget_deletes_unscrubbable_ledgers_that_hold_the_value() {
     forget_through_core(&core, &mut rx, "汐見坂", false).await;
     run_background(&core).await;
     let pending = core.pending_cleanup_jobs();
-    // 1 度だけ CI で 1 件残った (08 §6 の v0.5.0 の行)。次に落ちたら原因を見分けられるように、様子を載せる。
+    // CI で 1 件残ったことが 2 度あった (08 §6 の v0.5.0 の行。日次の退避の要否の確かめが、写し直しと順序を取らずに
+    // 退避を開いていた。M6.1 で直した)。次に落ちたら原因を見分けられるように、様子を載せる。
     let report = core.cleanup_report();
     core.shutdown().await;
     assert_eq!(pending, 0, "the cleanup jobs are done: {report}");

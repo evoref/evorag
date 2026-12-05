@@ -137,6 +137,35 @@ pub(crate) enum Step {
     Profile,
 }
 
+impl Step {
+    /// すべての手順。
+    const ALL: [Self; 11] = [
+        Self::Probe,
+        Self::Calibrate,
+        Self::Embed,
+        Self::Backup,
+        Self::Cleanup,
+        Self::Forget,
+        Self::Ledgers,
+        Self::Derive,
+        Self::SegmentKeys,
+        Self::UnitKeys,
+        Self::Profile,
+    ];
+}
+
+/// `step` だけを見るための待たせ方 (ほかの手順をすべて待たせる)。終えた手順が進まずにまだ要るかを確かめるときに、
+/// その手順が終えたことで要るようになったほかの手順 (整理の後の区切りの鍵など) に隠されないようにする。隠されると
+/// 待たせずにすぐ試し直し、済まない整理と鍵の手順を休みなく繰り返していた (08 §6)。
+fn only(step: Step) -> HashMap<Step, Instant> {
+    let far = Instant::now() + BACKOFF;
+    Step::ALL
+        .into_iter()
+        .filter(|s| *s != step)
+        .map(|s| (s, far))
+        .collect()
+}
+
 /// sleep-time の手順を動かせる状態か。
 fn sleep_ready(inner: &Inner) -> Result<(), BackgroundState> {
     let cfg = &inner.sleep;
@@ -424,7 +453,7 @@ async fn round(inner: &Arc<Inner>) -> bool {
                 Some(Ran::Finished(progressed)) => {
                     // 終えたのに、進まずにまだ要る (保存できなかったなど) なら、しばらく待たせる。
                     // 少しでも進んだ手順は待たせない (残りは次の回で続ける)。
-                    if !progressed && next(inner, &backoff) == Ok(step) {
+                    if !progressed && next(inner, &only(step)) == Ok(step) {
                         tracing::warn!(?step, "background step still needed; backing off");
                         inner
                             .backoff
@@ -677,7 +706,7 @@ async fn foreground(inner: &Arc<Inner>) -> SleepSummary {
             }
             // 終えたのに、進まずにまだ要る (失敗した・繋がらない) 手順は、裏の処理と同じく待たせる (同じ失敗を
             // 繰り返さない)。待たせた手順が残れば、手順の一部が失敗したとして終える。
-            Some(Ran::Finished(false)) if next_foreground(inner, &skip) == Some(step) => {
+            Some(Ran::Finished(false)) if next_foreground(inner, &only(step)) == Some(step) => {
                 tracing::warn!(?step, "foreground step still needed; it is left for later");
                 skip.insert(step, Instant::now() + BACKOFF);
                 slot_waits.remove(&step);
