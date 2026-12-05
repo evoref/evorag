@@ -10,11 +10,14 @@
 //! のロックを放す → 1 で終わる。Windows のコンソールを閉じる操作は、OS が数秒しか待たない (tokio は知らせの
 //! スレッドを返さずに待たせるので、その間はプロセスが続く) ので、(1)〜(3) のほかの仕事をしない。コンソールが
 //! 無くなった後に書いても失敗を無視する (`println!` は書けないと panic するので使わない)。
+//!
+//! **2 回目の止める操作** (07 §5、v0.6、#339): 止めている間に 2 回目を受けたら、書き終えを待たずに直ちに 1 で終える。
+//! コアを閉じずに終えるが、書きかけのコミットとジャーナルの行は、強制終了と同じく次に開いたときに捨てるか当て直す
+//! (03 §8)。データ根のロックは OS のロックなので、プロセスが終われば外れる (03 §9)。
 
 use std::io::Write;
 use std::process::ExitCode;
 
-use evorag_core::Core;
 use evorag_tui::catalog::Catalog;
 use evorag_types::MessageKey;
 use evorag_types::api::{Command, Event, MemoryState, SleepOutcome, SleepStep, SleepSummary};
@@ -197,18 +200,27 @@ fn listen(tx: &mpsc::UnboundedSender<()>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 前景の実行を流し、終えたまとめを返す。止める操作を受けたら、中止の操作を送って終わりを待つ。
+/// 前景の実行の終わり方。
+#[derive(Debug)]
+enum Driven {
+    /// 前景の実行が終わりを知らせた。
+    Finished(SleepSummary),
+    /// コアのイベントが途切れた。
+    Closed,
+    /// 止めている間に 2 回目の止める操作を受けた (書き終えを待たずに終える、07 §5)。
+    Abandoned,
+}
+
+/// 前景の実行を流し、終わり方を返す。`send` はコアへ命令を送る。止める操作 (`stops`) を受けたら、中止の操作を
+/// 送って終わりを待つ。止めている間に 2 回目を受けたら、待たずに返す。
 async fn drive(
     catalog: &Catalog,
-    core: &Core,
+    send: impl Fn(Command),
     events: &mut mpsc::UnboundedReceiver<Event>,
-) -> Option<SleepSummary> {
-    let (tx, mut stops) = mpsc::unbounded_channel();
-    // 待ち受けを作れなくても流す (止める操作は OS の既定でプロセスを終える。強制終了でも会話と台帳を失わない)。
-    let _ = listen(&tx);
-    drop(tx);
+    stops: &mut mpsc::UnboundedReceiver<()>,
+) -> Driven {
     say(&catalog.key(MessageKey::CliSleepStarted));
-    core.command(Command::Sleep);
+    send(Command::Sleep);
     let mut stopping = false;
     loop {
         tokio::select! {
@@ -216,15 +228,18 @@ async fn drive(
                 Some(Event::SleepProgress { step, remaining, steps, elapsed_ms }) => {
                     say(&progress_line(catalog, step, remaining, steps, elapsed_ms));
                 }
-                Some(Event::SleepFinished { summary }) => return Some(summary),
+                Some(Event::SleepFinished { summary }) => return Driven::Finished(summary),
                 Some(Event::BackgroundPaused { reason }) => warn(&catalog.message(&reason)),
                 Some(_) => {}
-                None => return None,
+                None => return Driven::Closed,
             },
-            Some(()) = stops.recv(), if !stopping => {
+            Some(()) = stops.recv() => {
+                if stopping {
+                    return Driven::Abandoned;
+                }
                 stopping = true;
                 // (1) 飛んでいる要求を止めさせる。(2) 書き終えたものは、手順がコミットしてから終わりを知らせる。
-                core.command(Command::StopSleep);
+                send(Command::StopSleep);
                 warn(&catalog.key(MessageKey::CliSleepStopping));
             }
         }
@@ -262,14 +277,24 @@ pub(crate) fn run(
     for w in &report.location_warnings {
         warn(&catalog.with(MessageKey::CliLocationWarning, &[("detail", w)]));
     }
-    let summary = rt.block_on(async {
-        let summary = drive(catalog, &core, &mut events).await;
-        // (3) 書き手の待ち行列を書き切り、データ根のロックを放す。
-        core.shutdown().await;
-        summary
+    let driven = rt.block_on(async {
+        let (tx, mut stops) = mpsc::unbounded_channel();
+        // 待ち受けを作れなくても流す (止める操作は OS の既定でプロセスを終える。強制終了でも会話と台帳を失わない)。
+        let _ = listen(&tx);
+        drop(tx);
+        let driven = drive(catalog, |c| core.command(c), &mut events, &mut stops).await;
+        if !matches!(driven, Driven::Abandoned) {
+            // (3) 書き手の待ち行列を書き切り、データ根のロックを放す。
+            core.shutdown().await;
+        }
+        driven
     });
-    let Some(summary) = summary else {
-        return ExitCode::from(1);
+    let summary = match driven {
+        Driven::Finished(summary) => summary,
+        Driven::Closed => return ExitCode::from(1),
+        // 書き終えを待たずに直ちに終える。コアと実行時を落とすと書き手と裏の仕事を待つので、落とさずに終える
+        // (書きかけのものは次に開いたときに捨てるか当て直す、03 §8)。
+        Driven::Abandoned => std::process::exit(1),
     };
     for l in summary_lines(catalog, &summary) {
         say(&l);
@@ -346,6 +371,61 @@ mod tests {
                 "{lines:?}"
             );
         }
+    }
+
+    /// 止める操作を 1 回受けたら中止の操作を送って終わりを待ち、止めている間に 2 回目を受けたら待たずに返す。
+    ///
+    /// verifies: 07 §5 (2 回目の Ctrl+C で直ちに終える、#339), AC-FR-319-1 (Ctrl+C で止めて書き終えたものを残す)
+    #[tokio::test]
+    async fn a_second_stop_abandons_without_waiting() {
+        let c = Catalog::new(Language::Ja);
+
+        // 1 回目だけなら、コアが終わりを知らせるまで待ち、まとめを返す (中止の操作を受けたコアが終わりを知らせる)。
+        let sent = std::sync::Mutex::new(Vec::new());
+        let (etx, mut events) = mpsc::unbounded_channel();
+        let (stx, mut stops) = mpsc::unbounded_channel();
+        stx.send(()).unwrap();
+        let send = |cmd: Command| {
+            if cmd == Command::StopSleep {
+                let _ = etx.send(Event::SleepFinished {
+                    summary: summary(SleepOutcome::Stopped),
+                });
+            }
+            sent.lock().unwrap().push(cmd);
+        };
+        let driven = drive(&c, send, &mut events, &mut stops).await;
+        assert!(
+            matches!(&driven, Driven::Finished(s) if s.outcome == SleepOutcome::Stopped),
+            "{driven:?}"
+        );
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![Command::Sleep, Command::StopSleep]
+        );
+
+        // 止めている間に 2 回目を受けたら、終わりの知らせを待たずに返す。中止の操作は 1 度だけ送る。
+        let sent = std::sync::Mutex::new(Vec::new());
+        let (_etx, mut events) = mpsc::unbounded_channel();
+        let (stx, mut stops) = mpsc::unbounded_channel();
+        stx.send(()).unwrap();
+        stx.send(()).unwrap();
+        let send = |cmd: Command| sent.lock().unwrap().push(cmd);
+        let driven = drive(&c, send, &mut events, &mut stops).await;
+        assert!(matches!(driven, Driven::Abandoned), "{driven:?}");
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![Command::Sleep, Command::StopSleep]
+        );
+    }
+
+    /// 1 回目を受けたら、もう一度で待たずに終えることを示す (07 §5)。
+    #[test]
+    fn the_stopping_line_tells_a_second_press_quits() {
+        let c = Catalog::new(Language::Ja);
+        assert!(
+            c.key(MessageKey::CliSleepStopping)
+                .contains("もう一度 Ctrl+C で、待たずに終えます"),
+        );
     }
 
     #[test]

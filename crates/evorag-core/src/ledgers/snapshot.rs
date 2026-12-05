@@ -12,7 +12,8 @@ use evorag_memory::{
     Turn, TurnRole, ledger_valid, needs_call, plan_calls, plan_segments, read_ledger,
     restore_segment, select_ledger, turn_rev_checked,
 };
-use evorag_store::{Envelope, Read, ReadTxn, Store};
+use evorag_store::key::Part;
+use evorag_store::{Envelope, LookupRange, Read, ReadTxn, Store};
 use evorag_types::{Id, PromptLanguage, Timestamp};
 
 use super::Target;
@@ -365,6 +366,116 @@ pub(super) fn read(
             .push(work_of(id, body, turns, &directives, &forgotten));
     }
     Some(snap)
+}
+
+/// 1 つのセッションの数え直しの結果 ([`session_calls`])。
+pub(super) struct SessionCalls {
+    /// 判定し直した区切り (閉じていない区切りと、まだ書いていない区切り)。
+    pub(super) judged: BTreeSet<Id>,
+    /// そのうち呼ぶ区切り ([`read`] の `work` と同じ決め方)。
+    pub(super) call: BTreeSet<Id>,
+}
+
+/// セッション `session` の、閉じていない区切りとまだ書いていない区切りだけを判定し直す (状態の行の残りの区切りの数の、
+/// 会話の途中の数え直し、07 §2.1)。読むのは、そのセッションのターンと区切り、判定する区切りの台帳だけ (全区切りの
+/// 台帳は読まない)。閉じた区切りは往復を足しても変わらないので、判定し直さない。
+///
+/// 記録を失った区切り (台帳から戻す区切り、04 §2) があるかもしれないとき・区切りを決められないとき・読めないときは
+/// `None` (全区切りで数え直す)。
+pub(super) fn session_calls(
+    r: &ReadTxn<'_>,
+    lang: PromptLanguage,
+    now_ms: i64,
+    judge: &Judge<'_>,
+    session: Id,
+) -> Option<SessionCalls> {
+    // 指示を読めなければ、全区切りの数え方 ([`read`]) は呼ぶ区切りを返さない。同じに数えるため、ここでは数え直さない。
+    load_directives(r, lang)?;
+    let s = evorag_memory::load_session(r, session).ok()?;
+    let turns = evorag_memory::session_turns(r, session).ok()?;
+    let mut known: Vec<SegmentBody> = Vec::new();
+    for e in r
+        .lookup(
+            KIND_SEGMENT,
+            evorag_memory::LOOKUP_SEGMENT_SESSION,
+            &LookupRange::Eq(Part::Id(session)),
+            false,
+            None,
+        )
+        .ok()?
+    {
+        if let Some(Read::Ok(env)) = r.get(KIND_SEGMENT, e.id).ok()?
+            && let Ok(b) = env.body_as::<SegmentBody>()
+        {
+            known.push(b);
+        }
+    }
+    let ledgers_of = |seg: Id| -> Option<Vec<(Id, LedgerBody)>> {
+        let mut out = Vec::new();
+        for l in r
+            .lookup(
+                KIND_PROPOSAL,
+                evorag_memory::LOOKUP_LEDGER_SEGMENT,
+                &LookupRange::Eq(Part::Id(seg)),
+                false,
+                None,
+            )
+            .ok()?
+        {
+            if let Some(Read::Ok(e)) = r.get(KIND_PROPOSAL, l.id).ok()?
+                && let Some(LedgerRead::Segment(body)) = read_ledger(&e)
+                && body.segment == Some(seg)
+            {
+                out.push((e.id, *body));
+            }
+        }
+        Some(out)
+    };
+    // 区切りに入っていない発話から始まる区切りに台帳があれば、記録を失った区切りかもしれない (戻すのは全区切りの
+    // 読み方だけなので、ここでは数え直さない)。
+    let covered: BTreeSet<Id> = known.iter().flat_map(|b| b.pairs.iter().copied()).collect();
+    for t in turns
+        .iter()
+        .filter(|t| t.body.role == TurnRole::User && !covered.contains(&t.envelope.id))
+    {
+        if !ledgers_of(evorag_memory::segment_id(t.envelope.id))?.is_empty() {
+            return None;
+        }
+    }
+    let plan = plan_segments(
+        session,
+        &s.body.mode,
+        &turns,
+        &known,
+        Timestamp::from_millis(now_ms),
+    )
+    .ok()?;
+    let mut planned = Planned {
+        writes: Vec::new(),
+        due_at: None,
+        segments: Vec::new(),
+        session_turns: vec![turns],
+        unplanned: Vec::new(),
+        ledgers: HashMap::new(),
+    };
+    for seg in plan.segments {
+        if seg.change == SegmentChange::Kept && seg.body.closed {
+            continue;
+        }
+        planned.ledgers.insert(seg.id, ledgers_of(seg.id)?);
+        planned.segments.push((seg.body, 0));
+    }
+    let redo_ids = evorag_memory::redo_ids(&read_redo(r)?);
+    let revs = revs_of(&planned);
+    let env = select_env(judge, &revs);
+    let judged: Vec<RedoSegment> = judge_all(&planned, judge, &env)
+        .into_iter()
+        .map(|j| j.redo)
+        .collect();
+    Some(SessionCalls {
+        judged: planned.ids().into_iter().collect(),
+        call: plan_calls(&judged, &redo_ids).call.into_iter().collect(),
+    })
 }
 
 /// 呼び直しの job を読む (読めなければ `None`)。

@@ -375,6 +375,9 @@ pub struct App {
     pub(crate) ask_max_scroll: std::cell::Cell<usize>,
     /// イベントを受けて送る命令 (古い根の照会・処分の後の見本の求め直し)。`on_event` が返す。
     pub(crate) outbox: Vec<Action>,
+    /// `//` で始めて送った発話の、送った本文と、打ち消しで除いた頭 (先頭の空白と `/`)。断られたら、打った本文に
+    /// 戻すために使う (07 §3、#355)。発話が保存されたか断られたら消す。
+    escaped_send: Option<(String, String)>,
 }
 
 impl App {
@@ -400,6 +403,7 @@ impl App {
             sent_with: None,
             ask_max_scroll: std::cell::Cell::new(0),
             outbox: Vec::new(),
+            escaped_send: None,
         }
     }
 
@@ -1203,6 +1207,7 @@ impl App {
                 }
             }
             Event::UserTurnSaved { turn } => {
+                self.escaped_send = None;
                 self.turns.push(turn);
                 self.scroll = 0;
             }
@@ -1212,8 +1217,20 @@ impl App {
                 error,
             } => {
                 // 送れなかった発話は、長い一度の入力の範囲と一緒に入力欄に戻す (04 §3 の 1、04 §5.2)。
+                // `//` で始めて送った発話なら、打った本文 (`//foo`) に戻す。そのまま送り直しても、スラッシュコマンドと
+                // して読まれない (07 §3、#355)。
+                let head = match self.escaped_send.take() {
+                    Some((sent, head)) if sent == text => head,
+                    _ => String::new(),
+                };
                 if self.input.is_empty() {
-                    self.input.set_with_long_inputs(&text, &long_inputs);
+                    let cut = head.len();
+                    let long_inputs: Vec<_> = long_inputs
+                        .into_iter()
+                        .map(|r| r.start + cut..r.end + cut)
+                        .collect();
+                    self.input
+                        .set_with_long_inputs(&format!("{head}{text}"), &long_inputs);
                 }
                 let m = self.catalog.message(&error);
                 self.notice(m);
@@ -1986,6 +2003,7 @@ impl App {
         let text = slash::unescape(&typed).to_owned();
         // `//` の打ち消しで頭を除いた分だけ、範囲をずらす (07 §2.1、04 §5.2 の「入力欄で追う」)。
         let cut = typed.len() - text.len();
+        self.escaped_send = (cut > 0).then(|| (text.clone(), typed[..cut].to_owned()));
         let long_inputs = long
             .into_iter()
             .map(|r| r.start.saturating_sub(cut)..r.end.saturating_sub(cut))
@@ -2463,6 +2481,58 @@ mod tests {
         });
         assert_eq!(a.input.text(), "戻る");
         assert!(a.notices[0].contains("disk"));
+    }
+
+    /// `//` で始めて送った発話が断られたら、打った本文 (`//foo`) を戻す。そのまま送り直しても、同じ本文が発話として
+    /// 送られ、スラッシュコマンドとして読まれない。
+    ///
+    /// verifies: 07 §3 (`//` で送った発話が断られたら打った本文を戻す、#355)
+    #[test]
+    fn a_rejected_escaped_send_restores_the_typed_text() {
+        let mut a = app();
+        type_text(&mut a, " //forget F1 の話");
+        let (text, _) = sent(&a.on_key(Key::Enter { newline: false }));
+        assert_eq!(text, "/forget F1 の話");
+        a.on_event(Event::SendRejected {
+            text: text.clone(),
+            long_inputs: Vec::new(),
+            error: Message::new(MessageKey::Busy),
+        });
+        assert_eq!(a.input.text(), " //forget F1 の話");
+        let (again, _) = sent(&a.on_key(Key::Enter { newline: false }));
+        assert_eq!(again, text, "sent again as an utterance, not a command");
+
+        // 打ち消しなしで送った発話は、送った本文のまま戻す。
+        let mut b = app();
+        type_text(&mut b, "普通の発話");
+        let (text, _) = sent(&b.on_key(Key::Enter { newline: false }));
+        b.on_event(Event::SendRejected {
+            text,
+            long_inputs: Vec::new(),
+            error: Message::new(MessageKey::Busy),
+        });
+        assert_eq!(b.input.text(), "普通の発話");
+    }
+
+    /// 打ち消しで除いた頭の分だけ、戻す範囲もずらす (送り直せば同じ範囲で渡す)。
+    ///
+    /// verifies: 07 §3 (#355), 04 §5.2 (入力欄で追う: 送るのを断ったら範囲も戻す)
+    #[test]
+    fn a_rejected_escaped_send_shifts_the_range_back() {
+        let doc = pasted_document();
+        let mut a = app();
+        type_text(&mut a, "//");
+        a.on_keys(vec![Key::Paste(doc.clone())]);
+        let (text, long) = sent(&a.on_key(Key::Enter { newline: false }));
+        a.on_event(Event::SendRejected {
+            text: text.clone(),
+            long_inputs: long.clone(),
+            error: Message::new(MessageKey::Busy),
+        });
+        assert_eq!(a.input.text(), format!("//{doc}"));
+        assert_eq!(a.input.long_inputs(), one(2..2 + doc.len()));
+        let (again, long_again) = sent(&a.on_key(Key::Enter { newline: false }));
+        assert_eq!((again, long_again), (text, long));
     }
 
     /// FR-107: Ctrl+E で外部のエディタを開く。

@@ -1270,7 +1270,7 @@ message_keys! {
     CliSleepProgress => "cli.sleep.progress",
     /// `evorag sleep`: 進み具合の 1 行 (残りの件数のある手順)。引数: `elapsed`・`step`・`count`・`steps`。
     CliSleepProgressCount => "cli.sleep.progress_count",
-    /// `evorag sleep`: 止める操作を受けた (書き終えたものを残してから終わる)。
+    /// `evorag sleep`: 止める操作を受けた (書き終えたものを残してから終わる。もう一度で待たずに終える、07 §5)。
     CliSleepStopping => "cli.sleep.stopping",
     /// `evorag sleep`: 残りが無くなった。引数: `segments`・`ledgers`・`tokens`・`elapsed`。
     CliSleepDone => "cli.sleep.done",

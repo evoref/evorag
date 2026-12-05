@@ -34,7 +34,7 @@ mod save;
 mod snapshot;
 pub(crate) mod unit_keys;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use evorag_llm::{ChatMessage, ChatRequest, Generation, Role};
@@ -70,15 +70,24 @@ pub(crate) struct State {
     runs: u64,
     /// 状態の行に出すために最後に数えた、残りの区切りの数 ([`pending_segments`])。
     counted: Option<Counted>,
+    /// ターンを書いた ([`touch_turns`]) ほかに、会話・指示・呼ぶ先が変わった回数 ([`touch`])。変わっていなければ、
+    /// 残りの区切りの数を、ターンを書いたセッションだけで数え直せる ([`recount_turns`])。
+    others: u64,
+    /// 最後に全区切りで数えた後に、ターンを書いたセッション。
+    dirty: BTreeSet<Id>,
 }
 
 /// 状態の行に出すために数えた、残りの区切りの数と、数えた時の版・手順の回数・時刻 (07 §2.1)。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Counted {
     version: u64,
     runs: u64,
+    /// 数えた時の [`State::others`]。
+    others: u64,
     at_ms: i64,
     count: u32,
+    /// 呼ぶ区切りの ID (セッションだけで数え直すときに、そのセッションの判定を差し替える)。
+    ids: BTreeSet<Id>,
 }
 
 /// 区切りの呼び出しの数 (このプロセスの間。前景の実行は、始めた時との差をまとめに出す、07 §5)。
@@ -115,7 +124,17 @@ fn state(inner: &Inner) -> std::sync::MutexGuard<'_, State> {
 /// 使う台帳か指示か呼ぶ先が変わりうるところで別に突き合わせ直す ([`keys::touch`]。ターンを足しただけでは
 /// 変わらない)。
 pub(crate) fn touch(inner: &Inner) {
-    state(inner).version += 1;
+    let mut st = state(inner);
+    st.version += 1;
+    st.others += 1;
+}
+
+/// セッション `session` にターンを書いた (区切りが変わったかもしれない、04 §2)。[`touch`] と同じく手順を突き合わせ
+/// 直させるが、残りの区切りの数は、ターンを確定したときにこのセッションだけで数え直せる ([`recount_turns`])。
+pub(crate) fn touch_turns(inner: &Inner, session: Id) {
+    let mut st = state(inner);
+    st.version += 1;
+    st.dirty.insert(session);
 }
 
 /// 区切りの呼び出しを止めた理由 (状態の行と `doctor` の材料、04 §5.2.1 の「失敗の扱い」)。
@@ -209,19 +228,87 @@ pub(crate) fn pending_segments(inner: &Inner) -> Option<u32> {
                 && m.runs == st.runs
                 && st.due_at.is_none_or(|t| t <= m.at_ms || now < t)
         };
-        if let Some(m) = st.counted.filter(fresh) {
+        if let Some(m) = st.counted.as_ref().filter(|m| fresh(m)) {
             return (m.count > 0).then_some(m.count);
         }
         (st.version, st.runs)
     };
-    let count = u32::try_from(segments_for(inner, &target).len()).unwrap_or(u32::MAX);
+    let (others, _) = {
+        let mut st = state(inner);
+        // 全区切りで数えるので、ターンを書いたセッションの覚えを捨てる (数えている間に書いたものは、また入る)。
+        (st.others, std::mem::take(&mut st.dirty))
+    };
+    let ids: BTreeSet<Id> = segments_for(inner, &target).into_iter().collect();
+    let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
     state(inner).counted = Some(Counted {
         version,
         runs,
+        others,
         at_ms: now,
         count,
+        ids,
     });
     (count > 0).then_some(count)
+}
+
+/// ターンを確定したとき (応答を書き終えた・中断や失敗で記録した) に、残りの区切りの数を、ターンを書いたセッション
+/// だけで数え直す (07 §2.1 の「会話の途中の数え直し」、v0.6)。そのセッションの閉じていない区切りとまだ書いていない
+/// 区切りだけを読んで、呼ぶかの判定 (04 §5.2.1 の `needs_call`) を当て直し、前の判定と差し替える (全区切りは読まない)。
+///
+/// 前に全区切りで数えていない・その後に手順が動いた・ターンを書いたほかに会話・指示・呼ぶ先が変わった・区切りの
+/// 呼び出しを出さないときは、数え直さずに `false` を返す (全区切りの数え直しは、今までどおり手順を終えたときにする)。
+/// 数え直したら `true` (状態の行に知らせるのは呼び出し側、[`crate::sleep::show_pending`])。
+pub(crate) fn recount_turns(inner: &Inner) -> bool {
+    let MemoryRoute::Call(c) = crate::memory_role::resolve(inner).1 else {
+        return false;
+    };
+    if inner.facts_key.key().is_none() {
+        return false;
+    }
+    let target = Target::of(&c);
+    let (base, sessions, version, unsent) = {
+        let mut st = state(inner);
+        if halted_for(st.halted.as_ref(), &target.halt_key()) || st.dirty.is_empty() {
+            return false;
+        }
+        let Some(base) = st
+            .counted
+            .clone()
+            .filter(|m| m.runs == st.runs && m.others == st.others)
+        else {
+            return false;
+        };
+        let sessions = std::mem::take(&mut st.dirty);
+        (base, sessions, st.version, st.unsent.clone())
+    };
+    let now = inner.clock.now().as_millis();
+    let ids = inner.store.read().ok().and_then(|r| {
+        let previous = save::previous_key(&r, inner);
+        let judge = snapshot::Judge::of(&target, previous, &unsent);
+        let mut ids = base.ids.clone();
+        for sid in sessions {
+            let s = snapshot::session_calls(&r, inner.language, now, &judge, sid)?;
+            ids.retain(|id| !s.judged.contains(id));
+            ids.extend(s.call);
+        }
+        Some(ids)
+    });
+    let mut st = state(inner);
+    let Some(ids) = ids.filter(|_| st.runs == base.runs && st.others == base.others) else {
+        // 数え直せなかった・数えている間に手順が動いたか変わった: 次は全区切りで数える。
+        st.counted = None;
+        return false;
+    };
+    let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+    st.counted = Some(Counted {
+        version,
+        runs: base.runs,
+        others: base.others,
+        at_ms: now,
+        count,
+        ids,
+    });
+    true
 }
 
 /// 呼ぶ先 `target` で呼ぶ区切りの ID ([`segments_to_call`] の本体)。
