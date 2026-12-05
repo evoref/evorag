@@ -1,4 +1,4 @@
-# LongMemEval S の一部 (09 §5.2 の「S の一部」)。v0.4 で起点を記録し、v0.6・v0.7 の判定に使う (判定にだけ使い、調整に使わない)。
+# LongMemEval S の一部 (09 §5.2 の「S の一部」)。v0.4 で起点を記録し、v0.6 の判定に使う (判定にだけ使い、調整に使わない)。
 #
 # - 元のデータ: longmemeval_s_cleaned.json (1 問あたり約 50 セッション、約 11.5 万トークン)。MIT License。
 # - 選び方: single-session-preference と開発の組 (subset-v0.3.toml) を除き、層 (question_type。`_abs` は abstention) ごとに

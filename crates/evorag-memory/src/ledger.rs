@@ -29,7 +29,7 @@ pub const KIND_PROPOSAL: &str = "proposal";
 pub(crate) const PROPOSAL_V: u32 = 1;
 /// 出力の型の版 (`schema`、04 §5.2 の「出力の型」)。型の項目を足したら上げる。
 pub const LEDGER_SCHEMA: u32 = 1;
-/// 呼び出しの種類: 区切りの呼び出し (B2)。v0.7 の `topic_title`・v0.8 の `insight` を足す。
+/// 呼び出しの種類: 区切りの呼び出し (B2)。v0.6 の `topic_title`・v0.7 の `insight` を足す。
 pub const CALL_SEGMENT: &str = "segment";
 /// 関係: 台帳 → 区切り。
 pub const REL_LEDGER_SEGMENT: &str = "ledger_segment";

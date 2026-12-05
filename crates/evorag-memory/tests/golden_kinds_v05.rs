@@ -1,7 +1,7 @@
 //! v0.5 の根の種類の golden fixture と、本体の読み方 (03 §4.2 の規則 4・7・11、04 §5.2・§5.2.1・§7.5)。
 //!
 //! 対象は `directive`・`proposal`・`unit`・`segment` (`unit` と `segment` は v1 だけ。凍結は台帳だけ)。
-//! 見本は `tests/fixtures/<kind>/v1-key.bin` と `v1.value` (今の形式。v0.8 の凍結までは形式を変えたら作り直してよい、
+//! 見本は `tests/fixtures/<kind>/v1-key.bin` と `v1.value` (今の形式。v0.7 の凍結までは形式を変えたら作り直してよい、
 //! 03 §4.1)。台帳 (`proposal`) は v0.5.0 から「項目を足すだけ」なので、v0.5.0 の見本 `v0.5.0-key.bin` と
 //! `v0.5.0.value` を残し、作り直さない (後の版でも読めることを試験する、03 §4.2 の規則 4)。
 //!
@@ -643,7 +643,7 @@ fn a_ledger_is_read_head_first_and_missing_fields_read_as_invalid() {
         let e = envelope(KIND_PROPOSAL, t(44), body);
         read_ledger(&Envelope::decode(&key, &e.encode(&key)).unwrap())
     };
-    // ほかの呼び出し (v0.7 の見出しなど): 本体の形が違っても、頭だけで止まる。
+    // ほかの呼び出し (v0.6 の見出しなど): 本体の形が違っても、頭だけで止まる。
     let other = read(&serde_json::json!({"call": "topic_title", "sentences": "not a list"}));
     assert!(matches!(other, Some(LedgerRead::OtherCall(ref h)) if h.call == "topic_title"));
     // 項目を欠く区切りの台帳: 既定値で読む (規則の版 0・状態は知らない値)。
