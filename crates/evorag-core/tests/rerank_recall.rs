@@ -198,6 +198,16 @@ fn turn_body(root: &Path, id: Id) -> TurnBody {
     }
 }
 
+/// 縮退の印から `no_unit_index` を除いたもの (単位を導かない根では、問う時点で裏の手順が単位の索引の空の世代を
+/// 作り終えたかどうかで付くかが変わる)。
+fn degraded(obs: &evorag_memory::TurnObs) -> Vec<&str> {
+    obs.degraded
+        .iter()
+        .map(String::as_str)
+        .filter(|d| *d != evorag_memory::DEGRADED_NO_UNIT_INDEX)
+        .collect()
+}
+
 /// 往復の値 (再生のリランカーと同じ式)。
 fn score(user: &str) -> f64 {
     f64::from(toy_rerank(ASK, &exchange_text("ja", user, REPLY)))
@@ -254,8 +264,9 @@ async fn the_top_exchange_above_the_threshold_is_attached_and_the_next_goes_to_t
     assert_eq!(obs.reranker.as_deref(), Some(rr_key().as_str()));
     assert_eq!(obs.threshold_version, Some(1));
     assert_eq!(obs.band, [r.car]);
-    // 単位を導いていない根なので、単位の索引も使えない (05 §2.5・§3.5)。
-    assert_eq!(obs.degraded, ["no_embed", "no_unit_index"]);
+    // 単位を導いていない根。単位の索引は、問う前に裏の手順が空の世代を作り終えたかで `no_unit_index` が付くか
+    // どうかが変わるので、それを除いて比べる (05 §2.5・§3.5)。
+    assert_eq!(degraded(&obs), ["no_embed"]);
     assert_eq!(
         obs.recall_position.as_deref(),
         Some(evorag_memory::RECALL_SEPARATE_MESSAGE)
@@ -298,11 +309,7 @@ async fn without_a_passed_threshold_the_top_exchanges_only_go_to_the_band() {
         );
         let obs = r.answer.obs.unwrap();
         assert_eq!(obs.band, [r.plant, r.car], "{name}");
-        assert_eq!(
-            obs.degraded,
-            ["no_embed", "no_unit_index", "no_threshold"],
-            "{name}"
-        );
+        assert_eq!(degraded(&obs), ["no_embed", "no_threshold"], "{name}");
         assert_eq!(obs.threshold_version, None);
     }
 }
