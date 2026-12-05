@@ -156,6 +156,14 @@ pub(crate) fn in_place_v06(
             m.insert(meta::FORMAT_VERSION.as_bytes(), FORMAT_V06.as_bytes())
                 .map_err(err)?;
             m.remove(meta::DERIVE_FINGERPRINT.as_bytes()).map_err(err)?;
+            // すべての忘れるの指示の退避の写し直しを作り直させる (v0.5 の版の写し直しが退避に残した、掃除で除いた
+            // 区切りの鍵の埋め込みを、v0.6 の判定で除くため。03 §7.3 の作りの細目 (M6.7))。忘れるの指示が無ければ
+            // job は作られない。
+            m.insert(
+                meta::FORGET_RECHECK.as_bytes(),
+                meta::FORGET_RECHECK_SET.as_bytes(),
+            )
+            .map_err(err)?;
             m.insert(
                 meta::INDEX_CHANGED.as_bytes(),
                 changed.to_value().as_bytes(),

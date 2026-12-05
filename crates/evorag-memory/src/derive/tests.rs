@@ -1785,6 +1785,7 @@ fn after_forget(
         redact,
         history,
         echo: true,
+        others: false,
     };
     let id = id_at(T0 + 900_000_000, 9);
     let plan = match plan_forget(&world, find(&d, aspect, value), options, id).expect("a plan") {

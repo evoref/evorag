@@ -322,6 +322,11 @@ fn wire_unit(v: &Value) -> Json {
 }
 
 impl Run {
+    /// 伏せ字の印 (データ根のプロンプトの言語で選ぶ、04 §7.3。README の `lang`)。
+    fn marker(&self) -> &'static str {
+        evorag_store::forget::redaction_marker(self.language.unwrap_or(PromptLanguage::Ja).as_str())
+    }
+
     fn fail(&mut self, msg: String) {
         let case = self.case.clone();
         self.problems.push(format!("{case}: {msg}"));
@@ -578,7 +583,7 @@ impl Run {
             return;
         };
         let rules = Rules::bundled();
-        let set = DirectiveSet::new(self.directives.iter().cloned(), "[伏せ字]", |s: &str| {
+        let set = DirectiveSet::new(self.directives.iter().cloned(), self.marker(), |s: &str| {
             rules.resolve_entity(s)
         });
         let targets = privates_on(&set, &KEY, &u);
@@ -681,6 +686,7 @@ impl Run {
             redact,
             history: op.get("history").and_then(Value::as_bool).unwrap_or(false),
             echo: op.get("echo").and_then(Value::as_bool).unwrap_or(true),
+            others: op.get("others").and_then(Value::as_bool).unwrap_or(false),
         };
         self.derive(None);
         let Some(before) = self.last.clone() else {
@@ -727,7 +733,7 @@ impl Run {
             .collect();
         let world = ForgetWorld {
             key: &KEY,
-            marker: "[伏せ字]",
+            marker: self.marker(),
             before: &before,
             directives: &self.directives,
             ledgers: &ledgers,
@@ -899,7 +905,7 @@ impl Run {
                 return;
             };
             let directives =
-                DirectiveSet::new(self.directives.iter().cloned(), "[伏せ字]", resolve);
+                DirectiveSet::new(self.directives.iter().cloned(), self.marker(), resolve);
             let ends = import_ends(&d, table, &directives, &KEY, *at, resolve);
             if ends.is_empty() {
                 self.last = Some(d);
@@ -1028,7 +1034,7 @@ impl Run {
             listed = permute(listed, &p);
         }
         let rules = Rules::bundled();
-        let directives = DirectiveSet::new(listed, "[伏せ字]", |s| rules.resolve_entity(s));
+        let directives = DirectiveSet::new(listed, self.marker(), |s| rules.resolve_entity(s));
         let inputs = Inputs {
             ledgers: &selected,
             turns: &turns,
@@ -1180,7 +1186,7 @@ impl Run {
             for w in want.iter().filter_map(Value::as_str) {
                 let rules = Rules::bundled();
                 let directives =
-                    DirectiveSet::new(self.directives.iter().cloned(), "[伏せ字]", |s| {
+                    DirectiveSet::new(self.directives.iter().cloned(), self.marker(), |s| {
                         rules.resolve_entity(s)
                     });
                 let ok = match w {
@@ -1645,6 +1651,58 @@ fn derive_cases_of_m5_4_run() {
             .unwrap_or_else(|| panic!("no case {id}"));
         assert_eq!(str_of(case, "stage"), Some("M5.4"), "{id}");
         // `modes` の事例は、伏せ字にする型としない型の 2 回流す (README の `modes`)。
+        let modes: Vec<Option<String>> = match case.get("modes").and_then(Value::as_array) {
+            Some(m) => m.iter().map(|v| v.as_str().map(str::to_owned)).collect(),
+            None => vec![None],
+        };
+        for mode in modes {
+            let mut run = Run {
+                case: format!(
+                    "{id}{}",
+                    mode.as_deref()
+                        .map(|m| format!("[{m}]"))
+                        .unwrap_or_default()
+                ),
+                current: "m0".to_owned(),
+                language: str_of(case, "lang")
+                    .map(|l| PromptLanguage::parse(l).expect("a language")),
+                mode,
+                ..Run::default()
+            };
+            for s in case["step"].as_array().expect("steps") {
+                run.step(s.as_table().expect("a step is a table"));
+            }
+            problems.extend(run.problems);
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// M6.7 の事例 (訂正の発話に残る古い値と `others`、04 §7.1)。純粋な計画と導出で決まる (core の走らせる側も流す)。
+const CASES_M6_7: &[(&str, &str)] = &[
+    ("forget.toml", "FG70"),
+    ("forget.toml", "FG71"),
+    ("forget.toml", "FG72"),
+    ("forget.toml", "FG73"),
+    ("forget.toml", "FG74"),
+    ("forget.toml", "FG75"),
+    ("forget.toml", "FG76"),
+];
+
+/// 訂正の発話に残る古い値 (08 §6 の v0.5 の行の (a)〜(d)・(f)) が、`others` を選ぶと伏せられ、選ばなければ残る。古い値を
+/// 伏せた後の英語の訂正の文で、新しい値の単位が残る ((f))。
+///
+/// verifies: AC-FR-318-1, 04 §7.1 (「訂正の発話に残る古い値」・「v0.6 で入れるもの」の `others`), 09 §3.5.3 (`others`)
+#[test]
+fn derive_cases_of_m6_7_run() {
+    let mut problems = Vec::new();
+    for (file, id) in CASES_M6_7 {
+        let all = cases(file);
+        let case = all
+            .iter()
+            .find(|c| str_of(c, "id") == Some(id))
+            .unwrap_or_else(|| panic!("no case {id}"));
+        assert_eq!(str_of(case, "stage"), Some("M6.7"), "{id}");
         let modes: Vec<Option<String>> = match case.get("modes").and_then(Value::as_array) {
             Some(m) => m.iter().map(|v| v.as_str().map(str::to_owned)).collect(),
             None => vec![None],

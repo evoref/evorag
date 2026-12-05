@@ -138,10 +138,15 @@ impl Screen {
         })
     }
 
-    /// きっかけの問いの本文に、private か忘れるの値の鍵・照合の鍵に当たる語句か部分文字列があるか。
-    fn text_blocked(&self, text: &str) -> bool {
+    /// きっかけの問い (ターン `turn`) の本文に、private か忘れるの値の鍵・照合の鍵に当たる語句か部分文字列があるか。
+    /// 印を解いた忘れる (`unblock`) は、解く前の問いにだけ当てる (解いた後に言い直した値の問いからは別名を作る。
+    /// 忘れると当て直しの [`forget_deletes`] と同じ判定、04 §7.2)。
+    fn text_blocked(&self, turn: Id, text: &str) -> bool {
         let subs = SubstringKeys::of(&self.key, text);
-        self.set.forgets().iter().any(|f| subs.hits(f.vks()))
+        self.set
+            .forgets()
+            .iter()
+            .any(|f| f.applies_at(turn) && subs.hits(f.vks()))
             || self.set.screens_key(&subs, &self.private_keys)
     }
 
@@ -345,7 +350,7 @@ fn build(
         return None;
     }
     let (se, sb) = turn(r, t.src)?;
-    if sb.role != TurnRole::User || screen.text_blocked(&sb.text) {
+    if sb.role != TurnRole::User || screen.text_blocked(t.src, &sb.text) {
         return None;
     }
     let target = exchange_turns(r, t.to)?;
@@ -515,13 +520,20 @@ async fn write_locked(
         .ok()
         .flatten();
         match ops {
-            Some(ops) if !ops.is_empty() => match crate::write_derived(&worker, ops).await {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::warn!(error = %e, "alias keys not written");
-                    false
+            Some(ops) if !ops.is_empty() => {
+                // 観測の点 (試験のため): 別名の書き込みのコミットの前と後 (09 §4 の v0.6 の注入の点)。
+                worker.points.mark("alias_before_write");
+                match crate::write_derived(&worker, ops).await {
+                    Ok(()) => {
+                        worker.points.mark("alias_commit");
+                        true
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "alias keys not written");
+                        false
+                    }
                 }
-            },
+            }
             _ => false,
         }
     })
@@ -666,7 +678,7 @@ pub(crate) fn forget_deletes(
     r: &ReadTxn<'_>,
     key: &ForgetKey,
     turns: &BTreeSet<Id>,
-    vks: &[&BTreeSet<ValueKey>],
+    forgets: &[evorag_memory::PurgeForget<'_>],
 ) -> Vec<WriteOp> {
     // 対象の応答のターンは、その発話の往復として見る。
     let mut exchanges: BTreeSet<Id> = turns.clone();
@@ -686,9 +698,13 @@ pub(crate) fn forget_deletes(
                 turns.contains(&b.src.turn)
                     || exchanges.contains(&b.to)
                     || *texts.entry(b.src.turn).or_insert_with(|| {
+                        // 印を解いた忘れる (`unblock`) は、解く前のきっかけの問いにだけ当てる (解いた後に言い直した
+                        // 値で作った別名を、起動のたびに消さない。04 §7.2・§5.9)。
                         turn(r, b.src.turn).is_some_and(|(_, t)| {
                             let subs = SubstringKeys::of(key, &t.text);
-                            vks.iter().any(|v| subs.hits(v))
+                            forgets.iter().any(|f| {
+                                f.unblocked.is_none_or(|u| b.src.turn < u) && subs.hits(f.vks)
+                            })
                         })
                     })
             }
@@ -808,7 +824,7 @@ pub(crate) fn lookup(
         let Some((se, sb)) = turn(r, b.src.turn) else {
             continue;
         };
-        if evorag_memory::turn_rev(&se) != b.src.rev || screen.text_blocked(&sb.text) {
+        if evorag_memory::turn_rev(&se) != b.src.rev || screen.text_blocked(b.src.turn, &sb.text) {
             continue;
         }
         let Some(target) = exchange_turns(r, to) else {

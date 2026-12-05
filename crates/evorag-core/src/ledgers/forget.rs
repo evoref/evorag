@@ -11,15 +11,15 @@ use std::collections::{BTreeMap, HashMap};
 use evorag_memory::derive::{Derived, DerivedUnit, GateCache};
 use evorag_memory::govern::{
     ForgetOptions, ForgetPlan, ForgetWarning, ForgetWorld, Planned, PlannedEnd, PlannedPrivate,
-    Settle, TurnView, affected_units, find_unit, plan_forget, plan_hash, settle_ends, unit_ref,
+    Settle, TurnView, affected_units, find_unit, plan_forget, plan_hash, rising_units, settle_ends,
+    unit_ref,
 };
-use evorag_memory::{DirectiveBody, DirectiveOrigin, LedgerBody, TurnRole, turn_rev};
+use evorag_memory::{DirectiveBody, DirectiveOrigin, LedgerBody, Turn, TurnRole, turn_rev};
 use evorag_types::Id;
 use evorag_types::api::{UnitLabel, UnitRef};
 
 use super::derive::{
-    Basis, OldUnit, Snapshot, derive_from, long_inputs_of, read_all, revs_of, turn_inputs,
-    unit_diff,
+    Basis, OldUnit, derive_from, long_inputs_of, read_all, revs_of, turn_inputs, unit_diff,
 };
 use super::keys::Choice;
 use crate::Inner;
@@ -60,6 +60,8 @@ pub(crate) struct Ready {
     pub(crate) forgotten: Vec<DerivedUnit>,
     /// 影響するほかの単位。
     pub(crate) affected: Vec<DerivedUnit>,
+    /// 繰り上がる行 (前は `Live` でなく、計画を当てて導き直した後に `Live` になる単位。v0.6、04 §7.1)。
+    pub(crate) rising: Vec<DerivedUnit>,
     /// 計画を当てて導き直した結果 (実行は、これを単位として書く)。
     pub(crate) after: Derived,
     /// 伏せ字の前の本文 (ターンごと。見本の前の本文)。
@@ -172,7 +174,44 @@ impl Ready {
             .iter()
             .filter_map(|h| evorag_memory::ValueKey::from_hex(h))
             .collect();
-        ops.extend(crate::aliases::forget_deletes(r, key, &turns, &[&vks]));
+        // 別名と学習の事例・候補 (04 §7.9、§5.10): 対象のターンか忘れる値の鍵に当たるもの (学習の候補は支えがすべて
+        // 消えるもの) を、同じ依頼で消す (v0.6、M6.7)。起動の当て直し (`forgets.rs`) と同じ判定にするため、効いている
+        // すべての忘れる (この操作の分を足す。印を解いた忘れるは解く前の記録にだけ当てる) で判定する。
+        let set = crate::ledgers::directive_set(r, inner.language);
+        let mut all_turns = turns.clone();
+        let mut forgets = vec![evorag_memory::PurgeForget {
+            vks: &vks,
+            unblocked: None,
+        }];
+        if let Some(set) = set.as_ref() {
+            for f in set.forgets() {
+                all_turns.extend(f.targets().iter().copied());
+                forgets.push(evorag_memory::PurgeForget {
+                    vks: f.vks(),
+                    unblocked: f.unblocked(),
+                });
+            }
+        }
+        ops.extend(crate::aliases::forget_deletes(r, key, &all_turns, &forgets));
+        let before = evorag_memory::UnitKeys::of(
+            self.old.values().filter_map(|o| o.as_ref().map(|(_, b)| b)),
+            Some(key),
+        );
+        let vanished = before.minus(&evorag_memory::UnitKeys::of(
+            self.after.units.iter().map(|u| &u.body),
+            Some(key),
+        ));
+        ops.extend(
+            evorag_memory::learning_forget_deletes(
+                r,
+                &evorag_memory::LearningPurge {
+                    turns: &all_turns,
+                    forgets: &forgets,
+                    vanished: &vanished,
+                },
+            )
+            .map_err(|e| e.to_string())?,
+        );
         Ok((ops, made.index_ids))
     }
 }
@@ -210,12 +249,19 @@ pub(crate) fn plan(
     let Some(unit) = find_unit(&before.units, target).cloned() else {
         return Ok(Outcome::Missing);
     };
+    // 「ほかのターンの一致もまとめて伏せる」(`others`、v0.6) は、すべてのセッションの発話と応答を探す (04 §7.1)。読めない
+    // ターン (封筒か本体を読めない・`v` が新しい記録) は探さずに飛ばし、その数を見本に示す。
+    let (all_turns, skipped_unreadable) = if options.others {
+        every_turn(inner, &snap.turns)?
+    } else {
+        (snap.turns.clone(), 0)
+    };
     let facts = Facts {
         history_values: history_values(&before, &unit),
-        skipped_unreadable: 0,
+        skipped_unreadable,
         unit,
     };
-    let views = views(&snap);
+    let views = views(&all_turns);
     let ledgers: Vec<(Id, LedgerBody)> = {
         let mut all: Vec<(Id, LedgerBody)> = snap.ledgers.values().flatten().cloned().collect();
         all.sort_by_key(|(id, _)| *id);
@@ -315,15 +361,16 @@ pub(crate) fn plan(
         .cloned()
         .collect();
     let affected_ids: Vec<Id> = affected.iter().map(|u| u.id).collect();
+    let rising: Vec<DerivedUnit> = rising_units(&before, &after).into_iter().cloned().collect();
+    let rising_ids: Vec<Id> = rising.iter().map(|u| u.id).collect();
     // 受け皿の `end` は位置を持たない (`None`) ので、ハッシュに新しく作る ID は入らない (見本と実行で同じ)。
-    let hash = plan_hash(&plan, &affected_ids, &settled.ends);
+    let hash = plan_hash(&plan, &affected_ids, &rising_ids, &settled.ends);
     let forgotten = plan
         .forgotten
         .iter()
         .filter_map(|f| before.units.iter().find(|u| u.id == *f).cloned())
         .collect();
-    let before_texts = snap
-        .turns
+    let before_texts = all_turns
         .iter()
         .filter(|t| {
             plan.turns.iter().any(|r| r.id == t.envelope.id)
@@ -350,6 +397,7 @@ pub(crate) fn plan(
         ends,
         forgotten,
         affected,
+        rising,
         after,
         before_texts,
         hash,
@@ -369,9 +417,37 @@ fn log_fallback(op: &str, count: usize) {
     }
 }
 
-/// 計画に渡すターン (台帳の根拠のターンのセッションの、読めたターン)。
-fn views(snap: &Snapshot) -> BTreeMap<Id, TurnView<'_>> {
-    snap.turns
+/// すべてのセッションの発話と応答 (`snap` で読んだターンに、ほかのセッションのものを足す) と、読めずに飛ばした
+/// ターンの数 (`others`、04 §7.1)。
+fn every_turn(inner: &Inner, known: &[Turn]) -> Result<(Vec<Turn>, usize), String> {
+    let r = inner.store.read().map_err(|e| e.to_string())?;
+    let have: std::collections::HashSet<Id> = known.iter().map(|t| t.envelope.id).collect();
+    let mut out: Vec<Turn> = known.to_vec();
+    let mut skipped = 0usize;
+    r.for_each(evorag_memory::KIND_TURN, |x| {
+        match x {
+            evorag_store::Read::Ok(envelope) if !have.contains(&envelope.id) => {
+                match envelope.body_as::<evorag_memory::TurnBody>() {
+                    Ok(body) if matches!(body.role, TurnRole::User | TurnRole::Assistant) => {
+                        out.push(Turn { envelope, body });
+                    }
+                    Ok(_) => {}
+                    Err(_) => skipped += 1,
+                }
+            }
+            evorag_store::Read::Ok(_) => {}
+            // 新しい版の記録と壊れた記録は、ターンかどうかを確かめずに探さないので、飛ばした数に入れる (04 §7.1)。
+            evorag_store::Read::Newer { .. } | evorag_store::Read::Corrupt { .. } => skipped += 1,
+        }
+        true
+    })
+    .map_err(|e| e.to_string())?;
+    Ok((out, skipped))
+}
+
+/// 計画に渡すターン (台帳の根拠のターンのセッションの、読めたターン。`others` ではすべてのターン)。
+fn views(turns: &[Turn]) -> BTreeMap<Id, TurnView<'_>> {
+    turns
         .iter()
         .map(|t| {
             (

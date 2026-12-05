@@ -2833,7 +2833,8 @@ async fn delete(inner: &Arc<Inner>) {
             Err(e) => return Err(e.to_string()),
         };
         let mut ops =
-            evorag_memory::delete_session(&rtx, &s.envelope).map_err(|e| e.to_string())?;
+            evorag_memory::delete_session_keyed(&rtx, &s.envelope, worker.facts_key.key())
+                .map_err(|e| e.to_string())?;
         // v0.5 の根: そのセッションのターンを根拠に持つ単位を同じ依頼で消し、導出の指紋を消す (次の導出で全件を
         // 導き直す。04 §7.1・§7.2 の表の `evorag.redb` の行)。
         if rtx.is_v05_root() {

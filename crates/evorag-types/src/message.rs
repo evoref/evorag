@@ -462,6 +462,12 @@ message_keys! {
     /// 引数: `n`。
     UiForgetUnredacted => "ui.forget.unredacted",
     UiForgetAffected => "ui.forget.affected",
+    /// 繰り上がる行 (v0.6、04 §7.1)。
+    UiForgetRising => "ui.forget.rising",
+    /// ほかのターンの、見本に出さなかった行の数。引数: `n`。
+    UiForgetOthersMore => "ui.forget.others_more",
+    /// ほかのターンのうち、値の位置を確かめられずに伏せないターンの数。引数: `n`。
+    UiForgetOthersUnplaced => "ui.forget.others_unplaced",
     /// 引数: `reason`。
     UiForgetWarning => "ui.forget.warning",
     UiForgetWarnUnreadable => "ui.forget.warn_unreadable",

@@ -511,6 +511,19 @@ pub fn delete_session(
     tx: &evorag_store::ReadTxn<'_>,
     session: &Envelope,
 ) -> Result<Vec<WriteOp>, crate::MemoryError> {
+    delete_session_keyed(tx, session, None)
+}
+
+/// [`delete_session`] と同じ。忘れるの鍵 `key` があれば、学習の候補の支えの単位の鍵のうち自由記述の属性のものも、
+/// 消える単位の鍵として比べる (04 §7.9。鍵が無ければ辞書の属性の単位の鍵だけを比べる)。
+///
+/// # Errors
+/// 記録を読めない・本体を書けないとき。
+pub fn delete_session_keyed(
+    tx: &evorag_store::ReadTxn<'_>,
+    session: &Envelope,
+    key: Option<&crate::value_key::ForgetKey>,
+) -> Result<Vec<WriteOp>, crate::MemoryError> {
     let turns: std::collections::BTreeSet<Id> = tx
         .links_to(session.id, REL_IN_SESSION)?
         .into_iter()
@@ -565,6 +578,17 @@ pub fn delete_session(
     ops.extend(organize_deletes(tx, session.id, &turns)?);
     // `src` か `to` がそのセッションのターンである別名 (04 §5.9 の「忘れる・private・削除」)。
     ops.extend(crate::alias::alias_deletes_for_turns(tx, &turns)?);
+    // そのセッションのターンを出典か支えに持つ学習の事例と候補 (04 §7.9、§5.10。v0.6、M6.7)。候補の支えの単位は、
+    // そのセッションだけに根拠を持つ単位の鍵 (削除の後に残る単位に同じ鍵が無いもの) を消える鍵とする。
+    let vanished = session_vanished_keys(tx, &turns, key)?;
+    ops.extend(crate::learning::learning_forget_deletes(
+        tx,
+        &crate::learning::LearningPurge {
+            turns: &turns,
+            forgets: &[],
+            vanished: &vanished,
+        },
+    )?);
     ops.push(WriteOp::DeleteLookup {
         kind: KIND_SESSION.into(),
         field: LOOKUP_UPDATED_AT.into(),
@@ -577,6 +601,30 @@ pub fn delete_session(
     });
     ops.push(WriteOp::DeleteLinksOf(session.id));
     Ok(ops)
+}
+
+/// セッションの削除で消える単位の鍵: 今の単位の鍵のうち、根拠がすべて消すターン `turns` にある単位だけが持つもの
+/// (ほかのターンに根拠を持つ単位が同じ鍵を持てば残る)。読めない単位は数えない。
+fn session_vanished_keys(
+    tx: &evorag_store::ReadTxn<'_>,
+    turns: &std::collections::BTreeSet<Id>,
+    key: Option<&crate::value_key::ForgetKey>,
+) -> Result<crate::learning::UnitKeys, crate::MemoryError> {
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    tx.for_each(crate::unit::KIND_UNIT, |x| {
+        if let evorag_store::Read::Ok(e) = x
+            && let Ok(b) = e.body_as::<crate::unit::UnitBody>()
+        {
+            if b.anchors.iter().any(|a| !turns.contains(&a.turn)) {
+                after.push(b.clone());
+            }
+            before.push(b);
+        }
+        true
+    })?;
+    let before = crate::learning::UnitKeys::of(&before, key);
+    Ok(before.minus(&crate::learning::UnitKeys::of(&after, key)))
 }
 
 /// セッションの削除で消す整理の記録 (04 §7.2 の「v0.6 の置き場所の当て方」のセッションの削除、§5.7): そのセッション

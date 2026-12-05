@@ -26,7 +26,8 @@ mod view;
 
 pub use forget::{
     ForgetError, ForgetOptions, ForgetPlan, ForgetWarning, ForgetWorld, Planned, RedactedTurn,
-    ScrubbedLedger, TurnView, affected_units, plan_forget, plan_hash,
+    SAMPLE_CONTEXT, SAMPLE_MAX, SampleLine, ScrubbedLedger, TurnView, affected_units, plan_forget,
+    plan_hash, rising_units, sample_lines,
 };
 pub use ops::{adopt_body, pin_body, pins_on, private_body, privates_on, release_body};
 pub use settle::{Settle, Settled, Unsettled, settle_ends};
@@ -147,32 +148,46 @@ fn anchor_turns(d: &Derived) -> BTreeMap<Group, BTreeSet<Id>> {
     out
 }
 
-/// 組ごとの `end` の終える位置 (04 §7.4 の「`end` を足すとき」)。忘れる・削除の最初の比べ (今の結果と、`end` を
-/// 足す前に導き直した結果) で組ごとに 1 回だけ決め、繰り返しの間は変えない。位置の無い組は `end` の指示自身の ID
-/// (`None`) で終える。
+/// 組ごとの、`end` の終える位置を決める材料 (04 §7.4 の「`end` を足すとき」の「値ごとの位置」、v0.6)。忘れる・削除の
+/// 最初の比べ (今の結果と、`end` を足す前に導き直した結果) で組ごとに 1 回だけ作り、繰り返しの間は変えない。値ごとの
+/// 位置は、この材料と値の根拠の最も新しいターン (台帳から決まり、繰り返しの間に変わらない) から決まるので、値ごとに
+/// 1 回だけ決まる。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct EndPositions(BTreeMap<Group, Id>);
+pub struct EndPositions(BTreeMap<Group, GroupEnds>);
+
+/// 1 つの組の材料。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct GroupEnds {
+    /// その組で除いた候補の根拠 (`before` の組の根拠のターンのうち、`after` の組に無いもの)。消えたターンも含む。
+    removed: BTreeSet<Id>,
+    /// `before` では当たり (単位を今の値にし)、`after` では当たらない採る・戻すの指示のうち、最も新しい指示の ID。
+    adopted: Option<Id>,
+}
+
+/// 値の位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValueEnd {
+    /// この位置で終える (`None` は `end` の指示自身の ID)。
+    At(Option<Id>),
+    /// 足さない (値が除いた候補の根拠より後に言われた。OQ-49 の「消えた値より新しい `Contested` を `Live` にする」)。
+    Skip,
+}
 
 impl EndPositions {
-    /// 今の結果 `before` と、対象を除いて導き直した結果 `after` から決める。組の位置は、次の新しい方:
-    ///
-    /// - その組で除いた候補の根拠 (`before` の組の根拠のターンのうち、`after` の組に無いもの) の最も新しいターン
-    ///   (そのターンが消えていても使う。ID は時刻の順に並び、消えた発言の位置で終える)。
-    /// - `before` では当たり (単位を今の値にし)、`after` では当たらない採る・戻すの指示のうち、最も新しい指示の ID
-    ///   (組は `before` でその指示が今の値にした単位の組)。利用者が採る・戻すで退けた値や、採らなかった `Contested`
-    ///   の値を、忘れる・削除で今の値にしないため。
+    /// 今の結果 `before` と、対象を除いて導き直した結果 `after` から材料を作る。
     #[must_use]
     pub fn of(before: &Derived, after: &Derived) -> Self {
         let (was, now) = (anchor_turns(before), anchor_turns(after));
-        let mut out: BTreeMap<Group, Id> = BTreeMap::new();
+        let mut out: BTreeMap<Group, GroupEnds> = BTreeMap::new();
         for (g, turns) in &was {
             let kept = now.get(g);
-            if let Some(t) = turns
+            let removed: BTreeSet<Id> = turns
                 .iter()
                 .filter(|t| kept.is_none_or(|k| !k.contains(*t)))
-                .max()
-            {
-                out.insert(g.clone(), *t);
+                .copied()
+                .collect();
+            if !removed.is_empty() {
+                out.entry(g.clone()).or_default().removed = removed;
             }
         }
         let still: BTreeSet<Id> = after.adopted.iter().map(|a| a.directive).collect();
@@ -183,17 +198,34 @@ impl EndPositions {
             let Some(g) = before.get(a.unit).and_then(group_of) else {
                 continue;
             };
-            let at = out.entry(g).or_insert(a.directive);
-            if a.directive > *at {
-                *at = a.directive;
-            }
+            let e = out.entry(g).or_default();
+            e.adopted = e.adopted.max(Some(a.directive));
         }
         Self(out)
     }
 
-    /// 組 `g` の位置 (無ければ `None`: `end` の指示自身の ID)。
-    fn get(&self, g: &Group) -> Option<Id> {
-        self.0.get(g).copied()
+    /// 組 `g` の値 (根拠の最も新しいターンが `newest`。根拠が分からなければ `None`) の位置 (04 §7.4 の「値ごとの
+    /// 位置」)。
+    ///
+    /// - 根拠の分かる値: 除いた候補の根拠のうち、`newest` より後で最も古いターン (その値を今の値から外していた、除いた
+    ///   発言)。採る・戻すの指示の ID が `newest` より後なら、それと比べて新しい方にする。どちらも無ければ足さない (値は
+    ///   除いた値より後に言った値)。
+    /// - 根拠の分からない値: 組の全体の位置 (除いた根拠の最も新しいターンと、採る・戻すの指示の ID の新しい方)。
+    /// - 組に材料が無い (除いた候補の根拠が 1 つも分からない): `end` の指示自身の ID。
+    fn value(&self, g: &Group, newest: Option<Id>) -> ValueEnd {
+        let Some(e) = self.0.get(g) else {
+            return ValueEnd::At(None);
+        };
+        let Some(newest) = newest else {
+            return ValueEnd::At(e.removed.iter().next_back().copied().max(e.adopted));
+        };
+        let after = |t: &Id| *t > newest;
+        let anchor = e.removed.iter().find(|t| after(t)).copied();
+        let adopted = e.adopted.filter(after);
+        match anchor.max(adopted) {
+            Some(at) => ValueEnd::At(Some(at)),
+            None => ValueEnd::Skip,
+        }
     }
 }
 
@@ -215,9 +247,8 @@ pub fn plan_ends(
 ///
 /// - 比べるのは `world` の単位 (自由記述の属性を含む)。出来事は状態を持たないので `end` を足さない。
 /// - 「今 `Live` でない」は、`before` で同じ単位が `Live` でない (`Superseded`・`Contested`) か、`before` に無いこと。
-/// - 根拠がすべて位置より後の値 (除いた値より後に言った値) には足さない。その位置の `end` は効かず、その値は
-///   OQ-49 の「消えた値より新しい `Contested` を `Live` にする」に当たるため。位置の無い組 (`end` の指示自身の ID、
-///   操作の時点) では、どの値も位置より前に根拠を持つ。
+/// - 位置は値ごとに決める ([`EndPositions`] の「値ごとの位置」、v0.6)。除いた候補の根拠より後に言った値には足さない
+///   (その値は OQ-49 の「消えた値より新しい `Contested` を `Live` にする」に当たる)。
 ///
 /// 返す順は決まっている (組と値の鍵の順)。同じ `end` が指示の集合にすでにあるかは見ない ([`settle_ends`] が見る)。
 #[must_use]
@@ -242,13 +273,10 @@ pub fn plan_ends_at(
         if was_live {
             continue;
         }
-        let turn = positions.get(&g);
-        if let Some(at) = turn
-            && !u.body.anchors.is_empty()
-            && u.body.anchors.iter().all(|a| a.turn > at)
-        {
+        let newest = u.body.anchors.iter().map(|a| a.turn).max();
+        let ValueEnd::At(turn) = positions.value(&g, newest) else {
             continue;
-        }
+        };
         out.insert(PlannedEnd {
             entity: u.body.entity.clone(),
             aspect: PlannedAspect::of(key, u),

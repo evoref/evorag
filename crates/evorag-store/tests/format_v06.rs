@@ -705,6 +705,7 @@ fn a_forget_recopy_waits_for_a_detached_previous_place() {
         drop: &drop_none,
         rewrite: None,
         drop_quarantined: BTreeSet::new(),
+        current_kinds: BTreeSet::new(),
     };
     // 置き場所のディスクを外した (置き場所も親も無い): 写し直しは失敗し、job を残す。
     let detached = dir.path().join("drive-off");
@@ -859,4 +860,103 @@ fn a_v05_root_does_not_note_index_changes() {
         ))])],
     );
     assert!(meta_of(&store, meta::INDEX_CHANGED).is_none());
+}
+
+/// v0.6 の注入の点 (形式 `0.6` への移行のコミット、09 §4): 移行の途中で強制終了した後のファイルの形 (移行の処理の中に
+/// 止める口が無いので、`migration.rs` の v0.2 の試験と同じく、止まった後の形を作って模す) から開き直すと、v0.5 の根の
+/// 正本を失わずに `0.6` へ移し、移行の跡を残さない。`0.5` から `0.6` は在り場所で 1 つのコミットにする (03 §12.1) ので、
+/// その途中で止まった形は 0 の 1 つ (コミットの後なら移った根)。1〜3 は、写して入れ替える移行 (前の版の形式から) の
+/// 途中の跡が残る根を、v0.6 の版が開くときの形。
+///
+/// 0. 移行の前の退避を作った後、コミットの前 (v0.5 の根のままで、退避が 1 つある)。
+/// 1. 移行先を書いている途中 (`evorag.redb.migrating` が書きかけ、本体は v0.5 のまま)。
+/// 2. 元を退けた後、移行先を置く前 (本体が無く、`pre-migration` と書きかけの移行先がある)。
+/// 3. 移行先を書き終えて (`migration.state` が `none`)、置く前 (本体が無く、`pre-migration` と書き終えた移行先がある)。
+///
+/// verifies: 09 §4 (v0.6 の注入の点の移行), AC-FR-214-1, 03 §12.1
+#[test]
+fn an_interrupted_v06_migration_recovers_without_losing_records() {
+    let leftovers = |root: &Path| {
+        for f in ["evorag.redb.migrating", "evorag.redb.pre-migration"] {
+            assert!(!root.join(f).exists(), "{f} is left");
+        }
+    };
+    let check = |root: &Path, rid: Id, case: &str| {
+        let (store, _) = open_v06(root);
+        assert_eq!(
+            meta_of(&store, meta::FORMAT_VERSION).as_deref(),
+            Some(FORMAT_V06),
+            "{case}"
+        );
+        assert_eq!(
+            meta_of(&store, meta::MIGRATION_STATE).as_deref(),
+            Some("none"),
+            "{case}"
+        );
+        assert!(has(&store, "sample", rid), "{case}");
+        let changed = store.index_changed().unwrap();
+        assert!(changed.all_segments && changed.all_units, "{case}");
+        drop(store);
+        leftovers(root);
+    };
+
+    // 0. 移行の前の退避だけがある。
+    let dir = TempDir::new("v06-migrate-crash-before-commit");
+    let rid = v05_root_with_a_record(dir.path());
+    {
+        let (store, _) = open_v05(dir.path());
+        store.pre_op_backup("migrate", &[]).unwrap();
+    }
+    check(dir.path(), rid, "before-commit");
+    // 移した根は、すべての忘れるの指示の退避の写し直しを作り直させる印を持つ (03 §7.3 の作りの細目 (M6.7))。
+    {
+        let (store, _) = open_v06(dir.path());
+        assert_eq!(
+            meta_of(&store, meta::FORGET_RECHECK).as_deref(),
+            Some(meta::FORGET_RECHECK_SET)
+        );
+    }
+
+    // 1. 移行先の書きかけ。
+    let dir = TempDir::new("v06-migrate-crash-writing");
+    let rid = v05_root_with_a_record(dir.path());
+    std::fs::write(dir.path().join("evorag.redb.migrating"), b"half written").unwrap();
+    check(dir.path(), rid, "writing");
+
+    // 2. 元を退けた後、移行先を置く前 (移行先は書きかけ): 元に戻してから移す。
+    let dir = TempDir::new("v06-migrate-crash-mid-swap");
+    let rid = v05_root_with_a_record(dir.path());
+    std::fs::rename(
+        dir.path().join(DB_FILE),
+        dir.path().join("evorag.redb.pre-migration"),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("evorag.redb.migrating"), b"half written").unwrap();
+    check(dir.path(), rid, "mid-swap");
+
+    // 3. 移行先を書き終えた後、置く前: 書き終えた移行先を置く。書き終えた移行先は、同じ根の写しを移して作る。
+    let dir = TempDir::new("v06-migrate-crash-done");
+    let rid = v05_root_with_a_record(dir.path());
+    let twin = TempDir::new("v06-migrate-crash-twin");
+    std::fs::copy(dir.path().join(DB_FILE), twin.path().join(DB_FILE)).unwrap();
+    let journal = twin.path().join(JOURNAL_DIR);
+    std::fs::create_dir_all(&journal).unwrap();
+    for e in std::fs::read_dir(dir.path().join(JOURNAL_DIR))
+        .unwrap()
+        .flatten()
+    {
+        std::fs::copy(e.path(), journal.join(e.file_name())).unwrap();
+    }
+    drop(open_v06(twin.path()));
+    std::fs::rename(
+        dir.path().join(DB_FILE),
+        dir.path().join("evorag.redb.pre-migration"),
+    )
+    .unwrap();
+    std::fs::copy(
+        twin.path().join(DB_FILE),
+        dir.path().join("evorag.redb.migrating"),
+    )
+    .unwrap();
+    check(dir.path(), rid, "done");
 }
