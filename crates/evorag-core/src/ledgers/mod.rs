@@ -25,6 +25,7 @@
 
 pub(crate) mod backup;
 mod call;
+pub(crate) mod changed;
 pub(crate) mod derive;
 mod flow;
 pub(crate) mod forget;
@@ -173,6 +174,10 @@ pub struct LedgerStats {
     pub derived_units: Option<usize>,
     /// このプロセスの間に `import.v04_ended` の表で足した `end` の数 (04 §7.4)。
     pub import_ends: usize,
+    /// このプロセスの間の、区切りの鍵の突き合わせの読み方 (全件・変わった分だけ・何も読まない、04 §5.5)。
+    pub segment_key_reads: changed::KeyReads,
+    /// このプロセスの間の、単位の鍵の突き合わせの読み方。
+    pub unit_key_reads: changed::KeyReads,
 }
 
 pub(crate) fn stats(inner: &Inner) -> LedgerStats {
@@ -191,6 +196,8 @@ pub(crate) fn stats(inner: &Inner) -> LedgerStats {
         derive_skipped: d.skipped,
         derived_units: d.units,
         import_ends: d.import_ends,
+        segment_key_reads: keys::reads(inner),
+        unit_key_reads: unit_keys::reads(inner),
     }
 }
 

@@ -18,6 +18,7 @@ mod directive;
 mod forget;
 pub mod govern;
 mod import_v04;
+mod index_note;
 mod kinds;
 mod learning;
 mod ledger;

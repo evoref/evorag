@@ -278,7 +278,11 @@ fn a_v06_root_written_by_v05_rebuilds_the_v06_derived_records() {
             WriteOp::SetDerivedMeta(DerivedMeta::AliasState(Some(AliasState::new(1, 1)))),
             WriteOp::SetDeriveFingerprint(Some("{\"v\":1}".into())),
         ];
-        ops.push(WriteOp::IndexSynced(store.index_changed().unwrap().epoch));
+        let c = store.index_changed().unwrap();
+        ops.push(WriteOp::IndexSynced {
+            generation: c.generation,
+            epoch: c.epoch,
+        });
         write_all(
             &store,
             vec![
@@ -551,7 +555,10 @@ fn repair_marks_the_whole_index_changed_and_drops_the_alias_state() {
     write_all(
         &store,
         vec![WriteRequest::background(vec![
-            WriteOp::IndexSynced(synced.epoch),
+            WriteOp::IndexSynced {
+                generation: synced.generation,
+                epoch: synced.epoch,
+            },
             WriteOp::SetDerivedMeta(DerivedMeta::AliasState(Some(AliasState::new(1, 1)))),
         ])],
     );
@@ -719,4 +726,137 @@ fn a_forget_recopy_waits_for_a_detached_previous_place() {
         .forget_backups(Some(&now_place), &plan, &|| false)
         .unwrap();
     assert_eq!(n.rewritten + n.skipped, 2, "daily and weekly: {n:?}");
+}
+
+/// 区切りの鍵と単位の鍵に効く種類に倣う種類 (記録の ID を単位として足す。読めない前の記録や本文の `all` で「全部」)。
+const NOTED: KindSpec = KindSpec {
+    index_note: Some(note_noted),
+    ..KindSpec::new("noted", 1)
+};
+
+fn note_noted(
+    id: Id,
+    before: evorag_store::Before<'_>,
+    after: Option<&Envelope>,
+    note: &mut evorag_store::meta_values::IndexNote,
+) {
+    note.units.insert(id);
+    let all = |e: &Envelope| e.body_as::<Body2>().is_ok_and(|b| b.text == "all");
+    if matches!(before, evorag_store::Before::Unreadable)
+        || matches!(before, evorag_store::Before::Ok(e) if all(e))
+        || after.is_some_and(all)
+    {
+        note.all_segments = true;
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Body2 {
+    text: String,
+}
+
+/// 書き手は、種類の定めの関数で、記録を書く・消すのと同じコミットで `index.changed` に ID を足す (どの経路で書いても
+/// 落とさない、04 §5.5 の「守り」)。1 つの依頼で `epoch` を 1 つ上げ、足す変化の無い依頼では上げない。
+///
+/// verifies: 03 §3.1.1 (`index.changed` の書き手), 04 §5.5 (変わった分だけ読む「書く側」)
+#[test]
+fn writes_of_a_noted_kind_add_their_ids_to_index_changed() {
+    let dir = TempDir::new("v06-index-note");
+    let root = dir.path();
+    let mut kinds = kinds_v06();
+    kinds.push(NOTED);
+    let store = Arc::new(
+        Store::open_with(options(root, "0.6.0", kinds, 6), FormatPlan::v06())
+            .unwrap()
+            .0,
+    );
+    let (writer, handle) = Writer::new(store.clone()).unwrap();
+    let t = std::thread::spawn(move || writer.run());
+    let write_all = |_: &Arc<Store>, reqs: Vec<WriteRequest>| {
+        for req in reqs {
+            handle.submit_wait(req).unwrap();
+        }
+    };
+    let start = store.index_changed().unwrap();
+    assert!(!start.all_units && !start.all_segments, "a new root");
+    write_all(
+        &store,
+        vec![
+            WriteRequest::background(vec![
+                WriteOp::Put(record(&store, "noted", id(1), "a")),
+                WriteOp::Put(record(&store, "noted", id(2), "b")),
+            ]),
+            // 足す変化の無い種類だけの依頼。
+            WriteRequest::conversation(vec![WriteOp::Put(record(&store, "sample", id(9), "c"))]),
+        ],
+    );
+    let c = store.index_changed().unwrap();
+    assert_eq!(c.epoch, start.epoch + 1, "one request, one epoch");
+    assert_eq!(
+        c.units.iter().copied().collect::<Vec<_>>(),
+        vec![id(1), id(2)]
+    );
+    assert!(!c.all_segments);
+
+    // 消す・書き換える (前の記録が「全部」に効く) と、その分を足す。合わせ終えた組は並びを空にする。
+    write_all(
+        &store,
+        vec![WriteRequest::background(vec![WriteOp::IndexSynced {
+            generation: c.generation,
+            epoch: c.epoch,
+        }])],
+    );
+    write_all(
+        &store,
+        vec![
+            WriteRequest::background(vec![WriteOp::Put(record(&store, "noted", id(1), "all"))]),
+            WriteRequest::background(vec![WriteOp::Delete {
+                kind: "noted".into(),
+                id: id(2),
+            }]),
+        ],
+    );
+    let c2 = store.index_changed().unwrap();
+    assert_eq!(c2.since, c.epoch);
+    assert_eq!(c2.epoch, c.epoch + 2);
+    assert!(c2.all_segments);
+    assert_eq!(
+        c2.units.iter().copied().collect::<Vec<_>>(),
+        vec![id(1), id(2)]
+    );
+    // 無い記録を消しても足さない。
+    write_all(
+        &store,
+        vec![WriteRequest::background(vec![WriteOp::Delete {
+            kind: "noted".into(),
+            id: id(3),
+        }])],
+    );
+    assert_eq!(store.index_changed().unwrap().epoch, c2.epoch);
+    handle.shutdown();
+    t.join().unwrap();
+}
+
+/// v0.5 の根 (形式 `0.5`) では `index.changed` を書かない (v0.6 の根だけの値、03 §3.1.1)。
+#[test]
+fn a_v05_root_does_not_note_index_changes() {
+    let dir = TempDir::new("v05-index-note");
+    let store = Arc::new(
+        Store::open_with(
+            options(dir.path(), "0.5.0", vec![SAMPLE, NOTED], 5),
+            FormatPlan::v05(),
+        )
+        .unwrap()
+        .0,
+    );
+    write_all(
+        &store,
+        vec![WriteRequest::background(vec![WriteOp::Put(record(
+            &store,
+            "noted",
+            id(1),
+            "a",
+        ))])],
+    );
+    assert!(meta_of(&store, meta::INDEX_CHANGED).is_none());
 }

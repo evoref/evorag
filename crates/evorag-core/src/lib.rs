@@ -27,6 +27,7 @@ pub mod import_v04;
 mod ledgers;
 pub mod localtime;
 pub mod logging;
+pub use ledgers::changed::{KeyFingerprints, KeyReads};
 pub use ledgers::{HaltReason, LedgerStats};
 mod masking;
 mod memory_role;
@@ -318,6 +319,8 @@ struct Inner {
     segment_keys: Mutex<ledgers::keys::State>,
     /// 単位の鍵を索引に入れる手順の状態 (04 §5.5、v0.5 の根)。
     unit_keys: Mutex<ledgers::unit_keys::State>,
+    /// 区切りの鍵と単位の鍵の手順が合わせ終えた `index.changed` の組 (04 §5.5 の「変わった分だけ読む」)。
+    index_marks: Mutex<ledgers::changed::Marks>,
     /// 全件の導出の手順の状態 (04 §5.3、v0.5 の根。関門の結果の覚えを含む)。
     derive: Mutex<ledgers::derive::State>,
     /// プロファイルと、セッションごとに置いたものの状態 (04 §5.4、05 §4.1、v0.5 の根)。
@@ -761,6 +764,7 @@ impl Core {
             ledgers: Mutex::new(ledgers::State::default()),
             segment_keys: Mutex::new(ledgers::keys::State::default()),
             unit_keys: Mutex::new(ledgers::unit_keys::State::default()),
+            index_marks: Mutex::new(ledgers::changed::Marks::default()),
             derive: Mutex::new(ledgers::derive::State::default()),
             profile: Mutex::new(profile::State::default()),
             facts_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1211,7 +1215,7 @@ impl Core {
     pub fn indexed_unit_key_texts(&self) -> Vec<String> {
         self.indexed_unit_keys()
             .into_iter()
-            .filter_map(|id| ledgers::unit_keys::indexed_text(&self.inner, id))
+            .filter_map(|id| ledgers::unit_keys::indexed_text_all(&self.inner, id))
             .collect()
     }
 
@@ -1275,10 +1279,16 @@ impl Core {
             .as_deref()
             .map(|ix| ix.snapshot().ids_where(recall::is_segment_key))
             .unwrap_or_default();
-        ledgers::keys::snapshot(&self.inner)
+        ledgers::keys::snapshot_all(&self.inner)
             .into_iter()
             .filter(|(id, _)| in_lex.contains(id))
             .collect()
+    }
+
+    /// 試験のため: 区切りの鍵と単位の鍵の指紋のファイル (04 §5.5 の「変わった分だけ読む」の読む側)。
+    #[doc(hidden)]
+    pub fn key_fingerprints(&self) -> KeyFingerprints {
+        ledgers::changed::fingerprints(self.inner.store.data_root())
     }
 
     /// 試験のため: 語彙の索引に入れた単位の鍵の単位の ID (ID の順、04 §5.5)。

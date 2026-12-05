@@ -43,10 +43,10 @@ pub use json::{envelope_from_json, envelope_to_json};
 pub use relations::{LookupEntry, LookupRange};
 pub use repair::Repaired;
 pub use store::{
-    Census, DB_FILE, DeriveFn, Durability, FORMAT_MIN, FORMAT_V05, FORMAT_V06, FORMAT_VERSION,
-    KIND_QUARANTINE, KindCount, KindSpec, OpenError, OpenOptions, OpenReport, PendingDeletes,
-    RESERVE_FILE, Read, ReadOnlyReason, ReadTxn, RecordIds, Store, StoreError, V06_DERIVED_KINDS,
-    WriteToken, WriteTxn, journaled_root_id,
+    Before, Census, DB_FILE, DeriveFn, Durability, FORMAT_MIN, FORMAT_V05, FORMAT_V06,
+    FORMAT_VERSION, IndexNoteFn, KIND_QUARANTINE, KindCount, KindSpec, OpenError, OpenOptions,
+    OpenReport, PendingDeletes, RESERVE_FILE, Read, ReadOnlyReason, ReadTxn, RecordIds, Store,
+    StoreError, V06_DERIVED_KINDS, WriteToken, WriteTxn, journaled_root_id,
 };
 pub use writer::{
     Priority, Reply, WriteError, WriteOp, WriteOutcome, WriteRequest, Writer, WriterHandle,

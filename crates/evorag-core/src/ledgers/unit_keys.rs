@@ -14,6 +14,9 @@
 //!   済んでいない。導出で付けた private の印を信じられない)、読めない単位がある、ときは、単位の鍵の項目をすべて
 //!   索引から外す (区切りの鍵と同じ、04 §5.5)。導き終えたら入れ直す。
 //! - 索引から除けなかったときは、除く ID を索引の整理の job に書き (04 §7.7 の 2)、次の回に指紋から入れ替え直す。
+//! - **変わった分だけ読む** (v0.6、04 §5.5): 指紋のファイルに合わせ終えた `index.changed` の組を持ち、`index.changed`
+//!   の並びの単位だけを読む ([`super::changed`])。読まなかった単位は、指紋と語彙の索引の項目がそのまま正しいことに
+//!   頼る (鍵の本文は読まないので、埋め込みの手順が本文を要るときは、全件を読み直させる、[`want_all`])。
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -22,11 +25,13 @@ use std::sync::Arc;
 use evorag_memory::b3::Dictionary;
 use evorag_memory::unit_keys::{UNIT_KEYS_VERSION, UnitKey, unit_keys};
 use evorag_memory::{KIND_UNIT, UnitBody};
+use evorag_store::meta_values::IndexChanged;
 use evorag_store::{Read, Store};
 use evorag_types::Id;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::changed::{KeyReads, Mark, Scope, Side};
 use crate::Inner;
 
 /// 指紋の置き場所の名前 (索引の置き場所 `index/memory/` の中、05 §2.3)。
@@ -44,15 +49,24 @@ pub(crate) struct State {
     /// 単位が変わったかもしれないたびに増える。突き合わせ終えた版と違えば、もう一度突き合わせる。
     version: u64,
     clean: Option<u64>,
-    /// 索引に入れた鍵の指紋 (単位の ID ごと)。起動の後に突き合わせるまでは `None`。
+    /// 索引に入れた鍵の指紋 (単位の ID ごと)。起動の後に突き合わせるまでと、前の回が失敗した後は `None` (ファイル
+    /// から読む)。
     indexed: Option<BTreeMap<Id, String>>,
-    /// 索引に入れた鍵の本文 (`indexed` と同じ単位。埋め込みの手順が読む。`indexed` が `None` の間は空)。
+    /// 索引に入れた鍵の本文 (`indexed` のうち、このプロセスで本文を読んだ単位。埋め込みの手順が読む)。
     texts: BTreeMap<Id, String>,
+    /// `indexed` が合っている `index.changed` の組 (合わせていなければ `None`)。
+    mark: Option<Mark>,
     /// 今の `indexed` をファイルに書けた。
     saved: bool,
+    /// 索引を当てた回数 (読んでから当てるまでに、別の突き合わせが当てていないかを見る)。
+    applied: u64,
+    /// 次は全件を読む (埋め込みの手順が、本文を読んでいない単位の鍵を要る)。
+    all: bool,
     /// このプロセスの間に入れ替えた単位と、除いた単位の数 ([`counts`])。
     changed_total: usize,
     removed_total: usize,
+    /// 読み方の数 ([`reads`])。
+    reads: KeyReads,
 }
 
 fn state(inner: &Inner) -> std::sync::MutexGuard<'_, State> {
@@ -62,6 +76,15 @@ fn state(inner: &Inner) -> std::sync::MutexGuard<'_, State> {
 /// 単位が変わったかもしれない (導き終えた・セッションを消した・忘れるを当て直した・索引の整理の job を流した)。
 pub(crate) fn touch(inner: &Inner) {
     state(inner).version += 1;
+}
+
+/// 次の突き合わせで全件を読ませる (埋め込みの手順が、本文を読んでいない単位の鍵を要るとき)。
+pub(crate) fn want_all(inner: &Inner) {
+    let mut st = state(inner);
+    if !st.all {
+        st.all = true;
+        st.version += 1;
+    }
 }
 
 /// 要るか (起動時の突き合わせが済み、突き合わせていない変更があるとき)。鍵が使えないときも、前に
@@ -80,12 +103,47 @@ pub(crate) fn counts(inner: &Inner) -> (usize, usize) {
     (st.changed_total, st.removed_total)
 }
 
-/// 索引に入れた単位 `unit` の鍵の本文 (埋め込みの手順が読む)。入れていなければ `None`。
+/// 試験のための数: このプロセスの間の読み方。
+pub(crate) fn reads(inner: &Inner) -> KeyReads {
+    state(inner).reads
+}
+
+/// 索引に入れた単位の鍵のうち、このプロセスで本文を読んでいない単位 (変わった分だけ読んだ回の残り)。
+pub(crate) fn unread(inner: &Inner) -> Vec<Id> {
+    let st = state(inner);
+    st.indexed
+        .as_ref()
+        .map(|h| {
+            h.keys()
+                .filter(|id| !st.texts.contains_key(id))
+                .copied()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 索引に入れた単位 `unit` の鍵の本文 (埋め込みの手順が読む)。入れていない・本文を読んでいなければ `None`。
 pub(crate) fn indexed_text(inner: &Inner, unit: Id) -> Option<String> {
     state(inner).texts.get(&unit).cloned()
 }
 
-/// 索引に入れた単位の鍵の単位の ID (突き合わせる前は空)。
+/// 試験のため: 索引に入れた単位 `unit` の鍵の本文。変わった分だけ読んだ回で本文を読んでいない単位は、記録から
+/// 求め直し、指紋が索引に入れたものと合うときだけ返す。
+pub(crate) fn indexed_text_all(inner: &Inner, unit: Id) -> Option<String> {
+    if let Some(t) = indexed_text(inner, unit) {
+        return Some(t);
+    }
+    let want = state(inner).indexed.as_ref()?.get(&unit).cloned()?;
+    let r = inner.store.read().ok()?;
+    let Read::Ok(e) = r.get(KIND_UNIT, unit).ok()?? else {
+        return None;
+    };
+    let body = e.body_as::<UnitBody>().ok()?;
+    let k = unit_keys([(unit, &body)], Dictionary::bundled()).pop()?;
+    (fingerprint(&k) == want).then_some(k.text)
+}
+
+/// 索引に入れた単位の鍵のうち、本文を読んだ単位の ID (突き合わせる前は空)。
 pub(crate) fn indexed_ids(inner: &Inner) -> HashSet<Id> {
     state(inner).texts.keys().copied().collect()
 }
@@ -99,18 +157,57 @@ fn fingerprint(key: &UnitKey) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// 突き合わせの前に分かっていること (前の回の結果か、指紋のファイル)。
+struct Base {
+    recorded: BTreeMap<Id, String>,
+    texts: BTreeMap<Id, String>,
+    mark: Option<Mark>,
+    saved: bool,
+    applied: u64,
+    all: bool,
+    /// 語彙の索引にある単位の鍵の項目。
+    in_lex: HashSet<Id>,
+}
+
 /// 求めた鍵。
 enum Planned {
-    /// 入れる鍵 (単位の ID の順)。
-    Ready(Vec<UnitKey>),
+    /// 入れる鍵 (読んだ単位の分。単位の ID の順) と、読んだ範囲と、読んだ `index.changed` の組。
+    Ready {
+        keys: Vec<UnitKey>,
+        scope: Scope,
+        at: Mark,
+    },
     /// 鍵が使えない・導出が今の入力で済んでいない・読めない単位がある (すべて外す)。
     Closed,
     /// 記録を読めなかった (間をおいて試し直す)。
     Failed,
 }
 
+/// 読む範囲を決める。指紋の分かっている単位のうち、読まない単位が語彙の索引に無ければ (索引を作り直した)、全件を読む。
+fn scope_of(base: &Base, changed: &IndexChanged) -> Scope {
+    if base.all {
+        return Scope::All;
+    }
+    let scope = super::changed::scope(Side::Units, changed, base.mark);
+    let skip = |id: &Id| matches!(&scope, Scope::Only(ids) if ids.contains(id));
+    // 指紋と語彙の索引の項目が食い違えば (索引を作り直した・指紋のファイルを書き換えた)、全件を読む。
+    if scope != Scope::All
+        && (base
+            .recorded
+            .keys()
+            .any(|id| !skip(id) && !base.in_lex.contains(id))
+            || base
+                .in_lex
+                .iter()
+                .any(|id| !skip(id) && !base.recorded.contains_key(id)))
+    {
+        return Scope::All;
+    }
+    scope
+}
+
 /// 記録した単位を読んで鍵を求める (I/O は読み取りだけ)。
-fn plan(inner: &Inner, store: &Store) -> Planned {
+fn plan(inner: &Inner, store: &Store, base: &Base) -> Planned {
     if inner.facts_key.key().is_none() {
         return Planned::Closed;
     }
@@ -121,20 +218,44 @@ fn plan(inner: &Inner, store: &Store) -> Planned {
     if !super::derive::units_current(inner, &r) {
         return Planned::Closed;
     }
+    // 同じ読み取りの `index.changed` で読む範囲を決める (読んだ後の変更は、次の回の並びに入る)。
+    let changed = IndexChanged::read(
+        r.meta(evorag_store::meta::INDEX_CHANGED)
+            .ok()
+            .flatten()
+            .as_deref(),
+    );
+    let at = Mark::of(&changed);
+    let scope = scope_of(base, &changed);
     let mut units: Vec<(Id, UnitBody)> = Vec::new();
     let mut unreadable = 0usize;
-    let read = r.for_each(KIND_UNIT, |x| {
-        match x {
-            Read::Ok(e) => match e.body_as::<UnitBody>() {
-                Ok(b) => units.push((e.id, b)),
-                Err(_) => unreadable += 1,
-            },
-            _ => unreadable += 1,
+    let mut take = |x: Read| match x {
+        Read::Ok(e) => match e.body_as::<UnitBody>() {
+            Ok(b) => units.push((e.id, b)),
+            Err(_) => unreadable += 1,
+        },
+        _ => unreadable += 1,
+    };
+    match &scope {
+        Scope::Nothing => {}
+        Scope::Only(ids) => {
+            for id in ids {
+                match r.get(KIND_UNIT, *id) {
+                    Ok(Some(x)) => take(x),
+                    Ok(None) => {}
+                    Err(_) => return Planned::Failed,
+                }
+            }
         }
-        true
-    });
-    if read.is_err() {
-        return Planned::Failed;
+        Scope::All => {
+            let read = r.for_each(KIND_UNIT, |x| {
+                take(x);
+                true
+            });
+            if read.is_err() {
+                return Planned::Failed;
+            }
+        }
     }
     if unreadable > 0 {
         // 導出の手順が読めない単位を作り直す (区切りの鍵の手順も同じ単位で導き直させる)。
@@ -144,10 +265,11 @@ fn plan(inner: &Inner, store: &Store) -> Planned {
         );
         return Planned::Closed;
     }
-    Planned::Ready(unit_keys(
-        units.iter().map(|(id, b)| (*id, b)),
-        Dictionary::bundled(),
-    ))
+    Planned::Ready {
+        keys: unit_keys(units.iter().map(|(id, b)| (*id, b)), Dictionary::bundled()),
+        scope,
+        at,
+    }
 }
 
 /// 指紋のファイルの中身。
@@ -159,28 +281,39 @@ struct StateFile {
     unit_keys: u32,
     /// 単位の ID → 指紋。
     units: BTreeMap<Id, String>,
+    /// 合わせ終えた `index.changed` の組 (v0.6。無ければ全件を読む)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    synced: Option<Mark>,
 }
 
 fn state_path(root: &Path) -> PathBuf {
     crate::embedding::memory_dir(root).join(STATE_FILE)
 }
 
-/// 指紋を読む。無い・読めない・形式が違うときは空 (すべての単位を入れ替える)。
-fn load_recorded(root: &Path) -> BTreeMap<Id, String> {
+/// 指紋と組を読む。無い・読めない・形式が違うときは空 (すべての単位を入れ替える)。作り方の版が違うときは組を
+/// 捨てる (全件を読む)。
+fn load_recorded(root: &Path) -> (BTreeMap<Id, String>, Option<Mark>) {
     let Ok(bytes) = std::fs::read(state_path(root)) else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), None);
     };
     match serde_json::from_slice::<StateFile>(&bytes) {
-        Ok(f) if f.format == STATE_FORMAT && f.version == STATE_VERSION => f.units,
+        Ok(f) if f.format == STATE_FORMAT && f.version == STATE_VERSION => {
+            let mark = f.synced.filter(|_| f.unit_keys == UNIT_KEYS_VERSION);
+            (f.units, mark)
+        }
         _ => {
             tracing::info!("the unit key fingerprints could not be read; all are rebuilt");
-            BTreeMap::new()
+            (BTreeMap::new(), None)
         }
     }
 }
 
-/// 指紋を書く (一時名に書いて書き切ってから入れ替える)。
-fn save_recorded(root: &Path, units: &BTreeMap<Id, String>) -> std::io::Result<()> {
+/// 指紋と組を書く (一時名に書いて書き切ってから入れ替える)。
+fn save_recorded(
+    root: &Path,
+    units: &BTreeMap<Id, String>,
+    synced: Option<Mark>,
+) -> std::io::Result<()> {
     let path = state_path(root);
     let Some(dir) = path.parent() else {
         return Err(std::io::Error::other("no index directory"));
@@ -191,6 +324,7 @@ fn save_recorded(root: &Path, units: &BTreeMap<Id, String>) -> std::io::Result<(
         version: STATE_VERSION,
         unit_keys: UNIT_KEYS_VERSION,
         units: units.clone(),
+        synced,
     })
     .map_err(std::io::Error::other)?;
     let tmp = dir.join(format!("{STATE_FILE}.tmp"));
@@ -207,6 +341,46 @@ pub(crate) fn remove_recorded(root: &Path) -> std::io::Result<()> {
     }
 }
 
+/// 試験と `doctor --deep` のため: 指紋のファイルの中身 (単位の ID → 指紋) と組。
+pub(crate) fn recorded_file(root: &Path) -> (BTreeMap<Id, String>, Option<Mark>) {
+    load_recorded(root)
+}
+
+/// 前の回の結果 (無ければ指紋のファイル) と、語彙の索引の単位の鍵の項目。
+async fn base(inner: &Arc<Inner>) -> Base {
+    let known = {
+        let st = state(inner);
+        st.indexed
+            .clone()
+            .map(|m| (m, st.texts.clone(), st.mark, st.saved, st.applied, st.all))
+    };
+    let (recorded, texts, mark, saved, applied, all) = match known {
+        Some(k) => k,
+        None => {
+            let root = inner.store.data_root().to_path_buf();
+            let (recorded, mark) = tokio::task::spawn_blocking(move || load_recorded(&root))
+                .await
+                .unwrap_or_default();
+            let st = state(inner);
+            (recorded, BTreeMap::new(), mark, true, st.applied, st.all)
+        }
+    };
+    let in_lex = inner
+        .index
+        .as_ref()
+        .map(|ix| ix.snapshot().ids_where(crate::recall::is_unit_key))
+        .unwrap_or_default();
+    Base {
+        recorded,
+        texts,
+        mark,
+        saved,
+        applied,
+        all,
+        in_lex,
+    }
+}
+
 /// 単位の鍵を索引に合わせる (起動の後と sleep-time の手順)。記録を読んで鍵を求めるのは、チャンクと索引を変える処理の
 /// 鍵の外で行い、鍵を取ってから、その間に変更が無かったことを確かめて、落とされない task で当てる (変更があれば
 /// 読み直す)。合わせられたら `true`。
@@ -216,8 +390,10 @@ pub(crate) async fn sync(inner: &Arc<Inner>) -> bool {
     }
     for _ in 0..SYNC_TRIES {
         let version = state(inner).version;
+        let base = Arc::new(base(inner).await);
         let worker = inner.clone();
-        let planned = tokio::task::spawn_blocking(move || plan(&worker, &worker.store))
+        let b2 = base.clone();
+        let planned = tokio::task::spawn_blocking(move || plan(&worker, &worker.store, &b2))
             .await
             .unwrap_or(Planned::Failed);
         if matches!(planned, Planned::Failed) {
@@ -225,13 +401,16 @@ pub(crate) async fn sync(inner: &Arc<Inner>) -> bool {
         }
         // 鍵は spawn の前に取る (終了の処理が鍵を取れたら、出した保存は終わっている)。
         let lock = inner.index_lock.clone().lock_owned().await;
-        if state(inner).version != version {
-            continue;
+        {
+            let st = state(inner);
+            if st.version != version || st.applied != base.applied {
+                continue;
+            }
         }
         let worker = inner.clone();
         let done = tokio::spawn(async move {
             let _lock = lock;
-            apply(&worker, planned).await
+            apply(&worker, planned, &base).await
         })
         .await
         .unwrap_or(false);
@@ -244,42 +423,49 @@ pub(crate) async fn sync(inner: &Arc<Inner>) -> bool {
 }
 
 /// 求めた鍵を索引に当てる (呼び手は `index_lock` を持つ)。
-async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
-    let desired: BTreeMap<Id, UnitKey> = match planned {
-        Planned::Ready(keys) => keys.into_iter().map(|k| (k.unit, k)).collect(),
+async fn apply(inner: &Arc<Inner>, planned: Planned, base: &Base) -> bool {
+    let (keys, scope, at) = match planned {
+        Planned::Ready { keys, scope, at } => (keys, scope, Some(at)),
         Planned::Closed => {
             tracing::info!("unit keys cannot be checked; they are withdrawn from the index");
-            BTreeMap::new()
+            (Vec::new(), Scope::All, None)
         }
         Planned::Failed => return false,
     };
+    {
+        let mut st = state(inner);
+        st.applied += 1;
+        if at.is_some() {
+            st.reads.count(&scope);
+        }
+    }
     let Some(ix) = inner.index.clone() else {
         return true;
     };
     let root = inner.store.data_root().to_path_buf();
-    // 索引に入れた鍵の指紋 (起動の後の最初の回と、前の回が失敗した後は、ファイルから)。
-    let known = {
-        let st = state(inner);
-        st.indexed.clone().map(|m| (m, st.saved))
+    let recorded = &base.recorded;
+    let desired: BTreeMap<Id, UnitKey> = keys.into_iter().map(|k| (k.unit, k)).collect();
+    // 読んだ範囲の外は、前の回の指紋と本文をそのまま使う。
+    let (mut want, mut texts) = match &scope {
+        Scope::All => (BTreeMap::new(), BTreeMap::new()),
+        Scope::Nothing => (recorded.clone(), base.texts.clone()),
+        Scope::Only(ids) => (
+            recorded
+                .iter()
+                .filter(|(id, _)| !ids.contains(id))
+                .map(|(id, h)| (*id, h.clone()))
+                .collect(),
+            base.texts
+                .iter()
+                .filter(|(id, _)| !ids.contains(id))
+                .map(|(id, t)| (*id, t.clone()))
+                .collect(),
+        ),
     };
-    let (recorded, saved) = match known {
-        Some(k) => k,
-        None => {
-            let r2 = root.clone();
-            let loaded = tokio::task::spawn_blocking(move || load_recorded(&r2))
-                .await
-                .unwrap_or_default();
-            (loaded, true)
-        }
-    };
-    let want: BTreeMap<Id, String> = desired
-        .iter()
-        .map(|(id, k)| (*id, fingerprint(k)))
-        .collect();
-    let texts: BTreeMap<Id, String> = desired
-        .iter()
-        .map(|(id, k)| (*id, k.text.clone()))
-        .collect();
+    for (id, k) in &desired {
+        want.insert(*id, fingerprint(k));
+        texts.insert(*id, k.text.clone());
+    }
     let in_lex = ix.snapshot().ids_where(crate::recall::is_unit_key);
     let in_vec: HashSet<Id> = crate::embedding::current(inner)
         .map(|(_, v)| {
@@ -293,6 +479,13 @@ async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
         .filter(|(id, h)| recorded.get(*id) != Some(*h) || !in_lex.contains(*id))
         .map(|(id, _)| *id)
         .collect();
+    if changed.iter().any(|id| !desired.contains_key(id)) {
+        // 読まなかった単位の項目が語彙の索引から消えていた (読んでから鍵を取るまでの間)。全件を読み直す。
+        let mut st = state(inner);
+        st.all = true;
+        st.version += 1;
+        return true;
+    }
     let removed: BTreeSet<Id> = recorded
         .keys()
         .chain(&in_lex)
@@ -300,16 +493,26 @@ async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
         .filter(|id| !want.contains_key(id))
         .copied()
         .collect();
+    if scope == Scope::All && at.is_some() {
+        state(inner).all = false;
+    }
     if changed.is_empty() && removed.is_empty() {
-        let same = saved && want == recorded;
+        let same = base.saved && want == *recorded && base.mark == at;
         {
             let mut st = state(inner);
             st.indexed = Some(want.clone());
             st.texts = texts;
+            st.mark = at;
         }
-        return same || persist(inner, &root, want).await;
+        let ok = same || persist(inner, &root, want, at).await;
+        if ok {
+            super::changed::synced(inner, Side::Units, at).await;
+        }
+        return ok;
     }
-    // 入れ替える前に、入れ替える単位を除いた指紋を書く (途中で止まったら、次の起動で入れ替え直す)。
+    super::changed::forget(inner, Side::Units);
+    // 入れ替える前に、入れ替える単位を除いた指紋を書く (途中で止まったら、次の起動で入れ替え直す)。組は書かない
+    // (次の起動で全件を読む)。
     let kept: BTreeMap<Id, String> = recorded
         .iter()
         .filter(|(id, _)| !changed.contains(id) && !removed.contains(id))
@@ -317,12 +520,13 @@ async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
         .collect();
     {
         let r2 = root.clone();
-        let saved = tokio::task::spawn_blocking(move || save_recorded(&r2, &kept)).await;
+        let saved = tokio::task::spawn_blocking(move || save_recorded(&r2, &kept, None)).await;
         if !matches!(saved, Ok(Ok(()))) {
             tracing::warn!("the unit key fingerprints could not be written; keys wait");
             let mut st = state(inner);
             st.indexed = None;
             st.texts.clear();
+            st.mark = None;
             return false;
         }
     }
@@ -336,6 +540,7 @@ async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
         let mut st = state(inner);
         st.indexed = None;
         st.texts.clear();
+        st.mark = None;
         st.saved = false;
     }
     let worker = inner.clone();
@@ -364,13 +569,18 @@ async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
         let mut st = state(inner);
         st.indexed = Some(want.clone());
         st.texts = texts;
+        st.mark = at;
         st.changed_total += n_changed;
         st.removed_total += n_removed;
     }
     tracing::info!(changed = n_changed, removed = n_removed, "unit keys synced");
     // 消えた単位を指す鍵の埋め込みの記録を消す (private になった単位の埋め込みは残す。`/private off` で同じ鍵が戻る)。
     delete_orphan_embeddings(inner, &removed).await;
-    persist(inner, &root, want).await
+    let ok = persist(inner, &root, want, at).await;
+    if ok {
+        super::changed::synced(inner, Side::Units, at).await;
+    }
+    ok
 }
 
 /// 記録の無い単位を指す単位の鍵の埋め込みの記録を消す (除く単位があったときだけ走査する。単位を消す依頼は単位の関係も
@@ -410,13 +620,19 @@ async fn delete_orphan_embeddings(inner: &Arc<Inner>, removed: &BTreeSet<Id>) {
     }
 }
 
-/// 今の指紋を書く。
-async fn persist(inner: &Inner, root: &Path, want: BTreeMap<Id, String>) -> bool {
+/// 今の指紋と組を書く。
+async fn persist(
+    inner: &Inner,
+    root: &Path,
+    want: BTreeMap<Id, String>,
+    synced: Option<Mark>,
+) -> bool {
     let r2 = root.to_path_buf();
-    let saved = tokio::task::spawn_blocking(move || save_recorded(&r2, &want)).await;
+    let saved = tokio::task::spawn_blocking(move || save_recorded(&r2, &want, synced)).await;
     let ok = matches!(saved, Ok(Ok(())));
     if !ok {
         tracing::warn!("the unit key fingerprints could not be written");
+        state(inner).mark = None;
     }
     state(inner).saved = ok;
     ok

@@ -90,7 +90,7 @@ struct Seed {
 impl Seed {
     fn open(root: &Path, at: i64, seed: u64) -> Self {
         let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
-        let (kinds, plan) = evorag_memory::v05_root();
+        let (kinds, plan) = evorag_memory::v06_root();
         let (store, _) = Store::open_with(
             OpenOptions {
                 data_root: root.to_path_buf(),

@@ -27,6 +27,13 @@
 //!
 //! `memory.forget_key` が使えないとき・指示を読めないときは、区切りの鍵の項目をすべて索引から外す (鍵の値の鍵と
 //! 忘れるの範囲を確かめられないため。03 §3.1.1 のフェイルクローズ。埋め込みは残す)。
+//!
+//! - **変わった分だけ読む** (v0.6、04 §5.5): 指紋のファイルに、合わせ終えた `index.changed` の組と、そのときの選択
+//!   (使う台帳の選び方の入力) を持ち、`index.changed` の並びの区切りだけを読む ([`super::changed`])。読むのは、その
+//!   区切りの記録・台帳・台帳の根拠のターンと、指示 (少ない) だけ。private の単位の鍵の集合は、前の回のものを使う
+//!   (変われば `index.changed` が「全部」になる)。選択か作り方の版が違えば全件を読む。読まなかった区切りは、指紋と
+//!   語彙の索引の項目がそのまま正しいことに頼る (鍵は読まないので、埋め込みの手順が鍵を要るときは、全件を読み
+//!   直させる、[`want_all`])。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -43,11 +50,13 @@ use evorag_memory::{
     KIND_UNIT, LedgerBody, RuleVersions, SegmentBody, SelectEnv, Selection, StoredLedger,
     UNIT_SEGMENT_KEY, UnitBody, ValueKey, select_ledger, turn_rev_checked,
 };
+use evorag_store::meta_values::IndexChanged;
 use evorag_store::{Read, ReadTxn, Store, WriteOp};
 use evorag_types::{Id, PromptLanguage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::changed::{KeyReads, Mark, Scope, Side};
 use crate::{Inner, MemoryRoute};
 
 /// 指紋の置き場所の名前 (索引の置き場所 `index/memory/` の中、05 §2.3)。
@@ -93,14 +102,27 @@ pub(crate) struct State {
     /// 会話・指示・呼ぶ先・台帳が変わるたびに増える。突き合わせ終えた版と違えば、もう一度突き合わせる。
     version: u64,
     clean: Option<u64>,
-    /// 索引に入れた区切りの鍵 (区切りの ID ごと)。起動の後に突き合わせるまでは `None`。
-    indexed: Option<HashMap<Id, Indexed>>,
-    /// 今の `indexed` の指紋をファイルに書けた。
+    /// 索引に入れた区切りの鍵の指紋 (区切りの ID ごと)。起動の後に突き合わせるまでと、前の回が失敗した後は `None`
+    /// (ファイルから読む)。
+    hashes: Option<BTreeMap<Id, String>>,
+    /// 索引に入れた区切りの鍵のうち、このプロセスで鍵を読んだ区切り (埋め込みの手順が読む)。
+    indexed: HashMap<Id, Indexed>,
+    /// `hashes` が合っている `index.changed` の組と、そのときの選択 (合わせていなければ `None`)。
+    mark: Option<(Mark, RecordedChoice)>,
+    /// 今の `hashes` の指紋をファイルに書けた。
     saved: bool,
+    /// 索引を当てた回数 (読んでから当てるまでに、別の突き合わせが当てていないかを見る)。
+    applied: u64,
+    /// 次は全件を読む (埋め込みの手順が、鍵を読んでいない区切りの鍵を要る)。
+    all: bool,
     memo: HashMap<Id, Memo>,
+    /// 前の回の、導出で private の印を付けた単位の鍵の集合 (並びの区切りだけを読む回で使う)。
+    private: Option<Arc<BTreeSet<ValueKey>>>,
     /// このプロセスの間に入れ替えた区切りと、除いた区切りの数 ([`counts`])。
     changed_total: usize,
     removed_total: usize,
+    /// 読み方の数 ([`reads`])。
+    reads: KeyReads,
 }
 
 fn state(inner: &Inner) -> std::sync::MutexGuard<'_, State> {
@@ -124,33 +146,98 @@ pub(crate) fn needed(inner: &Inner) -> bool {
     st.clean != Some(st.version)
 }
 
-/// 索引に入れた区切り `segment` の鍵 (埋め込みの手順が読む)。
-pub(crate) fn indexed(inner: &Inner, segment: Id) -> Option<Indexed> {
-    state(inner).indexed.as_ref()?.get(&segment).cloned()
+/// 次の突き合わせで全件を読ませる (埋め込みの手順が、鍵を読んでいない区切りの鍵を要るとき)。
+pub(crate) fn want_all(inner: &Inner) {
+    let mut st = state(inner);
+    if !st.all {
+        st.all = true;
+        st.version += 1;
+    }
 }
 
-/// 索引に入れた区切りの ID (突き合わせる前は空)。
-pub(crate) fn indexed_ids(inner: &Inner) -> HashSet<Id> {
-    state(inner)
-        .indexed
+/// 索引に入れた区切りのうち、このプロセスで鍵を読んでいない区切り (変わった分だけ読んだ回の残り)。
+pub(crate) fn unread(inner: &Inner) -> Vec<Id> {
+    let st = state(inner);
+    st.hashes
         .as_ref()
-        .map(|m| m.keys().copied().collect())
+        .map(|h| {
+            h.keys()
+                .filter(|id| !st.indexed.contains_key(id))
+                .copied()
+                .collect()
+        })
         .unwrap_or_default()
 }
 
-/// 試験のため: 索引に入れた区切りの鍵 (区切りの ID, 鍵の文字列)。区切りの ID の順。
+/// 索引に入れた区切り `segment` の鍵 (埋め込みの手順が読む)。鍵を読んでいなければ `None`。
+pub(crate) fn indexed(inner: &Inner, segment: Id) -> Option<Indexed> {
+    state(inner).indexed.get(&segment).cloned()
+}
+
+/// 索引に入れた区切りのうち、鍵を読んだ区切りの ID (突き合わせる前は空)。
+pub(crate) fn indexed_ids(inner: &Inner) -> HashSet<Id> {
+    state(inner).indexed.keys().copied().collect()
+}
+
+/// 試験のため: 索引に入れた区切りの鍵のうち、鍵を読んだもの (区切りの ID, 鍵の文字列)。区切りの ID の順。
 pub(crate) fn snapshot(inner: &Inner) -> Vec<(Id, Vec<String>)> {
     let mut out: Vec<(Id, Vec<String>)> = state(inner)
         .indexed
-        .as_ref()
-        .map(|m| {
-            m.iter()
-                .map(|(id, x)| (*id, x.keys.iter().map(|k| k.text().to_owned()).collect()))
-                .collect()
-        })
-        .unwrap_or_default();
+        .iter()
+        .map(|(id, x)| (*id, x.keys.iter().map(|k| k.text().to_owned()).collect()))
+        .collect();
     out.sort_by_key(|(id, _)| *id);
     out
+}
+
+/// 試験のため: 索引に入れた区切りの鍵 (区切りの ID, 鍵の文字列。区切りの ID の順)。変わった分だけ読んだ回で鍵を
+/// 読んでいない区切りは、記録から全件を求め直し、指紋が索引に入れたものと合う区切りの鍵を使う (合わなければ
+/// 入れない)。
+pub(crate) fn snapshot_all(inner: &Inner) -> Vec<(Id, Vec<String>)> {
+    let mut out = snapshot(inner);
+    let unread = unread(inner);
+    if unread.is_empty() {
+        return out;
+    }
+    let Some(key) = inner.facts_key.key().cloned() else {
+        return out;
+    };
+    let base = Base {
+        recorded: BTreeMap::new(),
+        mark: None,
+        saved: false,
+        applied: 0,
+        all: true,
+        private: None,
+        in_lex: HashSet::new(),
+    };
+    let Planned::Ready(p) = plan(
+        &inner.store,
+        inner.language,
+        &key,
+        &Choice::of(inner),
+        HashMap::new(),
+        &base,
+    ) else {
+        return out;
+    };
+    let hashes = state(inner).hashes.clone().unwrap_or_default();
+    for id in unread {
+        if let Some(x) = p
+            .desired
+            .get(&id)
+            .filter(|x| hashes.get(&id) == Some(&x.hash))
+        {
+            out.push((id, x.keys.iter().map(|k| k.text().to_owned()).collect()));
+        }
+    }
+    out.sort_by_key(|(id, _)| *id);
+    out
+}
+
+/// 試験のための数: このプロセスの間の読み方。
+pub(crate) fn reads(inner: &Inner) -> KeyReads {
+    state(inner).reads
 }
 
 /// 区切りの項目の指紋: 作り方の版・使った台帳・鍵の文字列 (台帳の順) の SHA-256。鍵の値の鍵はデータ根の鍵と鍵の
@@ -319,7 +406,14 @@ impl Choice {
 
 /// 記録から求めた、索引に入れる区切りの鍵。
 struct Plan {
+    /// 読んだ区切りのうち、鍵を入れる区切り。
     desired: HashMap<Id, Indexed>,
+    /// 読んだ範囲と、読んだ `index.changed` の組と、使った選択。
+    scope: Scope,
+    at: Mark,
+    choice: RecordedChoice,
+    /// 使った private の単位の鍵の集合 (読まなかった回は前の回のもの)。
+    private: Option<Arc<BTreeSet<ValueKey>>>,
     /// 検査かふるいを当て直した台帳と、その今の検査を通った鍵・忘れるのふるいで除いた鍵 (その台帳の埋め込みを、
     /// 鍵の下で見直す)。
     fresh: Vec<Fresh>,
@@ -335,7 +429,7 @@ struct Fresh {
 
 /// 記録を読んだ結果。
 enum Planned {
-    Ready(Plan),
+    Ready(Box<Plan>),
     /// 鍵の値の鍵か忘れるの範囲か private の単位を確かめられない (`memory.forget_key` が使えない・指示を読めない・
     /// 導出が今の入力で済んでいない)。区切りの鍵の項目をすべて外す (フェイルクローズ、03 §3.1.1・04 §5.5)。
     Closed,
@@ -465,6 +559,56 @@ fn private_units(r: &ReadTxn<'_>, key: &ForgetKey) -> Option<BTreeSet<ValueKey>>
     Some(private_unit_keys(key, &units))
 }
 
+/// 突き合わせの前に分かっていること (前の回の結果か、指紋のファイル)。
+struct Base {
+    recorded: BTreeMap<Id, String>,
+    mark: Option<(Mark, RecordedChoice)>,
+    saved: bool,
+    applied: u64,
+    all: bool,
+    private: Option<Arc<BTreeSet<ValueKey>>>,
+    /// 語彙の索引にある区切りの鍵の項目。
+    in_lex: HashSet<Id>,
+}
+
+/// 読む範囲を決める。選択が違う・指紋の分かっている区切りのうち読まない区切りが語彙の索引に無い (索引を作り
+/// 直した) ときは、全件を読む。
+fn scope_of(base: &Base, changed: &IndexChanged, choice: &RecordedChoice) -> Scope {
+    if base.all {
+        return Scope::All;
+    }
+    let mark = base
+        .mark
+        .as_ref()
+        .filter(|(_, c)| c == choice)
+        .map(|(m, _)| *m);
+    let scope = super::changed::scope(Side::Segments, changed, mark);
+    let skip = |id: &Id| matches!(&scope, Scope::Only(ids) if ids.contains(id));
+    // 指紋と語彙の索引の項目が食い違えば (索引を作り直した・指紋のファイルを書き換えた)、全件を読む。
+    if scope != Scope::All
+        && (base
+            .recorded
+            .keys()
+            .any(|id| !skip(id) && !base.in_lex.contains(id))
+            || base
+                .in_lex
+                .iter()
+                .any(|id| !skip(id) && !base.recorded.contains_key(id)))
+    {
+        return Scope::All;
+    }
+    scope
+}
+
+/// 区切りの記録 (読めなければ `None`)。
+fn segment_of(r: &ReadTxn<'_>, id: Id) -> Result<Option<SegmentBody>, ()> {
+    match r.get(KIND_SEGMENT, id) {
+        Ok(Some(Read::Ok(e))) => Ok(e.body_as::<SegmentBody>().ok()),
+        Ok(_) => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
 /// 記録を読んで、索引に入れる区切りの鍵を求める (I/O は読み取りだけ。索引を書き換える経路の直列化の外で呼ぶ)。
 fn plan(
     store: &Store,
@@ -472,6 +616,7 @@ fn plan(
     key: &ForgetKey,
     choice: &Choice,
     mut old: HashMap<Id, Memo>,
+    base: &Base,
 ) -> Planned {
     let Ok(r) = store.read() else {
         return Planned::Failed;
@@ -480,6 +625,33 @@ fn plan(
     // 値でふるえないので、鍵をすべて外す (04 §5.5。導き終えたら突き合わせ直す)。
     if !super::derive::recorded_matches(&r, choice) {
         return Planned::Closed;
+    }
+    // 同じ読み取りの `index.changed` で読む範囲を決める (読んだ後の変更は、次の回の並びに入る)。
+    let changed = IndexChanged::read(
+        r.meta(evorag_store::meta::INDEX_CHANGED)
+            .ok()
+            .flatten()
+            .as_deref(),
+    );
+    let at = Mark::of(&changed);
+    let recorded_choice = choice.recorded();
+    let scope = scope_of(base, &changed, &recorded_choice);
+    let only = match &scope {
+        Scope::All => None,
+        Scope::Nothing => Some(BTreeSet::new()),
+        Scope::Only(ids) => Some(ids.clone()),
+    };
+    if only.as_ref().is_some_and(BTreeSet::is_empty) {
+        // 何も読まない (指示も単位も読まない)。
+        return Planned::Ready(Box::new(Plan {
+            desired: HashMap::new(),
+            scope,
+            at,
+            choice: recorded_choice,
+            private: base.private.clone(),
+            fresh: Vec::new(),
+            memo: old,
+        }));
     }
     let bodies = match directive_bodies(&r) {
         Ok(Some(b)) => b,
@@ -492,29 +664,69 @@ fn plan(
         evorag_memory::redaction_marker(lang.as_str()),
         str::to_owned,
     );
-    let Some(ledgers) = super::snapshot::load_ledgers(&r) else {
-        return Planned::Failed;
-    };
+    // 区切りと台帳と、台帳の使えるかを決めるターンの改訂の番号。並びの区切りだけを読むときは、その区切りの記録と
+    // 台帳と、台帳の根拠のターンだけを読む。
     let mut segments: HashMap<Id, SegmentBody> = HashMap::new();
-    let walked = r.for_each(KIND_SEGMENT, |x| {
-        if let Read::Ok(e) = x
-            && let Ok(b) = e.body_as::<SegmentBody>()
-        {
-            segments.insert(e.id, b);
-        }
-        true
-    });
+    let mut ledgers: HashMap<Id, Vec<(Id, LedgerBody)>> = HashMap::new();
     let mut revs: HashMap<Id, u32> = HashMap::new();
-    let walked_turns = r.for_each(KIND_TURN, |x| {
-        if let Read::Ok(e) = x
-            && let Some(rev) = turn_rev_checked(&e)
-        {
-            revs.insert(e.id, rev);
+    match &only {
+        None => {
+            let Some(all) = super::snapshot::load_ledgers(&r) else {
+                return Planned::Failed;
+            };
+            ledgers = all;
+            let walked = r.for_each(KIND_SEGMENT, |x| {
+                if let Read::Ok(e) = x
+                    && let Ok(b) = e.body_as::<SegmentBody>()
+                {
+                    segments.insert(e.id, b);
+                }
+                true
+            });
+            let walked_turns = r.for_each(KIND_TURN, |x| {
+                if let Read::Ok(e) = x
+                    && let Some(rev) = turn_rev_checked(&e)
+                {
+                    revs.insert(e.id, rev);
+                }
+                true
+            });
+            if walked.is_err() || walked_turns.is_err() {
+                return Planned::Failed;
+            }
         }
-        true
-    });
-    if walked.is_err() || walked_turns.is_err() {
-        return Planned::Failed;
+        Some(ids) => {
+            for id in ids {
+                let Ok(seg) = segment_of(&r, *id) else {
+                    return Planned::Failed;
+                };
+                if let Some(b) = seg {
+                    segments.insert(*id, b);
+                }
+                let Some(list) = super::snapshot::ledgers_of(&r, *id) else {
+                    return Planned::Failed;
+                };
+                for (_, body) in &list {
+                    for src in body.sources() {
+                        if revs.contains_key(&src.turn) {
+                            continue;
+                        }
+                        match r.get(KIND_TURN, src.turn) {
+                            Ok(Some(Read::Ok(e))) => {
+                                if let Some(rev) = turn_rev_checked(&e) {
+                                    revs.insert(src.turn, rev);
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(_) => return Planned::Failed,
+                        }
+                    }
+                }
+                if !list.is_empty() {
+                    ledgers.insert(*id, list);
+                }
+            }
+        }
     }
     let env = SelectEnv {
         current: choice.current(),
@@ -529,8 +741,13 @@ fn plan(
         versions: RuleVersions::current(CORRECTION_V1),
         turn_rev: |id: Id| revs.get(&id).copied(),
     };
-    let Some(private_units) = private_units(&r, key) else {
-        return Planned::UnitsUnreadable;
+    // private の単位の鍵の集合は、並びの区切りだけを読む回では前の回のものを使う (変われば「全部」になる)。
+    let private = match (&only, &base.private) {
+        (Some(_), Some(p)) => p.clone(),
+        _ => match private_units(&r, key) {
+            Some(p) => Arc::new(p),
+            None => return Planned::UnitsUnreadable,
+        },
     };
     let rules = Rules::bundled();
     let cx = Cx {
@@ -538,10 +755,10 @@ fn plan(
         key,
         directives: &directives,
         stamp,
-        private: private_stamp(&private_units),
-        private_units: &private_units,
+        private: private_stamp(&private),
+        private_units: &private,
     };
-    // すべての台帳 (使っていない台帳を含む。その埋め込みを見直すため) に検査とふるいを当てる。入力の変わらない
+    // 読んだ台帳 (使っていない台帳を含む。その埋め込みを見直すため) に検査とふるいを当てる。入力の変わらない
     // 台帳は前の結果を使う。
     let mut memo: HashMap<Id, Memo> = HashMap::new();
     let mut fresh = Vec::new();
@@ -558,6 +775,10 @@ fn plan(
             }
             memo.insert(*id, m);
         }
+    }
+    if only.is_some() {
+        // 読まなかった台帳の結果は残す。
+        memo.extend(old);
     }
     let mut desired = HashMap::new();
     for (seg, body) in &segments {
@@ -585,11 +806,15 @@ fn plan(
             },
         );
     }
-    Planned::Ready(Plan {
+    Planned::Ready(Box::new(Plan {
         desired,
+        scope,
+        at,
+        choice: recorded_choice,
+        private: Some(private),
         fresh,
         memo,
-    })
+    }))
 }
 
 /// 当て直した台帳の区切りの鍵の埋め込みのうち、今の検査の結果に無い鍵と忘れた鍵のもの (鍵の下で読む。読んでから
@@ -621,29 +846,55 @@ struct StateFile {
     segment_keys: u32,
     /// 区切りの ID → 指紋。
     segments: BTreeMap<Id, String>,
+    /// 合わせ終えた `index.changed` の組 (v0.6。無ければ全件を読む)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    synced: Option<Mark>,
+    /// 合わせたときの選択 (使う台帳の選び方の入力。今と違えば全件を読む)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    choice: Option<RecordedChoice>,
 }
 
 fn state_path(root: &Path) -> PathBuf {
     crate::embedding::memory_dir(root).join(STATE_FILE)
 }
 
-/// 指紋を読む。無い・読めない・形式が違うときは空 (すべての区切りを入れ替える)。
-fn load_recorded(root: &Path) -> BTreeMap<Id, String> {
+/// 読んだ指紋のファイル (区切りの ID → 指紋と、合わせ終えた組と選択)。
+type Recorded = (BTreeMap<Id, String>, Option<(Mark, RecordedChoice)>);
+
+/// 指紋と組を読む。無い・読めない・形式が違うときは空 (すべての区切りを入れ替える)。作り方の版が違うときは組を
+/// 捨てる (全件を読む)。
+fn load_recorded(root: &Path) -> Recorded {
     let path = state_path(root);
     let Ok(bytes) = std::fs::read(&path) else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), None);
     };
     match serde_json::from_slice::<StateFile>(&bytes) {
-        Ok(f) if f.format == STATE_FORMAT && f.version == STATE_VERSION => f.segments,
+        Ok(f) if f.format == STATE_FORMAT && f.version == STATE_VERSION => {
+            let mark = match (f.synced, f.choice) {
+                (Some(m), Some(c)) if f.segment_keys == SEGMENT_KEYS_VERSION => Some((m, c)),
+                _ => None,
+            };
+            (f.segments, mark)
+        }
         _ => {
             tracing::info!("the segment key fingerprints could not be read; all are rebuilt");
-            BTreeMap::new()
+            (BTreeMap::new(), None)
         }
     }
 }
 
-/// 指紋を書く (一時名に書いて書き切ってから入れ替える)。
-fn save_recorded(root: &Path, segments: &BTreeMap<Id, String>) -> std::io::Result<()> {
+/// 試験と `doctor --deep` のため: 指紋のファイルの中身 (区切りの ID → 指紋) と組。
+pub(crate) fn recorded_file(root: &Path) -> (BTreeMap<Id, String>, Option<Mark>) {
+    let (m, mark) = load_recorded(root);
+    (m, mark.map(|(m, _)| m))
+}
+
+/// 指紋と組を書く (一時名に書いて書き切ってから入れ替える)。
+fn save_recorded(
+    root: &Path,
+    segments: &BTreeMap<Id, String>,
+    synced: Option<&(Mark, RecordedChoice)>,
+) -> std::io::Result<()> {
     let path = state_path(root);
     let Some(dir) = path.parent() else {
         return Err(std::io::Error::other("no index directory"));
@@ -654,6 +905,8 @@ fn save_recorded(root: &Path, segments: &BTreeMap<Id, String>) -> std::io::Resul
         version: STATE_VERSION,
         segment_keys: SEGMENT_KEYS_VERSION,
         segments: segments.clone(),
+        synced: synced.map(|(m, _)| *m),
+        choice: synced.map(|(_, c)| c.clone()),
     })
     .map_err(std::io::Error::other)?;
     let tmp = dir.join(format!("{STATE_FILE}.tmp"));
@@ -673,6 +926,42 @@ pub(crate) fn remove_recorded(root: &Path) -> std::io::Result<()> {
 /// 記録を読み直す回数の上限 (読んでから索引を書き換える経路の直列化を取るまでに変更が続いたとき)。
 const SYNC_TRIES: usize = 3;
 
+/// 前の回の結果 (無ければ指紋のファイル) と、語彙の索引の区切りの鍵の項目。
+async fn base(inner: &Arc<Inner>) -> Base {
+    let known = {
+        let st = state(inner);
+        st.hashes.clone().map(|m| (m, st.mark.clone(), st.saved))
+    };
+    let (recorded, mark, saved) = match known {
+        Some(k) => k,
+        None => {
+            let root = inner.store.data_root().to_path_buf();
+            let (recorded, mark) = tokio::task::spawn_blocking(move || load_recorded(&root))
+                .await
+                .unwrap_or_default();
+            (recorded, mark, true)
+        }
+    };
+    let (applied, all, private) = {
+        let st = state(inner);
+        (st.applied, st.all, st.private.clone())
+    };
+    let in_lex = inner
+        .index
+        .as_ref()
+        .map(|ix| ix.snapshot().ids_where(crate::recall::is_segment_key))
+        .unwrap_or_default();
+    Base {
+        recorded,
+        mark,
+        saved,
+        applied,
+        all,
+        private,
+        in_lex,
+    }
+}
+
 /// 区切りの鍵を索引に合わせる (起動の後と sleep-time の手順)。記録を読んで鍵を求めるのは、チャンクと索引を変える
 /// 処理の鍵の外で行い、鍵を取ってから、その間に変更が無かったことを確かめて、落とされない task で当てる (変更が
 /// あれば読み直す)。合わせられたら `true`。
@@ -682,6 +971,7 @@ pub(crate) async fn sync(inner: &Arc<Inner>) -> bool {
     }
     for _ in 0..SYNC_TRIES {
         let version = state(inner).version;
+        let base = Arc::new(base(inner).await);
         let planned = match inner.facts_key.key().cloned() {
             None => Planned::Closed,
             Some(key) => {
@@ -689,7 +979,8 @@ pub(crate) async fn sync(inner: &Arc<Inner>) -> bool {
                 let old = std::mem::take(&mut state(inner).memo);
                 let store = inner.store.clone();
                 let lang = inner.language;
-                tokio::task::spawn_blocking(move || plan(&store, lang, &key, &choice, old))
+                let b2 = base.clone();
+                tokio::task::spawn_blocking(move || plan(&store, lang, &key, &choice, old, &b2))
                     .await
                     .unwrap_or(Planned::Failed)
             }
@@ -711,16 +1002,19 @@ pub(crate) async fn sync(inner: &Arc<Inner>) -> bool {
         };
         // 鍵は spawn の前に取る (終了の処理が鍵を取れたら、出した保存は終わっている)。
         let lock = inner.index_lock.clone().lock_owned().await;
-        if state(inner).version != version {
-            if let Planned::Ready(p) = planned {
-                state(inner).memo = p.memo;
+        {
+            let mut st = state(inner);
+            if st.version != version || st.applied != base.applied {
+                if let Planned::Ready(p) = planned {
+                    st.memo = p.memo;
+                }
+                continue;
             }
-            continue;
         }
         let worker = inner.clone();
         let done = tokio::spawn(async move {
             let _lock = lock;
-            apply(&worker, planned).await
+            apply(&worker, planned, &base).await
         })
         .await
         .unwrap_or(false);
@@ -733,19 +1027,25 @@ pub(crate) async fn sync(inner: &Arc<Inner>) -> bool {
 }
 
 /// 求めた鍵を索引に当てる (呼び手は `index_lock` を持つ)。
-async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
-    let (desired, fresh) = match planned {
+async fn apply(inner: &Arc<Inner>, planned: Planned, base: &Base) -> bool {
+    let (desired, fresh, scope, at) = match planned {
         Planned::Ready(p) => {
-            state(inner).memo = p.memo;
-            (p.desired, p.fresh)
+            let mut st = state(inner);
+            st.memo = p.memo;
+            st.private = p.private;
+            st.reads.count(&p.scope);
+            (p.desired, p.fresh, p.scope, Some((p.at, p.choice)))
         }
         Planned::Closed => {
             tracing::warn!("segment keys cannot be checked; they are withdrawn from the index");
-            state(inner).memo.clear();
-            (HashMap::new(), Vec::new())
+            let mut st = state(inner);
+            st.memo.clear();
+            st.private = None;
+            (HashMap::new(), Vec::new(), Scope::All, None)
         }
         Planned::Failed | Planned::UnitsUnreadable => return false,
     };
+    state(inner).applied += 1;
     if !fresh.is_empty() {
         let store = inner.store.clone();
         let Ok(Some(stale)) =
@@ -773,25 +1073,29 @@ async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
         return true;
     };
     let root = inner.store.data_root().to_path_buf();
-    // 索引に入れた鍵の指紋 (起動の後の最初の回と、前の回が失敗した後は、ファイルから)。
-    let known = {
-        let st = state(inner);
-        st.indexed.as_ref().map(|m| {
-            let hashes: BTreeMap<Id, String> =
-                m.iter().map(|(id, x)| (*id, x.hash.clone())).collect();
-            (hashes, st.saved)
-        })
+    let recorded = &base.recorded;
+    // 読んだ範囲の外は、前の回の指紋と鍵をそのまま使う。
+    let (mut want, mut loaded): (BTreeMap<Id, String>, HashMap<Id, Indexed>) = match &scope {
+        Scope::All => (BTreeMap::new(), HashMap::new()),
+        Scope::Nothing => (recorded.clone(), state(inner).indexed.clone()),
+        Scope::Only(ids) => (
+            recorded
+                .iter()
+                .filter(|(id, _)| !ids.contains(id))
+                .map(|(id, h)| (*id, h.clone()))
+                .collect(),
+            state(inner)
+                .indexed
+                .iter()
+                .filter(|(id, _)| !ids.contains(id))
+                .map(|(id, x)| (*id, x.clone()))
+                .collect(),
+        ),
     };
-    let (recorded, saved) = match known {
-        Some(k) => k,
-        None => {
-            let r2 = root.clone();
-            let loaded = tokio::task::spawn_blocking(move || load_recorded(&r2))
-                .await
-                .unwrap_or_default();
-            (loaded, true)
-        }
-    };
+    for (id, x) in &desired {
+        want.insert(*id, x.hash.clone());
+        loaded.insert(*id, x.clone());
+    }
     let in_lex = ix.snapshot().ids_where(crate::recall::is_segment_key);
     let in_vec: HashSet<Id> = crate::embedding::current(inner)
         .map(|(_, v)| {
@@ -800,30 +1104,46 @@ async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
         })
         .unwrap_or_default();
     // 入れ替える区切り (指紋が違う・語彙の索引に無い) と、除く区切り (今は鍵が無い)。
-    let changed: BTreeSet<Id> = desired
+    let changed: BTreeSet<Id> = want
         .iter()
-        .filter(|(id, x)| recorded.get(id) != Some(&x.hash) || !in_lex.contains(id))
+        .filter(|(id, h)| recorded.get(*id) != Some(*h) || !in_lex.contains(*id))
         .map(|(id, _)| *id)
         .collect();
+    if changed.iter().any(|id| !desired.contains_key(id)) {
+        // 読まなかった区切りの項目が語彙の索引から消えていた (読んでから鍵を取るまでの間)。全件を読み直す。
+        let mut st = state(inner);
+        st.all = true;
+        st.version += 1;
+        return true;
+    }
     let removed: BTreeSet<Id> = recorded
         .keys()
         .chain(&in_lex)
         .chain(&in_vec)
-        .filter(|id| !desired.contains_key(id))
+        .filter(|id| !want.contains_key(id))
         .copied()
         .collect();
-    let want: BTreeMap<Id, String> = desired
-        .iter()
-        .map(|(id, x)| (*id, x.hash.clone()))
-        .collect();
-    if changed.is_empty() && removed.is_empty() {
-        state(inner).indexed = Some(desired);
-        if saved && want == recorded {
-            return true;
-        }
-        return persist(inner, &root, want).await;
+    if scope == Scope::All && at.is_some() {
+        state(inner).all = false;
     }
-    // 入れ替える前に、入れ替える区切りを除いた指紋を書く (途中で止まったら、次の起動で入れ替え直す)。
+    let mark = at.as_ref().map(|(m, _)| *m);
+    if changed.is_empty() && removed.is_empty() {
+        let same = base.saved && want == *recorded && base.mark == at;
+        {
+            let mut st = state(inner);
+            st.indexed = loaded;
+            st.hashes = Some(want.clone());
+            st.mark.clone_from(&at);
+        }
+        let ok = same || persist(inner, &root, want, at).await;
+        if ok {
+            super::changed::synced(inner, Side::Segments, mark).await;
+        }
+        return ok;
+    }
+    super::changed::forget(inner, Side::Segments);
+    // 入れ替える前に、入れ替える区切りを除いた指紋を書く (途中で止まったら、次の起動で入れ替え直す)。組は書かない
+    // (次の起動で全件を読む)。
     let kept: BTreeMap<Id, String> = recorded
         .iter()
         .filter(|(id, _)| !changed.contains(id) && !removed.contains(id))
@@ -831,10 +1151,13 @@ async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
         .collect();
     {
         let r2 = root.clone();
-        let saved = tokio::task::spawn_blocking(move || save_recorded(&r2, &kept)).await;
+        let saved = tokio::task::spawn_blocking(move || save_recorded(&r2, &kept, None)).await;
         if !matches!(saved, Ok(Ok(()))) {
             tracing::warn!("the segment key fingerprints could not be written; keys wait");
-            state(inner).indexed = None;
+            let mut st = state(inner);
+            st.hashes = None;
+            st.indexed.clear();
+            st.mark = None;
             return false;
         }
     }
@@ -849,7 +1172,9 @@ async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
     // 埋め込みの手順が新しい鍵を読むように、索引を変える前に入れ替える (鍵の下なので、その間に保存は来ない)。
     {
         let mut st = state(inner);
-        st.indexed = Some(desired);
+        st.indexed = loaded;
+        st.hashes = Some(want.clone());
+        st.mark = None;
         st.saved = false;
     }
     let worker = inner.clone();
@@ -863,7 +1188,9 @@ async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
         // 指紋から入れ替え直す。
         tracing::warn!("segment keys could not be removed from an index; a cleanup job retries");
         queue_cleanup(inner, &gone).await;
-        state(inner).indexed = None;
+        let mut st = state(inner);
+        st.hashes = None;
+        st.indexed.clear();
         return false;
     }
     let added = if docs.is_empty() {
@@ -876,20 +1203,27 @@ async fn apply(inner: &Arc<Inner>, planned: Planned) -> bool {
     };
     if !added {
         tracing::warn!("segment keys could not be written to the lexical index");
-        state(inner).indexed = None;
+        let mut st = state(inner);
+        st.hashes = None;
+        st.indexed.clear();
         return false;
     }
     {
         let mut st = state(inner);
         st.changed_total += n_changed;
         st.removed_total += n_removed;
+        st.mark.clone_from(&at);
     }
     tracing::info!(
         changed = n_changed,
         removed = n_removed,
         "segment keys synced"
     );
-    persist(inner, &root, want).await
+    let ok = persist(inner, &root, want, at).await;
+    if ok {
+        super::changed::synced(inner, Side::Segments, mark).await;
+    }
+    ok
 }
 
 /// 索引から除けなかった ID を、索引の整理の job に書く (同じ ID の集合の job が残っていれば足さない)。
@@ -917,13 +1251,20 @@ pub(super) async fn queue_cleanup(inner: &Arc<Inner>, gone: &HashSet<Id>) {
     crate::flag_cleanup(inner);
 }
 
-/// 今の指紋を書く。
-async fn persist(inner: &Inner, root: &Path, want: BTreeMap<Id, String>) -> bool {
+/// 今の指紋と組を書く。
+async fn persist(
+    inner: &Inner,
+    root: &Path,
+    want: BTreeMap<Id, String>,
+    synced: Option<(Mark, RecordedChoice)>,
+) -> bool {
     let r2 = root.to_path_buf();
-    let saved = tokio::task::spawn_blocking(move || save_recorded(&r2, &want)).await;
+    let saved =
+        tokio::task::spawn_blocking(move || save_recorded(&r2, &want, synced.as_ref())).await;
     let ok = matches!(saved, Ok(Ok(())));
     if !ok {
         tracing::warn!("the segment key fingerprints could not be written");
+        state(inner).mark = None;
     }
     state(inner).saved = ok;
     ok
