@@ -46,8 +46,8 @@ mod write;
 
 pub use alias::{
     ALIAS_TRIGGER_ATTACH, ALIAS_TRIGGER_REPHRASE, ALIAS_V, ALIAS_VERSION, AliasBody, AliasRules,
-    KIND_ALIAS, LOOKUP_ALIAS_SRC, LOOKUP_ALIAS_TERM, LOOKUP_ALIAS_TO, alias_delete_ops, alias_id,
-    alias_ops,
+    KIND_ALIAS, LOOKUP_ALIAS_SRC, LOOKUP_ALIAS_TERM, LOOKUP_ALIAS_TO, alias_delete_by_id,
+    alias_delete_ops, alias_deletes_for_turns, alias_id, alias_ops,
 };
 pub use apply::{
     DirectiveSet, Probe, ProbeAspect, ResolvedEntity, ScrubContext, ScrubError, Scrubbed,

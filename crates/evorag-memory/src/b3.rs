@@ -746,6 +746,45 @@ pub(crate) fn quoted(rules: &Rules<'_>, text: &str, ranges: &[Range<usize>]) -> 
         .any(|r| to_sent(&filtered, r).is_none_or(|s| quotes.overlaps(None, &s)))
 }
 
+/// 別名の語を取る本文 (04 §5.9 の「足す語の取り方」): 保存した本文 `stored` から、長い一度の入力の範囲 `long`
+/// (保存した本文のバイト位置)、コードブロックと引用の行 (前のふるい)、括弧と引用符の内側 (関門 4 と同じ述語) を
+/// 除いた本文。除いた文字は空白に置き換える (前後の語が 1 つの語彙の単位につながらないように)。
+#[must_use]
+pub fn alias_source_text(stored: &str, long: &[Range<usize>]) -> String {
+    let blank = |text: &str, ranges: &[Range<usize>]| -> String {
+        text.char_indices()
+            .map(|(i, c)| {
+                let end = i + c.len_utf8();
+                if ranges.iter().any(|r| r.start < end && i < r.end) {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect()
+    };
+    let kept = blank(stored, long);
+    let filtered = Prefiltered::from_stored(&kept);
+    let rules = Rules::bundled();
+    let quotes = QuoteRegions::new(
+        rules.languages.iter().flat_map(|r| &r.safety.quote),
+        filtered.text(),
+    );
+    let inner: Vec<Range<usize>> = filtered
+        .text()
+        .char_indices()
+        .map(|(i, c)| i..i + c.len_utf8())
+        .filter(|r| quotes.overlaps(None, r))
+        .collect();
+    blank(filtered.text(), &inner)
+}
+
+/// 別名の語の並び (印を外して空白でつないだもの) が関門 6 を通るか (04 §5.9。貼られた攻撃者の文の語を鍵にしない)。
+#[must_use]
+pub fn alias_terms_pass(joined: &str) -> bool {
+    text::check_text(&Rules::bundled(), joined).is_ok()
+}
+
 /// 属性の決め方と関門 1〜7 を順に当てる (04 §5.2)。結果は [`cache_key`] の鍵で覚えてよい。
 ///
 /// # Errors

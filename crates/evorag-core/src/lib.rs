@@ -9,6 +9,7 @@
 //! 書き手のスレッドはここで作る (02 §4.3 の R7)。tokio の実行器の中で使う。
 
 #[doc(hidden)]
+mod aliases;
 pub mod bench;
 pub mod calibration;
 pub mod deep;
@@ -369,6 +370,8 @@ struct Inner {
     titles: Mutex<ledgers::titles::State>,
     /// 見出しの鍵の手順の状態 (04 §5.7、v0.6)。
     title_keys: Mutex<ledgers::title_keys::State>,
+    /// 別名の鍵の手順の状態 (04 §5.9、v0.6)。
+    aliases: Mutex<aliases::State>,
     memory_enabled: bool,
     /// 値の鍵と再び覚えない印の鍵 (03 §3.1.1)。使えなければ事実の機能を止める。
     facts_key: forget_key::FactsKey,
@@ -807,6 +810,7 @@ impl Core {
             organize: Mutex::new(organize::State::default()),
             titles: Mutex::new(ledgers::titles::State::default()),
             title_keys: Mutex::new(ledgers::title_keys::State::default()),
+            aliases: Mutex::new(aliases::State::default()),
             memory_enabled: cfg.memory_enabled,
             facts_key,
             clock: cfg.clock,
@@ -3201,6 +3205,9 @@ async fn rate(inner: &Arc<Inner>, good: bool, reason: Option<String>) {
     };
     if write(inner, ops).await.is_ok() {
         emit(inner, Event::Rated { good });
+        if !good {
+            aliases::after_signal(inner, target).await;
+        }
     }
 }
 
@@ -3322,6 +3329,8 @@ async fn send(inner: &Arc<Inner>, text: String, long_inputs: Vec<std::ops::Range
         );
     }
     index_turns(inner, Some(sid), vec![uid]);
+    // 直前の往復の別名の鍵のきっかけを、発話の確定で足す (04 §5.9 の「足す時機」)。
+    aliases::after_utterance(inner, sid, uid);
     start_generation(inner, sid, uid, Vec::new());
 }
 
@@ -3361,8 +3370,10 @@ async fn regenerate(inner: &Arc<Inner>, retry: bool) {
             reject(inner, MessageKey::NothingToRetry);
             return;
         };
-        if let Ok((_, ops)) = writes(inner).signal(SignalKind::Retry, target, None) {
-            let _ = write(inner, ops).await;
+        if let Ok((_, ops)) = writes(inner).signal(SignalKind::Retry, target, None)
+            && write(inner, ops).await.is_ok()
+        {
+            aliases::after_signal(inner, target).await;
         }
     }
     start_generation(inner, sid, uid, Vec::new());
@@ -4046,6 +4057,8 @@ async fn attach_band(inner: &Arc<Inner>, answer: Id, target: Id) {
         Ok((_, ops)) => {
             if let Err(e) = write(inner, ops).await {
                 tracing::warn!(error = %e, "recall feedback not written");
+            } else {
+                aliases::note_pending(inner);
             }
         }
         Err(e) => tracing::warn!(error = %e, "recall feedback not built"),
@@ -4095,6 +4108,12 @@ async fn toggle_irrelevant(inner: &Arc<Inner>, answer: Id, target: Id) {
     if !written {
         reject(inner, MessageKey::FeedbackNotSaved);
         return;
+    }
+    if irrelevant {
+        // その往復を別名で候補に足していれば、その別名を外す。「無関係」の付いた応答の往復の別名も求め直す
+        // (04 §5.9 の「外すとき」・「足す時機」)。
+        aliases::drop_harmful(inner, answer, target).await;
+        aliases::after_signal(inner, answer).await;
     }
     emit(
         inner,
@@ -4540,6 +4559,7 @@ async fn generate(
         units: recall_obs.units,
         timing: recall_obs.timing,
         enumerate: recall_obs.enumerate,
+        alias_hits: recall_obs.alias_hits,
         rephrase: memory
             .as_ref()
             .filter(|m| m.record.decision == evorag_memory::RecallDecision::Fire)
@@ -4561,10 +4581,18 @@ async fn generate(
                 enumerate::ENUMERATE_VERSION.to_string(),
             )
         }))
+        .chain(
+            (inner.unit_index.is_some() && inner.switches.alias_keys)
+                .then(|| ("alias".to_owned(), evorag_memory::ALIAS_VERSION.to_string())),
+        )
         .collect(),
         ..Default::default()
     };
     let mut obs = obs;
+    if obs.rephrase.is_some() {
+        // 言い直して引けた応答: 確定していないきっかけ (長い待機の始めにも足す、04 §5.9)。
+        aliases::note_pending(inner);
+    }
     let req = ChatRequest {
         messages: assembled.messages,
         generation: inner.generation.clone(),

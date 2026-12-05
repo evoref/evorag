@@ -153,11 +153,14 @@ pub(crate) enum Step {
     /// 導き終えた後にプロファイルを作り直し、変わっていて差し替えの時機が来ていれば次のターンの分を先に処理させる
     /// (04 §4 の手順 6・§5.4、v0.5 の根)。区切りの鍵の後に置く。LLM の要求は `/tokenize` だけ。
     Profile,
+    /// 別名の鍵を全件で求め直す (04 §5.9 の「導出として作り直す」、v0.6 の根)。`memory.alias_state` が今の版と
+    /// 違う・無いときは短い待機で、確定していないきっかけがあるときは長い待機の始めに動かす。LLM を使わない。
+    Aliases,
 }
 
 impl Step {
     /// すべての手順。
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Probe,
         Self::Calibrate,
         Self::Embed,
@@ -172,6 +175,7 @@ impl Step {
         Self::Organize,
         Self::Profile,
         Self::Titles,
+        Self::Aliases,
     ];
 
     /// [`Self::ALL`] での位置 (手順を足したときに `ALL` へ入れ忘れないよう、試験が突き合わせる)。
@@ -192,6 +196,7 @@ impl Step {
             Self::Organize => 11,
             Self::Profile => 12,
             Self::Titles => 13,
+            Self::Aliases => 14,
         }
     }
 }
@@ -263,11 +268,17 @@ fn next_sleep(inner: &Inner, skip: &HashMap<Step, Instant>) -> Option<Step> {
     if !waiting(Step::Organize) && crate::organize::step_needed(inner) {
         return Some(Step::Organize);
     }
+    if !waiting(Step::Aliases) && crate::aliases::needed(inner) {
+        return Some(Step::Aliases);
+    }
     if !waiting(Step::Profile) && crate::profile::needed(inner) {
         return Some(Step::Profile);
     }
     if !waiting(Step::Titles) && crate::ledgers::titles::needed(inner) && long_idle_ready(inner) {
         return Some(Step::Titles);
+    }
+    if !waiting(Step::Aliases) && crate::aliases::pending(inner) && long_idle_ready(inner) {
+        return Some(Step::Aliases);
     }
     if !waiting(Step::Cleanup)
         && inner.startup_done.load(Ordering::SeqCst)
@@ -398,6 +409,7 @@ fn needed_steps(inner: &Inner) -> Vec<Step> {
         (Step::Organize, crate::organize::step_needed(inner)),
         (Step::Profile, crate::profile::needed(inner)),
         (Step::Titles, crate::ledgers::titles::needed(inner)),
+        (Step::Aliases, crate::aliases::needed(inner)),
     ]
     .into_iter()
     .filter(|(_, needed)| *needed)
@@ -604,7 +616,9 @@ fn step_name(step: Step) -> SleepStep {
         // 見出しは台帳を書く LLM の呼び出しなので、台帳の手順として示す (作りの細目 (M6.5)、07 §5)。
         Step::Ledgers | Step::Titles => SleepStep::Ledgers,
         Step::Derive => SleepStep::Derive,
-        Step::SegmentKeys | Step::UnitKeys | Step::UnitIndex | Step::Organize => SleepStep::Index,
+        Step::SegmentKeys | Step::UnitKeys | Step::UnitIndex | Step::Organize | Step::Aliases => {
+            SleepStep::Index
+        }
         Step::Profile => SleepStep::Profile,
         Step::Cleanup => SleepStep::Cleanup,
         Step::Backup => SleepStep::Backup,
@@ -878,6 +892,7 @@ async fn run_step(inner: &Arc<Inner>, step: Step, generation: u64) -> Option<Ran
             Step::UnitKeys => crate::ledgers::unit_keys::sync(inner).await,
             Step::UnitIndex => crate::ledgers::unit_index::sync(inner).await,
             Step::Organize => crate::organize::run_step(inner).await,
+            Step::Aliases => crate::aliases::run_step(inner, long_idle_ready(inner)).await,
             Step::Profile => crate::profile::run(inner).await,
             Step::Backup => {
                 // ファイルの写しは落とせないので、待つ (LLM の要求は出さない)。

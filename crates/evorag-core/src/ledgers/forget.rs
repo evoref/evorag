@@ -151,6 +151,28 @@ impl Ready {
         ops.extend(groups.into_iter().flatten());
         ops.push(evorag_store::WriteOp::SetDeriveFingerprint(None));
         ops.extend(topic_ops);
+        // 別名の鍵 (04 §5.9 の「忘れる・private・削除」): 対象のターン (伏せ字・`[非表示]`・忘れた単位の根拠) を
+        // きっかけか目当てに持つ別名と、きっかけの問いに忘れる値がある別名を、同じ依頼で消す。
+        let d = &self.plan.directive;
+        let mut turns: std::collections::BTreeSet<Id> = d
+            .turns
+            .iter()
+            .copied()
+            .chain(d.redactions.iter().map(|x| x.turn))
+            .chain(d.hidden.iter().map(|x| x.turn))
+            .chain(self.plan.turns.iter().map(|t| t.id))
+            .collect();
+        turns.extend(
+            self.forgotten
+                .iter()
+                .flat_map(|u| u.body.anchors.iter().map(|a| a.turn)),
+        );
+        let vks: std::collections::BTreeSet<evorag_memory::ValueKey> = d
+            .vks
+            .iter()
+            .filter_map(|h| evorag_memory::ValueKey::from_hex(h))
+            .collect();
+        ops.extend(crate::aliases::forget_deletes(r, key, &turns, &[&vks]));
         Ok((ops, made.index_ids))
     }
 }

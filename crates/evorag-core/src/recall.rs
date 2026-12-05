@@ -533,6 +533,8 @@ struct Lists {
     unit_lex: Option<Vec<(Id, u32)>>,
     /// 単位の索引のベクトル (v0.6、05 §3.2)。
     unit_vec: Option<Vec<(Id, u32)>>,
+    /// 別名の鍵 (v0.6、05 §3.2)。目当ての往復の発話のターンと順位。
+    alias: Option<Vec<(Id, u32)>>,
 }
 
 /// 位置の順を順位にする (1 から)。
@@ -549,6 +551,7 @@ impl Lists {
         out.extend(self.vec.as_deref());
         out.extend(self.unit_lex.as_deref());
         out.extend(self.unit_vec.as_deref());
+        out.extend(self.alias.as_deref());
         out
     }
 }
@@ -590,7 +593,7 @@ fn candidate_obs(
             vec: rank(lists.vec.as_deref(), *id),
             unit_lex: rank(lists.unit_lex.as_deref(), *id),
             unit_vec: rank(lists.unit_vec.as_deref(), *id),
-            alias: None,
+            alias: rank(lists.alias.as_deref(), *id),
         });
     }
     out
@@ -1740,6 +1743,14 @@ async fn select_for(
                 .push(evorag_memory::DEGRADED_NO_UNIT_INDEX.to_owned()),
         }
     }
+    // 別名の鍵 (05 §3.2): リランクの値で判定するターン (しきい値がある) だけで引く。
+    if let Some(c) = check.filter(|c| c.has_unit_index() && c.switches.alias_keys)
+        && u.threshold.is_some()
+        && let Some(found) = c.aliases(store, lang, &query, session)
+    {
+        lists.alias = Some(found.turns);
+        obs.alias_hits = found.ids;
+    }
     let ranked = rrf(&lists.all());
     collect += units_started.elapsed();
     timing.collect = Some(millis(collect));
@@ -1796,7 +1807,9 @@ async fn select_for(
             s
         }
         failed => {
-            // その要求だけ、v0.1 の規則に戻す (05 §3.5)。
+            // その要求だけ、v0.1 の規則に戻す (05 §3.5)。v0.1 の規則は語彙の当たりだけで決めるので、別名の鍵だけから
+            // 来た候補は入らない。別名を使ったことも残さない。
+            obs.alias_hits.clear();
             obs.degraded.push(
                 match failed {
                     Err(_) => evorag_memory::DEGRADED_RERANK_DEADLINE,
