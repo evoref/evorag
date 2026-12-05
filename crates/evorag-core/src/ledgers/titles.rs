@@ -277,6 +277,37 @@ fn hex(b: &[u8]) -> String {
     })
 }
 
+/// 見出しの要求 (04 §5.7: 型縛り・temperature 0・固定の seed・固定のスロット・要求の付け足し)。`reasoning` は思考の
+/// 予算 (思考だけのモデル、06 §6.1。ほかは 0)。生成の上限に足し、1 以上なら要求にも `thinking_budget_tokens` として
+/// 付ける (`extra` に同じ項目があれば、そちらを採る)。
+fn title_request(
+    system: &str,
+    user: &str,
+    lines: usize,
+    extra: &evorag_llm::RequestExtra,
+    slot: Option<u32>,
+    reasoning: u32,
+) -> ChatRequest {
+    let mut extra = extra.clone();
+    extra.insert("response_format".into(), title_call::response_format(lines));
+    crate::probe::add_thinking_budget(&mut extra, reasoning);
+    ChatRequest {
+        messages: vec![
+            ChatMessage::new(Role::System, system.to_owned()),
+            ChatMessage::new(Role::User, user.to_owned()),
+        ],
+        generation: Generation {
+            temperature: 0.0,
+            top_p: 1.0,
+            max_tokens: Some(MAX_TOKENS.saturating_add(reasoning)),
+            seed: Some(1),
+        },
+        id_slot: slot,
+        model: None,
+        extra,
+    }
+}
+
 /// 群 1 つを呼ぶ。
 async fn call_one(
     inner: &Inner,
@@ -290,26 +321,14 @@ async fn call_one(
     let user = title_call::user_message(&job.lines, lang);
     let system = title_call::system(lang);
     let reasoning_budget = call.reasoning_budget.unwrap_or(0);
-    let mut extra = call.extra.clone();
-    extra.insert(
-        "response_format".into(),
-        title_call::response_format(job.lines.len()),
+    let req = title_request(
+        system,
+        &user,
+        job.lines.len(),
+        &call.extra,
+        call.slot,
+        reasoning_budget,
     );
-    let req = ChatRequest {
-        messages: vec![
-            ChatMessage::new(Role::System, system.to_owned()),
-            ChatMessage::new(Role::User, user.clone()),
-        ],
-        generation: Generation {
-            temperature: 0.0,
-            top_p: 1.0,
-            max_tokens: Some(MAX_TOKENS.saturating_add(reasoning_budget)),
-            seed: Some(1),
-        },
-        id_slot: call.slot,
-        model: None,
-        extra,
-    };
     let input_hash = {
         let mut h = Sha256::new();
         h.update(system.as_bytes());
@@ -552,6 +571,34 @@ pub(crate) async fn run(inner: &Arc<Inner>, generation: u64) -> Option<Ran> {
 mod tests {
     use super::*;
     use evorag_memory::TitleLine;
+
+    /// 見出しの要求は、思考の予算が 1 以上なら `thinking_budget_tokens` を付け、0 なら付けない。設定の付け足しに
+    /// 同じ項目があれば、そちらを送る (06 §6.1 の「思考の予算を要求に付ける」)。
+    ///
+    /// verifies: AC-FR-516-5
+    #[test]
+    fn the_title_request_carries_a_positive_thinking_budget() {
+        let key = crate::probe::THINKING_BUDGET_KEY;
+        let none = evorag_llm::RequestExtra::new();
+        let r = title_request("s", "u", 3, &none, Some(1), 0);
+        assert!(!r.extra.contains_key(key), "a zero budget is not sent");
+        assert_eq!(r.generation.max_tokens, Some(MAX_TOKENS));
+        assert_eq!(r.id_slot, Some(1));
+
+        let r = title_request("s", "u", 3, &none, None, 512);
+        assert_eq!(r.extra.get(key), Some(&serde_json::json!(512)));
+        assert_eq!(r.generation.max_tokens, Some(MAX_TOKENS + 512));
+        assert!(r.extra.contains_key("response_format"));
+
+        let mut config = evorag_llm::RequestExtra::new();
+        config.insert(key.into(), serde_json::json!(32));
+        let r = title_request("s", "u", 3, &config, None, 512);
+        assert_eq!(
+            r.extra.get(key),
+            Some(&serde_json::json!(32)),
+            "the settings win"
+        );
+    }
 
     fn id(n: u8) -> Id {
         Id::from_bytes([n; 16])

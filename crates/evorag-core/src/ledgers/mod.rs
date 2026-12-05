@@ -385,7 +385,8 @@ pub(crate) fn needed(inner: &Inner) -> bool {
 
 /// B2 の要求 (06 §6: 型縛り・temperature 0・固定の seed・固定のスロット・要求の付け足し)。
 ///
-/// `reasoning` は生成の上限に足す思考の予算 (思考だけのモデル、06 §6.1。ほかは 0)。
+/// `reasoning` は生成の上限に足す思考の予算 (思考だけのモデル、06 §6.1。ほかは 0)。1 以上なら、要求にも思考の予算
+/// (`thinking_budget_tokens`) として付ける (`extra` に同じ項目があれば、そちらを採る)。
 pub(crate) fn chat_request(
     request: &Request,
     extra: &evorag_llm::RequestExtra,
@@ -394,6 +395,7 @@ pub(crate) fn chat_request(
 ) -> ChatRequest {
     let mut extra = extra.clone();
     extra.insert("response_format".into(), request.response_format());
+    crate::probe::add_thinking_budget(&mut extra, reasoning);
     ChatRequest {
         messages: vec![
             ChatMessage::new(Role::System, request.system),
@@ -689,5 +691,65 @@ mod tests {
         other.build_info = "b2".into();
         assert!(!halted_for(Some(&halted), &other));
         assert!(!halted_for(None, &key("e1")));
+    }
+
+    fn b2_request() -> Request {
+        let pairs = [b2::Pair {
+            utterance: b2::Text {
+                turn: evorag_types::Id::from_bytes([0; 16]),
+                rev: 0,
+                text: "私は大阪に住んでいます。",
+                hidden: &[],
+            },
+            reply: None,
+        }];
+        let input = b2::Input {
+            language: evorag_types::PromptLanguage::Ja,
+            pairs: &pairs,
+            candidates: &[],
+            correction_version: evorag_memory::corrections::CORRECTION_V1,
+        };
+        let layout = b2::Layout::new(&input).expect("a layout");
+        let counts: Vec<usize> = layout.pieces().map(crate::estimate).collect();
+        let plan = layout.plan(&counts, usize::MAX).expect("a plan");
+        layout
+            .render(&plan)
+            .requests
+            .into_iter()
+            .next()
+            .expect("a request")
+    }
+
+    /// 思考の予算が 1 以上なら要求に `thinking_budget_tokens` を付け、0 なら付けない。設定の付け足しに同じ項目が
+    /// あれば、そちらを送る (06 §6.1 の「思考の予算を要求に付ける」)。
+    ///
+    /// verifies: AC-FR-516-5
+    #[test]
+    fn the_thinking_budget_is_sent_only_when_it_is_positive_and_the_settings_win() {
+        let key = crate::probe::THINKING_BUDGET_KEY;
+        let request = b2_request();
+        let none = evorag_llm::RequestExtra::new();
+
+        let r = chat_request(&request, &none, None, 0);
+        assert!(!r.extra.contains_key(key), "a zero budget is not sent");
+        assert_eq!(r.generation.max_tokens, Some(b2::MAX_TOKENS));
+
+        let r = chat_request(&request, &none, None, 2_048);
+        assert_eq!(r.extra.get(key), Some(&serde_json::json!(2_048)));
+        assert_eq!(r.generation.max_tokens, Some(b2::MAX_TOKENS + 2_048));
+        assert!(r.extra.contains_key("response_format"));
+
+        let mut config = evorag_llm::RequestExtra::new();
+        config.insert(key.into(), serde_json::json!(64));
+        let r = chat_request(&request, &config, None, 2_048);
+        assert_eq!(
+            r.extra.get(key),
+            Some(&serde_json::json!(64)),
+            "the settings win"
+        );
+        // 設定が書いた値は 0 でもそのまま送る (evorag が付けるのは 1 以上のときだけ)。
+        config.insert(key.into(), serde_json::json!(0));
+        let r = chat_request(&request, &config, None, 0);
+        assert_eq!(r.extra.get(key), Some(&serde_json::json!(0)));
     }
 }

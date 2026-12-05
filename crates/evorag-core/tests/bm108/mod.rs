@@ -26,6 +26,12 @@
 //! - 生成トークン: `Done` の `usage.completion_tokens` (llama-server の `timings.predicted_n` と同じ数)。`Done` の
 //!   無い要求 (止めた・切れた) は、受け取った断片 (本文と思考) の数で見積もる (llama-server は 1 トークンずつ
 //!   送る)。入力のトークンは `timings.prompt_n` (処理した数。無ければ `usage.prompt_tokens`)。
+//!
+//! **思考の列** (v0.6、09 §5.1 の「v0.6 の足し」、06 §6.1 の「裏の処理の数え方」): 思考の断片は本文の断片と別に
+//! 数える (`reasoning_deltas`)。思考の時間 (`reasoning_ms`: 要求ごとの、最初の思考の断片から最初の本文の断片 (無ければ
+//! 要求の終わり) まで)、思考で上限を使い切った要求の数 (`thinking_exhausted`: 本文が空で `finish_reason` が `length`
+//! で、思考の断片があった)、要求に付けた思考の予算 (`thinking_budget`: `thinking_budget_tokens` の値と、付けた要求の
+//! 数) も残す。どれも記録だけで、判定には使わない。
 
 #![allow(
     dead_code,
@@ -493,9 +499,21 @@ struct Call {
     prompt_tokens: u64,
     processed: Option<u64>,
     completion_tokens: Option<u64>,
-    /// 受け取った断片 (本文と思考) の数。
+    /// 受け取った本文の断片の数。
     events: u64,
+    /// 受け取った思考の断片の数。
+    reasoning: u64,
+    /// 最初の思考の断片と、最初の本文の断片を受け取った時。
+    reasoning_first: Option<Instant>,
+    text_first: Option<Instant>,
+    /// 本文が空のまま `length` で終わり、思考の断片があった (思考で上限を使い切った)。
+    thinking_exhausted: bool,
+    /// 要求に付いていた思考の予算 (`thinking_budget_tokens`)。
+    thinking_budget: Option<u64>,
 }
+
+/// 思考の予算を要求に付ける項目の名前 (llama-server。エンジンに依らないよう、ここに書く)。
+const THINKING_BUDGET_KEY: &str = "thinking_budget_tokens";
 
 /// 止めた要求の出力を残す台帳の集合を読む口 (エンジンの口。記録の ID を返す)。
 type Observer = Box<dyn Fn() -> BTreeSet<String> + Send + Sync>;
@@ -605,7 +623,7 @@ impl Counter {
         s.stopped_unresolved = 0;
     }
 
-    fn begin(self: &Arc<Self>, role: &'static str) -> Guard {
+    fn begin(self: &Arc<Self>, role: &'static str, thinking_budget: Option<u64>) -> Guard {
         let now = Instant::now();
         let mut s = self.lock();
         if s.in_flight == 0 {
@@ -622,6 +640,11 @@ impl Counter {
             processed: None,
             completion_tokens: None,
             events: 0,
+            reasoning: 0,
+            reasoning_first: None,
+            text_first: None,
+            thinking_exhausted: false,
+            thinking_budget,
         });
         Guard {
             counter: self.clone(),
@@ -663,6 +686,7 @@ impl Counter {
             ..Summary::default()
         };
         let mut llm = Duration::ZERO;
+        let mut llm_reasoning = Duration::ZERO;
         for c in &s.calls {
             out.calls += 1;
             *out.calls_by_role.entry(c.role).or_default() += 1;
@@ -675,11 +699,23 @@ impl Counter {
             }
             out.prompt_tokens += c.prompt_tokens;
             out.processed_tokens += c.processed.unwrap_or(c.prompt_tokens);
+            out.reasoning_deltas += c.reasoning;
+            if let Some(first) = c.reasoning_first {
+                // 思考の時間: 最初の本文の断片まで (無ければ要求の終わりまで。終わっていなければ数えない)。
+                if let Some(until) = c.text_first.or(c.end) {
+                    llm_reasoning += until.saturating_duration_since(first);
+                }
+            }
+            out.thinking_exhausted += usize::from(c.thinking_exhausted);
+            if let Some(b) = c.thinking_budget {
+                out.thinking_budget_calls += 1;
+                out.thinking_budget = out.thinking_budget.max(Some(b));
+            }
             let generated = match (c.outcome, c.completion_tokens) {
                 (Outcome::Done, Some(n)) => n,
                 _ => {
                     out.estimated_calls += 1;
-                    c.events
+                    c.events + c.reasoning
                 }
             };
             out.generated_tokens += generated;
@@ -689,6 +725,7 @@ impl Counter {
             }
         }
         out.llm_ms = millis(llm);
+        out.reasoning_ms = millis(llm_reasoning);
         out.kept_partial = s.kept.min(out.stopped);
         out.discarded = out.stopped - out.kept_partial;
         out
@@ -731,12 +768,28 @@ impl ChatStream for CountingStream {
         Box::pin(async move {
             let ev = self.inner.next().await;
             match &ev {
-                Some(Ok(ChatEvent::Delta(_) | ChatEvent::Reasoning(_))) => {
-                    self.guard.update(|c| c.events += 1);
-                }
-                Some(Ok(ChatEvent::Done { usage, .. })) => {
-                    let usage = *usage;
+                Some(Ok(ChatEvent::Delta(_))) => {
+                    let now = Instant::now();
                     self.guard.update(|c| {
+                        c.events += 1;
+                        c.text_first.get_or_insert(now);
+                    });
+                }
+                Some(Ok(ChatEvent::Reasoning(_))) => {
+                    let now = Instant::now();
+                    self.guard.update(|c| {
+                        c.reasoning += 1;
+                        c.reasoning_first.get_or_insert(now);
+                    });
+                }
+                Some(Ok(ChatEvent::Done {
+                    usage,
+                    finish_reason,
+                })) => {
+                    let usage = *usage;
+                    let length = finish_reason.as_deref() == Some("length");
+                    self.guard.update(|c| {
+                        c.thinking_exhausted = length && c.events == 0 && c.reasoning > 0;
                         if let Some(u) = usage {
                             c.prompt_tokens = u.prompt_tokens;
                             c.processed = u.processed;
@@ -793,7 +846,8 @@ impl LlmClient for Counting {
         Box::pin(async move {
             // 止めた後の次の要求の前に、止めた要求が出力を残したかを読み直す。
             self.counter.resolve();
-            let guard = self.counter.begin(self.role);
+            let budget = req.extra.get(THINKING_BUDGET_KEY).and_then(Value::as_u64);
+            let guard = self.counter.begin(self.role, budget);
             match self.inner.chat(req).await {
                 Ok(inner) => Ok(Box::new(CountingStream { inner, guard }) as Box<dyn ChatStream>),
                 Err(e) => {
@@ -865,6 +919,16 @@ pub struct Summary {
     pub generated_by_role: BTreeMap<&'static str, u64>,
     /// 生成トークンを見積もった要求の数。
     pub estimated_calls: usize,
+    /// 思考の断片の数の和 (生成トークンのうち思考の分の目安。`generated_tokens` にも含まれる)。
+    pub reasoning_deltas: u64,
+    /// 要求ごとの思考の時間の和 (最初の思考の断片から最初の本文の断片、無ければ要求の終わりまで)。
+    pub reasoning_ms: u64,
+    /// 思考で上限を使い切った要求の数 (本文が空で `length`、思考の断片があった)。
+    pub thinking_exhausted: usize,
+    /// 要求に付いていた思考の予算 (`thinking_budget_tokens`。違う値があれば大きい方。付いていなければ `None`)。
+    pub thinking_budget: Option<u64>,
+    /// 思考の予算が付いていた要求の数。
+    pub thinking_budget_calls: usize,
     /// 要求ごとの壁時計の時間の和 (始めてから `Done`・誤り・落とすまで)。
     pub llm_ms: u64,
     /// 要求が 1 つ以上飛んでいた時間 (注入の時計)。
@@ -907,6 +971,13 @@ impl Summary {
             "generated_tokens": self.generated_tokens,
             "generated_by_role": self.generated_by_role,
             "estimated_calls": self.estimated_calls,
+            "reasoning_deltas": self.reasoning_deltas,
+            "reasoning_ms": self.reasoning_ms,
+            "thinking_exhausted": self.thinking_exhausted,
+            "thinking_budget": {
+                "value": self.thinking_budget,
+                "attached_calls": self.thinking_budget_calls,
+            },
             "llm_ms": self.llm_ms,
             "busy_ms": self.busy_ms,
             "wall_ms": wall_ms,
@@ -1035,6 +1106,10 @@ const POOLED_FIELDS: [&str; 15] = [
     "injections",
 ];
 
+/// 合計する思考の欄 (v0.6。古い行には無いので、全部の行にあるときだけ合計する)。
+const POOLED_REASONING_FIELDS: [&str; 3] =
+    ["reasoning_deltas", "reasoning_ms", "thinking_exhausted"];
+
 /// 注入の回の行 `rows` (1 つの構成の、種ごとの行) を合計した行を作る。`ops` は記録の `ops` ([`Ops::record`])。
 /// 率は合計どうしの比 (種ごとの率の平均ではない)。
 ///
@@ -1080,6 +1155,27 @@ pub fn pool(rows: &[&Value], ops: &Value) -> Result<Value, String> {
             .map(|r| field(r, name))
             .sum::<Result<u64, String>>()?;
         out[name] = json!(sum);
+    }
+    // 思考の列 (v0.6) は記録だけ。欄の無い古い行があれば、その欄は合計しない (項目を足すだけ、09 §5.1)。
+    for name in POOLED_REASONING_FIELDS {
+        let sums: Option<Vec<u64>> = rows.iter().map(|r| r[name].as_u64()).collect();
+        if let Some(v) = sums {
+            out[name] = json!(v.iter().sum::<u64>());
+        }
+    }
+    let attached: Option<Vec<u64>> = rows
+        .iter()
+        .map(|r| r["thinking_budget"]["attached_calls"].as_u64())
+        .collect();
+    if let Some(v) = attached {
+        let value = rows
+            .iter()
+            .filter_map(|r| r["thinking_budget"]["value"].as_u64())
+            .max();
+        out["thinking_budget"] = json!({
+            "value": value,
+            "attached_calls": v.iter().sum::<u64>(),
+        });
     }
     out["discard_rate"] = json!(ratio(&out["discarded"], &out["calls"]).unwrap_or(0.0));
     for name in ["config", "date", "memory_model", "memory_model_fp"] {
