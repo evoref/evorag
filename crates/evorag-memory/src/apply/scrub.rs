@@ -275,6 +275,12 @@ pub fn scan_raw_ledger(key: &ForgetKey, directives: &DirectiveSet, ledger: &Enve
     if !deletes_unscrubbable(directives) {
         return RawLedger::Keep;
     }
+    // 見出しの台帳は、送った行の値の鍵と照合の鍵 (`inputs` の `lines` の `vks`) が忘れるの `vks` に当たれば消す
+    // (entity と属性は問わない、04 §5.7 の「見出しの台帳と忘れる」)。鍵は 16 進の文字列で、生の走査はハッシュの形の
+    // 文字列を外すので、ここで直に比べる。
+    if title_lines_hit(directives, ledger) {
+        return RawLedger::Delete;
+    }
     let Ok(LedgerStrings(strings)) = ledger.body_as::<LedgerStrings>() else {
         return RawLedger::Delete;
     };
@@ -284,6 +290,48 @@ pub fn scan_raw_ledger(key: &ForgetKey, directives: &DirectiveSet, ledger: &Enve
     } else {
         RawLedger::Keep
     }
+}
+
+#[derive(serde::Deserialize)]
+struct TitleLineVks {
+    #[serde(default)]
+    vks: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct TitleInputsVks {
+    #[serde(default)]
+    lines: Vec<TitleLineVks>,
+}
+
+#[derive(serde::Deserialize)]
+struct TitleVks {
+    call: String,
+    #[serde(default)]
+    inputs: Option<TitleInputsVks>,
+}
+
+/// 見出しの台帳 (`call` が `topic_title`) の `inputs` の `lines` の `vks` のどれかが、印を解いていない忘れるの指示の
+/// `vks` に当たるか (04 §5.7 の「見出しの台帳と忘れる」)。見出しの台帳でない・読めない台帳は偽 (生の走査に任せる)。
+fn title_lines_hit(directives: &DirectiveSet, ledger: &Envelope) -> bool {
+    let Ok(TitleVks {
+        call,
+        inputs: Some(inputs),
+    }) = ledger.body_as::<TitleVks>()
+    else {
+        return false;
+    };
+    if call != crate::ledger::CALL_TOPIC_TITLE {
+        return false;
+    }
+    let keys: BTreeSet<ValueKey> = inputs
+        .lines
+        .iter()
+        .flat_map(|l| l.vks.iter())
+        .filter_map(|h| ValueKey::from_hex(h))
+        .collect();
+    !keys.is_empty()
+        && deleting_forgets(directives).any(|f| f.vks().iter().any(|k| keys.contains(k)))
 }
 
 /// `v` がこの版より新しいが型として読める区切りの呼び出しの台帳 (`ledger` は封筒、`body` はその本体を型として読んだ

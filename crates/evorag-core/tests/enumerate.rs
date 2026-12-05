@@ -517,13 +517,15 @@ async fn four_events_in_three_sessions_are_listed_by_date() {
     assert!(!e.listed.contains(&shop));
     assert_eq!((e.packed, e.omitted), (4, 0), "{e:?}");
     assert_eq!(e.threshold_version, Some(1));
-    assert!(
-        e.pool >= 4 && e.from.link == 0 && e.from.topic == 0,
+    assert!(e.pool >= 4, "{e:?}");
+    // 決定論のつながりと話題の群 (2. の 4・5、M6.5) の分も由来ごとに数える。
+    assert_eq!(
+        e.pool,
+        e.from.index + e.from.date + e.from.entity + e.from.link + e.from.topic,
         "{e:?}"
     );
-    assert_eq!(e.pool, e.from.index + e.from.date + e.from.entity);
     assert!(e.reranked.windows(2).all(|w| w[0].score >= w[1].score));
-    assert_eq!(obs.versions.get("enumerate").map(String::as_str), Some("1"));
+    assert_eq!(obs.versions.get("enumerate").map(String::as_str), Some("2"));
     assert!(
         !obs.degraded
             .iter()
@@ -752,4 +754,117 @@ async fn the_date_lookup_gathers_units_in_the_range() {
     assert_eq!(e.reranked.iter().map(|r| r.id).collect::<Vec<_>>(), [march]);
     assert!(e.listed.is_empty());
     assert_eq!(decision, Some(evorag_memory::RecallDecision::Abstain));
+}
+
+/// 決定論のつながり (05 §3.9 の 2 の 4): 単位の索引に当たった単位と同じ区切りに根拠を持つ単位は、日付の範囲の外でも
+/// `link` の由来で集まり、リランクに回る。`memory.organize` は既定で入っている。
+///
+/// verifies: 05 §3.9 (2 の 4 の決定論のつながり、13 の M6.5 の作りの細目), 04 §5.7 (決定論のつながり)
+#[tokio::test(flavor = "multi_thread")]
+async fn units_in_the_same_segment_join_as_links() {
+    let dir = TempDir::new("enumerate-links");
+    let (core, mut rx, _llm, _) = seeded(dir.path(), Some(true), 1).await;
+    let bicycle = unit_of(&core, MOVIES[1].2).0;
+    let lighthouse = unit_of(&core, MOVIES[0].2).0;
+    new_session(&core, &mut rx).await;
+    let obs = ask(&core, &mut rx, "2026年2月に赤い自転車は何回？").await;
+    core.shutdown().await;
+
+    let e = obs.enumerate.clone().expect("enumerate");
+    assert!(e.from.link >= 1, "{e:?}");
+    assert_eq!(
+        e.pool,
+        e.from.index + e.from.date + e.from.entity + e.from.link + e.from.topic,
+        "{e:?}"
+    );
+    let reranked: Vec<Id> = e.reranked.iter().map(|r| r.id).collect();
+    assert!(reranked.contains(&bicycle), "{e:?}");
+    assert!(
+        reranked.contains(&lighthouse),
+        "the unit of the same segment is a link: {e:?}"
+    );
+}
+
+/// 埋め込みのモデル (本文から決定的に作る 8 次元のベクトル)。話題の群を作るときだけ繋ぐ。
+fn embedder() -> Arc<ReplayClient> {
+    Arc::new(
+        ReplayClient::from_json(
+            r#"{
+              "props": {"build_info": "b1-test", "model_path": "/m/emb.gguf", "total_slots": 4,
+                        "default_generation_settings": {"n_ctx": 8192}},
+              "models": {"data": [{"id": "emb", "meta": {"n_params": 5, "size": 3, "n_vocab": 7}}]},
+              "embed": {"dim": 8}
+            }"#,
+        )
+        .expect("a cassette"),
+    )
+}
+
+/// 話題の群 (05 §3.9 の 2 の 5): 単位の索引に当たった単位の群の単位は、日付の範囲の外で、entity も区切りも違っても
+/// `topic` の由来で集まり、リランクに回る。群は埋め込みのモデルを繋いだ起動で作り、問いは埋め込みを繋がない起動で
+/// 送る (単位の索引のベクトルの並びで、すべての単位が 1. に入らないようにする)。
+///
+/// verifies: 05 §3.9 (2 の 5 の話題の群、13 の M6.5 の作りの細目), 04 §5.7 (話題の群の作り方)
+#[tokio::test(flavor = "multi_thread")]
+async fn units_of_the_same_topic_join_as_topic_units() {
+    const HIKE: &str = "2026年10月12日に太郎と高尾山に登りました。";
+    const PHOTO: &str = "2026年9月5日に写真展に行きました。";
+    const LEAVES: &str = "2026年11月3日に太郎と紅葉狩りをしました。";
+    let ep = |s: u32, e: &str, v: &str, when: &str| {
+        format!(
+            r#"{{"s": {s}, "l": "episode", "e": "{e}", "a": "したこと", "v": "{v}", "m": "fact", "tn": "past", "old": "", "when": "{when}"}}"#
+        )
+    };
+    let dir = TempDir::new("enumerate-topics");
+    let root = dir.path().to_path_buf();
+    {
+        let seed = Seed::open(&root, NOW - 90 * MIN, 1);
+        seed.ready(Some(true));
+        let a = seed.session("山と写真");
+        seed.pair(a, HIKE, "いいですね。");
+        seed.pair(a, PHOTO, "素敵ですね。");
+        seed.clock.advance(20 * MIN);
+        let b = seed.session("紅葉");
+        seed.pair(b, LEAVES, "きれいでしたか。");
+    }
+    let llm = chat(&[
+        units_only(&[
+            ep(1, "太郎", "高尾山", "2026年10月12日"),
+            ep(2, "self", "写真展", "2026年9月5日"),
+        ]),
+        units_only(&[ep(1, "太郎", "紅葉狩り", "2026年11月3日")]),
+    ]);
+    let mut cfg = config(&root, NOW, true);
+    cfg.embed = Some(embedder() as Arc<dyn LlmClient>);
+    let (core, _rx, _) = Core::start(cfg, Arc::new(llm.clone()))
+        .await
+        .expect("start");
+    core.hold(true);
+    run_background(&core).await;
+    let topics = core.records(evorag_memory::KIND_TOPIC);
+    assert_eq!(topics.len(), 1, "one topic over the two sessions");
+    let leaves = unit_of(&core, "紅葉狩り").0;
+    let hike = unit_of(&core, "高尾山").0;
+    let photo = unit_of(&core, "写真展").0;
+    core.shutdown().await;
+
+    let (core, mut rx) = start(&root, NOW + MIN, &chat(&[out("1 回です")]), true).await;
+    new_session(&core, &mut rx).await;
+    let obs = ask(&core, &mut rx, "2026年11月に紅葉狩りは何回？").await;
+    core.shutdown().await;
+
+    let e = obs.enumerate.clone().expect("enumerate");
+    assert!(e.from.topic >= 1, "{e:?}");
+    assert_eq!(
+        e.pool,
+        e.from.index + e.from.date + e.from.entity + e.from.link + e.from.topic,
+        "{e:?}"
+    );
+    let reranked: Vec<Id> = e.reranked.iter().map(|r| r.id).collect();
+    assert!(reranked.contains(&leaves), "{e:?}");
+    assert!(reranked.contains(&hike), "the same entity is a link: {e:?}");
+    assert!(
+        reranked.contains(&photo),
+        "the unit of the same topic joins: {e:?}"
+    );
 }

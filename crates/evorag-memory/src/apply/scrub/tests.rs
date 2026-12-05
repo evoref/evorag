@@ -958,3 +958,37 @@ fn scrubbing_is_idempotent_incremental_path_independent_and_leaves_no_value() {
         );
     }
 }
+
+/// 見出しの台帳は、送った行の値の鍵が忘れるの `vks` に当たれば、見出しの語に値が無くても消す。印を解いた指示は
+/// 当てない。
+///
+/// verifies: 04 §5.7 (見出しの台帳と忘れる)
+#[test]
+fn title_ledgers_whose_lines_hold_a_forgotten_value_are_deleted() {
+    let hit = crate::ValueKeys::of(&K, "鳴瀬台").to_hex();
+    let other = crate::ValueKeys::of(&K, "柴犬").to_hex();
+    let env = |vks: &[String]| {
+        let mut e = Envelope::new(
+            id(51),
+            "proposal",
+            1,
+            evorag_types::Timestamp::from_millis(0),
+            "test",
+        );
+        e.set_body(&serde_json::json!({
+            "call": "topic_title",
+            "topic": "0193a8c2-7f10-7000-8032-000000003232",
+            "inputs": {"lines": [{"unit": "0193a8c2-7f10-7000-8032-000000003233", "vks": vks}], "render": 1},
+            "output": {"title": "散歩の話", "picks": []},
+        }))
+        .expect("body");
+        e
+    };
+    let s = set(vec![(10, forget("鳴瀬台", &[]))]);
+    assert_eq!(scan_raw_ledger(&K, &s, &env(&hit)), RawLedger::Delete);
+    assert_eq!(scan_raw_ledger(&K, &s, &env(&other)), RawLedger::Keep);
+    let mut unblocked = DirectiveBody::new(DirectiveOp::Unblock);
+    unblocked.target = Some(id(10));
+    let s = set(vec![(10, forget("鳴瀬台", &[])), (11, unblocked)]);
+    assert_eq!(scan_raw_ledger(&K, &s, &env(&hit)), RawLedger::Keep);
+}

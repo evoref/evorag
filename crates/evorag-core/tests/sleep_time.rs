@@ -140,6 +140,7 @@ fn sleep(idle_ms: u64, on_battery: OnBattery) -> SleepConfig {
         enabled: true,
         idle: Duration::from_millis(idle_ms),
         on_battery,
+        ..SleepConfig::default()
     }
 }
 

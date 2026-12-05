@@ -562,6 +562,7 @@ pub fn delete_session(
         ops.push(WriteOp::DeleteLinksOf(turn));
     }
     ops.extend(segment_and_ledger_deletes(tx, session.id, &turns)?);
+    ops.extend(organize_deletes(tx, session.id, &turns)?);
     ops.push(WriteOp::DeleteLookup {
         kind: KIND_SESSION.into(),
         field: LOOKUP_UPDATED_AT.into(),
@@ -573,6 +574,38 @@ pub fn delete_session(
         id: session.id,
     });
     ops.push(WriteOp::DeleteLinksOf(session.id));
+    Ok(ops)
+}
+
+/// セッションの削除で消す整理の記録 (04 §7.2 の「v0.6 の置き場所の当て方」のセッションの削除、§5.7): そのセッション
+/// の単位 (削除の前の単位の根拠 (副索引 `src`) で決める) か区切りを持つ話題の群と、`inputs` の `lines` の単位がその
+/// セッションに根拠を持つ見出しの台帳。
+fn organize_deletes(
+    tx: &evorag_store::ReadTxn<'_>,
+    session: Id,
+    turns: &std::collections::BTreeSet<Id>,
+) -> Result<Vec<WriteOp>, crate::MemoryError> {
+    use evorag_store::key::Part;
+    use evorag_store::relations::LookupRange;
+    let mut units = std::collections::BTreeSet::new();
+    for &turn in turns {
+        for e in tx.lookup(
+            crate::unit::KIND_UNIT,
+            crate::unit::LOOKUP_UNIT_SRC,
+            &LookupRange::Eq(Part::Id(turn)),
+            false,
+            None,
+        )? {
+            units.insert(e.id);
+        }
+    }
+    let segments: std::collections::BTreeSet<Id> = tx
+        .links_to(session, crate::segment::REL_SEGMENT_SESSION)?
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+    let mut ops = crate::topic::topic_deletes_for(tx, &units, &segments)?;
+    ops.extend(crate::topic::title_ledger_deletes_for(tx, &units)?);
     Ok(ops)
 }
 

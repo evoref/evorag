@@ -760,6 +760,7 @@ async fn the_foreground_sleep_ends_with_zero_when_only_given_up_segments_are_lef
                 enabled: false,
                 idle: Duration::from_secs(3_600),
                 on_battery: evorag_core::OnBattery::Normal,
+                ..evorag_core::SleepConfig::default()
             },
         ),
         Arc::new(llm.clone()),

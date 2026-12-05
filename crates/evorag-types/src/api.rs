@@ -60,6 +60,10 @@ pub enum Command {
     ShowUnitHistory { group: UnitGroupKey },
     /// 忘れた単位の一覧を照会する (`/memory forgotten`)。答えは [`Event::ForgottenUnitsInfo`]。
     ShowForgottenUnits,
+    /// 話題の群を開く (`/memory topic`、07 §3、v0.6)。答えは [`Event::TopicInfo`]。
+    ShowTopic { topic: Id },
+    /// 時系列を照会する (`/memory timeline`、07 §3、v0.6)。答えは [`Event::TimelineInfo`]。
+    ShowTimeline { scope: TimelineScope },
     /// 値の行を private にする (`/private`、04 §7.5)。画面が確認した後に送る。
     SetUnitPrivate {
         target: UnitRef,
@@ -623,6 +627,105 @@ pub struct UnitList {
     /// 作った根で、取り込みの後の導出を済ませたときだけ数える。ほかは 0)。利用者が `/private` で private にし直す
     /// ための知らせ。
     pub unmatched_imported_privates: usize,
+    /// 予定・最近の話題・目次 (07 §3 の「目次と予定と最近の話題」、v0.6 の根だけ。ほかは `None`)。
+    pub outline: Option<MemoryOutline>,
+}
+
+// ---- 記憶の整理の表示 (04 §5.7、07 §3。08 の M6.5) ----
+
+/// 話題の群の目次の 1 行 (07 §3 の「目次」)。値と本文は持たない (見出しは LLM の選んだ短い名前で、関門と導出の
+/// 時点のふるいを通したもの)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicEntry {
+    /// 群の ID (`/memory topic` と `/memory timeline` の `T` の番号が指す)。
+    pub id: Id,
+    /// 見出し。無い・ふるいで落ちた・`memory.topic_titles = false` のときは `None` (「(見出しなし)」と核で示す)。
+    pub title: Option<String>,
+    /// 群の核の最初の単位の entity と属性 (見出しが無いときに示す)。読めなければ `None`。
+    pub core: Option<(UnitSubject, UnitAspect)>,
+    /// 群の期間 (`YYYY-MM-DD`。日付のある単位が無ければ `None`)。
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// 群の単位の数 (今あり private でないもの) と、セッションの数。
+    pub units: usize,
+    pub sessions: usize,
+}
+
+/// 目次と最近の話題 (07 §3)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutlineTopics {
+    /// 整理を切っている (`memory.organize = false`)。1 行で示す。
+    Off,
+    /// 目次 (最後の活動の新しい順、`T1` から) と、そのうち最近の話題の位置 (新しい順、5 件まで)。
+    Listed {
+        topics: Vec<TopicEntry>,
+        recent: Vec<usize>,
+    },
+}
+
+/// `/memory` の頭の予定・最近の話題・目次 (07 §3、v0.6)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryOutline {
+    /// 予定 (private でない、時制が予定の単位のうち、日付が今日以降か日付の無いもの。日付の順で日付なしは後ろ、
+    /// 10 件まで)。単位の一覧の行を参照で指す (同じ単位には同じ `F` の番号を振る)。
+    pub schedule: Vec<UnitRef>,
+    /// 予定のうち示さなかった件数。
+    pub schedule_more: usize,
+    pub topics: OutlineTopics,
+}
+
+/// 時系列と話題の群の窓の、単位の 1 行 (07 §3。単位の一覧と同じ行の形)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitLine {
+    pub key: UnitRef,
+    pub value: String,
+    pub when: Option<UnitDate>,
+    pub private: bool,
+    /// `/memory pin` の印 (04 §5.8)。
+    pub pinned: bool,
+    /// `world` の `Superseded` の単位の終わり (単位の `state_at`)。
+    pub ended_at: Option<Timestamp>,
+    /// 根拠のセッションの題名 (残っているもの、根拠の順に重ねずに)。
+    pub sessions: Vec<String>,
+}
+
+/// 開いた話題の群 (`/memory topic`、07 §3): 見出しの LLM が選んだ代表の単位を先に、残りを日付の順に。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicView {
+    pub entry: TopicEntry,
+    pub picks: Vec<UnitLine>,
+    pub rest: Vec<UnitLine>,
+}
+
+/// 時系列の絞り (`/memory timeline [<entity> | <T番号>]`)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimelineScope {
+    All,
+    /// 打った entity の名前 (単位の一覧に出る表記。コアが正規化して比べる)。
+    Entity(String),
+    /// 話題の群の ID (目次の `T` の番号)。
+    Topic(Id),
+}
+
+/// 時系列の答え (`/memory timeline`、07 §3)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Timeline {
+    /// 日付の古い順の行と、日付が無くて並べなかった単位の数、上限 (200 件) を超えて示さなかった数。
+    Rows {
+        rows: Vec<UnitLine>,
+        undated: usize,
+        more: usize,
+    },
+    /// 合う entity が 2 つ以上ある (候補を示して選ばせる)。
+    Candidates(Vec<UnitSubject>),
+    /// 合う entity が無い。
+    NoEntity,
+    /// 群が無い (作り直しで変わった。目次を出し直す)。
+    NoTopic,
+    /// 整理を切っているので、`T` の番号で絞れない。
+    OrganizeOff,
+    /// 単位を読めない (`memory.forget_key` が使えないなど)。
+    Unavailable,
 }
 
 /// 置き換えの履歴の 1 件 (`/memory history`)。
@@ -1108,6 +1211,17 @@ pub enum Event {
     UnitHistoryInfo { history: UnitHistory },
     /// 忘れた単位の一覧 (`ShowForgottenUnits` の答え)。
     ForgottenUnitsInfo { items: Vec<ForgottenUnit> },
+    /// 話題の群 (`ShowTopic` の答え)。群が無くなっていれば `topic` は `None`。`list` は同じ読み取りで作った単位の
+    /// 一覧 (行の `F` の番号は、この一覧に結び付く、07 §3)。
+    TopicInfo {
+        topic: Option<TopicView>,
+        list: Option<UnitList>,
+    },
+    /// 時系列 (`ShowTimeline` の答え)。`list` は [`Event::TopicInfo`] と同じ。
+    TimelineInfo {
+        timeline: Timeline,
+        list: Option<UnitList>,
+    },
     /// 単位への操作をした。`list` は操作の後の一覧 (前の番号は使えなくなる)。`slow_next_turn` は、次の応答の前に
     /// プロファイルを作り直すので、始まるまで少し長くかかるか (04 §5.4)。
     UnitsUpdated {

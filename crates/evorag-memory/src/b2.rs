@@ -16,6 +16,7 @@ mod request;
 
 pub use assemble::{AssembleError, LedgerMeta, Outcome, failed_ledger, ledger_body};
 pub use output::{InvalidReason, Parsed, Reading, SectionTally, StreamEnd, Tally, read_output};
+pub(crate) use prompt::defang;
 pub use request::{
     BUDGET_MARGIN, Call, CallerInputs, Candidate, CountMismatch, Counting, Input, InputError,
     Layout, Pair, Plan, Request, Text, fits, fits_with, user_budget,

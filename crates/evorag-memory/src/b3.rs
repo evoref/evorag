@@ -121,6 +121,18 @@ pub enum Reason {
     Forgotten,
 }
 
+/// 話題の見出しの関門 (04 §5.7 の「関門」): 関門 6 と関門 6a (機微) を当てる。
+///
+/// # Errors
+/// 最初に外れた理由を返す。
+pub fn check_title(rules: &Rules<'_>, title: &str) -> Result<(), Reason> {
+    text::check_text(rules, title)?;
+    if sensitive::is_sensitive(rules, title) {
+        return Err(Reason::Sensitive);
+    }
+    Ok(())
+}
+
 impl Reason {
     /// すべての理由 (当てる順)。
     pub const ALL: [Self; 20] = [

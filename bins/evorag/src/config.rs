@@ -594,6 +594,22 @@ pub fn parse(text: &str) -> Result<Loaded, String> {
                 line_of(text, "on_battery")
             ));
         }
+        for k in [ORGANIZE, TOPIC_TITLES] {
+            if m.get(k).is_some_and(|v| !v.is_bool()) {
+                return Err(format!(
+                    "line {}: memory.{k} must be true or false",
+                    line_of(text, k)
+                ));
+            }
+        }
+        if m.get(LONG_IDLE_SECONDS)
+            .is_some_and(|v| v.as_integer().is_none_or(|n| !(1..=86_400).contains(&n)))
+        {
+            return Err(format!(
+                "line {}: memory.{LONG_IDLE_SECONDS} must be an integer from 1 to 86400",
+                line_of(text, LONG_IDLE_SECONDS)
+            ));
+        }
         let max = i64::from(evorag_core::probe::MAX_REASONING_BUDGET);
         if m.get(REASONING_BUDGET)
             .is_some_and(|v| v.as_integer().is_none_or(|n| !(0..=max).contains(&n)))
@@ -610,6 +626,9 @@ pub fn parse(text: &str) -> Result<Loaded, String> {
                 "idle_seconds",
                 "on_battery",
                 REASONING_BUDGET,
+                ORGANIZE,
+                TOPIC_TITLES,
+                LONG_IDLE_SECONDS,
             ]
             .contains(&k.as_str())
         }) {
@@ -640,6 +659,10 @@ pub fn parse(text: &str) -> Result<Loaded, String> {
 const TRUSTED_KEYS: &str = "trusted_keys";
 /// `memory.reasoning_budget` のキー (v0.6、07 §4.2)。
 const REASONING_BUDGET: &str = "reasoning_budget";
+/// `memory.organize`・`memory.topic_titles`・`memory.long_idle_seconds` のキー (v0.6、07 §4.2)。
+const ORGANIZE: &str = "organize";
+const TOPIC_TITLES: &str = "topic_titles";
+const LONG_IDLE_SECONDS: &str = "long_idle_seconds";
 /// 役割の表 (`llm.embed`・`llm.rerank`・`llm.memory`) の接続のキー (06 §2)。
 const ROLE_KEYS: [&str; 4] = ["url", "model", "api_key", "api_key_env"];
 /// `llm.memory` の要求に足す JSON のキー (07 §4.2)。
@@ -715,6 +738,16 @@ impl Config {
                 .and_then(toml::Value::as_str)
                 .and_then(evorag_core::OnBattery::parse)
                 .unwrap_or(d.on_battery),
+            organize: get(ORGANIZE)
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(d.organize),
+            topic_titles: get(TOPIC_TITLES)
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(d.topic_titles),
+            long_idle: get(LONG_IDLE_SECONDS)
+                .and_then(toml::Value::as_integer)
+                .and_then(|n| u64::try_from(n).ok())
+                .map_or(d.long_idle, std::time::Duration::from_secs),
         }
     }
 
@@ -1009,6 +1042,42 @@ enabled = true
     /// `memory.reasoning_budget` (v0.6、07 §4.2): 書かなければ 2,048。0〜16,384 の整数で、範囲外と整数でない値は
     /// 設定の誤り。知らないキーとして警告しない。
     ///
+    /// verifies: 07 §4.2 (`memory.organize`・`memory.topic_titles`・`memory.long_idle_seconds` の既定と型)
+    #[test]
+    fn the_organize_switches_are_read_and_checked() {
+        let d = parse("").unwrap().config.sleep();
+        assert!(d.organize && d.topic_titles);
+        assert_eq!(d.long_idle, std::time::Duration::from_secs(600));
+        let c = parse(
+            "[memory]
+organize = false
+topic_titles = false
+long_idle_seconds = 900
+",
+        )
+        .unwrap();
+        let s = c.config.sleep();
+        assert!(!s.organize && !s.topic_titles);
+        assert_eq!(s.long_idle, std::time::Duration::from_secs(900));
+        assert!(c.ignored.is_empty(), "{:?}", c.ignored);
+        assert!(
+            parse(
+                "[memory]
+organize = 1
+"
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                "[memory]
+long_idle_seconds = 0
+"
+            )
+            .is_err()
+        );
+    }
+
     /// verifies: 07 §4.2 (`memory.reasoning_budget` の既定と範囲)
     #[test]
     fn the_reasoning_budget_is_read_and_checked() {

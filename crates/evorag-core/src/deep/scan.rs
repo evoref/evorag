@@ -477,9 +477,13 @@ fn index(copy: &RootCopy, r: &ReadTxn<'_>, stale: &BTreeSet<Id>) -> Result<Lefto
         };
     let snap = idx.snapshot();
     let mut out = Leftovers::default();
-    let kinds: [(&str, HashSet<Id>); 2] = [
+    let kinds: [(&str, HashSet<Id>); 3] = [
         (KIND_SEGMENT, snap.ids_where(crate::recall::is_segment_key)),
         (KIND_UNIT, snap.ids_where(crate::recall::is_unit_key)),
+        (
+            evorag_memory::KIND_TOPIC,
+            snap.ids_where(crate::recall::is_title_key),
+        ),
     ];
     for (kind, ids) in &kinds {
         for id in ids {

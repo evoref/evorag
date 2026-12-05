@@ -166,7 +166,7 @@ fn is_break(c: char) -> bool {
 
 /// 枠に入れる信頼しない文字列の文字を替える: NFKC で `[` を含む文字を `〔` に、`]` を含む文字を `〕` にする
 /// (`〔`・`〕` は NFKC で変わらない)。枠の印も `[番号]` の文の偽装も作れなくなる (04 §5.2.1 の「細目」)。
-fn defang(c: char) -> char {
+pub(crate) fn defang(c: char) -> char {
     if c.is_ascii() {
         return match c {
             '[' => '〔',

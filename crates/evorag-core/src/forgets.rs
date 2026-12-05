@@ -276,9 +276,15 @@ async fn recheck_locked(inner: &Arc<Inner>) -> Outcome {
             let forgets = evorag_memory::latest_forget(&r)
                 .map_err(|e| e.to_string())?
                 .is_some();
-            replay_forgets(&r, &env)
-                .map(|replay| (replay, forgets))
-                .map_err(|e| e.to_string())
+            let mut replay = replay_forgets(&r, &env).map_err(|e| e.to_string())?;
+            // 消す見出しの台帳の群も消す (見出しの鍵を索引からすぐに除く、04 §5.7 の作りの細目 (M6.5))。
+            let titled = evorag_memory::topic_deletes_for_titles(&r, &replay.ops)
+                .map_err(|e| e.to_string())?;
+            if !titled.is_empty() {
+                replay.deleted.extend(evorag_memory::deleted_ids(&titled));
+                replay.ops.extend(titled);
+            }
+            Ok::<_, String>((replay, forgets))
         })
         .await
         .map_err(|e| e.to_string())

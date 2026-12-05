@@ -78,21 +78,30 @@ pub struct SleepConfig {
     pub enabled: bool,
     pub idle: Duration,
     pub on_battery: OnBattery,
+    /// 設定 `memory.organize` (記憶の整理、04 §5.7、07 §4.2、v0.6)。
+    pub organize: bool,
+    /// 設定 `memory.topic_titles` (話題の見出しの呼び出し、04 §5.7、v0.6)。`organize` が偽なら効かない。
+    pub topic_titles: bool,
+    /// 設定 `memory.long_idle_seconds` (長い待機の階層を始める入力の無い時間、04 §4、v0.6)。
+    pub long_idle: Duration,
 }
 
 impl Default for SleepConfig {
-    /// 仕様の既定 (動かす、60 秒、`reduce`)。
+    /// 仕様の既定 (動かす、60 秒、`reduce`、整理と見出しを動かす、長い待機は 600 秒)。
     fn default() -> Self {
         Self {
             enabled: true,
             idle: Duration::from_secs(60),
             on_battery: OnBattery::Reduce,
+            organize: true,
+            topic_titles: true,
+            long_idle: Duration::from_secs(600),
         }
     }
 }
 
 impl SleepConfig {
-    /// 試験のため: 操作が無ければすぐに動かす。
+    /// 試験のため: 操作が無ければすぐに動かす (長い待機の階層は既定の 600 秒のまま。試験が明示して縮める)。
     pub fn immediate() -> Self {
         Self {
             idle: Duration::ZERO,
@@ -134,6 +143,13 @@ pub(crate) enum Step {
     UnitKeys,
     /// 単位の索引を今の単位に合わせる (05 §2.5、v0.6 の根)。単位の鍵の後に置く。
     UnitIndex,
+    /// 話題の群を作り直す (04 §4 の短い待機の手順 4a・§5.7、v0.6 の根)。単位の索引の後に置く (埋め込み・区切りの
+    /// 鍵・単位の索引が揃ってから)。LLM を使わない。
+    Organize,
+    /// 話題の見出しを呼ぶ (04 §4 の長い待機の手順 2・§5.7、v0.6 の根)。短い待機の手順をすべて終え、無操作が
+    /// `memory.long_idle_seconds` を超え、AC 電源のときだけ動かす (前景の実行では条件を見ない)。利用者が操作したら、
+    /// この手順は自分で要求を止める (`ledgers/titles.rs`)。
+    Titles,
     /// 導き終えた後にプロファイルを作り直し、変わっていて差し替えの時機が来ていれば次のターンの分を先に処理させる
     /// (04 §4 の手順 6・§5.4、v0.5 の根)。区切りの鍵の後に置く。LLM の要求は `/tokenize` だけ。
     Profile,
@@ -141,7 +157,7 @@ pub(crate) enum Step {
 
 impl Step {
     /// すべての手順。
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 14] = [
         Self::Probe,
         Self::Calibrate,
         Self::Embed,
@@ -153,7 +169,9 @@ impl Step {
         Self::SegmentKeys,
         Self::UnitKeys,
         Self::UnitIndex,
+        Self::Organize,
         Self::Profile,
+        Self::Titles,
     ];
 
     /// [`Self::ALL`] での位置 (手順を足したときに `ALL` へ入れ忘れないよう、試験が突き合わせる)。
@@ -171,7 +189,9 @@ impl Step {
             Self::SegmentKeys => 8,
             Self::UnitKeys => 9,
             Self::UnitIndex => 10,
-            Self::Profile => 11,
+            Self::Organize => 11,
+            Self::Profile => 12,
+            Self::Titles => 13,
         }
     }
 }
@@ -240,8 +260,14 @@ fn next_sleep(inner: &Inner, skip: &HashMap<Step, Instant>) -> Option<Step> {
     if !waiting(Step::UnitIndex) && crate::ledgers::unit_index::needed(inner) {
         return Some(Step::UnitIndex);
     }
+    if !waiting(Step::Organize) && crate::organize::step_needed(inner) {
+        return Some(Step::Organize);
+    }
     if !waiting(Step::Profile) && crate::profile::needed(inner) {
         return Some(Step::Profile);
+    }
+    if !waiting(Step::Titles) && crate::ledgers::titles::needed(inner) && long_idle_ready(inner) {
+        return Some(Step::Titles);
     }
     if !waiting(Step::Cleanup)
         && inner.startup_done.load(Ordering::SeqCst)
@@ -256,6 +282,18 @@ fn next_sleep(inner: &Inner, skip: &HashMap<Step, Instant>) -> Option<Step> {
         return Some(Step::Backup);
     }
     None
+}
+
+/// 長い待機の手順を動かせるか (04 §4 の「長い待機の段取り」のきっかけ): 短い待機の手順が残っておらず、無操作が
+/// `memory.long_idle_seconds` を超え、AC 電源で動いている (電池・分からないときは始めない)。前景の実行
+/// (`evorag sleep`) では、電源と無操作の時間を見ない。
+fn long_idle_ready(inner: &Inner) -> bool {
+    let short_done = needed_steps(inner).into_iter().all(|s| s == Step::Titles);
+    if !short_done {
+        return false;
+    }
+    inner.foreground.running.load(Ordering::SeqCst)
+        || ((inner.probe.power)() == Power::Ac && inner.activity.since() >= inner.sleep.long_idle)
 }
 
 /// 次に動かす手順。動かせないときは、その理由の状態。
@@ -357,7 +395,9 @@ fn needed_steps(inner: &Inner) -> Vec<Step> {
         (Step::SegmentKeys, crate::ledgers::keys::needed(inner)),
         (Step::UnitKeys, crate::ledgers::unit_keys::needed(inner)),
         (Step::UnitIndex, crate::ledgers::unit_index::needed(inner)),
+        (Step::Organize, crate::organize::step_needed(inner)),
         (Step::Profile, crate::profile::needed(inner)),
+        (Step::Titles, crate::ledgers::titles::needed(inner)),
     ]
     .into_iter()
     .filter(|(_, needed)| *needed)
@@ -561,9 +601,10 @@ fn step_name(step: Step) -> SleepStep {
         Step::Calibrate => SleepStep::Calibrate,
         Step::Forget => SleepStep::Forget,
         Step::Embed => SleepStep::Embed,
-        Step::Ledgers => SleepStep::Ledgers,
+        // 見出しは台帳を書く LLM の呼び出しなので、台帳の手順として示す (作りの細目 (M6.5)、07 §5)。
+        Step::Ledgers | Step::Titles => SleepStep::Ledgers,
         Step::Derive => SleepStep::Derive,
-        Step::SegmentKeys | Step::UnitKeys | Step::UnitIndex => SleepStep::Index,
+        Step::SegmentKeys | Step::UnitKeys | Step::UnitIndex | Step::Organize => SleepStep::Index,
         Step::Profile => SleepStep::Profile,
         Step::Cleanup => SleepStep::Cleanup,
         Step::Backup => SleepStep::Backup,
@@ -785,6 +826,13 @@ async fn foreground(inner: &Arc<Inner>) -> SleepSummary {
 /// (埋め込みは 1 件でも足せたか飛ばしたか。ほかの手順は「進まなかった」として、まだ要れば待たせる)。区切りの呼び出しが
 /// 応答のスロットの処理中で呼ばずに終えたら [`Ran::SlotBusy`]。
 async fn run_step(inner: &Arc<Inner>, step: Step, generation: u64) -> Option<Ran> {
+    if step == Step::Titles {
+        // 流れている要求を手順が自分で止める (`ledgers/titles.rs`)。
+        inner.working.store(true, Ordering::SeqCst);
+        let done = crate::ledgers::titles::run(inner, generation).await;
+        inner.working.store(false, Ordering::SeqCst);
+        return done;
+    }
     if matches!(step, Step::Ledgers | Step::Derive) {
         // 落とすと止めたところまでを書けない (台帳) か、関門の結果の覚えを失う (導出) ので、手順が自分で操作を
         // 見て止める (04 §5.2.1 の「止められたとき」、04 §4 の「譲る」)。世代は、手順が待つ準備をした後に確かめる。
@@ -825,10 +873,11 @@ async fn run_step(inner: &Arc<Inner>, step: Step, generation: u64) -> Option<Ran
                 crate::forgets::recheck(inner).await;
                 false
             }
-            Step::Ledgers | Step::Derive => false,
+            Step::Ledgers | Step::Derive | Step::Titles => false,
             Step::SegmentKeys => crate::ledgers::keys::sync(inner).await,
             Step::UnitKeys => crate::ledgers::unit_keys::sync(inner).await,
             Step::UnitIndex => crate::ledgers::unit_index::sync(inner).await,
+            Step::Organize => crate::organize::run_step(inner).await,
             Step::Profile => crate::profile::run(inner).await,
             Step::Backup => {
                 // ファイルの写しは落とせないので、待つ (LLM の要求は出さない)。
@@ -842,6 +891,12 @@ async fn run_step(inner: &Arc<Inner>, step: Step, generation: u64) -> Option<Ran
         progressed = work => Some(Ran::Finished(progressed)),
         () = touched => None,
     };
+    // 埋め込み・区切りの鍵・単位の索引が進んだら、話題の群を確かめ直す (04 §5.7 の「作り直し」)。
+    if matches!(done, Some(Ran::Finished(true)))
+        && matches!(step, Step::Embed | Step::SegmentKeys | Step::UnitIndex)
+    {
+        crate::organize::touch(inner);
+    }
     inner.working.store(false, Ordering::SeqCst);
     done
 }

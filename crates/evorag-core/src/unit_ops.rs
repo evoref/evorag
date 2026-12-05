@@ -38,6 +38,10 @@ pub(crate) enum Query {
     Units,
     History(UnitGroupKey),
     Forgotten,
+    /// 話題の群を開く (`/memory topic`、v0.6)。
+    Topic(Id),
+    /// 時系列 (`/memory timeline`、v0.6)。
+    Timeline(evorag_types::api::TimelineScope),
 }
 
 /// 照会に答える (裏のスレッドで記録を読む)。
@@ -78,6 +82,14 @@ fn answer(inner: &Inner, q: Query) -> Option<Event> {
         }
         Query::Forgotten => Event::ForgottenUnitsInfo {
             items: forgotten(&r)?,
+        },
+        Query::Topic(id) => Event::TopicInfo {
+            topic: crate::organize::topic_view(inner, &r, id),
+            list: current_list(inner, &r),
+        },
+        Query::Timeline(scope) => Event::TimelineInfo {
+            timeline: crate::organize::timeline_view(inner, &r, &scope),
+            list: current_list(inner, &r),
         },
     })
 }
@@ -136,6 +148,7 @@ pub(crate) fn current_list(inner: &Inner, r: &ReadTxn<'_>) -> Option<UnitList> {
         pending_segments: pending_segments(r),
         old_root: old_root(r),
         unmatched_imported_privates: unmatched_imported_privates(inner, r),
+        outline: crate::organize::outline(inner, r),
     })
 }
 
@@ -574,7 +587,24 @@ fn plan(inner: &Inner, req: &OpRequest) -> Result<Planned, String> {
         }
         OpRequest::Unblock(_) => unreachable!("handled above"),
     };
-    directives(inner, bodies)
+    // private になる・外れる単位を持つ話題の群を消して作り直させる (04 §7.2 の「v0.6 の置き場所の当て方」)。読むとき
+    // にも、群の単位が今 private でないことを確かめる (04 §5.7 の「読むとき」)。
+    let touched: std::collections::BTreeSet<Id> = match req {
+        OpRequest::Private { target, .. }
+        | OpRequest::PrivateOff {
+            target: UnitRowRef::Value(target),
+            ..
+        } => std::iter::once(target.unit).collect(),
+        _ => std::collections::BTreeSet::new(),
+    };
+    let organize =
+        evorag_memory::topic_deletes_for(&r, &touched, &std::collections::BTreeSet::new())
+            .map_err(|e| e.to_string())?;
+    let mut planned = directives(inner, bodies)?;
+    if let Planned::Write(ops) = &mut planned {
+        ops.extend(organize);
+    }
+    Ok(planned)
 }
 
 /// 指示の本体を、1 つの依頼の書き込みにする。

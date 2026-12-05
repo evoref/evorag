@@ -63,7 +63,7 @@ impl<'a> Yield<'a> {
 }
 
 /// 1 回の要求の終わり方。
-enum Streamed {
+pub(super) enum Streamed {
     /// 生成を終えた (`length` なら上限で切れた)。
     Finished {
         text: String,
@@ -79,9 +79,9 @@ enum Streamed {
 
 /// 1 回の要求で届いた思考の数え (06 §6.1。思考の本文は読まずに捨てる: ためない・保存しない・ログに出さない)。
 #[derive(Debug, Clone, Copy, Default)]
-struct Thought {
+pub(super) struct Thought {
     /// 届いた思考の断片の数。
-    deltas: u32,
+    pub(super) deltas: u32,
     /// 最初の思考の断片が届いた時刻。
     started: Option<Instant>,
     /// 最初の思考の断片から最初の本文の断片 (本文が無ければ終わり) までの時間。
@@ -103,7 +103,7 @@ impl Thought {
         }
     }
 
-    fn ms(&self) -> u64 {
+    pub(super) fn ms(&self) -> u64 {
         self.took
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
     }
@@ -140,7 +140,7 @@ impl Failure {
 
 /// 要求を逐次表示で送り、終わるまで受け取る (締切は `limit`)。利用者が操作したら、ストリームを落として止める
 /// (06 §4)。思考の断片は数えて捨てる (06 §6.1)。
-async fn stream(
+pub(super) async fn stream(
     llm: &dyn LlmClient,
     req: ChatRequest,
     limit: Duration,
@@ -734,7 +734,7 @@ impl Calling<'_> {
 }
 
 /// 応答のスロット (0) が処理中か (06 §4)。`/slots` が使えなければ見ない。
-async fn response_slot_busy(llm: &dyn LlmClient) -> bool {
+pub(super) async fn response_slot_busy(llm: &dyn LlmClient) -> bool {
     llm.slots()
         .await
         .is_ok_and(|s| s.iter().any(|x| x.id == 0 && x.is_processing))

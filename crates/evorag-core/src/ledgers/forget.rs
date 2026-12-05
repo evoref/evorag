@@ -111,7 +111,31 @@ impl Ready {
         let (groups, _) = unit_diff(inner, &self.after.units, &self.old)?;
         ops.extend(groups.into_iter().flatten());
         ops.push(evorag_store::WriteOp::SetDeriveFingerprint(None));
-        Ok((ops, made.index_ids))
+        // 話題の群: 消える単位 (忘れる単位と影響するほかの単位、導き直して無くなる単位) を持つ群を消し、整理の指紋を
+        // 消す (04 §7.2 の「v0.6 の置き場所の当て方」)。見出しの台帳は `unit_forget_ops` の掃除できない台帳の走査が
+        // 消す (04 §5.7 の「見出しの台帳と忘れる」)。
+        let mut gone: std::collections::BTreeSet<Id> =
+            self.plan.forgotten.iter().copied().collect();
+        gone.extend(self.affected.iter().map(|u| u.id));
+        let kept: std::collections::HashSet<Id> = self.after.units.iter().map(|u| u.id).collect();
+        gone.extend(self.old.keys().filter(|id| !kept.contains(id)).copied());
+        ops.extend(
+            evorag_memory::topic_deletes_for(r, &gone, &std::collections::BTreeSet::new())
+                .map_err(|e| e.to_string())?,
+        );
+        // 消す見出しの台帳の群も消す (見出しの鍵を、消した群の ID として索引からすぐに除く。04 §5.7 の作りの細目)。
+        let titled = evorag_memory::topic_deletes_for_titles(r, &ops).map_err(|e| e.to_string())?;
+        ops.extend(titled);
+        let mut index_ids = made.index_ids;
+        for op in &ops {
+            if let evorag_store::WriteOp::Delete { kind, id } = op
+                && kind == evorag_memory::KIND_TOPIC
+                && !index_ids.contains(id)
+            {
+                index_ids.push(*id);
+            }
+        }
+        Ok((ops, index_ids))
     }
 }
 

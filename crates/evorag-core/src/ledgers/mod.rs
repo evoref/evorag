@@ -33,6 +33,8 @@ pub(crate) mod keys;
 pub(crate) mod report;
 mod save;
 mod snapshot;
+pub(crate) mod title_keys;
+pub(crate) mod titles;
 pub(crate) mod unit_index;
 pub(crate) mod unit_keys;
 

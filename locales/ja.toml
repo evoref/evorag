@@ -123,6 +123,8 @@ Enter 送信 / Shift+Enter・Alt+Enter 改行 / Esc 生成の中断 / Ctrl+E 外
 /memory accept F1    矛盾の値を今の値にする
 /memory history F1   その属性の置き換えの履歴 (H1…)。/memory revert H1 で今の値に戻す
 /memory forgotten    忘れた事実の一覧 (X1…)。/memory unblock X1 で再び覚えない印を解く
+/memory topic T1     目次 (T1…) の話題の群を開く
+/memory timeline [名前|T1]  日付の古い順の時系列 (entity か話題の群で絞れる)
 /private F1      事実を応答に添えないようにする (確認あり)。/private off F1 で解く
 /forget F1       事実を忘れる (確認あり。既定では出典の発話を伏せ字にする)
 /style [項目 値]  答え方の既定 (言語・長さ・書式)。値なしで選ぶ窓を開く (すべてのセッションに効く)
@@ -225,6 +227,44 @@ free_aspect = "自由記述の属性"
 forgotten_row = "  X{n} {label} ({at} に忘れた、{how}) 根拠: {sessions}"
 forgotten_no_label = "(名前の無い指示)"
 history_row_undated = "  H{n} {value}{marks}"
+mark_pinned = " [固定]"
+
+[ui.outline]
+schedule = "予定:"
+schedule_empty = "  予定はありません。"
+schedule_more = "  ほかに予定が {n} 件あります (/memory timeline で見られます)。"
+recent = "最近の話題:"
+recent_row = "  T{n} {title} ({period})"
+toc = "目次 (話題の群。↑↓ で選んで Enter か、/memory topic T1 で開き、/memory timeline T1 で時系列に並べます):"
+toc_row = "  T{n} {title} ({period}、単位 {units} 件、セッション {sessions} 件)"
+toc_empty = "  話題の群はまだありません。"
+untitled = "(見出しなし)"
+untitled_core = "(見出しなし) {core}"
+off = "記憶の整理を切っているので、最近の話題と目次は出しません (memory.organize = false)。"
+no_topics = "記憶の整理を切っているので (memory.organize = false)、T の番号は使えません。"
+
+[ui.timeline]
+row = "  {n}{when} {subject}・{attr}: {value}{marks}{sessions}"
+sessions = " 根拠: {sessions}"
+mark_ended = " [今の値ではない ({at} まで)]"
+title = "時系列 (日付の古い順):"
+title_entity = "{entity} の時系列 (日付の古い順):"
+title_topic = "{topic} の時系列 (日付の古い順):"
+empty = "  日付のある単位はありません。"
+undated = "  日付の無い単位が {n} 件あります (時系列には並べません)。"
+more = "  ほかに {n} 件あります (多いので示しません)。"
+hint = "/forget F1・/private F1 で操作します。番号は /memory の一覧と同じ並びです (番号の無い行は、置き換わった値です)。"
+candidates = "合う entity が 2 つ以上あります。名前を選んで /memory timeline <名前> と打ち直してください:"
+candidate_row = "  {name}"
+no_entity = "その名前の entity は、単位の一覧にありません。"
+unavailable = "単位を読めないので、時系列と話題の群を出せません (evorag doctor で詳しく見られます)。"
+
+[ui.topic]
+gone = "その話題の群は、作り直しで無くなりました。/memory で目次を開き直してください。"
+title = "話題 {n}{title} ({period}、単位 {units} 件、セッション {sessions} 件):"
+picks = "代表の単位:"
+rest = "ほかの単位 (日付の順):"
+empty = "  示せる単位はありません。"
 
 [ui.panel]
 hint = "↑↓・PageUp・PageDown でスクロール、Esc で閉じる"

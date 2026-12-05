@@ -307,6 +307,7 @@ async fn on_battery_reduce_delays_the_embedding() {
         enabled: true,
         idle: Duration::from_millis(300),
         on_battery: OnBattery::Reduce,
+        ..SleepConfig::default()
     };
     let (core, mut rx, _) = Core::start(
         config(dir.path(), 1, emb.clone(), sleep, on_battery),

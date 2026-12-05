@@ -194,6 +194,21 @@ pub(crate) fn is_unit_key(d: &evorag_index::lex::Doc) -> bool {
     d.session == UNIT_KEY_SESSION
 }
 
+/// 話題の見出しの鍵の項目のセッション (04 §5.7 の「使い方」、v0.6)。見出しは群の単位の根拠の往復を指し、複数の
+/// セッションにまたがるので、どのセッションにも属さない値で語彙の索引に入れる (区切りの鍵・単位の鍵の値と分ける)。
+pub(crate) const TITLE_KEY_SESSION: Id =
+    Id::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
+
+/// 見出しを語彙の索引の項目にする (群 1 つに 1 件。ID は群の ID、04 §5.7)。
+pub(crate) fn title_doc(topic: Id, title: &str) -> evorag_index::lex::DocInput {
+    doc_input(topic, TITLE_KEY_SESSION, title)
+}
+
+/// 索引の項目が話題の見出しの鍵か。
+pub(crate) fn is_title_key(d: &evorag_index::lex::Doc) -> bool {
+    d.session == TITLE_KEY_SESSION
+}
+
 /// セッションに結び付けない索引の項目のうち、今のセッション `current` の往復だけを指すもの。想起の候補を集める
 /// 段階で除く (今のセッションのターンを添えないのと同じ、04 §5.5、05 §3.2)。
 struct CurrentOnly {
@@ -285,6 +300,9 @@ fn hit_turns(rtx: &evorag_store::ReadTxn<'_>, id: Id, current: Id, gate: &UnitGa
             })
             .unwrap_or_default();
     }
+    if let Ok(Some(Read::Ok(_))) = rtx.get(evorag_memory::KIND_TOPIC, id) {
+        return title_turns(rtx, id, current, gate);
+    }
     if let Ok(Some(Read::Ok(e))) = rtx.get(KIND_UNIT, id) {
         // 単位を読み直し、今も鍵を持つ (private でない・範囲の中) ときだけ指す (04 §5.5。索引から除くまでの間に
         // private になった・状態が変わった単位の鍵を使わない)。消した単位は DB に無い。
@@ -309,6 +327,63 @@ fn hit_turns(rtx: &evorag_store::ReadTxn<'_>, id: Id, current: Id, gate: &UnitGa
             .unwrap_or_default();
     }
     Vec::new()
+}
+
+/// 見出しの鍵の当たり (群の ID) が指すターン (04 §5.7 の「使い方」): 使う見出しの台帳の `picks` の単位 (空なら群の
+/// 核の単位) の根拠のターンのうち、今のセッション `current` に無いもの。問いのたびに、使う見出しの台帳がまだあり、
+/// `lines` の単位と指す単位がまだあって private でないことを確かめる (索引から除くまでの間に、忘れた・private に
+/// した見出しを使わないため)。
+fn title_turns(
+    rtx: &evorag_store::ReadTxn<'_>,
+    topic: Id,
+    current: Id,
+    gate: &UnitGate,
+) -> Vec<Id> {
+    let Ok(Some(Read::Ok(e))) = rtx.get(evorag_memory::KIND_TOPIC, topic) else {
+        return Vec::new();
+    };
+    let Ok(body) = e.body_as::<evorag_memory::TopicBody>() else {
+        return Vec::new();
+    };
+    let Some((_, title)) = crate::organize::chosen_title(rtx, topic) else {
+        return Vec::new();
+    };
+    let live = |u: Id| -> Option<UnitBody> {
+        match rtx.get(KIND_UNIT, u) {
+            Ok(Some(Read::Ok(e))) => e.body_as::<UnitBody>().ok().filter(|b| !gate.private(u, b)),
+            _ => None,
+        }
+    };
+    if title.inputs.lines.iter().any(|l| live(l.unit).is_none()) {
+        return Vec::new();
+    }
+    let picks: Vec<Id> = title
+        .output
+        .picks
+        .iter()
+        .filter(|u| body.units.contains(u))
+        .copied()
+        .collect();
+    let targets = if picks.is_empty() { body.core } else { picks };
+    let mut out: Vec<Id> = Vec::new();
+    for u in targets {
+        let Some(b) = live(u) else { continue };
+        let mut turns: Vec<Id> = b.anchors.iter().map(|a| a.turn).collect();
+        turns.sort();
+        turns.dedup();
+        for t in turns {
+            let other = match rtx.get(KIND_TURN, t) {
+                Ok(Some(Read::Ok(e))) => {
+                    e.body_as::<TurnBody>().is_ok_and(|b| b.session != current)
+                }
+                _ => false,
+            };
+            if other && !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    out
 }
 
 /// 起動時の突き合わせの計画 (DB を読むだけ)。
@@ -711,6 +786,8 @@ pub struct RerankUse {
     pub cache: Arc<RerankCache>,
     /// 列挙の使い方 (05 §3.9、v0.6)。
     pub enumeration: Enumeration,
+    /// 列挙の候補に決定論のつながりと話題の群を足すか (05 §3.9 の 2 の 4・5。`memory.organize`、v0.6 の根)。
+    pub organize: bool,
 }
 
 /// 列挙の使い方 (05 §3.9 の 1・13)。
@@ -1367,6 +1444,7 @@ fn enumeration_attempt(
         date: asked.date.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
         entity: asked.entity.as_ref(),
         index_hits,
+        organize: u.organize,
     };
     let pool = crate::enumerate::collect(&rtx, &gate, &ask);
     drop(rtx);
