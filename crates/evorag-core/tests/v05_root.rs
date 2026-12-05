@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use evorag_core::import_v04::{Finished, ImportOptions, import_and_swap};
-use evorag_core::{Core, CoreConfig, PromptLanguage, RootFormat, StartError};
+use evorag_core::{Core, CoreConfig, PromptLanguage, StartError};
 use evorag_llm::Generation;
 use evorag_llm::replay::ReplayClient;
 use evorag_memory::{
@@ -26,7 +26,7 @@ use evorag_memory::{
 use evorag_store::location::Verdict;
 use evorag_store::testutil::TempDir;
 use evorag_store::{OpenError, OpenOptions, Read, Store, meta};
-use evorag_types::api::{Command, Event, FactStatus, FactSubject, FactTense, ForgetOptions};
+use evorag_types::api::{Command, Event, ForgetOptions, UnitStatus, UnitSubject, UnitTenseKind};
 use evorag_types::{Id, ManualClock, MessageKey, Timestamp, UuidV7Gen};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -104,11 +104,10 @@ fn cassette(replies: usize) -> ReplayClient {
     .expect("a cassette")
 }
 
-fn config(root: &Path, root_format: RootFormat) -> CoreConfig {
+fn config(root: &Path) -> CoreConfig {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(NOW)));
     CoreConfig {
         data_root: root.to_path_buf(),
-        root_format,
         config_file: None,
         evorag_version: "0.5.0".into(),
         prompt_language: PromptLanguage::Ja,
@@ -199,7 +198,7 @@ async fn say(core: &Core, rx: &mut UnboundedReceiver<Event>, text: &str) {
 async fn a_new_data_root_is_created_in_the_v05_format() {
     let dir = TempDir::new("v05-new-root");
     let root = dir.path().join("data");
-    let (core, _rx, _) = Core::start(config(&root, RootFormat::V05), Arc::new(cassette(0)))
+    let (core, _rx, _) = Core::start(config(&root), Arc::new(cassette(0)))
         .await
         .expect("start");
     core.settle().await;
@@ -223,7 +222,7 @@ async fn a_new_data_root_is_created_in_the_v05_format() {
 async fn a_v04_root_is_refused_without_writing_anything() {
     let (_tmp, root) = copied_fixture("v05-refuse-v04");
     let before = files(&root);
-    let started = Core::start(config(&root, RootFormat::V05), Arc::new(cassette(0))).await;
+    let started = Core::start(config(&root), Arc::new(cassette(0))).await;
     match started {
         Err(StartError::Store(OpenError::NeedsImport { format })) => assert_eq!(format, "0.3"),
         Err(e) => panic!("unexpected error: {e}"),
@@ -265,13 +264,10 @@ async fn an_imported_root_is_continued_with_the_lock_handed_over() {
     assert_eq!(root, old);
     assert!(renamed_old_root.is_dir(), "the old root is kept");
 
-    let (core, _rx, _) = Core::start_locked(
-        config(&root, RootFormat::V05),
-        Arc::new(cassette(0)),
-        Some(new_root_lock),
-    )
-    .await
-    .expect("start on the new root with the handed-over lock");
+    let (core, _rx, _) =
+        Core::start_locked(config(&root), Arc::new(cassette(0)), Some(new_root_lock))
+            .await
+            .expect("start on the new root with the handed-over lock");
     core.settle().await;
     let titles: Vec<String> = core.sessions(50).into_iter().map(|s| s.title).collect();
     assert!(titles.iter().any(|t| t == "暮らしの話"), "{titles:?}");
@@ -301,7 +297,7 @@ async fn the_old_engine_does_not_run_on_a_v05_root() {
     let dir = TempDir::new("v05-no-old-engine");
     let root = dir.path().join("data");
     let llm = cassette(3);
-    let (core, mut rx, _) = Core::start(config(&root, RootFormat::V05), Arc::new(llm.clone()))
+    let (core, mut rx, _) = Core::start(config(&root), Arc::new(llm.clone()))
         .await
         .expect("start");
     core.settle().await;
@@ -399,7 +395,7 @@ async fn unclean_or_damaged_v04_roots_are_refused_without_writing_anything() {
         let (_tmp, root) = copied_fixture(&format!("v05-refuse-{label}"));
         damage(&root);
         let before = files(&root);
-        let started = Core::start(config(&root, RootFormat::V05), Arc::new(cassette(0))).await;
+        let started = Core::start(config(&root), Arc::new(cassette(0))).await;
         match started {
             Err(StartError::Store(OpenError::NeedsV04Open { format })) => {
                 assert_eq!(format.as_deref(), want, "{label}");
@@ -420,7 +416,7 @@ async fn unclean_or_damaged_v04_roots_are_refused_without_writing_anything() {
 async fn a_v05_root_marks_its_journal_and_rebuilds_a_lost_database() {
     let dir = TempDir::new("v05-journal-mark");
     let root = dir.path().join("data");
-    let (core, mut rx, _) = Core::start(config(&root, RootFormat::V05), Arc::new(cassette(1)))
+    let (core, mut rx, _) = Core::start(config(&root), Arc::new(cassette(1)))
         .await
         .expect("start");
     core.settle().await;
@@ -439,7 +435,7 @@ async fn a_v05_root_marks_its_journal_and_rebuilds_a_lost_database() {
     assert_eq!(journal.matches("\"format.version\"").count(), 1);
 
     std::fs::remove_file(root.join("evorag.redb")).expect("lose the database");
-    let (core, _rx, report) = Core::start(config(&root, RootFormat::V05), Arc::new(cassette(0)))
+    let (core, _rx, report) = Core::start(config(&root), Arc::new(cassette(0)))
         .await
         .expect("rebuild from the journal");
     core.settle().await;
@@ -458,13 +454,9 @@ async fn a_v05_root_marks_its_journal_and_rebuilds_a_lost_database() {
 async fn imported_private_and_forgotten_values_stay_hidden_in_recall_and_on_screen() {
     let (_tmp, root, lock) = imported_fixture("v05-hidden");
     let llm = cassette(2);
-    let (core, mut rx, _) = Core::start_locked(
-        config(&root, RootFormat::V05),
-        Arc::new(llm.clone()),
-        Some(lock),
-    )
-    .await
-    .expect("start");
+    let (core, mut rx, _) = Core::start_locked(config(&root), Arc::new(llm.clone()), Some(lock))
+        .await
+        .expect("start");
     core.settle().await;
 
     // 画面: 暮らしの話のセッションの「趣味は将棋です」は、`[非表示]` の印の範囲を持つ。
@@ -565,13 +557,9 @@ async fn imported_private_and_forgotten_values_stay_hidden_in_recall_and_on_scre
 async fn the_old_root_is_shown_refuses_forgets_and_is_disposed() {
     use evorag_types::api::{OldRootState, OldRootStatus, UnitAspect, UnitLayer, UnitRef};
     let (_tmp, root, lock) = imported_fixture("v05-old-root");
-    let (core, mut rx, _) = Core::start_locked(
-        config(&root, RootFormat::V05),
-        Arc::new(cassette(0)),
-        Some(lock),
-    )
-    .await
-    .expect("start");
+    let (core, mut rx, _) = Core::start_locked(config(&root), Arc::new(cassette(0)), Some(lock))
+        .await
+        .expect("start");
     core.settle().await;
     core.command(Command::ShowOldRoot);
     let Event::OldRootInfo { state } =
@@ -591,11 +579,11 @@ async fn the_old_root_is_shown_refuses_forgets_and_is_disposed() {
         target: UnitRef {
             unit: Id::from_bytes([1; 16]),
             layer: UnitLayer::World,
-            entity: FactSubject::User,
+            entity: UnitSubject::User,
             aspect: UnitAspect::Dict("residence".into()),
             vk: String::new(),
-            state: Some(FactStatus::Live),
-            tense: FactTense::Current,
+            state: Some(UnitStatus::Live),
+            tense: UnitTenseKind::Current,
         },
         options: ForgetOptions {
             redact: true,
@@ -727,7 +715,7 @@ async fn the_old_root_is_not_disposed_silently_when_it_alone_has_a_conversation(
     std::fs::write(&journal, damaged).expect("damage");
     std::fs::remove_file(root.join(evorag_store::DB_FILE)).expect("lose the database");
 
-    let (core, mut rx, _) = Core::start(config(&root, RootFormat::V05), Arc::new(cassette(0)))
+    let (core, mut rx, _) = Core::start(config(&root), Arc::new(cassette(0)))
         .await
         .expect("rebuild and start");
     core.settle().await;
@@ -782,13 +770,9 @@ async fn the_old_root_is_not_disposed_silently_when_it_alone_has_a_conversation(
 async fn a_replaced_old_root_is_blocked_until_it_is_removed_by_hand() {
     use evorag_types::api::{OldRootState, OldRootStatus};
     let (_tmp, root, lock) = imported_fixture("v05-old-root-replaced");
-    let (core, mut rx, _) = Core::start_locked(
-        config(&root, RootFormat::V05),
-        Arc::new(cassette(0)),
-        Some(lock),
-    )
-    .await
-    .expect("start");
+    let (core, mut rx, _) = Core::start_locked(config(&root), Arc::new(cassette(0)), Some(lock))
+        .await
+        .expect("start");
     core.settle().await;
     let mut old: Option<PathBuf> = None;
     let mut hash = None;
@@ -852,13 +836,9 @@ async fn a_replaced_old_root_is_blocked_until_it_is_removed_by_hand() {
 async fn an_old_root_without_a_database_is_recognized_by_its_conversations() {
     use evorag_types::api::{OldRootLines, OldRootState, OldRootStatus};
     let (tmp, root, lock) = imported_fixture("v05-old-root-broken");
-    let (core, mut rx, _) = Core::start_locked(
-        config(&root, RootFormat::V05),
-        Arc::new(cassette(0)),
-        Some(lock),
-    )
-    .await
-    .expect("start");
+    let (core, mut rx, _) = Core::start_locked(config(&root), Arc::new(cassette(0)), Some(lock))
+        .await
+        .expect("start");
     core.settle().await;
     let mut old: Option<PathBuf> = None;
     let mut hash = None;
@@ -953,13 +933,9 @@ async fn unmatched_imported_privates_are_counted_for_doctor_and_memory() {
         Some(ImportedPrivates::NotDerived)
     );
     let lock = evorag_store::lock::DataRootLock::acquire(&root).expect("lock");
-    let (core, mut rx, _) = Core::start_locked(
-        config(&root, RootFormat::V05),
-        Arc::new(cassette(0)),
-        Some(lock),
-    )
-    .await
-    .expect("start");
+    let (core, mut rx, _) = Core::start_locked(config(&root), Arc::new(cassette(0)), Some(lock))
+        .await
+        .expect("start");
     core.settle().await;
     core.settle_background().await;
     core.command(Command::ShowUnits);
@@ -977,7 +953,7 @@ async fn unmatched_imported_privates_are_counted_for_doctor_and_memory() {
     // 取り込んでいない根は数えない。
     let tmp = TempDir::new("v05-not-imported");
     let fresh = tmp.path().join("evorag");
-    let (core, mut rx, _) = Core::start(config(&fresh, RootFormat::V05), Arc::new(cassette(0)))
+    let (core, mut rx, _) = Core::start(config(&fresh), Arc::new(cassette(0)))
         .await
         .expect("start");
     core.settle().await;
@@ -1055,13 +1031,9 @@ async fn an_imported_root_that_lost_its_database_is_rebuilt_from_the_journal() {
         meta::FORGET_KEY,
     ];
     let (tmp, root, lock) = imported_fixture("v05-lost-db");
-    let (core, mut rx, _) = Core::start_locked(
-        config(&root, RootFormat::V05),
-        Arc::new(cassette(1)),
-        Some(lock),
-    )
-    .await
-    .expect("start the imported root");
+    let (core, mut rx, _) = Core::start_locked(config(&root), Arc::new(cassette(1)), Some(lock))
+        .await
+        .expect("start the imported root");
     core.settle().await;
     core.settle_background().await;
     new_session(&core, &mut rx, "取り込みの後の話").await;
@@ -1092,7 +1064,6 @@ async fn an_imported_root_that_lost_its_database_is_rebuilt_from_the_journal() {
             let clock = Arc::new(ManualClock::new(Timestamp::from_millis(NOW)));
             evorag_core::repair::run(evorag_core::repair::RepairOptions {
                 data_root: lost.clone(),
-                root_format: RootFormat::V05,
                 evorag_version: "0.5.0".into(),
                 config_file: None,
                 prompt_language: PromptLanguage::Ja,
@@ -1107,7 +1078,7 @@ async fn an_imported_root_that_lost_its_database_is_rebuilt_from_the_journal() {
                 let e = repair_run().expect_err("the broken file is moved aside");
                 assert!(format!("{e:?}").contains("Broken"), "{case}: {e:?}");
             } else {
-                let e = Core::start(config(&lost, RootFormat::V05), Arc::new(cassette(0)))
+                let e = Core::start(config(&lost), Arc::new(cassette(0)))
                     .await
                     .err()
                     .expect("the broken file is moved aside");
@@ -1125,10 +1096,9 @@ async fn an_imported_root_that_lost_its_database_is_rebuilt_from_the_journal() {
         }
         // 通常の起動と寝かせ (`evorag sleep` も同じ開き方) を、2 回。
         for round in 0..2 {
-            let (core, mut rx, _) =
-                Core::start(config(&lost, RootFormat::V05), Arc::new(cassette(0)))
-                    .await
-                    .unwrap_or_else(|e| panic!("{case}, round {round}: {e:?}"));
+            let (core, mut rx, _) = Core::start(config(&lost), Arc::new(cassette(0)))
+                .await
+                .unwrap_or_else(|e| panic!("{case}, round {round}: {e:?}"));
             core.settle().await;
             core.command(Command::Sleep);
             until(&mut rx, |e| matches!(e, Event::SleepFinished { .. })).await;

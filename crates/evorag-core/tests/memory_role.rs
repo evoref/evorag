@@ -66,7 +66,6 @@ fn config(root: &Path, seed: u64, memory: MemoryConfig, probe_models: bool) -> C
         serde_json::json!({"enable_thinking": false}),
     );
     CoreConfig {
-        root_format: evorag_core::RootFormat::V05,
         data_root: root.to_path_buf(),
         config_file: None,
         evorag_version: "0.0.6".into(),

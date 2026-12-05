@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use evorag_types::Id;
 use evorag_types::Timestamp;
 use evorag_types::api::{
-    FactGroupKey, FactStatus, FactSubject, FactTense, PrivateCause, PrivateHistoryValue,
-    PrivateInfo, PrivateScope, UnitAspect, UnitDate, UnitDateBasis, UnitGroup, UnitHistoryRow,
-    UnitLayer as ApiLayer, UnitRef, UnitRow,
+    PrivateCause, PrivateHistoryValue, PrivateInfo, PrivateScope, UnitAspect, UnitDate,
+    UnitDateBasis, UnitGroup, UnitGroupKey, UnitHistoryRow, UnitLayer as ApiLayer, UnitRef,
+    UnitRow, UnitStatus, UnitSubject, UnitTenseKind,
 };
 
 use crate::apply::{
@@ -26,18 +26,18 @@ use crate::value_key::{ForgetKey, aspect_key};
 
 const SELF: &str = "self";
 
-fn subject(entity: &str) -> FactSubject {
+fn subject(entity: &str) -> UnitSubject {
     if entity == SELF {
-        FactSubject::User
+        UnitSubject::User
     } else {
-        FactSubject::Named(entity.to_owned())
+        UnitSubject::Named(entity.to_owned())
     }
 }
 
-fn subject_name(s: &FactSubject) -> &str {
+fn subject_name(s: &UnitSubject) -> &str {
     match s {
-        FactSubject::User => SELF,
-        FactSubject::Named(n) => n,
+        UnitSubject::User => SELF,
+        UnitSubject::Named(n) => n,
     }
 }
 
@@ -59,14 +59,14 @@ pub fn unit_ref(u: &DerivedUnit) -> UnitRef {
         },
         vk: b.vk.clone(),
         state: b.state.map(|s| match s {
-            UnitState::Live => FactStatus::Live,
-            UnitState::Contested => FactStatus::Contested,
-            UnitState::Superseded => FactStatus::Superseded,
+            UnitState::Live => UnitStatus::Live,
+            UnitState::Contested => UnitStatus::Contested,
+            UnitState::Superseded => UnitStatus::Superseded,
         }),
         tense: match b.tense {
-            UnitTense::Current => FactTense::Current,
-            UnitTense::Past => FactTense::Past,
-            UnitTense::Planned => FactTense::Planned,
+            UnitTense::Current => UnitTenseKind::Current,
+            UnitTense::Past => UnitTenseKind::Past,
+            UnitTense::Planned => UnitTenseKind::Planned,
         },
     }
 }
@@ -330,7 +330,7 @@ pub fn unit_groups(
                     && u.body.aspect == aspect
             })
             .collect();
-        let group = FactGroupKey {
+        let group = UnitGroupKey {
             subject: subject(&entity),
             attribute: aspect.clone(),
         };
@@ -456,7 +456,7 @@ pub fn unit_history(
     units: &[DerivedUnit],
     directives: &DirectiveSet,
     key: &ForgetKey,
-    group: &FactGroupKey,
+    group: &UnitGroupKey,
 ) -> Vec<UnitHistoryRow> {
     let entity = subject_name(&group.subject);
     let mut items: Vec<&DerivedUnit> = units

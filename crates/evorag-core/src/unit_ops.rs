@@ -23,11 +23,11 @@ use evorag_store::key::Part;
 use evorag_store::reset::ImportSource;
 use evorag_store::{LookupRange, Read, ReadTxn, WriteOp, WriteRequest, meta};
 use evorag_types::api::{
-    Event, FactGroupKey, FactStatus, FactSubject, ForgetOptions as ApiForgetOptions,
-    ForgetPlanHash, ForgetSample, ForgottenAspect, ForgottenRef, ForgottenUnit, OldRootInside,
-    OldRootNotice, OldRootState, OldRootStatus, PrivateCause, PrivateScope as ApiScope,
-    UnitForgetPreview, UnitForgetWarning, UnitHistory, UnitList, UnitOp, UnitRef, UnitRow,
-    UnitRowRef, UnitsNote,
+    Event, ForgetOptions as ApiForgetOptions, ForgetPlanHash, ForgetSample, ForgottenAspect,
+    ForgottenRef, ForgottenUnit, OldRootInside, OldRootNotice, OldRootState, OldRootStatus,
+    PrivateCause, PrivateScope as ApiScope, UnitForgetPreview, UnitForgetWarning, UnitGroupKey,
+    UnitHistory, UnitList, UnitOp, UnitRef, UnitRow, UnitRowRef, UnitStatus, UnitSubject,
+    UnitsNote,
 };
 use evorag_types::{Id, Message, MessageKey};
 
@@ -36,7 +36,7 @@ use crate::Inner;
 /// 照会の種類。
 pub(crate) enum Query {
     Units,
-    History(FactGroupKey),
+    History(UnitGroupKey),
     Forgotten,
 }
 
@@ -270,9 +270,9 @@ fn forgotten(r: &ReadTxn<'_>) -> Option<Vec<ForgottenUnit>> {
             target: ForgottenRef { directive: id },
             entity: b.entity.as_deref().map(|e| {
                 if e == "self" {
-                    FactSubject::User
+                    UnitSubject::User
                 } else {
-                    FactSubject::Named(e.to_owned())
+                    UnitSubject::Named(e.to_owned())
                 }
             }),
             aspect: match (&b.aspect, &b.aspect_mac) {
@@ -565,7 +565,7 @@ fn plan(inner: &Inner, req: &OpRequest) -> Result<Planned, String> {
             let Some(u) = find_unit(&units, target) else {
                 return outdated();
             };
-            if !(target.has_history() && target.state == Some(FactStatus::Superseded)) {
+            if !(target.has_history() && target.state == Some(UnitStatus::Superseded)) {
                 return Ok(Planned::NotAllowed);
             }
             vec![adopt_body(&key, u, DirectiveOp::Revert)]

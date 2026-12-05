@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 mod common;
 
-use evorag_core::{Core, CoreConfig, PromptLanguage, RootFormat};
+use evorag_core::{Core, CoreConfig, PromptLanguage};
 use evorag_llm::replay::ReplayClient;
 use evorag_store::meta;
 use evorag_store::testutil::{TempDir, raw_set_meta};
@@ -164,7 +164,6 @@ fn core_config(root: &Path) -> CoreConfig {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_795_000_000_000)));
     CoreConfig {
         data_root: root.to_path_buf(),
-        root_format: RootFormat::V05,
         config_file: None,
         evorag_version: "0.5.0".into(),
         prompt_language: PromptLanguage::Ja,

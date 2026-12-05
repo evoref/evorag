@@ -25,8 +25,6 @@ pub use ledgers::{LedgerRedo, LedgersOptions, LedgersReport};
 /// 作り直しの設定。
 pub struct RebuildOptions {
     pub data_root: PathBuf,
-    /// 開くデータ根の形式 (製品は [`crate::RootFormat::V05`]。v0.4 の根は [`OpenError::NeedsImport`] で断る)。
-    pub root_format: crate::RootFormat,
     pub evorag_version: String,
     /// 退避に含める `config.toml`。
     pub config_file: Option<PathBuf>,
@@ -76,7 +74,7 @@ const OPS_PER_WRITE: usize = 2_000;
 /// # Errors
 /// データ根を開けない・読むだけで開いた・退避や書き込みや索引に失敗したとき。
 pub async fn run(o: RebuildOptions) -> Result<RebuildReport, RebuildError> {
-    let (store, _) = o.root_format.open(
+    let (store, _) = crate::root_format::open(
         OpenOptions {
             data_root: o.data_root.clone(),
             evorag_version: o.evorag_version.clone(),

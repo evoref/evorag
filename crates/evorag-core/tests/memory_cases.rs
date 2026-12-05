@@ -68,7 +68,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use evorag_core::{Core, CoreConfig, MemoryConfig, PointHook, PromptLanguage, RootFormat};
+use evorag_core::{Core, CoreConfig, MemoryConfig, PointHook, PromptLanguage};
 use evorag_llm::replay::ReplayClient;
 use evorag_llm::{ChatRequest, Generation, LlmClient, Role};
 use evorag_memory::{
@@ -78,9 +78,9 @@ use evorag_memory::{
 use evorag_store::KIND_QUARANTINE;
 use evorag_store::testutil::TempDir;
 use evorag_types::api::{
-    BackgroundState, Command, Event, FactGroupKey, FactSubject, ForgetOptions, OldRootNotice,
-    OldRootState, OldRootStatus, PrivateInfo, PrivateScope, UnitAspect, UnitForgetPreview,
-    UnitList, UnitRef, UnitRow, UnitRowRef,
+    BackgroundState, Command, Event, ForgetOptions, OldRootNotice, OldRootState, OldRootStatus,
+    PrivateInfo, PrivateScope, UnitAspect, UnitForgetPreview, UnitGroupKey, UnitList, UnitRef,
+    UnitRow, UnitRowRef, UnitSubject,
 };
 use evorag_types::{Id, ManualClock, MessageKey, Timestamp, UuidV7Gen};
 use serde_json::{Value as Json, json};
@@ -933,7 +933,6 @@ impl Run {
         };
         let config = CoreConfig {
             data_root: self.root.clone(),
-            root_format: RootFormat::V05,
             config_file: None,
             evorag_version: "0.5.0".into(),
             prompt_language: self.lang,
@@ -2145,7 +2144,6 @@ impl Run {
         self.seed_no += 1;
         let m = evorag_core::rebind::DataRootModels::open(
             &self.root,
-            RootFormat::V05,
             "0.5.0",
             clock.clone(),
             Arc::new(UuidV7Gen::with_seed(clock, self.seed_no * 1_000 + 7)),
@@ -2439,7 +2437,7 @@ impl Run {
         let value = str_of(t, "value").expect("value");
         self.drain();
         self.core().command(Command::ShowUnitHistory {
-            group: FactGroupKey {
+            group: UnitGroupKey {
                 subject: subject_of(entity),
                 attribute: aspect.to_owned(),
             },
@@ -4168,19 +4166,19 @@ fn find_row(
 }
 
 /// 事例の entity (`self` か名前) を一覧の主語に。
-fn subject_of(entity: &str) -> FactSubject {
+fn subject_of(entity: &str) -> UnitSubject {
     if entity == "self" {
-        FactSubject::User
+        UnitSubject::User
     } else {
-        FactSubject::Named(entity.to_owned())
+        UnitSubject::Named(entity.to_owned())
     }
 }
 
 /// 単位の札の主語と属性 (`"<entity>/<aspect>"`、`plan` の `affected`)。
 fn ref_group(key: &UnitRef) -> String {
     let entity = match &key.entity {
-        FactSubject::User => "self".to_owned(),
-        FactSubject::Named(n) => n.clone(),
+        UnitSubject::User => "self".to_owned(),
+        UnitSubject::Named(n) => n.clone(),
     };
     let aspect = match &key.aspect {
         UnitAspect::Dict(a) | UnitAspect::Free(a) => a.clone(),

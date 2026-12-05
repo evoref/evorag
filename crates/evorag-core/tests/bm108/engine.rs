@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use evorag_core::{Core, CoreConfig, PromptLanguage, RootFormat};
+use evorag_core::{Core, CoreConfig, PromptLanguage};
 use evorag_llm::LlmClient;
 use evorag_memory::{AssistantTurn, LedgerStatus, ModelProbeBody, TurnObs, TurnState, Writes};
 use evorag_store::{OpenOptions, Read, Store, WriteRequest, Writer};
@@ -51,12 +51,6 @@ impl Engine {
         }
     }
 
-    fn format(self) -> RootFormat {
-        match self {
-            Self::V05 => RootFormat::V05,
-        }
-    }
-
     /// 止めた呼び出しの出力を `partial` の台帳に残すエンジンか (起点の旧エンジンは止めたら結果を捨てる)。
     pub fn keeps_partials(self) -> bool {
         self == Self::V05
@@ -74,9 +68,7 @@ impl Engine {
 
     /// コアの設定 (評価の設定: temperature 0・固定の seed・sleep-time はすぐに動かす。プロンプトは日本語)。
     pub fn config(self, root: &Path, servers: &Servers, clock: Arc<dyn Clock>) -> CoreConfig {
-        let mut cfg = eval::config(root, PromptLanguage::Ja, servers, clock);
-        cfg.root_format = self.format();
-        cfg
+        eval::config(root, PromptLanguage::Ja, servers, clock)
     }
 
     /// memory の役割の llama-server を置く。
@@ -172,7 +164,7 @@ impl Engine {
 
     /// 前のデータ根で済んだ点検と較正の結果を、新しいデータ根 (見本を書いた後、コアを開く前) に書く。
     pub fn seed(self, root: &Path, checks: &Checks) {
-        checks.seed_as(root, self.format());
+        checks.seed(root);
     }
 
     /// 試験のため: 偽のサーバのモデル (`model_key`) が型縛りと B2 の型の点検に通った結果を書く (点検の要求を

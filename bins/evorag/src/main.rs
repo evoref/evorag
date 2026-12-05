@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, LazyLock};
 
 use clap::{FromArgMatches, Parser};
-use evorag_core::{Core, CoreConfig, PromptLanguage, RootFormat, StartError};
+use evorag_core::{Core, CoreConfig, PromptLanguage, StartError};
 use evorag_llm::{Endpoint, Generation, HttpClient, RetryPolicy};
 use evorag_store::lock::LockError;
 use evorag_store::restore::BackupOf;
@@ -319,7 +319,6 @@ fn rebuild(
     match rt.block_on(evorag_core::rebuild::run(
         evorag_core::rebuild::RebuildOptions {
             data_root: data_root.to_path_buf(),
-            root_format: RootFormat::V05,
             // semver だけを書く (`VERSION` は作りの情報を含み、`meta` の版として読めない)。
             evorag_version: env!("CARGO_PKG_VERSION").to_owned(),
             config_file: Some(config_file.to_path_buf()),
@@ -405,7 +404,6 @@ fn rebuild_ledgers(
     };
     let redo = match LedgerRedo::open(LedgersOptions {
         data_root: data_root.to_path_buf(),
-        root_format: RootFormat::V05,
         // semver だけを書く (`VERSION` は作りの情報を含み、`meta` の版として読めない)。
         evorag_version: env!("CARGO_PKG_VERSION").to_owned(),
         config_file: Some(config_file.to_path_buf()),
@@ -484,7 +482,6 @@ fn repair(
     let ids = Arc::new(UuidV7Gen::new(clock.clone()));
     match evorag_core::repair::run(RepairOptions {
         data_root: data_root.to_path_buf(),
-        root_format: RootFormat::V05,
         // semver だけを書く (`VERSION` は作りの情報を含み、`meta` の版として読めない)。
         evorag_version: env!("CARGO_PKG_VERSION").to_owned(),
         config_file: Some(config_file.to_path_buf()),
@@ -1474,7 +1471,6 @@ fn main() -> ExitCode {
     let model_name = cfg.llm.chat.model.clone().unwrap_or_else(|| url.clone());
     let make_cfg = || CoreConfig {
         data_root: data_root.clone(),
-        root_format: RootFormat::V05,
         config_file: Some(config_file.clone()),
         evorag_version: env!("CARGO_PKG_VERSION").to_owned(),
         prompt_language,
@@ -1755,7 +1751,6 @@ mod tests {
             let clock: Arc<dyn evorag_types::Clock> = Arc::new(SystemClock);
             let core_cfg = CoreConfig {
                 data_root: root.to_path_buf(),
-                root_format: RootFormat::V05,
                 config_file: None,
                 evorag_version: env!("CARGO_PKG_VERSION").to_owned(),
                 prompt_language: cfg.prompt_language(),

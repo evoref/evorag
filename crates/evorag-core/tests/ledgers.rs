@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use evorag_core::{Core, CoreConfig, MemoryConfig, MemoryRoute, PromptLanguage, RootFormat};
+use evorag_core::{Core, CoreConfig, MemoryConfig, MemoryRoute, PromptLanguage};
 use evorag_llm::replay::ReplayClient;
 use evorag_llm::{
     BoxFuture, ChatRequest, ChatStream, Generation, LlmClient, LlmError, Role, ServerInfo,
@@ -262,7 +262,6 @@ fn config_with(
     );
     CoreConfig {
         data_root: root.to_path_buf(),
-        root_format: RootFormat::V05,
         config_file: None,
         evorag_version: "0.5.0".into(),
         prompt_language: PromptLanguage::Ja,
@@ -2024,7 +2023,6 @@ fn request_redo(root: &Path, at: i64) -> usize {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
     let redo = LedgerRedo::open(LedgersOptions {
         data_root: root.to_path_buf(),
-        root_format: RootFormat::V05,
         evorag_version: "0.5.0".into(),
         config_file: None,
         memory_configured: false,
@@ -2452,7 +2450,6 @@ async fn the_redo_estimate_comes_from_the_measured_speed() {
         let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
         LedgerRedo::open(LedgersOptions {
             data_root: root.clone(),
-            root_format: RootFormat::V05,
             evorag_version: "0.5.0".into(),
             config_file: None,
             memory_configured: false,

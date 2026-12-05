@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use evorag_core::{Core, CoreConfig, MemoryConfig, PromptLanguage, RootFormat};
+use evorag_core::{Core, CoreConfig, MemoryConfig, PromptLanguage};
 use evorag_llm::replay::ReplayClient;
 use evorag_llm::{Generation, LlmClient};
 use evorag_memory::{
@@ -89,7 +89,6 @@ fn bind_embedder(root: &Path, size: u64) {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(NOW)));
     let m = evorag_core::rebind::DataRootModels::open(
         root,
-        RootFormat::V05,
         "0.5.0",
         clock.clone(),
         Arc::new(UuidV7Gen::with_seed(clock, size + 70)),
@@ -343,7 +342,6 @@ fn config(root: &Path, at: i64, embed: Option<&ReplayClient>) -> CoreConfig {
     );
     CoreConfig {
         data_root: root.to_path_buf(),
-        root_format: RootFormat::V05,
         config_file: None,
         evorag_version: "0.5.0".into(),
         prompt_language: PromptLanguage::Ja,

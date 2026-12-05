@@ -26,7 +26,6 @@ fn cassette() -> ReplayClient {
 async fn start(root: &Path) -> (Core, StartReport) {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_650_000_000)));
     let config = CoreConfig {
-        root_format: evorag_core::RootFormat::V05,
         data_root: root.to_path_buf(),
         config_file: None,
         evorag_version: "0.3.0".into(),

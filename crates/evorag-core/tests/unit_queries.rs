@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use evorag_core::{Core, CoreConfig, MemoryConfig, PromptLanguage, RootFormat};
+use evorag_core::{Core, CoreConfig, MemoryConfig, PromptLanguage};
 use evorag_llm::Generation;
 use evorag_llm::replay::ReplayClient;
 use evorag_memory::{
@@ -16,8 +16,8 @@ use evorag_store::{
     Envelope, OpenOptions, Read, Store, WriteOp, WriteRequest, Writer, WriterHandle,
 };
 use evorag_types::api::{
-    Command, Event, FactGroupKey, FactSubject, ForgottenAspect, OldRootState, PrivateScope,
-    UnitAspect, UnitGroup, UnitRef, UnitRow, UnitRowRef,
+    Command, Event, ForgottenAspect, OldRootState, PrivateScope, UnitAspect, UnitGroup,
+    UnitGroupKey, UnitRef, UnitRow, UnitRowRef, UnitSubject,
 };
 use evorag_types::{Id, ManualClock, Timestamp, UuidV7Gen};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -216,7 +216,6 @@ fn config_with(root: &Path, at: i64, embed: Option<&ReplayClient>) -> CoreConfig
     );
     CoreConfig {
         data_root: root.to_path_buf(),
-        root_format: RootFormat::V05,
         config_file: None,
         evorag_version: "0.5.0".into(),
         prompt_language: PromptLanguage::Ja,
@@ -324,8 +323,8 @@ async fn units_history_and_forgotten_units_are_listed() {
     assert_eq!(list.old_root, OldRootState::NotImported);
 
     core.command(Command::ShowUnitHistory {
-        group: FactGroupKey {
-            subject: FactSubject::User,
+        group: UnitGroupKey {
+            subject: UnitSubject::User,
             attribute: "residence".into(),
         },
     });
@@ -488,8 +487,8 @@ async fn units_are_made_private_released_reverted_and_unblocked() {
 
     // 履歴の値: private は付けられず、戻せる。
     core.command(Command::ShowUnitHistory {
-        group: FactGroupKey {
-            subject: FactSubject::User,
+        group: UnitGroupKey {
+            subject: UnitSubject::User,
             attribute: "residence".into(),
         },
     });
@@ -861,7 +860,6 @@ async fn forget_then_lose_and_repair(root: &Path) -> (Id, Id, evorag_core::repai
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(NOW + 2 * MIN)));
     let r = evorag_core::repair::run(evorag_core::repair::RepairOptions {
         data_root: root.to_path_buf(),
-        root_format: RootFormat::V05,
         evorag_version: "0.5.0".into(),
         config_file: None,
         prompt_language: PromptLanguage::Ja,
@@ -1385,8 +1383,8 @@ async fn seed_reverted(root: &Path) -> (Id, Core, UnboundedReceiver<Event>) {
     let (core, mut rx) = start(root, NOW, &llm).await;
     run_background(&core).await;
     core.command(Command::ShowUnitHistory {
-        group: FactGroupKey {
-            subject: FactSubject::User,
+        group: UnitGroupKey {
+            subject: UnitSubject::User,
             attribute: "residence".into(),
         },
     });
@@ -1538,8 +1536,8 @@ async fn history_refs(
     aspect: &str,
 ) -> Vec<(UnitRef, String)> {
     core.command(Command::ShowUnitHistory {
-        group: FactGroupKey {
-            subject: FactSubject::User,
+        group: UnitGroupKey {
+            subject: UnitSubject::User,
             attribute: aspect.into(),
         },
     });
@@ -1612,10 +1610,10 @@ async fn numbers_shown_before_a_new_derivation_are_rejected() {
     let list = units_list(&core, &mut rx).await;
     let live = row_of(&list, "residence", "京都");
     let contested = row_of(&list, "residence", "霧笛町");
-    assert_eq!(live.state, Some(evorag_types::api::FactStatus::Live));
+    assert_eq!(live.state, Some(evorag_types::api::UnitStatus::Live));
     assert_eq!(
         contested.state,
-        Some(evorag_types::api::FactStatus::Contested)
+        Some(evorag_types::api::UnitStatus::Contested)
     );
     let history = history_refs(&core, &mut rx, "residence").await;
     let old = history
@@ -1761,7 +1759,7 @@ async fn a_contested_value_is_accepted_by_its_number() {
     );
     assert_eq!(
         rows[0].0.state,
-        Some(evorag_types::api::FactStatus::Live),
+        Some(evorag_types::api::UnitStatus::Live),
         "{rows:?}"
     );
     let history: Vec<String> = history_refs(&core, &mut rx, "residence")
