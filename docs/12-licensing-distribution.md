@@ -43,7 +43,7 @@
 |---|---|---|
 | v0.1 | Windows 11 x86_64 (`x86_64-pc-windows-msvc`、C ランタイムを静的にリンク) | zip |
 | v0.2 | Linux x86_64 (`x86_64-unknown-linux-musl`、静的) | tar.gz |
-| v0.6 | macOS (`aarch64-apple-darwin`、実機を確保したとき) | tar.gz |
+| v1.0 まで | macOS (`aarch64-apple-darwin`、実機を確保したとき。08 §2.9) | tar.gz |
 
 - 配布物の中身: 実行ファイル、`README.md` (利用者向け。インストール・setup・更新と巻き戻し・既知の制約)、`README.en.md` (その英語版。v0.3 から。日本語版の `README.md` が正)、`LICENSE`、`NOTICE`、`THIRD-PARTY-NOTICES.md`、`config.example.toml` (と、注釈を英語にした `config.example.en.toml`。v0.3 から)。`README.md` の先頭に、英語版への案内を 1 行置く。
 - `cargo install --locked --git https://github.com/evoref/evorag --tag v0.y.z evorag` でも入れられる (crates.io への公開は v1.0 の前に決める)。
@@ -250,7 +250,7 @@
 |---|---|
 | Windows | 1. 新しいファイルを同じフォルダの `evorag.new` に書いて書き切る (§7.2 の apply の 8)。<br>2. 前回の `evorag.prev` があれば、`evorag.prev.old` に改名する (消さない)。<br>3. 動いている実行ファイル (apply を実行している自分自身) を `evorag.prev` に改名する。<br>4. 間を空けずに、`evorag.new` を `evorag.exe` に改名する。<br>5. 置き換えの後の確かめ (§7.2 の apply の 10)。<br>6. 済んだら `evorag.prev.old` を消す。<br>改名は上書きしない `MoveFileExW` (`MOVEFILE_WRITE_THROUGH`) で行う。<br>途中で失敗したら (5 の確かめに通らないときを含む)、計画を元に戻す途中 (`reverting`) にしてから、逆の順に改名して元に戻す: `evorag.exe` に置いた新しいファイルを `evorag.rejected` に、`evorag.prev` を `evorag.exe` に、`evorag.prev.old` を `evorag.prev` に戻し、`evorag.rejected` と `evorag.new` を消す。<br>4 の改名に失敗したときは、隙間を短くするため、先に `evorag.prev` を `evorag.exe` に戻してから `reverting` を書き、残りを戻す。<br>6 で消せなければ残し、名前での片付けに回す (元に戻さない) |
 | Linux | 1. 新しいファイルを `evorag.new` に書いて書き切る (§7.2 の apply の 8)。<br>2. 今の `evorag` の写しを `evorag.tmp` に書いて書き切る。<br>3. `rename` で `evorag.new` を `evorag` の上に置き、フォルダを同期する。<br>4. 置き換えの後の確かめ (§7.2 の apply の 10)。通らなければ、計画を `reverting` にしてから、`rename` で `evorag.tmp` を `evorag` の上に戻し (新しいファイルはここで消える)、フォルダを同期する。<br>5. `rename` で `evorag.tmp` を `evorag.prev` に置き (前回の `evorag.prev` を上書きする)、フォルダを同期する。<br>途中で失敗したら (4 の確かめに通らない、5 の改名や状態のファイルの書き込みに失敗する、を含む)、計画を `reverting` にしてから元に戻す。<br>自分自身は改名しない (どの段で落ちても `evorag` がある)。動いている実行ファイルへ書き込むと失敗するので、上書きはしない |
-| macOS | Linux と同じ (上書きすると署名の不一致で強制終了されることがあるため)。v0.6 の macOS 版のときに S-07 と同じ試験をする |
+| macOS | Linux と同じ (上書きすると署名の不一致で強制終了されることがあるため)。macOS 版のとき (v1.0 まで) に S-07 と同じ試験をする |
 
 **rollback の入れ替え**:
 
