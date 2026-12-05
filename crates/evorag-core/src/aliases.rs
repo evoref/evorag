@@ -418,14 +418,15 @@ fn existing(r: &ReadTxn<'_>) -> Now {
     out
 }
 
-/// 別名 1 つを消す操作。
-fn delete_one(id: Id, now: Option<&(Envelope, Option<AliasBody>)>) -> Vec<WriteOp> {
+/// 別名 1 つを消す操作。本体を読めない別名は、副索引の項目を探して消す (03 §4.2 の規則 6)。読めなければ `None`。
+fn delete_one(
+    r: &ReadTxn<'_>,
+    id: Id,
+    now: Option<&(Envelope, Option<AliasBody>)>,
+) -> Option<Vec<WriteOp>> {
     match now {
-        Some((e, Some(_))) => evorag_memory::alias_delete_ops(e),
-        _ => vec![WriteOp::Delete {
-            kind: KIND_ALIAS.into(),
-            id,
-        }],
+        Some((e, Some(_))) => Some(evorag_memory::alias_delete_ops(e)),
+        _ => evorag_memory::alias_purge_ops(r, id).ok(),
     }
 }
 
@@ -433,11 +434,12 @@ fn delete_one(id: Id, now: Option<&(Envelope, Option<AliasBody>)>) -> Vec<WriteO
 /// `include_pending` か、すでにある別名だけ。
 fn diff(
     inner: &Inner,
+    r: &ReadTxn<'_>,
     wanted: Vec<Wanted>,
     now: &Now,
     scope: Option<&BTreeSet<Id>>,
     include_pending: bool,
-) -> Vec<WriteOp> {
+) -> Option<Vec<WriteOp>> {
     let mut keep: BTreeMap<Id, AliasBody> = BTreeMap::new();
     for w in wanted {
         if keep.contains_key(&w.id) {
@@ -452,7 +454,7 @@ fn diff(
         let cause = x.as_ref().and_then(|(_, b)| b.as_ref()).map(|b| b.cause);
         let in_scope = scope.is_none_or(|s| cause.is_none_or(|c| s.contains(&c)));
         if in_scope && !keep.contains_key(id) {
-            ops.extend(delete_one(*id, x.as_ref()));
+            ops.extend(delete_one(r, *id, x.as_ref())?);
         }
     }
     let at = inner.clock.now();
@@ -461,12 +463,16 @@ fn diff(
         if prev.and_then(|(_, b)| b.as_ref()) == Some(&body) {
             continue;
         }
+        // 前の本体を読めなければ、副索引の項目を探して消してから書く (前の `tk` を残さない)。
+        if now.contains_key(&id) && prev.and_then(|(_, b)| b.as_ref()).is_none() {
+            ops.extend(evorag_memory::alias_purge_ops(r, id).ok()?);
+        }
         let previous = prev.filter(|(_, b)| b.is_some()).map(|(e, _)| e);
         if let Ok(o) = evorag_memory::alias_ops(id, at, &body, previous) {
             ops.extend(o);
         }
     }
-    ops
+    Some(ops)
 }
 
 /// 問い `q` の往復から求めた別名で、その原因の別名を合わせる操作。
@@ -486,21 +492,41 @@ fn reconcile_ops(inner: &Inner, r: &ReadTxn<'_>, q: Id) -> Option<Vec<WriteOp>> 
         })
         .collect();
     let now = existing(r);
-    Some(diff(inner, wanted, &now, Some(&causes), false))
+    diff(inner, r, wanted, &now, Some(&causes), false)
 }
 
-async fn write_locked(inner: &Arc<Inner>, plan: impl FnOnce(&ReadTxn<'_>) -> Option<Vec<WriteOp>>) {
-    // 忘れる・セッションの削除と同じ鍵の下で読んで書く (読んだ後に忘れたターンの別名を書き戻さない)。
-    let _guard = inner.facts_lock.lock().await;
-    let ops = match inner.store.read() {
-        Ok(r) => plan(&r),
-        Err(_) => None,
-    };
-    if let Some(ops) = ops.filter(|o| !o.is_empty())
-        && let Err(e) = crate::write_derived(inner, ops).await
-    {
-        tracing::warn!(error = %e, "alias keys not written");
-    }
+/// 書き込みの経路のロックの下で、読んで (裏のスレッドで) 書く。読みと書きは落とされない task で行い、その終わりを
+/// 待つ (呼び手の future が利用者の操作で落とされても、読んだ後の書き込みを宙に浮かせない。忘れる・セッションの
+/// 削除は同じロックを待つので、古い読みからの書き込みと入れ違わない、04 §7.7 の 4)。書いたかを返す。
+async fn write_locked(
+    inner: &Arc<Inner>,
+    plan: impl FnOnce(&Inner, &ReadTxn<'_>) -> Option<Vec<WriteOp>> + Send + 'static,
+) -> bool {
+    let worker = inner.clone();
+    tokio::spawn(async move {
+        // 忘れる・セッションの削除と同じ鍵の下で読んで書く (読んだ後に忘れたターンの別名を書き戻さない)。
+        let _guard = worker.facts_lock.clone().lock_owned().await;
+        let reader = worker.clone();
+        let ops = tokio::task::spawn_blocking(move || {
+            let r = reader.store.read().ok()?;
+            plan(&reader, &r)
+        })
+        .await
+        .ok()
+        .flatten();
+        match ops {
+            Some(ops) if !ops.is_empty() => match crate::write_derived(&worker, ops).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(error = %e, "alias keys not written");
+                    false
+                }
+            },
+            _ => false,
+        }
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// 利用者の発話 `user` をセッション `session` に確定した: 直前の往復のきっかけを確かめて足す (04 §5.9 の「足す時機」)。
@@ -522,8 +548,7 @@ pub(crate) fn after_utterance(inner: &Arc<Inner>, session: Id, user: Id) {
                     .map(|t| t.envelope.id)
             });
         if let Some(q) = prev {
-            let w = worker.clone();
-            write_locked(&worker, move |r| reconcile_ops(&w, r, q)).await;
+            write_locked(&worker, move |i, r| reconcile_ops(i, r, q)).await;
         }
     }));
 }
@@ -540,8 +565,7 @@ pub(crate) async fn after_signal(inner: &Arc<Inner>, answer: Id) {
         .and_then(|r| turn(&r, answer))
         .and_then(|(_, b)| b.reply_to);
     if let Some(q) = q {
-        let w = inner.clone();
-        write_locked(inner, move |r| reconcile_ops(&w, r, q)).await;
+        write_locked(inner, move |i, r| reconcile_ops(i, r, q)).await;
     }
 }
 
@@ -551,7 +575,7 @@ pub(crate) async fn drop_harmful(inner: &Arc<Inner>, answer: Id, target: Id) {
     if !enabled(inner) {
         return;
     }
-    write_locked(inner, move |r| {
+    write_locked(inner, move |_, r| {
         let hits = turn(r, answer)?.1.obs?.alias_hits;
         let mut ops = Vec::new();
         for id in hits {
@@ -572,19 +596,7 @@ pub(crate) async fn run_step(inner: &Arc<Inner>, include_pending: bool) -> bool 
     if !enabled(inner) {
         return false;
     }
-    let w = inner.clone();
-    let mut wrote = false;
-    {
-        let _guard = inner.facts_lock.lock().await;
-        let ops = inner
-            .store
-            .read()
-            .ok()
-            .and_then(|r| rebuild_ops(&w, &r, include_pending));
-        if let Some(ops) = ops {
-            wrote = crate::write_derived(inner, ops).await.is_ok();
-        }
-    }
+    let wrote = write_locked(inner, move |i, r| rebuild_ops(i, r, include_pending)).await;
     if wrote {
         let mut st = state(inner);
         st.current = Some(true);
@@ -640,7 +652,7 @@ fn rebuild_ops(inner: &Inner, r: &ReadTxn<'_>, include_pending: bool) -> Option<
         }
     }
     let now = existing(r);
-    let mut ops = diff(inner, wanted, &now, None, include_pending);
+    let mut ops = diff(inner, r, wanted, &now, None, include_pending)?;
     ops.push(WriteOp::SetDerivedMeta(DerivedMeta::AliasState(Some(
         AliasState::new(ALIAS_VERSION, rules().lex),
     ))));
@@ -682,10 +694,42 @@ pub(crate) fn forget_deletes(
             }
         };
         if gone {
-            ops.extend(delete_one(id, x.as_ref()));
+            match delete_one(r, id, x.as_ref()) {
+                Some(o) => ops.extend(o),
+                // 副索引を読めなければ、封筒だけでも消す (別名を想起に使わせない)。
+                None => ops.push(WriteOp::Delete {
+                    kind: KIND_ALIAS.into(),
+                    id,
+                }),
+            }
         }
     }
     ops
+}
+
+/// 別名 `id` のきっかけが今も足せるか (足すときと同じ判定。確定したかは問わない)。
+fn still_valid(r: &ReadTxn<'_>, id: Id, b: &AliasBody, harmful: &BTreeSet<(Id, Id)>) -> bool {
+    if harmful.contains(&(id, b.to)) {
+        return false;
+    }
+    let answer = if b.trigger == ALIAS_TRIGGER_ATTACH {
+        match r.get(KIND_RECALL_FEEDBACK, b.cause) {
+            Ok(Some(Read::Ok(e))) => match e.body_as::<RecallFeedbackBody>() {
+                Ok(f) => f.answer,
+                Err(_) => return false,
+            },
+            _ => return false,
+        }
+    } else {
+        b.cause
+    };
+    let Some(q) = turn(r, answer).and_then(|(_, t)| t.reply_to) else {
+        return false;
+    };
+    triggers_of(r, q).is_some_and(|(ts, _)| {
+        ts.iter()
+            .any(|(t, _)| t.cause == b.cause && t.to == b.to && t.src == b.src.turn)
+    })
 }
 
 /// 問いのときに当たった別名 (05 §3.2): 候補の往復 (発話のターンと順位) と、使った別名の ID。
@@ -749,6 +793,7 @@ pub(crate) fn lookup(
     hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
     let mut turns: Vec<(Id, u32)> = Vec::new();
     let mut ids = Vec::new();
+    let mut harm: Option<BTreeSet<(Id, Id)>> = None;
     for (_, to, id) in hits {
         if turns.len() >= MAX_CANDIDATES {
             break;
@@ -774,6 +819,13 @@ pub(crate) fn lookup(
         }
         let tids: Vec<Id> = target.iter().map(|(e, _)| e.id).collect();
         if screen.targets.contains(&b.src.turn) || screen.exchange_blocked(r, &tids) {
+            continue;
+        }
+        // きっかけが今も足せるもの (`/bad`・`/retry`・「無関係」が後から付いていない) で、害のあった別名でないこと。
+        // `learning.alias_keys` を切っている間に付いた印は別名を消さないので、読み出しで確かめる (04 §2 の
+        // 「入れ直したときに合わせる」)。
+        let bad = harm.get_or_insert_with(|| harmful(r));
+        if !still_valid(r, id, &b, bad) {
             continue;
         }
         ids.push(id);

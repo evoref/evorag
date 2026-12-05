@@ -167,13 +167,27 @@ pub fn alias_delete_by_id(
     id: Id,
 ) -> Result<Vec<WriteOp>, crate::MemoryError> {
     Ok(match tx.get(KIND_ALIAS, id)? {
-        Some(evorag_store::Read::Ok(e)) => alias_delete_ops(&e),
-        Some(_) => vec![WriteOp::Delete {
-            kind: KIND_ALIAS.into(),
-            id,
-        }],
+        Some(evorag_store::Read::Ok(e)) if e.body_as::<AliasBody>().is_ok() => alias_delete_ops(&e),
+        Some(_) => alias_purge_ops(tx, id)?,
         None => Vec::new(),
     })
+}
+
+/// 本体を読めない別名 `id` を消す操作: 副索引 (`tk`・`src`・`to`) の全範囲からその ID の項目を探して消し、封筒を
+/// 消す (03 §4.2 の規則 6。`tk` は問いの語の鍵なので残さない)。
+///
+/// # Errors
+/// 読み取りの誤り。
+pub fn alias_purge_ops(
+    tx: &evorag_store::ReadTxn<'_>,
+    id: Id,
+) -> Result<Vec<WriteOp>, crate::MemoryError> {
+    let mut ops = crate::derived::stale_lookup_deletes(tx, KIND_ALIAS, ALIAS_LOOKUPS, id)?;
+    ops.push(WriteOp::Delete {
+        kind: KIND_ALIAS.into(),
+        id,
+    });
+    Ok(ops)
 }
 
 /// `src` か `to` が `turns` のどれかである別名を消す操作 (04 §5.9 の「忘れる・private・削除」のセッションの削除。

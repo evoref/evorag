@@ -662,3 +662,102 @@ async fn forgetting_a_value_of_the_target_exchange_deletes_the_alias() {
     assert!(aliases(&core).is_empty());
     core.shutdown().await;
 }
+
+fn alias_lookups(seed: &Seed) -> usize {
+    let r = seed.store.read().expect("read");
+    let all = evorag_store::LookupRange::Between {
+        from: None,
+        to: None,
+    };
+    [
+        evorag_memory::LOOKUP_ALIAS_TERM,
+        evorag_memory::LOOKUP_ALIAS_SRC,
+        evorag_memory::LOOKUP_ALIAS_TO,
+    ]
+    .iter()
+    .map(|f| {
+        r.lookup(KIND_ALIAS, f, &all, false, None)
+            .expect("lookup")
+            .len()
+    })
+    .sum()
+}
+
+/// セッションの削除をジャーナルから当てて、DB のコミットの前に止まった形 (ターンは無いが、ジャーナルに書かない別名と
+/// その副索引が残る) と、本体を読めない別名 (副索引だけが残る) を、起動の突き合わせが副索引ごと消す。
+///
+/// verifies: 04 §7.2 (当て直し), 04 §5.9 (セッションの削除), 03 §4.2 (規則 6・規則 12)
+#[tokio::test(flavor = "multi_thread")]
+async fn aliases_left_by_a_replayed_delete_are_removed_at_startup() {
+    let dir = TempDir::new("alias-orphan");
+    let s = seed(dir.path(), true, false);
+    let (core, _rx) = start(dir.path(), ON, 0).await;
+    assert_eq!(aliases(&core).len(), 1);
+    core.shutdown().await;
+    {
+        let seed = Seed::open(dir.path(), NOW + MIN, 7);
+        assert!(alias_lookups(&seed) > 0);
+        // 目当ての往復のターンだけを消す (別名は消さない)。
+        let r = seed.store.read().expect("read");
+        let turns: Vec<Id> = evorag_memory::session_turns(&r, s.color_session)
+            .expect("turns")
+            .iter()
+            .map(|t| t.envelope.id)
+            .collect();
+        drop(r);
+        let mut ops = Vec::new();
+        for t in turns {
+            ops.push(WriteOp::Delete {
+                kind: KIND_TURN.into(),
+                id: t,
+            });
+        }
+        // 本体を読めない別名と、その副索引の項目。
+        let bogus = Id::from_bytes([7; 16]);
+        let mut e = Envelope::new(bogus, KIND_ALIAS, 1, Timestamp::from_millis(NOW), "");
+        e.set_body(&serde_json::json!({"trigger": 3}))
+            .expect("a body");
+        ops.push(WriteOp::Put(e));
+        ops.push(WriteOp::PutLookup {
+            kind: KIND_ALIAS.into(),
+            field: evorag_memory::LOOKUP_ALIAS_TERM.into(),
+            value: evorag_store::key::OwnedPart::Str("00".repeat(32)),
+            id: bogus,
+        });
+        seed.handle
+            .submit_wait(WriteRequest::background(ops))
+            .expect("write");
+    }
+    let (core, _rx) = start(dir.path(), ON, 0).await;
+    assert!(aliases(&core).is_empty());
+    assert!(core.records(KIND_ALIAS).is_empty());
+    core.shutdown().await;
+    let seed = Seed::open(dir.path(), NOW + 2 * MIN, 9);
+    assert_eq!(alias_lookups(&seed), 0, "no index entry is left behind");
+}
+
+/// `learning.alias_keys` を切っている間に付いた `/bad` は別名を消さないが、入れ直した後は、その別名を使わない。
+///
+/// verifies: 04 §5.9 (足す時機の `/bad`), 07 §4.2 (機能ごとのスイッチの約束)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_rating_while_switched_off_stops_the_alias_after_switching_on() {
+    let dir = TempDir::new("alias-reenable");
+    let s = seed(dir.path(), true, false);
+    let (core, _rx) = start(dir.path(), ON, 0).await;
+    assert_eq!(aliases(&core).len(), 1);
+    core.shutdown().await;
+    {
+        // 切っている間に付いた `/bad` (別名には何もしない)。
+        let seed = Seed::open(dir.path(), NOW + MIN, 7);
+        let (_, ops) = seed
+            .writes()
+            .signal(SignalKind::Bad, s.answer, None)
+            .expect("a signal");
+        seed.write(ops);
+    }
+    let (core, mut rx) = start(dir.path(), ON, 1).await;
+    new_session(&core, &mut rx).await;
+    let obs = ask(&core, &mut rx, LATER).await;
+    core.shutdown().await;
+    assert!(obs.alias_hits.is_empty(), "{obs:?}");
+}

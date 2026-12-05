@@ -47,7 +47,7 @@ mod write;
 pub use alias::{
     ALIAS_TRIGGER_ATTACH, ALIAS_TRIGGER_REPHRASE, ALIAS_V, ALIAS_VERSION, AliasBody, AliasRules,
     KIND_ALIAS, LOOKUP_ALIAS_SRC, LOOKUP_ALIAS_TERM, LOOKUP_ALIAS_TO, alias_delete_by_id,
-    alias_delete_ops, alias_deletes_for_turns, alias_id, alias_ops,
+    alias_delete_ops, alias_deletes_for_turns, alias_id, alias_ops, alias_purge_ops,
 };
 pub use apply::{
     DirectiveSet, Probe, ProbeAspect, ResolvedEntity, ScrubContext, ScrubError, Scrubbed,
@@ -149,6 +149,7 @@ pub use topic::{
     TOPIC_NEIGHBORS, TOPIC_THRESHOLD_DEFAULT, TOPIC_V, TOPIC_VERSION, TopicBody, TopicPoint,
     TopicUnitInfo, build_topics, order_date, point_vector, rounded_cos, title_ledger_deletes_for,
     topic_delete_ops, topic_deletes_for, topic_deletes_for_titles, topic_id, topic_ops,
+    topic_purge_ops,
 };
 pub use unit::{
     Anchor, AnchorKind, KIND_UNIT, LOOKUP_UNIT_DATE, LOOKUP_UNIT_EA, LOOKUP_UNIT_SRC,
