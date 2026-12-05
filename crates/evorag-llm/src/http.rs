@@ -285,8 +285,17 @@ pub(crate) fn chat_body(req: &ChatRequest) -> Value {
             o.insert(k.clone(), v.clone());
         }
     }
+    // 思考を本文と分けて返させる (06 §6.1、v0.6)。思考が本文に混ざると、B2 の読み取りと保存が壊れるため。
+    // 設定の付け足しに `reasoning_format` があれば、そちらを使う。
+    o.entry(REASONING_FORMAT_KEY)
+        .or_insert_with(|| REASONING_FORMAT.into());
     body
 }
+
+/// 思考の分け方を指す要求の項目の名前 (llama-server)。
+const REASONING_FORMAT_KEY: &str = "reasoning_format";
+/// 思考を `reasoning_content` に分けて返させる値 (06 §6.1)。
+const REASONING_FORMAT: &str = "deepseek";
 
 /// `/v1/embeddings` の応答から、入力の順のベクトルを取り出す (`data[].index` で並べ直す)。
 pub(crate) fn parse_embeddings(v: &Value, n: usize) -> Result<Vec<Vec<f32>>, LlmError> {
@@ -568,5 +577,21 @@ mod tests {
         assert_eq!(b["model"], "m");
         assert_eq!(b["chat_template_kwargs"]["enable_thinking"], false);
         assert_eq!(b["stream"], true, "extra must not override evorag's fields");
+        assert_eq!(b["reasoning_format"], "deepseek");
+    }
+
+    /// verifies: 06 §6.1 (思考を本文と分けて返させる。設定の付け足しが優先)
+    #[test]
+    fn chat_body_asks_for_separated_reasoning_unless_the_extra_sets_it() {
+        let mut req = ChatRequest {
+            messages: vec![ChatMessage::new(Role::User, "hi")],
+            generation: Generation::default(),
+            id_slot: None,
+            model: None,
+            extra: Default::default(),
+        };
+        assert_eq!(chat_body(&req)["reasoning_format"], "deepseek");
+        req.extra.insert("reasoning_format".into(), "none".into());
+        assert_eq!(chat_body(&req)["reasoning_format"], "none");
     }
 }
