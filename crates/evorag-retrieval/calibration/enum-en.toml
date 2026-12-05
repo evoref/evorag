@@ -1,0 +1,232 @@
+# Bundled cases for the enumeration threshold (05 §3.7, v0.6). Prompt language en.
+#
+# A set of units derived from made-up conversations (only the entry text of each unit, 05 §2.5, without derivation),
+# 20 count and list queries (half with overlapping wording "easy", half reworded "variant"), and 10 queries for which
+# no unit of the set is relevant ("none"). The topics differ from the exchange calibration cases (en.toml) and from
+# the evaluation cases (tests/retrieval/). All conversations and values are fictional.
+# When you change the cases, bump ENUM_CASES_VERSION in enum_calibrate.rs (to recompute the recorded thresholds).
+
+[[unit]]
+id = "movie1"
+text = "watched the film Hourglass of Stars at the cinema"
+[[unit]]
+id = "movie2"
+text = "watched the film The Harbor Lighthouse"
+[[unit]]
+id = "movie3"
+text = "watched the film The Red Bicycle at home"
+[[unit]]
+id = "movie4"
+text = "watched the animated film Library Above the Clouds at the cinema"
+
+[[unit]]
+id = "hike1"
+text = "hiked up Mount Tamsin"
+[[unit]]
+id = "hike2"
+text = "hiked up Grey Ridge in the Northfell hills"
+[[unit]]
+id = "hike3"
+text = "hiked up Red Peak and stayed in a mountain hut"
+
+[[unit]]
+id = "dent1"
+text = "had a cavity filled at the dentist"
+[[unit]]
+id = "dent2"
+text = "had a scale and polish at the dentist"
+[[unit]]
+id = "dent3"
+text = "had a wisdom tooth pulled at the dentist"
+
+[[unit]]
+id = "book1"
+text = "finished reading the novel Grey Harbor"
+[[unit]]
+id = "book2"
+text = "read the book Statistics for Beginners"
+[[unit]]
+id = "book3"
+text = "read the essay collection The Kitchen Window"
+
+[[unit]]
+id = "cook1"
+text = "made dumplings at home"
+[[unit]]
+id = "cook2"
+text = "made beef stew"
+[[unit]]
+id = "cook3"
+text = "made paella"
+
+[[unit]]
+id = "trip1"
+text = "traveled to Lisbon"
+[[unit]]
+id = "trip2"
+text = "traveled to Bergen and visited the fish market"
+[[unit]]
+id = "trip3"
+text = "traveled to Porto and took a river cruise"
+
+[[unit]]
+id = "cat1"
+text = "Miso vaccination at the animal clinic"
+[[unit]]
+id = "cat2"
+text = "Miso weight 4.2 kg"
+[[unit]]
+id = "cat3"
+text = "Miso favorite food chicken breast"
+
+[[unit]]
+id = "sato1"
+text = "Priya birthday May 3"
+[[unit]]
+id = "sato2"
+text = "Priya hobby fly fishing in mountain streams"
+[[unit]]
+id = "sato3"
+text = "Priya hometown Leeds"
+
+[[unit]]
+id = "race1"
+text = "ran the half marathon of the city marathon"
+[[unit]]
+id = "race2"
+text = "ran a 10 km road race"
+[[unit]]
+id = "race3"
+text = "ran in the neighborhood relay race"
+
+[[unit]]
+id = "other1"
+text = "favorite cafe Cafe Mimosa"
+[[unit]]
+id = "other2"
+text = "Edinburgh"
+[[unit]]
+id = "other3"
+text = "librarian"
+[[unit]]
+id = "other4"
+text = "houseplant monstera"
+[[unit]]
+id = "other5"
+text = "a small blue hatchback"
+[[unit]]
+id = "other6"
+text = "started piano lessons"
+
+[[case]]
+category = "easy"
+query = "How many films did I watch?"
+gold = ["movie1", "movie2", "movie3", "movie4"]
+[[case]]
+category = "easy"
+query = "List the hills and peaks I hiked up"
+gold = ["hike1", "hike2", "hike3"]
+[[case]]
+category = "easy"
+query = "How many times did I go to the dentist?"
+gold = ["dent1", "dent2", "dent3"]
+[[case]]
+category = "easy"
+query = "List all the books I read"
+gold = ["book1", "book2", "book3"]
+[[case]]
+category = "easy"
+query = "List the dishes I made"
+gold = ["cook1", "cook2", "cook3"]
+[[case]]
+category = "easy"
+query = "How many places did I travel to?"
+gold = ["trip1", "trip2", "trip3"]
+[[case]]
+category = "easy"
+query = "List everything I said about Miso"
+gold = ["cat1", "cat2", "cat3"]
+[[case]]
+category = "easy"
+query = "List all you know about Priya"
+gold = ["sato1", "sato2", "sato3"]
+[[case]]
+category = "easy"
+query = "How many races did I run?"
+gold = ["race1", "race2", "race3"]
+[[case]]
+category = "easy"
+query = "List the titles of the films I watched"
+gold = ["movie1", "movie2", "movie3", "movie4"]
+
+[[case]]
+category = "variant"
+query = "How many movies have I seen on screen?"
+gold = ["movie1", "movie2", "movie3", "movie4"]
+[[case]]
+category = "variant"
+query = "How many summits have I walked to in total?"
+gold = ["hike1", "hike2", "hike3"]
+[[case]]
+category = "variant"
+query = "Count my visits for tooth treatment"
+gold = ["dent1", "dent2", "dent3"]
+[[case]]
+category = "variant"
+query = "How many volumes have I gotten through?"
+gold = ["book1", "book2", "book3"]
+[[case]]
+category = "variant"
+query = "How many meals have I cooked myself?"
+gold = ["cook1", "cook2", "cook3"]
+[[case]]
+category = "variant"
+query = "List the cities I took trips to"
+gold = ["trip1", "trip2", "trip3"]
+[[case]]
+category = "variant"
+query = "List all the details about my cat"
+gold = ["cat1", "cat2", "cat3"]
+[[case]]
+category = "variant"
+query = "List my colleague Priya's profile"
+gold = ["sato1", "sato2", "sato3"]
+[[case]]
+category = "variant"
+query = "How many running events have I entered?"
+gold = ["race1", "race2", "race3"]
+[[case]]
+category = "variant"
+query = "List every movie I have seen"
+gold = ["movie1", "movie2", "movie3", "movie4"]
+
+[[case]]
+category = "none"
+query = "How many times did I play golf?"
+[[case]]
+category = "none"
+query = "How many times have I moved house?"
+[[case]]
+category = "none"
+query = "List the watches I bought"
+[[case]]
+category = "none"
+query = "How many concerts did I go to?"
+[[case]]
+category = "none"
+query = "List all the certification exams I took"
+[[case]]
+category = "none"
+query = "List the names of my dogs"
+[[case]]
+category = "none"
+query = "How many times did I donate blood?"
+[[case]]
+category = "none"
+query = "How many times did I go skiing?"
+[[case]]
+category = "none"
+query = "How many foreign languages have I studied?"
+[[case]]
+category = "none"
+query = "How many business trips abroad did I take in total?"

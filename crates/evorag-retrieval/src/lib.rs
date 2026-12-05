@@ -4,6 +4,7 @@
 
 pub mod calibrate;
 pub mod chunk;
+pub mod enum_calibrate;
 pub mod normalize;
 pub mod recall;
 pub mod window;

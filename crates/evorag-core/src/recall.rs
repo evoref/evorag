@@ -379,7 +379,7 @@ pub(crate) fn sync_plan(store: &Store) -> SyncPlan {
 
 /// 語彙の当たり (チャンク) を、ターンの当たりにまとめる。ターンの値は、そのチャンクの最も良い値
 /// (05 §2.4。並びはチャンクの値の順なので、最初に出たものを残す)。
-fn turn_hits(
+pub(crate) fn turn_hits(
     store: &Store,
     hits: &[evorag_retrieval::recall::Hit],
     current: Id,
@@ -432,6 +432,8 @@ pub struct RecallObs {
     pub units: Vec<evorag_memory::UnitHit>,
     /// 応答の前の処理の時間 (05 §3.6、v0.6)。
     pub timing: Option<evorag_memory::TimingObs>,
+    /// 列挙 (05 §3.9、v0.6)。列挙をしたときだけ。
+    pub enumerate: Option<evorag_memory::EnumerateObs>,
 }
 
 /// 観測値に残す候補の数 (05 §3.6)。
@@ -515,7 +517,7 @@ fn candidate_obs(
 }
 
 /// 単位の索引の当たり ([`unit_candidates`])。
-struct UnitFound {
+pub(crate) struct UnitFound {
     /// 語彙で当たった単位の根拠のターンと、その単位の順位 (1 から)。
     turns: Vec<(Id, u32)>,
     /// ベクトルで当たった単位の根拠のターンと、その単位の順位 (ベクトルを引かなかったら `None`)。
@@ -524,6 +526,8 @@ struct UnitFound {
     hits: Vec<evorag_memory::UnitHit>,
     /// 当たった単位の本体 (順位の順)。
     bodies: Vec<(Id, UnitBody)>,
+    /// 当たった単位を、単位の索引の 2 つの並びの RRF で並べたもの (列挙の集め方の 1.、05 §3.9)。
+    pub(crate) ranked: Vec<Id>,
 }
 
 /// 並び 1 つで残った単位 (ID、並びの順位、本体)。
@@ -543,6 +547,31 @@ fn unit_candidates(
     qv: Option<(&str, &[f32])>,
 ) -> Option<UnitFound> {
     let g = check.unit_index()?;
+    unit_candidates_in(
+        store,
+        g,
+        &|r| check.unit_index_usable(r, g),
+        query,
+        previous,
+        current,
+        lang,
+        qv,
+    )
+}
+
+/// [`unit_candidates`] の本体。`usable` は、当たった単位を読み直すのと同じ読み取りで世代を使えるかを確かめる
+/// (05 §2.5 の「使えるか」。ベンチマークは確かめを省く)。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unit_candidates_in(
+    store: &Store,
+    g: &evorag_index::unit::Generation,
+    usable: &dyn Fn(&evorag_store::ReadTxn<'_>) -> bool,
+    query: &str,
+    previous: Option<&str>,
+    current: Id,
+    lang: PromptLanguage,
+    qv: Option<(&str, &[f32])>,
+) -> Option<UnitFound> {
     let found = recall(
         g.snapshot(),
         query,
@@ -561,7 +590,7 @@ fn unit_candidates(
         )
     });
     let rtx = store.read().ok()?;
-    if !check.unit_index_usable(&rtx, g) {
+    if !usable(&rtx) {
         return None;
     }
     let gate = UnitGate::load(&rtx, lang);
@@ -645,11 +674,20 @@ fn unit_candidates(
             }
         }
     }
+    let unit_ranks = |kept: &[RankedUnit]| -> Vec<(Id, u32)> {
+        kept.iter().map(|(id, rank, _)| (*id, *rank)).collect()
+    };
+    let lex_ranks = unit_ranks(&lex_kept);
+    let vec_ranks = vec_found
+        .as_ref()
+        .map(|(_, kept)| unit_ranks(kept))
+        .unwrap_or_default();
     Some(UnitFound {
         turns,
         vec_turns: vec_found.map(|(t, _)| t),
         hits,
         bodies,
+        ranked: rrf(&[&lex_ranks, &vec_ranks]),
     })
 }
 
@@ -671,6 +709,39 @@ pub struct RerankUse {
     pub top: usize,
     /// リランクの結果のキャッシュ (05 §4.5)。
     pub cache: Arc<RerankCache>,
+    /// 列挙の使い方 (05 §3.9、v0.6)。
+    pub enumeration: Enumeration,
+}
+
+/// 列挙の使い方 (05 §3.9 の 1・13)。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Enumeration {
+    /// 列挙しない根 (v0.5 の根)。縮退の理由も足さない。
+    Off,
+    /// 列挙用のしきい値が無い・較正に落ちた (`no_enum_threshold`)。
+    NoThreshold,
+    /// 往復と単位のリランクが締切に収まらない (`enum_slow`)。
+    Slow,
+    /// 列挙する。`units` はリランクに回す単位の数。
+    Use {
+        threshold: f64,
+        version: u32,
+        units: usize,
+    },
+}
+
+/// 点検で測った「往復 10 件 + 単位 30 件」のリランクの時間から、リランクに回す単位の数 (05 §3.9 の 13)。締切以下なら
+/// 30 件、超えたら文書の数の比で見積もった 15 件の時間が締切以下なら 15 件、それも超えたら `None` (`enum_slow`)。
+/// 測っていなければ 30 件。
+pub(crate) fn enum_units(ms: Option<u32>) -> Option<usize> {
+    let deadline = RERANK_DEADLINE.as_millis() as f64;
+    let full = evorag_retrieval::enum_calibrate::PRERANK;
+    match ms {
+        None => Some(full),
+        Some(ms) if f64::from(ms) <= deadline => Some(full),
+        Some(ms) if f64::from(ms) * 25.0 / 40.0 <= deadline => Some(full / 2),
+        Some(_) => None,
+    }
 }
 
 /// リランクの締切 (05 §3.4)。
@@ -1064,7 +1135,7 @@ fn vector_turns(
 }
 
 /// 順位の列を RRF (k = 60) で 1 つにする (05 §3.3。値は混ぜない)。同点は新しいターンを先にする。順位は 1 から。
-fn rrf(lists: &[&[(Id, u32)]]) -> Vec<Id> {
+pub(crate) fn rrf(lists: &[&[(Id, u32)]]) -> Vec<Id> {
     let mut score: HashMap<Id, f64> = HashMap::new();
     for list in lists {
         for (id, rank) in *list {
@@ -1156,6 +1227,8 @@ struct Selection {
     /// 候補の段階で単位の索引で当たった単位 (単位の順位の順。private と索引に入れない単位を除いたもの)。当たった文の
     /// 決め方 (05 §3.8 の 2) と窓の日付 (§3.8 の 7) に使う。
     units: Vec<(Id, UnitBody)>,
+    /// 列挙の結果 (05 §3.9、v0.6)。数える単位が 1 件以上のときだけ。
+    enumerated: Option<crate::enumerate::Enumerated>,
 }
 
 /// セッションの `upto` までの発話の本文 (新しい順)。
@@ -1190,25 +1263,36 @@ fn user_texts_spoken(
     (users.iter().map(|t| t.body.text.clone()).collect(), spoken)
 }
 
+/// 問いの分析の足しの結果 (05 §3.1 の 6)。列挙 (§3.9) の副索引が使う。
+#[derive(Default)]
+struct Asked {
+    date: Option<(String, String)>,
+    entity: Option<evorag_memory::unit_index::QueryEntity>,
+}
+
 /// 問いの分析の足し (05 §3.1 の 6、v0.6 の根だけ): 解けた日付の範囲と、entity が決まったか (`self`・`named`。名前は
-/// 書かない) を観測値に残す。v0.6 では候補と判定には使わない (列挙の副索引、§3.9 が使う)。
+/// 書かない) を観測値に残す。候補と関係の判定には使わない (列挙の副索引、§3.9 だけが使う)。
 fn add_query_analysis(
     store: &Store,
     check: &crate::ledgers::derive::UnitsCheck,
     query: &str,
     spoken: Option<evorag_memory::derive::dates::Spoken>,
     obs: &mut RecallObs,
-) {
+) -> Asked {
+    let mut asked = Asked::default();
     let Some(q) = obs.query.as_mut() else {
-        return;
+        return asked;
     };
-    q.date_range = spoken
-        .and_then(|s| evorag_memory::unit_index::query_date_range(query, s))
+    asked.date = spoken.and_then(|s| evorag_memory::unit_index::query_date_range(query, s));
+    q.date_range = asked
+        .date
+        .clone()
         .map(|(from, to)| evorag_memory::DateRange { from, to });
     if check.unit_index().is_some()
         && let Ok(r) = store.read()
     {
-        q.entity = check.query_entity(&r, query).map(|e| {
+        asked.entity = check.query_entity(&r, query);
+        q.entity = asked.entity.as_ref().map(|e| {
             match e {
                 evorag_memory::unit_index::QueryEntity::Named(_) => {
                     evorag_memory::QUERY_ENTITY_NAMED
@@ -1218,6 +1302,156 @@ fn add_query_analysis(
             .to_owned()
         });
     }
+    asked
+}
+
+/// 列挙に回す単位 (05 §3.9 の 2・3)。
+struct EnumAttempt {
+    pool: crate::enumerate::Pool,
+    /// リランクに回す単位 (プールの位置、前順位の順)。
+    top: Vec<usize>,
+    threshold: f64,
+    version: u32,
+}
+
+/// 列挙をするかを決め (05 §3.9 の 1・13)、するなら単位を集めて前順位で絞る。しないときの縮退の理由と、問いの観測値の
+/// `enumerate` を `obs` に書く。
+#[allow(clippy::too_many_arguments)]
+fn enumeration_attempt(
+    store: &Store,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
+    u: &RerankUse,
+    asked: &Asked,
+    count_intent: bool,
+    query: &str,
+    qv: Option<(&str, &[f32])>,
+    index_hits: &[Id],
+    lang: PromptLanguage,
+    obs: &mut RecallObs,
+) -> Option<EnumAttempt> {
+    let check = check.filter(|c| c.has_unit_index())?;
+    if !count_intent {
+        return None;
+    }
+    if let Some(q) = obs.query.as_mut() {
+        q.enumerate = Some(false);
+    }
+    if (asked.date.is_none() && asked.entity.is_none()) || u.threshold.is_none() {
+        return None;
+    }
+    let (threshold, version, units) = match u.enumeration {
+        Enumeration::Off => return None,
+        Enumeration::NoThreshold => {
+            obs.degraded
+                .push(evorag_memory::DEGRADED_NO_ENUM_THRESHOLD.to_owned());
+            return None;
+        }
+        Enumeration::Slow => {
+            obs.degraded
+                .push(evorag_memory::DEGRADED_ENUM_SLOW.to_owned());
+            return None;
+        }
+        Enumeration::Use {
+            threshold,
+            version,
+            units,
+        } => (threshold, version, units),
+    };
+    let rtx = store.read().ok()?;
+    // 導出が今の入力で済んでいない間は列挙しない (05 §3.9 の 2、§3.5 の `no_unit_index`)。
+    if !check.current(&rtx) {
+        return None;
+    }
+    let gate = UnitGate::load(&rtx, lang);
+    let ask = crate::enumerate::Ask {
+        date: asked.date.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
+        entity: asked.entity.as_ref(),
+        index_hits,
+    };
+    let pool = crate::enumerate::collect(&rtx, &gate, &ask);
+    drop(rtx);
+    let vec_order: Vec<Id> = match (check.unit_index(), qv) {
+        (Some(g), Some((key, v))) if g.embed_key() == Some(key) && !pool.units.is_empty() => {
+            let ids: HashSet<Id> = pool.units.iter().map(|x| x.id).collect();
+            g.vectors()
+                .map(|rows| {
+                    rows.search(v, ids.len(), &|r| !ids.contains(&r.id))
+                        .into_iter()
+                        .map(|(r, _)| r.id)
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    let top = crate::enumerate::prerank(&pool, query, &vec_order, units);
+    if let Some(q) = obs.query.as_mut() {
+        q.enumerate = Some(true);
+    }
+    Some(EnumAttempt {
+        pool,
+        top,
+        threshold,
+        version,
+    })
+}
+
+/// リランクした列挙の単位から数える単位を決め、観測値の `enumerate` を書く (05 §3.9 の 4〜6、§3.6)。private で除いた
+/// 単位は、ID も数も書かない。
+fn enumeration_result(
+    store: &Store,
+    a: &EnumAttempt,
+    scores: &[f32],
+    current: Id,
+    lang: PromptLanguage,
+    obs: &mut RecallObs,
+) -> crate::enumerate::Enumerated {
+    let scored: Vec<(Id, f32)> = a
+        .top
+        .iter()
+        .zip(scores)
+        .map(|(&i, &s)| (a.pool.units[i].id, s))
+        .collect();
+    let Ok(rtx) = store.read() else {
+        return crate::enumerate::Enumerated::default();
+    };
+    let gate = UnitGate::load(&rtx, lang);
+    let (counted, kept) = crate::enumerate::count(&rtx, &gate, &scored, a.threshold, current);
+    drop(rtx);
+    // 読み直しで除いた単位は、集めた数にも数えない。
+    let dropped: HashSet<Id> = scored
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| !kept.contains(id))
+        .collect();
+    let pool = crate::enumerate::Pool {
+        units: a
+            .pool
+            .units
+            .iter()
+            .filter(|x| !dropped.contains(&x.id))
+            .cloned()
+            .collect(),
+    };
+    let mut reranked: Vec<evorag_memory::Reranked> = scored
+        .iter()
+        .filter(|(id, _)| kept.contains(id))
+        .map(|(id, score)| evorag_memory::Reranked {
+            id: *id,
+            score: *score,
+        })
+        .collect();
+    reranked.sort_by(|x, y| y.score.total_cmp(&x.score).then(y.id.cmp(&x.id)));
+    obs.enumerate = Some(evorag_memory::EnumerateObs {
+        pool: u32::try_from(pool.units.len()).unwrap_or(u32::MAX),
+        from: pool.from(),
+        reranked,
+        threshold_version: Some(a.version),
+        listed: counted.iter().map(|c| c.id).collect(),
+        packed: 0,
+        omitted: 0,
+    });
+    crate::enumerate::Enumerated { counted }
 }
 
 /// 引いて、添えるターンを自動で選ぶ (05 §3.3〜§3.5)。
@@ -1278,9 +1512,10 @@ async fn select_for(
         widened: widen,
         ..Default::default()
     });
-    if let Some(c) = check.filter(|c| c.has_unit_index()) {
-        add_query_analysis(store, c, &query, spoken, &mut obs);
-    }
+    let asked = match check.filter(|c| c.has_unit_index()) {
+        Some(c) => add_query_analysis(store, c, &query, spoken, &mut obs),
+        None => Asked::default(),
+    };
     if vectors.is_none() {
         // 埋め込みが無い・記録と違う・作り直しの途中 (05 §3.5 の `no_embed`)。
         obs.degraded
@@ -1294,6 +1529,7 @@ async fn select_for(
         query: q_for_window.clone(),
         intent,
         units: Vec::new(),
+        enumerated: None,
     };
     let Some(index) = index else {
         obs.degraded = vec![evorag_memory::DEGRADED_NO_INDEX.to_owned()];
@@ -1353,6 +1589,7 @@ async fn select_for(
                 query: q_for_window.clone(),
                 intent,
                 units: Vec::new(),
+                enumerated: None,
             }
         }
     };
@@ -1396,6 +1633,7 @@ async fn select_for(
     }
     let units_started = std::time::Instant::now();
     let mut unit_bodies: Vec<(Id, UnitBody)> = Vec::new();
+    let mut index_units: Vec<Id> = Vec::new();
     if let Some(c) = check.filter(|c| c.has_unit_index()) {
         match unit_candidates(
             store,
@@ -1411,6 +1649,7 @@ async fn select_for(
                 lists.unit_vec = found.vec_turns;
                 obs.units = found.hits;
                 unit_bodies = found.bodies;
+                index_units = found.ranked;
             }
             // 単位の索引を使えない (05 §2.5 のフェイルクローズ・世代が無い): 単位の索引の並びを使わない (§3.5)。
             None => obs
@@ -1425,10 +1664,41 @@ async fn select_for(
     obs.candidates = candidate_obs(store, &lists, &ranked);
     let top_n = if widen { t.count_top.max(u.top) } else { u.top };
     let ex = exchanges(store, &ranked, top_n, lang, check);
-    if ex.is_empty() {
+    // 列挙の単位を集めて絞る (05 §3.9 の 2・3。収集の時間に数える、§3.6 の `timing.collect`)。
+    let enum_started = std::time::Instant::now();
+    let attempt = enumeration_attempt(
+        store,
+        check,
+        u,
+        &asked,
+        intent.count,
+        &q,
+        qv_kept.as_ref().map(|(k, v)| (k.as_str(), v.as_slice())),
+        &index_units,
+        lang,
+        &mut obs,
+    );
+    collect += enum_started.elapsed();
+    timing.collect = Some(millis(collect));
+    obs.timing = Some(timing);
+    let enum_docs: Vec<String> = attempt
+        .as_ref()
+        .map(|a| {
+            a.top
+                .iter()
+                .map(|&i| a.pool.units[i].text.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    if ex.is_empty() && enum_docs.is_empty() {
+        if let Some(a) = &attempt {
+            enumeration_result(store, a, &[], session, lang, &mut obs);
+        }
         return none(RecallDecision::Abstain, obs);
     }
-    let docs: Vec<String> = ex.iter().map(|x| exchange_text(lang, x)).collect();
+    // 往復と列挙の単位を 1 回のリランクの要求にまとめる (05 §3.4 の「列挙の単位」)。
+    let mut docs: Vec<String> = ex.iter().map(|x| exchange_text(lang, x)).collect();
+    docs.extend(enum_docs);
     let key: RerankKey = (u.key.clone(), q.clone(), docs);
     let rerank_started = std::time::Instant::now();
     let reranked = match u.cache.get(&key) {
@@ -1438,7 +1708,7 @@ async fn select_for(
     timing.rerank = Some(millis(rerank_started.elapsed()));
     obs.timing = Some(timing);
     let scores = match reranked {
-        Ok(Ok(s)) if s.len() == ex.len() => {
+        Ok(Ok(s)) if s.len() == key.2.len() => {
             u.cache.put(key, s.clone());
             s
         }
@@ -1454,6 +1724,7 @@ async fn select_for(
             return lexical(obs);
         }
     };
+    let (scores, unit_scores) = scores.split_at(ex.len());
     // 値の高い順。同じ値は新しい往復を先にする (05 §3.4)。
     let mut order: Vec<(usize, f32)> = scores.iter().copied().enumerate().collect();
     order.sort_by(|a, b| b.1.total_cmp(&a.1).then(ex[b.0].rep.cmp(&ex[a.0].rep)));
@@ -1473,7 +1744,26 @@ async fn select_for(
         return none(RecallDecision::Abstain, obs);
     };
     obs.threshold_version = Some(version);
-    let (top, top_score) = order[0];
+    let enumerated = attempt
+        .as_ref()
+        .map(|a| enumeration_result(store, a, unit_scores, session, lang, &mut obs))
+        .filter(|e| !e.counted.is_empty());
+    // 列挙の単位だけで Fire にする (05 §3.9 の 10)。往復の窓の材料は、往復を添えるときだけ。
+    let by_enum = |obs: RecallObs, enumerated: Option<crate::enumerate::Enumerated>| Selection {
+        hits: Vec::new(),
+        decision: RecallDecision::Fire,
+        obs,
+        query: q_for_window.clone(),
+        intent,
+        units: Vec::new(),
+        enumerated,
+    };
+    let Some(&(top, top_score)) = order.first() else {
+        return match enumerated {
+            Some(e) => by_enum(obs, Some(e)),
+            None => none(RecallDecision::Abstain, obs),
+        };
+    };
     let fire = f64::from(top_score) >= thr;
     // 2 件目以降は、下限 (しきい値と帯の下限の間) 以上の往復も採る (v0.4、05 §3.4)。
     let mut chosen = vec![top];
@@ -1493,9 +1783,13 @@ async fn select_for(
         (!fire || !chosen.contains(&i)) && f64::from(s) >= band_low && f64::from(s) < thr
     });
     if !fire {
-        return none(RecallDecision::Abstain, obs);
+        return match enumerated {
+            Some(e) => by_enum(obs, Some(e)),
+            None => none(RecallDecision::Abstain, obs),
+        };
     }
     Selection {
+        enumerated,
         hits: chosen
             .iter()
             .flat_map(|&i| ex[i].turns.iter().map(|t| t.envelope.id))
@@ -1572,7 +1866,7 @@ pub async fn attach(
     }
     drop_unsettled(store, &mut sel.hits, lang, check);
     sel.obs.user_attached = extra.to_vec();
-    if sel.hits.is_empty() {
+    if sel.hits.is_empty() && sel.enumerated.is_none() {
         return Attached {
             quote: None,
             body: String::new(),
@@ -1585,7 +1879,7 @@ pub async fn attach(
         };
     }
     pack(
-        store, lang, llm, tokens, model_key, budget, large, session, base, sel,
+        store, lang, llm, tokens, model_key, budget, large, session, base, sel, check,
     )
     .await
 }
@@ -1604,10 +1898,11 @@ async fn pack(
     session: Id,
     base: u32,
     sel: Selection,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
 ) -> Attached {
     let started = std::time::Instant::now();
     let mut out = pack_inner(
-        store, lang, llm, tokens, model_key, budget, large, session, base, sel,
+        store, lang, llm, tokens, model_key, budget, large, session, base, sel, check,
     )
     .await;
     if let Some(t) = out.obs.timing.as_mut() {
@@ -1628,6 +1923,7 @@ async fn pack_inner(
     session: Id,
     base: u32,
     sel: Selection,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
 ) -> Attached {
     let t = tuning();
     if t.windows {
@@ -1641,7 +1937,7 @@ async fn pack_inner(
         // n_ctx が小さいとき (frame_budgets が減らしたとき) は、同じ比で減らす。
         let budget = b * budget / crate::context::RECALL_BUDGET;
         return finish_windows(
-            store, lang, llm, tokens, model_key, budget, session, base, sel, &t,
+            store, lang, llm, tokens, model_key, budget, session, base, sel, &t, check,
         )
         .await;
     }
@@ -1688,7 +1984,7 @@ pub async fn draft_attach(
     )
     .await;
     drop_unsettled(store, &mut sel.hits, lang, check);
-    if sel.hits.is_empty() {
+    if sel.hits.is_empty() && sel.enumerated.is_none() {
         return Attached {
             quote: None,
             body: String::new(),
@@ -1701,7 +1997,7 @@ pub async fn draft_attach(
         };
     }
     pack(
-        store, lang, llm, tokens, model_key, budget, true, session, base, sel,
+        store, lang, llm, tokens, model_key, budget, true, session, base, sel, check,
     )
     .await
 }
@@ -1953,7 +2249,243 @@ fn head_ellipsis(text: &str, n: usize) -> String {
     out
 }
 
-/// 選んだ往復を出典にまとめ、文の窓で詰める (v0.4、05 §3.4)。値の高い往復の出典から、予算に入るだけ。
+/// 列挙の窓を詰めた結果 (05 §3.9 の 7〜9)。
+#[derive(Default)]
+struct EnumPacked {
+    /// 列挙の見出し・窓・件数の行 (引用の枠の中に置く)。
+    text: String,
+    cost: usize,
+    windows: Vec<evorag_memory::WindowRef>,
+    /// 窓に入れたターン (往復の窓と二重に入れない)。
+    turns: HashSet<Id>,
+    packed: u32,
+    omitted: u32,
+}
+
+/// 列挙の窓の材料 (同じターンの窓は 1 つにまとめる、05 §3.9 の 7)。
+struct EnumTurn {
+    turn: Turn,
+    /// 添える本文 (置き換えの後、乱数の並びを除いたもの)。
+    text: String,
+    /// 根拠の文 (当たった文にする)。
+    forced: Vec<usize>,
+    heading: Option<(String, bool)>,
+    /// このターンを窓にする単位 (数える単位の位置)。
+    units: Vec<usize>,
+    /// 単位の値の最大 (詰める順)。
+    score: f32,
+    title: String,
+}
+
+/// 列挙の見出しの行 (05 §3.9 の 8・13)。
+fn enum_heading(lang: PromptLanguage, n: usize) -> String {
+    match lang {
+        PromptLanguage::Ja => format!("該当しそうな記録: {n} 件 (日付の順)\n"),
+        PromptLanguage::En => format!("Matching records: {n} (by date)\n"),
+    }
+}
+
+/// 今のセッションの単位の行 (05 §3.9 の 9・13)。
+fn enum_current(lang: PromptLanguage, n: usize) -> String {
+    match lang {
+        PromptLanguage::Ja => format!("この会話の中: {n} 件\n"),
+        PromptLanguage::En => format!("In this conversation: {n}\n"),
+    }
+}
+
+/// 予算に入らない件の行 (05 §3.9 の 8)。
+fn enum_omitted(lang: PromptLanguage, n: usize) -> String {
+    match lang {
+        PromptLanguage::Ja => format!("ほかに該当しそうな記録が {n} 件あります (本文は省略)\n"),
+        PromptLanguage::En => format!("{n} more matching records (text omitted)\n"),
+    }
+}
+
+/// 列挙の窓を作って詰める (05 §3.9 の 7〜9・11・13)。数える単位をリランクの値の高い順に選んで窓を予算に入るだけ詰め、
+/// 表示は時系列の順にする。出典の番号は、表示の順に初めて出たセッションへ振り、`groups` (番号の順のセッションと
+/// ターン) に足す。
+#[allow(clippy::too_many_arguments)]
+async fn enum_block(
+    store: &Store,
+    lang: PromptLanguage,
+    llm: &dyn LlmClient,
+    tokens: &TokenCache,
+    model_key: &str,
+    budget: usize,
+    base: u32,
+    query: &str,
+    en: &crate::enumerate::Enumerated,
+    nonce: &str,
+    t: &RecallTuning,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
+    groups: &mut Vec<(Id, Vec<Id>)>,
+) -> EnumPacked {
+    let cost_of = async |text: &str| -> usize {
+        match tokens.count(llm, model_key, text).await {
+            Some(n) => n,
+            None => estimate(text) * 5 / 4,
+        }
+    };
+    let total = en.counted.len();
+    let current = en.counted.iter().filter(|c| c.current).count();
+    // 窓の材料 (表示の順に、初めて出たターンごと)。
+    let mut cands: Vec<EnumTurn> = Vec::new();
+    if let Ok(rtx) = store.read()
+        && let Some(hide) = crate::masking::Hide::load_for_recall(&rtx, lang, check)
+    {
+        for (ui, c) in en.counted.iter().enumerate() {
+            let Some(a) = c.anchor.as_ref().filter(|_| !c.current) else {
+                continue;
+            };
+            if let Some(x) = cands.iter_mut().find(|x| x.turn.envelope.id == a.turn) {
+                x.units.push(ui);
+                x.score = x.score.max(c.score);
+                continue;
+            }
+            let Ok(Some(Read::Ok(e))) = rtx.get(KIND_TURN, a.turn) else {
+                continue;
+            };
+            // 添える直前のふるい分け (05 §3.4): 忘れるの指示と合わない・後継の値が単位になっていないかもしれない往復。
+            if hide.excluded(&e) {
+                continue;
+            }
+            let Ok(b) = e.body_as::<TurnBody>() else {
+                continue;
+            };
+            if hide.unsettled(&rtx, exchange_user(a.turn, &b), b.session) {
+                continue;
+            }
+            let title = evorag_memory::load_session(&rtx, b.session)
+                .map(|s| s.body.title)
+                .unwrap_or_default()
+                .replace(nonce, "");
+            let mut turns = [Turn {
+                envelope: e,
+                body: b,
+            }];
+            hide.apply(&rtx, &mut turns);
+            let [turn] = turns;
+            let text = turn.body.text.replace(nonce, "");
+            let sents = evorag_retrieval::window::sentences(&text);
+            let anchored =
+                anchored_sentences(&turn, &text, &sents, &[(c.id, c.body.clone())], lang);
+            cands.push(EnumTurn {
+                forced: anchored
+                    .as_ref()
+                    .map(|x| x.sentences.clone())
+                    .unwrap_or_default(),
+                heading: anchored.and_then(|x| x.heading),
+                turn,
+                text,
+                units: vec![ui],
+                score: c.score,
+                title,
+            });
+        }
+    }
+    let render = |x: &EnumTurn, n: usize| -> (String, Vec<(usize, usize)>) {
+        let sents = evorag_retrieval::window::sentences(&x.text);
+        let flat: Vec<&str> = sents.iter().map(|s| &x.text[s.start..s.end]).collect();
+        let scores = evorag_retrieval::window::sentence_scores(query, &flat);
+        let (w, spans) = window_text(&x.text, &sents, &scores, &x.forced, x.turn.body.role, t);
+        let at = crate::localtime::datetime(x.turn.envelope.created_at.as_millis());
+        let mut line = match lang {
+            PromptLanguage::Ja => format!("[{n}] {at} セッション「{}」 ", x.title),
+            PromptLanguage::En => format!("[{n}] {at} session \"{}\" ", x.title),
+        };
+        line.push_str(role_label(lang, x.turn.body.role));
+        if let Some((h, _)) = &x.heading {
+            line.push_str(" [");
+            line.push_str(h);
+            line.push(']');
+        }
+        line.push_str(": ");
+        line.push_str(&w);
+        line.push('\n');
+        (line, spans)
+    };
+    // 見出しと件数の行の分を先に取る (件数だけの行は、最も大きい数で見積もる)。
+    let mut fixed = enum_heading(lang, total);
+    if current > 0 {
+        fixed.push_str(&enum_current(lang, current));
+    }
+    let omitted_max = total - current;
+    if omitted_max > 0 {
+        fixed.push_str(&enum_omitted(lang, omitted_max));
+    }
+    let mut used = cost_of(&fixed).await;
+    // 値の高い順に選ぶ。
+    let mut by_score: Vec<usize> = (0..cands.len()).collect();
+    by_score.sort_by(|&a, &b| cands[b].score.total_cmp(&cands[a].score).then(a.cmp(&b)));
+    let mut taken: Vec<usize> = Vec::new();
+    let provisional = base as usize + groups.len() + cands.len();
+    for i in by_score {
+        let (line, _) = render(&cands[i], provisional);
+        let cost = cost_of(&line).await;
+        if used + cost > budget {
+            continue;
+        }
+        used += cost;
+        taken.push(i);
+    }
+    // 表示は時系列の順 (材料は表示の順に作った)。
+    taken.sort_unstable();
+    let packed: usize = taken.iter().map(|&i| cands[i].units.len()).sum();
+    let omitted = total - current - packed;
+    let mut out = EnumPacked {
+        packed: u32::try_from(packed).unwrap_or(u32::MAX),
+        omitted: u32::try_from(omitted).unwrap_or(u32::MAX),
+        ..EnumPacked::default()
+    };
+    let mut text = enum_heading(lang, total);
+    for &i in &taken {
+        let x = &cands[i];
+        let session = x.turn.body.session;
+        let at = match groups.iter().position(|(s, _)| *s == session) {
+            Some(p) => p,
+            None => {
+                groups.push((session, Vec::new()));
+                groups.len() - 1
+            }
+        };
+        groups[at].1.push(x.turn.envelope.id);
+        let (line, spans) = render(x, base as usize + at);
+        text.push_str(&line);
+        out.turns.insert(x.turn.envelope.id);
+        let rev = evorag_memory::turn_rev(&x.turn.envelope);
+        let unit = en.counted[x.units[0]].id;
+        out.windows.extend(spans.into_iter().map(|(a, b)| {
+            evorag_memory::WindowRef {
+                turn: x.turn.envelope.id,
+                rev,
+                start: u32::try_from(a).unwrap_or(u32::MAX),
+                end: u32::try_from(b).unwrap_or(u32::MAX),
+                center: Some(
+                    if x.forced.is_empty() {
+                        evorag_memory::CENTER_LEX
+                    } else {
+                        evorag_memory::CENTER_UNIT
+                    }
+                    .to_owned(),
+                ),
+                unit: (!x.forced.is_empty()).then_some(unit),
+                when: Some(x.heading.as_ref().is_some_and(|h| h.1)),
+            }
+        }));
+    }
+    if current > 0 {
+        text.push_str(&enum_current(lang, current));
+    }
+    if omitted > 0 {
+        text.push_str(&enum_omitted(lang, omitted));
+    }
+    out.cost = cost_of(&text).await;
+    out.text = text;
+    out
+}
+
+/// 選んだ往復を出典にまとめ、文の窓で詰める (v0.4、05 §3.4)。値の高い往復の出典から、予算に入るだけ。v0.6 の列挙
+/// (05 §3.9) があれば、列挙の窓を先に詰め、残りの予算で往復の窓を詰める。
 #[allow(clippy::too_many_arguments)]
 async fn finish_windows(
     store: &Store,
@@ -1966,11 +2498,45 @@ async fn finish_windows(
     base: u32,
     sel: Selection,
     t: &RecallTuning,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
 ) -> Attached {
     let nonce = nonce();
+    // 出典の番号の順のセッションとターン (05 §3.9 の 11)。
+    let mut groups: Vec<(Id, Vec<Id>)> = Vec::new();
+    let enumerated = match sel.enumerated.as_ref() {
+        Some(en) => Some(
+            enum_block(
+                store,
+                lang,
+                llm,
+                tokens,
+                model_key,
+                budget,
+                base,
+                &sel.query,
+                en,
+                &nonce,
+                t,
+                check,
+                &mut groups,
+            )
+            .await,
+        ),
+        None => None,
+    };
+    let enum_turns: HashSet<Id> = enumerated
+        .as_ref()
+        .map(|e| e.turns.clone())
+        .unwrap_or_default();
     let srcs: Vec<Source> = sources(store, &sel.hits, lang)
         .into_iter()
-        .filter(|s| s.session != session && !s.turns.is_empty())
+        .filter(|s| s.session != session)
+        .map(|mut s| {
+            // 列挙の窓に入れたターンは、往復の側では添えない (05 §3.9 の 7)。
+            s.turns.retain(|t| !enum_turns.contains(&t.envelope.id));
+            s
+        })
+        .filter(|s| !s.turns.is_empty())
         .collect();
     // 文の点数の重みは、添える候補のすべての文で求める。
     let texts: Vec<Vec<String>> = srcs
@@ -2092,13 +2658,18 @@ async fn finish_windows(
     };
     let mut body = String::new();
     let mut used = 0;
-    let mut attached = Vec::new();
-    let mut counts = Vec::new();
     let mut windows: Vec<evorag_memory::WindowRef> = Vec::new();
+    let mut packed_any = false;
+    if let Some(e) = &enumerated {
+        body.push_str(&e.text);
+        used += e.cost;
+        windows.extend(e.windows.iter().cloned());
+    }
     for (si, s) in srcs.iter().enumerate() {
-        let n = base as usize + counts.len();
+        let existing = groups.iter().position(|(sid, _)| *sid == s.session);
+        let n = base as usize + existing.unwrap_or(groups.len());
         let mut tries = vec![*t];
-        if counts.is_empty() {
+        if !packed_any && groups.is_empty() {
             tries.push(tight);
         }
         for tt in &tries {
@@ -2112,20 +2683,28 @@ async fn finish_windows(
             }
             used += cost;
             body.push_str(&text);
-            counts.push(s.turns.len() as u32);
-            attached.extend(s.turns.iter().map(|t| t.envelope.id));
+            let ids = s.turns.iter().map(|t| t.envelope.id);
+            match existing {
+                Some(p) => groups[p].1.extend(ids),
+                None => groups.push((s.session, ids.collect())),
+            }
             windows.extend(these);
+            packed_any = true;
             break;
         }
     }
     let mut obs = sel.obs;
+    if let (Some(e), Some(o)) = (&enumerated, obs.enumerate.as_mut()) {
+        o.packed = e.packed;
+        o.omitted = e.omitted;
+    }
     obs.packed = Some(evorag_memory::Packed {
         windows,
         tokens: u32::try_from(used).unwrap_or(u32::MAX),
         budget: u32::try_from(budget).unwrap_or(u32::MAX),
         ..Default::default()
     });
-    if counts.is_empty() {
+    if groups.is_empty() && enumerated.is_none() {
         return Attached {
             quote: None,
             body: String::new(),
@@ -2137,6 +2716,8 @@ async fn finish_windows(
             obs,
         };
     }
+    let counts: Vec<u32> = groups.iter().map(|(_, ts)| ts.len() as u32).collect();
+    let attached: Vec<Id> = groups.into_iter().flat_map(|(_, ts)| ts).collect();
     Attached {
         quote: Some(crate::prompt::quote_block(lang, &nonce, &body)),
         body,
@@ -2314,6 +2895,16 @@ mod tests {
         assert!(!only.skips_row(&row(theirs, SEGMENT_KEY_SESSION)));
         // 区切りの鍵の値でない行は、区切りの ID と同じでも除かない (ノートの鍵などの別の項目)。
         assert!(!only.skips_row(&row(mine, other)));
+    }
+
+    /// verifies: 05 §3.9 (13 のリランクの単位の数), 06 §3.3 (rerank の `rerank_enum_ms`)
+    #[test]
+    fn the_enumeration_units_follow_the_probed_time() {
+        assert_eq!(enum_units(None), Some(30), "not measured");
+        assert_eq!(enum_units(Some(400)), Some(30));
+        // 25 / 40 の見積もりで締切 (400 ms) に収まれば 15 件。
+        assert_eq!(enum_units(Some(640)), Some(15));
+        assert_eq!(enum_units(Some(641)), None, "enum_slow");
     }
 
     /// verifies: AC-FR-402-1 (語彙とベクトルの順位を RRF で合わせる、05 §3.3)

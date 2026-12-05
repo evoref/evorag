@@ -25,7 +25,7 @@ const RERANK_PROBE_QUERY: &str = "観葉植物の水やりの頻度";
 struct Seen {
     /// `/v1/chat/completions` (setup の chat の要求は点検だけ)。
     chats: AtomicUsize,
-    /// 点検の `/v1/rerank`。
+    /// 点検の `/v1/rerank` (往復 6 件の呼び出し。列挙の時間の呼び出し (40 件) は数えない)。
     rerank_probes: AtomicUsize,
 }
 
@@ -98,7 +98,11 @@ fn answer(mut sock: TcpStream, seen: &Seen, model_path: &str, id: &str, rerank: 
         reply(&mut sock, "200 OK", &models);
     } else if line.starts_with("POST /v1/rerank") && rerank {
         let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-        if v.get("query").and_then(|q| q.as_str()) == Some(RERANK_PROBE_QUERY) {
+        let docs = v
+            .get("documents")
+            .and_then(|d| d.as_array())
+            .map_or(0, Vec::len);
+        if v.get("query").and_then(|q| q.as_str()) == Some(RERANK_PROBE_QUERY) && docs == 6 {
             seen.rerank_probes.fetch_add(1, Ordering::SeqCst);
         }
         let n = v

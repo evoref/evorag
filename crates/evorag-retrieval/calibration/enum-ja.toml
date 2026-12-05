@@ -1,0 +1,231 @@
+# 列挙用のしきい値の同梱の事例 (05 §3.7、v0.6)。プロンプトの言語 ja。
+#
+# 作った会話から導いた単位の組 (単位は導出を通さずに、項目の本文 (05 §2.5) だけを持つ) と、件数・一覧の問い 20 件
+# (語の重なる問い easy と、言い方を変えた問い variant を半々) と、組の単位がどれも関係の無い問い none 10 件。
+# 往復の較正の事例 (ja.toml) とも、評価の事例 (tests/retrieval/) とも話題を分ける。会話と値は架空のもの。
+# 事例を変えたら、enum_calibrate.rs の ENUM_CASES_VERSION を上げる (記録したしきい値を求め直すため)。
+
+[[unit]]
+id = "movie1"
+text = "映画館で映画「星の砂時計」を観た"
+[[unit]]
+id = "movie2"
+text = "映画「港町の灯台」を観た"
+[[unit]]
+id = "movie3"
+text = "映画「赤い自転車」を家で観た"
+[[unit]]
+id = "movie4"
+text = "映画館でアニメ映画「雲の上の図書館」を観た"
+
+[[unit]]
+id = "hike1"
+text = "高尾山に登った"
+[[unit]]
+id = "hike2"
+text = "丹沢の塔ノ岳に登った"
+[[unit]]
+id = "hike3"
+text = "八ヶ岳の赤岳に山小屋に泊まって登った"
+
+[[unit]]
+id = "dent1"
+text = "歯医者で虫歯の治療を受けた"
+[[unit]]
+id = "dent2"
+text = "歯医者で歯石を取ってもらった"
+[[unit]]
+id = "dent3"
+text = "歯医者で親知らずを抜いた"
+
+[[unit]]
+id = "book1"
+text = "小説「灰色の港」を読み終えた"
+[[unit]]
+id = "book2"
+text = "本「はじめての統計学」を読んだ"
+[[unit]]
+id = "book3"
+text = "エッセイ集「台所の窓」を読んだ"
+
+[[unit]]
+id = "cook1"
+text = "家で餃子を作った"
+[[unit]]
+id = "cook2"
+text = "ビーフシチューを作った"
+[[unit]]
+id = "cook3"
+text = "パエリアを作った"
+
+[[unit]]
+id = "trip1"
+text = "金沢へ旅行した"
+[[unit]]
+id = "trip2"
+text = "函館へ旅行して朝市に行った"
+[[unit]]
+id = "trip3"
+text = "松山へ旅行して道後温泉に入った"
+
+[[unit]]
+id = "cat1"
+text = "ミケ ワクチン 動物病院で受けた"
+[[unit]]
+id = "cat2"
+text = "ミケ 体重 4.2 キロ"
+[[unit]]
+id = "cat3"
+text = "ミケ 好物 鶏のささみ"
+
+[[unit]]
+id = "sato1"
+text = "佐藤 誕生日 5 月 3 日"
+[[unit]]
+id = "sato2"
+text = "佐藤 趣味 渓流のフライフィッシング"
+[[unit]]
+id = "sato3"
+text = "佐藤 出身 静岡"
+
+[[unit]]
+id = "race1"
+text = "市民マラソンのハーフの部に出た"
+[[unit]]
+id = "race2"
+text = "10 キロのロードレースに出た"
+[[unit]]
+id = "race3"
+text = "町内の駅伝大会に出た"
+
+[[unit]]
+id = "other1"
+text = "よく行く店 喫茶ミモザ"
+[[unit]]
+id = "other2"
+text = "札幌"
+[[unit]]
+id = "other3"
+text = "図書館司書"
+[[unit]]
+id = "other4"
+text = "育てている植物 モンステラ"
+[[unit]]
+id = "other5"
+text = "青い軽自動車"
+[[unit]]
+id = "other6"
+text = "ピアノ教室に通い始めた"
+
+[[case]]
+category = "easy"
+query = "映画を観たのは何回？"
+gold = ["movie1", "movie2", "movie3", "movie4"]
+[[case]]
+category = "easy"
+query = "登った山を一覧にして"
+gold = ["hike1", "hike2", "hike3"]
+[[case]]
+category = "easy"
+query = "歯医者に行ったのは何回？"
+gold = ["dent1", "dent2", "dent3"]
+[[case]]
+category = "easy"
+query = "読んだ本を全部教えて"
+gold = ["book1", "book2", "book3"]
+[[case]]
+category = "easy"
+query = "作った料理の一覧"
+gold = ["cook1", "cook2", "cook3"]
+[[case]]
+category = "easy"
+query = "旅行した場所はいくつ？"
+gold = ["trip1", "trip2", "trip3"]
+[[case]]
+category = "easy"
+query = "ミケについて話したことを一覧で"
+gold = ["cat1", "cat2", "cat3"]
+[[case]]
+category = "easy"
+query = "佐藤について知っていることを全部"
+gold = ["sato1", "sato2", "sato3"]
+[[case]]
+category = "easy"
+query = "出た大会は何回？"
+gold = ["race1", "race2", "race3"]
+[[case]]
+category = "easy"
+query = "観た映画のタイトルを一覧にして"
+gold = ["movie1", "movie2", "movie3", "movie4"]
+
+[[case]]
+category = "variant"
+query = "スクリーンで作品を鑑賞した回数は？"
+gold = ["movie1", "movie2", "movie3", "movie4"]
+[[case]]
+category = "variant"
+query = "山頂まで歩いたのは合計で何回？"
+gold = ["hike1", "hike2", "hike3"]
+[[case]]
+category = "variant"
+query = "歯の治療で通った回数を数えて"
+gold = ["dent1", "dent2", "dent3"]
+[[case]]
+category = "variant"
+query = "読み終えた書籍は何冊？"
+gold = ["book1", "book2", "book3"]
+[[case]]
+category = "variant"
+query = "自分で調理したメニューはいくつ？"
+gold = ["cook1", "cook2", "cook3"]
+[[case]]
+category = "variant"
+query = "泊まりがけで出かけた街の一覧"
+gold = ["trip1", "trip2", "trip3"]
+[[case]]
+category = "variant"
+query = "うちの猫の情報を全部挙げて"
+gold = ["cat1", "cat2", "cat3"]
+[[case]]
+category = "variant"
+query = "同僚の佐藤さんのプロフィールを一覧で"
+gold = ["sato1", "sato2", "sato3"]
+[[case]]
+category = "variant"
+query = "走るレースに参加した回数は？"
+gold = ["race1", "race2", "race3"]
+[[case]]
+category = "variant"
+query = "鑑賞した映画を全部挙げて"
+gold = ["movie1", "movie2", "movie3", "movie4"]
+
+[[case]]
+category = "none"
+query = "ゴルフをしたのは何回？"
+[[case]]
+category = "none"
+query = "引っ越した回数は？"
+[[case]]
+category = "none"
+query = "買った腕時計を一覧にして"
+[[case]]
+category = "none"
+query = "行ったコンサートは何回？"
+[[case]]
+category = "none"
+query = "受けた資格試験を全部教えて"
+[[case]]
+category = "none"
+query = "飼っている犬の名前の一覧"
+[[case]]
+category = "none"
+query = "献血に行った回数は？"
+[[case]]
+category = "none"
+query = "スキーに行ったのは何回？"
+[[case]]
+category = "none"
+query = "習った外国語はいくつ？"
+[[case]]
+category = "none"
+query = "海外への出張は合計で何回？"

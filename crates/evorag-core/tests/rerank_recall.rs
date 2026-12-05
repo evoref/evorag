@@ -10,8 +10,8 @@ use evorag_core::{Core, CoreConfig, PromptLanguage};
 use evorag_llm::replay::{ReplayClient, toy_rerank};
 use evorag_llm::{Generation, LlmClient};
 use evorag_memory::{
-    KIND_TURN, METHOD_BUNDLED, ModelProbeBody, RecallDecision, TARGET_CONVERSATION, ThresholdBody,
-    TurnBody,
+    KIND_TURN, METHOD_BUNDLED, ModelProbeBody, RecallDecision, TARGET_CONVERSATION, TARGET_UNIT,
+    ThresholdBody, TurnBody,
 };
 use evorag_retrieval::calibrate::exchange_text;
 use evorag_store::Read;
@@ -116,6 +116,19 @@ fn prepare(root: &Path, threshold: Option<(bool, f64, f64)>, rerank6_ms: Option<
             stats: Default::default(),
         })
         .unwrap();
+        // 列挙用のしきい値も済ませておく (v0.6 の根で裏の較正を走らせない。この試験はリランクの点検だけを見る)。
+        m.save_threshold(&ThresholdBody {
+            reranker_key: rr_key(),
+            target: TARGET_UNIT.into(),
+            version: 1,
+            method: METHOD_BUNDLED.into(),
+            cases: evorag_retrieval::enum_calibrate::enum_cases_id("ja"),
+            passed: false,
+            threshold: None,
+            band_low: None,
+            stats: Default::default(),
+        })
+        .unwrap();
     }
     if let Some(ms) = rerank6_ms {
         m.save_probe(&ModelProbeBody {
@@ -185,6 +198,16 @@ fn turn_body(root: &Path, id: Id) -> TurnBody {
     }
 }
 
+/// 縮退の印から `no_unit_index` を除いたもの (単位を導かない根では、問う時点で裏の手順が単位の索引の空の世代を
+/// 作り終えたかどうかで付くかが変わる)。
+fn degraded(obs: &evorag_memory::TurnObs) -> Vec<&str> {
+    obs.degraded
+        .iter()
+        .map(String::as_str)
+        .filter(|d| *d != evorag_memory::DEGRADED_NO_UNIT_INDEX)
+        .collect()
+}
+
 /// 往復の値 (再生のリランカーと同じ式)。
 fn score(user: &str) -> f64 {
     f64::from(toy_rerank(ASK, &exchange_text("ja", user, REPLY)))
@@ -241,8 +264,9 @@ async fn the_top_exchange_above_the_threshold_is_attached_and_the_next_goes_to_t
     assert_eq!(obs.reranker.as_deref(), Some(rr_key().as_str()));
     assert_eq!(obs.threshold_version, Some(1));
     assert_eq!(obs.band, [r.car]);
-    // 単位を導いていない根なので、単位の索引も使えない (05 §2.5・§3.5)。
-    assert_eq!(obs.degraded, ["no_embed", "no_unit_index"]);
+    // 単位を導いていない根。単位の索引は、問う前に裏の手順が空の世代を作り終えたかで `no_unit_index` が付くか
+    // どうかが変わるので、それを除いて比べる (05 §2.5・§3.5)。
+    assert_eq!(degraded(&obs), ["no_embed"]);
     assert_eq!(
         obs.recall_position.as_deref(),
         Some(evorag_memory::RECALL_SEPARATE_MESSAGE)
@@ -285,11 +309,7 @@ async fn without_a_passed_threshold_the_top_exchanges_only_go_to_the_band() {
         );
         let obs = r.answer.obs.unwrap();
         assert_eq!(obs.band, [r.plant, r.car], "{name}");
-        assert_eq!(
-            obs.degraded,
-            ["no_embed", "no_unit_index", "no_threshold"],
-            "{name}"
-        );
+        assert_eq!(degraded(&obs), ["no_embed", "no_threshold"], "{name}");
         assert_eq!(obs.threshold_version, None);
     }
 }
@@ -428,7 +448,8 @@ async fn a_slow_reranker_is_measured_again_at_startup_and_used_once_fast() {
     .unwrap();
     core.settle().await;
     core.settle_probe().await;
-    assert_eq!(rr.aux_calls().1, 1, "measured again once");
+    // 点検は 2 回呼ぶ (往復 6 件と、列挙の時間の 40 件)。
+    assert_eq!(rr.aux_calls().1, 2, "measured again once");
     let p = core.probe_result("rerank").expect("the new result");
     assert!(p.rerank6_ms.is_some_and(|ms| ms < 400), "{p:?}");
     // 同じプロセスの次の要求から使う。
@@ -463,7 +484,8 @@ async fn a_slow_result_is_measured_once_per_startup_and_a_fast_one_is_kept() {
             .unwrap();
         core.settle().await;
         core.settle_probe().await;
-        assert_eq!(rr.aux_calls().1, 1, "round {round}: measured again once");
+        // 点検は 2 回呼ぶ (往復 6 件と、列挙の時間の 40 件)。
+        assert_eq!(rr.aux_calls().1, 2, "round {round}: measured again once");
         let p = core.probe_result("rerank").expect("a result");
         assert!(
             p.rerank6_ms.is_some_and(|ms| ms >= 1_000),
@@ -475,7 +497,7 @@ async fn a_slow_result_is_measured_once_per_startup_and_a_fast_one_is_kept() {
         core.settle_probe().await;
         assert_eq!(
             rr.aux_calls().1,
-            1,
+            2,
             "round {round}: not again in the process"
         );
         core.shutdown().await;

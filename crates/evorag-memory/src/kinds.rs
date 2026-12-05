@@ -433,6 +433,10 @@ pub struct ModelProbeBody {
     pub embed_ms: Option<u32>,
     /// rerank: 往復 6 件のリランクの時間 (ms)。
     pub rerank6_ms: Option<u32>,
+    /// rerank (v0.6): 往復 10 件と単位 30 件を 1 回で送るリランクの時間 (ms、05 §3.9 の列挙)。v0.5 までの結果は null
+    /// (測っていないものとして読む)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_enum_ms: Option<u32>,
     /// 点検が失敗した理由 (利用者に見せる文言ではない)。
     pub error: Option<String>,
     /// chat・memory: 点検に渡した要求の付け足し (設定の指定) のハッシュ。違えば点検し直す (06 §3.3、v0.5)。
@@ -456,8 +460,12 @@ pub struct ModelProbeBody {
 pub const KIND_THRESHOLD: &str = "threshold";
 /// しきい値の対象の種類: 以前の会話 (05 §3.4)。足すだけで広げる文字列。
 pub const TARGET_CONVERSATION: &str = "conversation";
+/// しきい値の対象の種類: 列挙用のしきい値 (単位の本文のリランクの値に当てる、05 §3.7、v0.6)。
+pub const TARGET_UNIT: &str = "unit";
 /// 求めた方法: 同梱の事例 (05 §3.7)。v0.4 から `signals`。
 pub const METHOD_BUNDLED: &str = "bundled";
+/// 求めた方法: 開発側の表 (05 §3.7 の列挙用のしきい値、v0.6。表の同梱は M6.8)。
+pub const METHOD_BUNDLED_TABLE: &str = "bundled_table";
 
 /// `threshold` の本体 (v1)。リランカーの model_key と対象の種類ごとに、版を上げて足していく
 /// (前の版を残し、巻き戻せる)。採用した時刻は封筒の作成時刻。

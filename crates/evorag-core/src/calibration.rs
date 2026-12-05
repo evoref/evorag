@@ -60,3 +60,53 @@ pub fn usable(body: &ThresholdBody) -> Option<(f64, f64)> {
     }
     Some((body.threshold?, body.band_low?))
 }
+
+/// 列挙用のしきい値の記録が、今の列挙の事例で求めたものか (違えば求め直す、05 §3.7)。
+pub fn is_current_enum(body: &ThresholdBody, lang: &str) -> bool {
+    body.cases == evorag_retrieval::enum_calibrate::enum_cases_id(lang)
+}
+
+/// 同梱の列挙の事例 (プロンプトの言語 `lang`) で列挙用のしきい値を求め、記録の本体を作る (05 §3.7、v0.6)。`version`
+/// は前の版 + 1。値が求まらなければ、落ちた結果として記録する (起動のたびに求め直さない)。
+pub async fn calibrate_enum(
+    rerank: &dyn LlmClient,
+    reranker_key: &str,
+    lang: &str,
+    version: u32,
+    progress: &mut (dyn FnMut(usize, usize) + Send),
+) -> Result<ThresholdBody, LlmError> {
+    let bundled = evorag_retrieval::enum_calibrate::EnumBundled::load(lang);
+    let results = bundled.run(rerank, progress).await?;
+    let mut body = ThresholdBody {
+        reranker_key: reranker_key.to_owned(),
+        target: evorag_memory::TARGET_UNIT.to_owned(),
+        version,
+        method: METHOD_BUNDLED.to_owned(),
+        cases: bundled.id(),
+        ..ThresholdBody::default()
+    };
+    if let Some(c) = evorag_retrieval::enum_calibrate::calibrate_enum(&results) {
+        body.passed = c.passed;
+        body.threshold = Some(c.threshold);
+        body.stats = [
+            ("agree", c.agree),
+            ("n", c.n),
+            ("counted", c.counted),
+            ("correct", c.correct),
+            ("none_ok", c.none_ok),
+            ("none_n", c.none_n),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+    }
+    Ok(body)
+}
+
+/// 使える列挙用のしきい値と記録の版 (合格した記録だけ)。
+pub fn usable_enum(body: &ThresholdBody) -> Option<(f64, u32)> {
+    if !body.passed {
+        return None;
+    }
+    Some((body.threshold?, body.version))
+}

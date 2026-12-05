@@ -8,6 +8,8 @@
 //! 命令は 1 本の待ち行列で順に処理する。生成は別の task で走らせ、中断の命令で取り消す。
 //! 書き手のスレッドはここで作る (02 §4.3 の R7)。tokio の実行器の中で使う。
 
+#[doc(hidden)]
+pub mod bench;
 pub mod calibration;
 pub mod deep;
 pub(crate) mod embedding;
@@ -36,6 +38,7 @@ mod orphans;
 mod points;
 #[doc(hidden)]
 pub use points::PointHook;
+mod enumerate;
 mod precompute;
 pub mod probe;
 mod profile;
@@ -348,6 +351,8 @@ struct Inner {
     background_checks: bool,
     /// 今のリランカーのしきい値の記録 (今の同梱の事例で求めたものだけ、05 §3.7)。
     threshold: Mutex<Option<evorag_memory::ThresholdBody>>,
+    /// 今のリランカーの列挙用のしきい値の記録 (今の列挙の事例で求めたものだけ、05 §3.7、v0.6 の根)。
+    enum_threshold: Mutex<Option<evorag_memory::ThresholdBody>>,
 
     /// 語彙の索引 (開けなければ `None`。想起は Skip になる)。
     index: Option<Arc<evorag_index::lex::LexIndex>>,
@@ -783,6 +788,7 @@ impl Core {
             aux_request_extra: cfg.aux_request_extra,
             background_checks: cfg.probe_models,
             threshold: Mutex::new(None),
+            enum_threshold: Mutex::new(None),
 
             index,
             unit_index,
@@ -1527,6 +1533,16 @@ impl Core {
             .clone()
     }
 
+    /// 試験のため: 今の列挙用のしきい値の記録 (05 §3.7)。
+    #[doc(hidden)]
+    pub fn enum_threshold(&self) -> Option<evorag_memory::ThresholdBody> {
+        self.inner
+            .enum_threshold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// 試験のため: 点検が終わるまで待つ。
     #[doc(hidden)]
     pub async fn settle_probe(&self) {
@@ -2091,7 +2107,7 @@ impl Inner {
         let Some((client, origin)) = found else {
             return recall::RerankMode::Lexical(evorag_memory::DEGRADED_NO_RERANK);
         };
-        let ms = self
+        let probe = self
             .store
             .read()
             .ok()
@@ -2105,7 +2121,8 @@ impl Inner {
                 .ok()
             })
             .flatten()
-            .and_then(|(_, p)| p.rerank6_ms);
+            .map(|(_, p)| p);
+        let ms = probe.as_ref().and_then(|p| p.rerank6_ms);
         let Some(top) = recall_rerank_top(ms) else {
             return recall::RerankMode::Lexical(evorag_memory::DEGRADED_RERANK_SLOW);
         };
@@ -2121,6 +2138,7 @@ impl Inner {
             threshold,
             top,
             cache: self.rerank_cache.clone(),
+            enumeration: self.enumeration(probe.as_ref()),
         })
     }
 
@@ -2135,6 +2153,44 @@ impl Inner {
             calibration::is_current(&b, lang).then_some(b)
         });
         *self.threshold.lock().unwrap_or_else(|e| e.into_inner()) = body;
+        // 列挙用のしきい値は v0.6 の根だけ (05 §3.7・§3.9)。
+        let enum_body = self
+            .reranker()
+            .filter(|_| self.store.is_v06_root())
+            .and_then(|(_, key)| {
+                let r = self.store.read().ok()?;
+                let (_, b) =
+                    evorag_memory::load_threshold(&r, &key, evorag_memory::TARGET_UNIT).ok()??;
+                calibration::is_current_enum(&b, lang).then_some(b)
+            });
+        *self
+            .enum_threshold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = enum_body;
+    }
+
+    /// 列挙の使い方 (05 §3.9 の 1・13): 列挙用のしきい値と、点検で測った時間から決めるリランクの単位の数。
+    fn enumeration(&self, probe: Option<&evorag_memory::ModelProbeBody>) -> recall::Enumeration {
+        if !self.store.is_v06_root() {
+            return recall::Enumeration::Off;
+        }
+        let Some((threshold, version)) = self
+            .enum_threshold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(calibration::usable_enum)
+        else {
+            return recall::Enumeration::NoThreshold;
+        };
+        match recall::enum_units(probe.and_then(|p| p.rerank_enum_ms)) {
+            Some(units) => recall::Enumeration::Use {
+                threshold,
+                version,
+                units,
+            },
+            None => recall::Enumeration::Slow,
+        }
     }
 
     /// 較正を待っているか、している (裏の処理で求める、05 §3.7)。
@@ -2176,10 +2232,24 @@ pub(crate) fn needs_calibration(inner: &Inner) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(300));
-    !failed_recently
-        && inner.reranker().is_some()
+    !failed_recently && inner.reranker().is_some() && (needs_threshold(inner) || needs_enum(inner))
+}
+
+/// 往復のしきい値の記録が無いか。
+fn needs_threshold(inner: &Inner) -> bool {
+    inner
+        .threshold
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none()
+}
+
+/// 往復のしきい値はあり、列挙用のしきい値の記録が無いか (v0.6 の根だけ、05 §3.7 の「作りの細目」の時機)。
+fn needs_enum(inner: &Inner) -> bool {
+    inner.store.is_v06_root()
+        && !needs_threshold(inner)
         && inner
-            .threshold
+            .enum_threshold
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_none()
@@ -2192,6 +2262,12 @@ pub(crate) async fn calibrate_now(inner: &Arc<Inner>) {
     let Some((rerank, key)) = inner.reranker() else {
         return;
     };
+    if !needs_threshold(inner) {
+        if needs_enum(inner) {
+            calibrate_enum_now(inner, &*rerank, &key).await;
+        }
+        return;
+    }
     let done = {
         let mut p = inner
             .calib_progress
@@ -2256,6 +2332,53 @@ pub(crate) async fn calibrate_now(inner: &Arc<Inner>) {
             state: inner.recall_state_with(false),
         },
     );
+    // 続けて列挙用のしきい値を求める (v0.6 の根。次の起動まで待たせない)。
+    if needs_enum(inner) {
+        calibrate_enum_now(inner, &*rerank, &key).await;
+    }
+}
+
+/// 列挙用のしきい値を求めて記録する (裏の処理の手順、05 §3.7 の「列挙用のしきい値」、v0.6 の根)。事例は短いので、
+/// 途中で落とされたら初めから求め直す。保存と反映は落とされない task で行う。
+async fn calibrate_enum_now(inner: &Arc<Inner>, rerank: &dyn LlmClient, key: &str) {
+    let version = inner
+        .store
+        .read()
+        .ok()
+        .and_then(|r| evorag_memory::load_threshold(&r, key, evorag_memory::TARGET_UNIT).ok())
+        .flatten()
+        .map_or(1, |(_, b)| b.version + 1);
+    let lang = inner.language.as_str();
+    let started = std::time::Instant::now();
+    match calibration::calibrate_enum(rerank, key, lang, version, &mut |_, _| {}).await {
+        Ok(body) => {
+            tracing::info!(
+                passed = body.passed,
+                threshold = body.threshold,
+                version = body.version,
+                ms = started.elapsed().as_millis() as u64,
+                "enumeration threshold calibrated"
+            );
+            *inner
+                .enum_threshold
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(body.clone());
+            let worker = inner.clone();
+            let _ = tokio::spawn(async move {
+                if let Ok(ops) = writes(&worker).save_threshold(&body) {
+                    let _ = write_derived(&worker, ops).await;
+                }
+            })
+            .await;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "enumeration threshold calibration failed");
+            *inner
+                .calib_failed_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        }
+    }
 }
 
 /// まだ点検していないモデルか、点検し直すモデル ([`probe_due`]。速さで使えない結果は起動のたびに 1 度) があるか
@@ -4375,6 +4498,7 @@ async fn generate(
         packed: recall_obs.packed,
         units: recall_obs.units,
         timing: recall_obs.timing,
+        enumerate: recall_obs.enumerate,
         rephrase: memory
             .as_ref()
             .filter(|m| m.record.decision == evorag_memory::RecallDecision::Fire)
@@ -4388,6 +4512,12 @@ async fn generate(
             (
                 "unit_index".to_owned(),
                 evorag_memory::unit_index::UNIT_INDEX_VERSION.to_string(),
+            )
+        }))
+        .chain(inner.unit_index.is_some().then(|| {
+            (
+                "enumerate".to_owned(),
+                enumerate::ENUMERATE_VERSION.to_string(),
             )
         }))
         .collect(),

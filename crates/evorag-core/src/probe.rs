@@ -775,5 +775,30 @@ pub async fn rerank(llm: &dyn LlmClient, model_key: &str, build_info: &str) -> M
         Ok(Err(e)) => p.error = Some(e.to_string()),
         Err(_) => p.error = Some("timed out".into()),
     }
+    if p.rerank6_ms.is_some() {
+        p.rerank_enum_ms = rerank_enum(llm, &docs).await;
+    }
     p
+}
+
+/// 往復 10 件と単位 30 件を 1 回で送るリランクの時間 (ms、05 §3.9 の 13、v0.6)。測れなければ `None` (列挙は単位
+/// 30 件で試し、締切切れはその要求で縮退する)。
+async fn rerank_enum(llm: &dyn LlmClient, exchanges: &[String]) -> Option<u32> {
+    let things = [
+        "庭の手入れ",
+        "古い時計",
+        "朝の散歩",
+        "駅前の店",
+        "家族の旅行",
+    ];
+    let mut docs: Vec<String> = exchanges.iter().cycle().take(10).cloned().collect();
+    docs.extend((0..30).map(|i| format!("{} {}回目", things[i % things.len()], i + 1)));
+    let started = Instant::now();
+    match tokio::time::timeout(LIMIT, llm.rerank("観葉植物の水やりの頻度", &docs)).await
+    {
+        Ok(Ok(s)) if s.len() == docs.len() && s.iter().all(|x| x.is_finite()) => {
+            Some(started.elapsed().as_millis() as u32)
+        }
+        _ => None,
+    }
 }

@@ -221,8 +221,9 @@ async fn background_work_yields_to_the_user_and_resumes_to_the_same_result() {
             &expected.stats
         )
     );
-    // 済んだ問いはやり直さない (60 問いと、点検の 1 回だけが最後まで済んだ)。
-    assert_eq!(rr.finished.load(Ordering::SeqCst), 61);
+    // 済んだ問いはやり直さない (60 問いと、続けて求めた列挙用のしきい値の 30 事例、点検の 2 回 (往復 6 件と列挙の時間)
+    // だけが最後まで済んだ)。
+    assert_eq!(rr.finished.load(Ordering::SeqCst), 92);
     core.shutdown().await;
     let mut states = Vec::new();
     while let Ok(e) = rx.try_recv() {
