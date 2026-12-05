@@ -1487,6 +1487,37 @@ message_keys! {
     DoctorImportedPrivatesUnreadable => "doctor.imported_privates_unreadable",
     /// 欠けた組のジャーナルの行 (`journal.partial_groups`、03 §6)。引数: `count`。
     DoctorPartialGroups => "doctor.partial_groups",
+    /// 変わった分だけ読む突き合わせの照合 (03 §10.1、v0.6)。
+    DoctorDeepKeysStart => "doctor.deep_keys_start",
+    /// 引数: `side`・`pending`・`compared`・`missing`・`extra`・`differ`。
+    DoctorDeepKeysCompared => "doctor.deep_keys_compared",
+    /// 引数: `side`。
+    DoctorDeepKeysFull => "doctor.deep_keys_full",
+    /// 引数: `side`。
+    DoctorDeepKeysUnavailable => "doctor.deep_keys_unavailable",
+    DoctorDeepKeysOk => "doctor.deep_keys_ok",
+    DoctorDeepKeysMismatch => "doctor.deep_keys_mismatch",
+    /// 側の名前 (区切りの鍵)。
+    DoctorKeysSegments => "doctor.keys_segments",
+    /// 側の名前 (単位の鍵)。
+    DoctorKeysUnits => "doctor.keys_units",
+    /// `index.changed` の行 (v0.6、03 §10)。引数: `segments`・`units`・`all`。
+    DoctorIndexChanged => "doctor.index_changed",
+    DoctorIndexChangedAllNone => "doctor.index_changed_all_none",
+    /// 引数: `side`。
+    DoctorIndexNextNothing => "doctor.index_next_nothing",
+    /// 引数: `side`・`count`。
+    DoctorIndexNextChanged => "doctor.index_next_changed",
+    /// 引数: `side`。
+    DoctorIndexNextAll => "doctor.index_next_all",
+    /// 単位の索引の行 (v0.6、05 §2.5)。
+    DoctorUnitIndexMissing => "doctor.unit_index_missing",
+    DoctorUnitIndexUnreadable => "doctor.unit_index_unreadable",
+    /// 引数: `name`・`units`・`vectors`・`model`。
+    DoctorUnitIndex => "doctor.unit_index",
+    DoctorUnitIndexNoModel => "doctor.unit_index_no_model",
+    DoctorUnitIndexDeriveOk => "doctor.unit_index_derive_ok",
+    DoctorUnitIndexDeriveDiffers => "doctor.unit_index_derive_differs",
     /// 導出の指紋が今の入力と合う (03 §3.1.1)。
     DoctorDeriveFingerprintOk => "doctor.derive_fingerprint_ok",
     /// 導出の指紋が今の入力と合わない。

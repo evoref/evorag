@@ -77,12 +77,15 @@ fn plan(store: &Store) -> Option<Plan> {
         .into_iter()
         .filter(|id| !gone.contains(id))
         .collect();
-    // 単位の鍵の埋め込みは単位を指す (04 §5.5)。記録のある単位を指すものは残す (単位が private になっても残す)。
+    // 単位の鍵と単位の索引の埋め込みは単位を指す (04 §5.5、05 §2.5)。記録のある単位を指すものは残す (単位の鍵の
+    // 埋め込みは単位が private になっても残す。単位の索引の埋め込みは、作り直しが消す)。
     let units = ids_of(&r, evorag_memory::KIND_UNIT)?;
     for (id, b) in evorag_memory::embedding_bodies(&r).ok()? {
         if !chunks.contains(&b.target)
             && !kept_ledgers.contains(&b.target)
-            && !(b.unit == evorag_memory::UNIT_UNIT_KEY && units.contains(&b.target))
+            && !((b.unit == evorag_memory::UNIT_UNIT_KEY
+                || b.unit == evorag_memory::UNIT_UNIT_INDEX)
+                && units.contains(&b.target))
         {
             p.embeddings.push(id);
         }

@@ -8,6 +8,7 @@
 //! - どの単位にも当たらなかった取り込みの private の数 ([`ImportedPrivates`]。04 §7.5)。
 //! - 欠けた組のジャーナルの行の数 (`meta` の `journal.partial_groups`、[`partial_group_records`]。03 §6)。
 //! - 当てずに数えた指示の数 ([`directive_counts`]。v0.6、04 §7.5)。
+//! - `index.changed` と単位の索引の状態 ([`index_report`]。v0.6、05 §2.5・04 §5.5)。
 //! - 導出の指紋が合うか ([`DeriveRecord`])。導き直さずに、今の台帳と指示の成分から指紋を求めて記録と比べる
 //!   (`doctor --deep` と同じ比べ方と選択)。最後の導出で数えた理由の件数 ([`DeriveCounts`]。04 §5.3) も、記録から読む。
 //!
@@ -137,6 +138,96 @@ pub fn directive_counts(
     lang: PromptLanguage,
 ) -> Option<evorag_memory::apply::DirectiveCounts> {
     crate::ledgers::directive_set(r, lang).map(|s| s.counts())
+}
+
+/// 次の突き合わせの読み方の見込み (04 §5.5 の (a)〜(c))。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextRead {
+    /// (a) 何も読まない (合っている)。
+    Nothing,
+    /// (b) 並びの ID (この数) だけを読む。
+    Changed(usize),
+    /// (c) 全件を読む。
+    All,
+}
+
+/// 単位の索引の状態 (05 §2.5)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnitIndexState {
+    /// 世代が無い (導き終えた後に作る)。
+    Missing,
+    /// 読めない・合わない世代がある (次の起動で作り直す)。
+    Unreadable,
+    Ready {
+        /// 世代のフォルダの名前。
+        name: String,
+        units: u64,
+        /// ベクトルの行の数と、埋め込みの model_key (行が無ければ `None`)。
+        vectors: u64,
+        embed_key: Option<String>,
+        /// 世代の導出の指紋が、記録した導出の指紋と同じ。
+        derive_matches: bool,
+    },
+}
+
+/// `index.changed` と単位の索引の行 (v0.6、03 §10 の `doctor` の行)。ID と件数だけで、値を持たない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexReport {
+    /// 並びの区切りと単位の数。
+    pub segments: usize,
+    pub units: usize,
+    pub all_segments: bool,
+    pub all_units: bool,
+    /// 区切りの鍵と単位の鍵のそれぞれの、次の突き合わせの読み方の見込み。
+    pub segment_keys: NextRead,
+    pub unit_keys: NextRead,
+    pub unit_index: UnitIndexState,
+}
+
+/// `index.changed` と単位の索引の行を求める (v0.6 の形式の根だけ。ほかは `None`)。`data_root` の索引のファイルは
+/// 読むだけ。
+#[must_use]
+pub fn index_report(data_root: &std::path::Path, r: &ReadTxn<'_>) -> Option<IndexReport> {
+    use crate::ledgers::changed::{Mark, Scope, Side, scope};
+    use evorag_store::meta;
+    use evorag_store::meta_values::IndexChanged;
+    if r.meta(meta::FORMAT_VERSION).ok().flatten().as_deref() != Some(evorag_store::FORMAT_V06) {
+        return None;
+    }
+    let changed = IndexChanged::read(r.meta(meta::INDEX_CHANGED).ok().flatten().as_deref());
+    let files = crate::ledgers::changed::fingerprints(data_root);
+    let next = |side: Side, at: Option<(u64, u64)>| {
+        let mark = at.map(|(generation, epoch)| Mark { generation, epoch });
+        match scope(side, &changed, mark) {
+            Scope::Nothing => NextRead::Nothing,
+            Scope::Only(ids) => NextRead::Changed(ids.len()),
+            Scope::All => NextRead::All,
+        }
+    };
+    let recorded = crate::ledgers::derive::recorded_fingerprint(r);
+    let unit_index = match evorag_index::unit::UnitIndex::inspect(
+        &crate::ledgers::unit_index::dir(data_root),
+        crate::ledgers::unit_index::versions(),
+    ) {
+        Ok(None) => UnitIndexState::Missing,
+        Ok(Some(g)) => UnitIndexState::Ready {
+            derive_matches: recorded.as_deref() == Some(g.derive.as_str()),
+            name: g.name,
+            units: g.units,
+            vectors: g.vectors,
+            embed_key: g.embed_key,
+        },
+        Err(_) => UnitIndexState::Unreadable,
+    };
+    Some(IndexReport {
+        segments: changed.segments.len(),
+        units: changed.units.len(),
+        all_segments: changed.all_segments,
+        all_units: changed.all_units,
+        segment_keys: next(Side::Segments, files.segments_at),
+        unit_keys: next(Side::Units, files.units_at),
+        unit_index,
+    })
 }
 
 /// 取り込みの記録 (`meta` の `import.report`、03 §3.1.1) の要約。ID と値を持たない。

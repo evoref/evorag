@@ -19,6 +19,7 @@ fn entry(n: u32, terms: &[&str]) -> Entry {
     Entry {
         unit: id(n),
         terms: terms.iter().map(|s| (*s).to_owned()).collect(),
+        vector: None,
     }
 }
 
@@ -64,6 +65,7 @@ fn a_generation_is_written_swapped_and_read_back() {
     assert!(ix.current().is_none());
     ix.publish(
         &derive('a'),
+        None,
         &[entry(1, &["函館", "旅行"]), entry(2, &["京都"])],
     )
     .unwrap();
@@ -71,6 +73,7 @@ fn a_generation_is_written_swapped_and_read_back() {
     assert_eq!(first.len(), 1);
     ix.publish(
         &derive('b'),
+        None,
         &[entry(1, &["函館", "旅行"]), entry(3, &["札幌"])],
     )
     .unwrap();
@@ -103,6 +106,7 @@ fn removing_ids_rewrites_the_generation_without_them() {
     let (ix, _) = UnitIndex::open(&dir, V).unwrap();
     ix.publish(
         &derive('a'),
+        None,
         &[entry(1, &["ひみつのあじ"]), entry(2, &["京都"])],
     )
     .unwrap();
@@ -129,7 +133,8 @@ fn removing_ids_rewrites_the_generation_without_them() {
 fn withdrawing_removes_every_generation() {
     let dir = temp();
     let (ix, _) = UnitIndex::open(&dir, V).unwrap();
-    ix.publish(&derive('a'), &[entry(1, &["京都"])]).unwrap();
+    ix.publish(&derive('a'), None, &[entry(1, &["京都"])])
+        .unwrap();
     ix.withdraw().unwrap();
     assert!(ix.current().is_none());
     assert!(gens(&dir).is_empty());
@@ -146,7 +151,8 @@ fn withdrawing_removes_every_generation() {
 fn a_broken_or_other_version_generation_is_not_used() {
     let dir = temp();
     let (ix, _) = UnitIndex::open(&dir, V).unwrap();
-    ix.publish(&derive('a'), &[entry(1, &["京都"])]).unwrap();
+    ix.publish(&derive('a'), None, &[entry(1, &["京都"])])
+        .unwrap();
     let name = ix.current().unwrap().name().to_owned();
     drop(ix);
     let other = Versions {
@@ -159,7 +165,8 @@ fn a_broken_or_other_version_generation_is_not_used() {
     drop(ix);
     let dir2 = temp();
     let (ix, _) = UnitIndex::open(&dir2, V).unwrap();
-    ix.publish(&derive('a'), &[entry(1, &["京都"])]).unwrap();
+    ix.publish(&derive('a'), None, &[entry(1, &["京都"])])
+        .unwrap();
     let name2 = ix.current().unwrap().name().to_owned();
     drop(ix);
     std::fs::write(dir2.join(&name2).join("lex.bin"), b"EVLX\0\0\0\0").unwrap();
@@ -189,11 +196,12 @@ fn ten_thousand_units_are_built_and_searched_quickly() {
             Entry {
                 unit: id(i + 1),
                 terms,
+                vector: None,
             }
         })
         .collect();
     let t = std::time::Instant::now();
-    ix.publish(&derive('a'), &entries).unwrap();
+    ix.publish(&derive('a'), None, &entries).unwrap();
     let built = t.elapsed();
     let g = ix.current().unwrap();
     let mut times = Vec::new();
@@ -211,5 +219,64 @@ fn ten_thousand_units_are_built_and_searched_quickly() {
     let p95 = times[times.len() * 95 / 100 - 1];
     assert!(built < std::time::Duration::from_secs(5), "{built:?}");
     assert!(p95 < std::time::Duration::from_millis(30), "{p95:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn with_vector(n: u32, terms: &[&str], v: &[f32]) -> Entry {
+    Entry {
+        vector: Some(v.to_vec()),
+        ..entry(n, terms)
+    }
+}
+
+/// 埋め込みの済んだ項目だけがベクトルの行を持ち、開き直しても model_key と行が読める。近いベクトルの単位が先に
+/// 当たる。消した ID はベクトルの行からも除く。行が無ければ `vec.i8` を置かず `embed` は `null`。
+///
+/// verifies: 05 §2.5 (ベクトル・ベクトルの細目・忘れる・削除の後)
+#[test]
+fn vectors_are_kept_per_generation_and_removed_with_the_unit() {
+    let dir = temp();
+    let (ix, _) = UnitIndex::open(&dir, V).unwrap();
+    ix.publish(
+        &derive('a'),
+        Some("m1"),
+        &[
+            with_vector(1, &["函館"], &[1.0, 0.0, 0.0]),
+            with_vector(2, &["京都"], &[0.0, 1.0, 0.0]),
+            entry(3, &["札幌"]),
+            // 次元の違うベクトルは行に入れない。
+            with_vector(4, &["奈良"], &[1.0, 0.0]),
+        ],
+    )
+    .unwrap();
+    drop(ix);
+    let (ix, opened) = UnitIndex::open(&dir, V).unwrap();
+    assert_eq!(opened, Opened::Ok);
+    let g = ix.current().unwrap();
+    assert_eq!(g.units(), [id(1), id(2), id(3), id(4)].into());
+    assert_eq!(g.embed_key(), Some("m1"));
+    assert_eq!(g.vector_units(), [id(1), id(2)].into());
+    let found = g.vectors().unwrap().search(&[0.1, 0.9, 0.0], 2, &|_| false);
+    assert_eq!(found.first().map(|(r, _)| r.id), Some(id(2)));
+    let header: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join(g.name()).join("header.json")).unwrap())
+            .unwrap();
+    assert_eq!(header["embed"]["model_key"], "m1");
+    assert_eq!(header["embed"]["dim"], 3);
+    let seen = UnitIndex::inspect(&dir, V).unwrap().unwrap();
+    assert_eq!((seen.units, seen.vectors), (4, 2));
+    assert_eq!(seen.embed_key.as_deref(), Some("m1"));
+
+    assert!(ix.remove(&[id(2)].into()).unwrap());
+    let g = ix.current().unwrap();
+    assert_eq!(g.vector_units(), [id(1)].into());
+    drop(ix);
+    let (ix, _) = UnitIndex::open(&dir, V).unwrap();
+    assert_eq!(ix.current().unwrap().vector_units(), [id(1)].into());
+    // 最後のベクトルの行を除くと、ベクトルの無い世代になる。
+    assert!(ix.remove(&[id(1)].into()).unwrap());
+    let g = ix.current().unwrap();
+    assert_eq!(g.embed_key(), None);
+    assert!(!dir.join(g.name()).join("vec.i8").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

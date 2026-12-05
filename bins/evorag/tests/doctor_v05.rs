@@ -194,7 +194,7 @@ fn core_config(root: &Path) -> CoreConfig {
 /// 理由は示さない)、導出の後は数 (見本では、解かずに残る private の 1 件) を示す。`journal.partial_groups` があれば、その数と、忘れる・削除のやり直しを勧める。
 /// 出力に会話の値と記録の ID は出ず、データ根のファイルは変わらない。
 ///
-/// verifies: 03 §10 (`evorag doctor` の v0.5 の項目), 04 §5.3 (数えた理由を `doctor` が報告する), AC-FR-219-4 (どの単位にも当たらなかった取り込みの private が `doctor` に示される), AC-FR-207-1 (書き込みをしない)
+/// verifies: 03 §10 (`evorag doctor` の v0.5 の項目・v0.6 の `index.changed` と単位の索引の行), 04 §5.3 (数えた理由を `doctor` が報告する), AC-FR-219-4 (どの単位にも当たらなかった取り込みの private が `doctor` に示される), AC-FR-207-1 (書き込みをしない)
 #[test]
 fn doctor_shows_the_v05_items_of_an_imported_root_without_values() {
     let tmp = TempDir::new("doctor-v05-imported");
@@ -252,6 +252,13 @@ fn doctor_shows_the_v05_items_of_an_imported_root_without_values() {
         "  関門を通って別に数えた候補: なし",
         "  訂正: なし",
         "  畳み: adopt_missed 2",
+        // `index.changed` と単位の索引 (v0.6、03 §10。起動で v0.6 の形式に移した根)。
+        "index.changed: 並びの区切り 0 件、単位 0 件。全件で読む側: なし",
+        "  区切りの鍵の次の突き合わせ: 合っています (何も読みません)",
+        "  単位の鍵の次の突き合わせ: 合っています (何も読みません)",
+        "単位の索引: 世代 gen-",
+        "単位 0 件、ベクトル 0 件 (埋め込みのモデル なし)",
+        "  導出の指紋: 記録と合っています",
     ] {
         assert!(t.contains(want), "{want}\n{t}");
     }

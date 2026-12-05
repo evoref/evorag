@@ -15,6 +15,10 @@
 //! - **問いの entity の集合** (05 §3.1 の 6): 作り直しと同じ読み取りで、private でない単位の entity を集めてプロセスの
 //!   中に持つ ([`entities`])。世代の導出の指紋と組にし、想起は世代が使えるときだけ使う (問いのたびに単位を読まない)。
 //!   忘れる・削除・外すで捨てる。
+//! - **ベクトル** (05 §2.5 の「ベクトルの細目」): 作り直すときに、埋め込みの記録 (`unit` が `unit_index`) のうち、
+//!   使うモデルで今の本文の値の鍵のものを写す。埋め込みの手順が記録を書いた後 ([`vectors_added`]) と、埋め込みの
+//!   モデルが世代のものと違うときは、導出の指紋が同じでも作り直す。作り直すときに、世代に入らない単位 (private・
+//!   無い) と、今の本文でない記録を消す。
 //! - 作り直しは `index_lock` の下で当てる (忘れる・削除の除き方と入れ違わないため。読んでから当てるまでに単位が
 //!   変わったかもしれなければ読み直す)。
 
@@ -24,7 +28,7 @@ use std::sync::Arc;
 
 use evorag_index::unit::{Entry, Opened, UnitIndex, Versions};
 use evorag_memory::unit_index::{UNIT_INDEX_VERSION, entry_text, query_entity_of};
-use evorag_memory::{KIND_UNIT, UnitBody};
+use evorag_memory::{KIND_UNIT, UNIT_UNIT_INDEX, UnitBody};
 use evorag_store::{Read, Store};
 use evorag_types::Id;
 
@@ -44,6 +48,10 @@ pub(crate) struct State {
     withdrawn: usize,
     /// 問いの entity の集合と、それを集めた導出の指紋 (05 §3.1 の 6)。
     entities: Option<(String, Arc<BTreeSet<String>>)>,
+    /// 埋め込みの手順が記録を書いた (導出の指紋が同じでも作り直す)。
+    force: bool,
+    /// 埋め込みの手順が扱い終えて、作り直しを待つ単位 (次に世代を書いたら空にする)。
+    vec_pending: HashSet<Id>,
 }
 
 fn state(inner: &Inner) -> std::sync::MutexGuard<'_, State> {
@@ -91,6 +99,22 @@ pub(crate) fn touch(inner: &Inner) {
     state(inner).version += 1;
 }
 
+/// 埋め込みの手順が単位 `units` を扱い終えた (記録を書いたなら `wrote`)。作り直すまで、その単位を埋め込みの手順に
+/// 渡さない。
+pub(crate) fn vectors_added(inner: &Inner, units: impl IntoIterator<Item = Id>, wrote: bool) {
+    let mut st = state(inner);
+    st.vec_pending.extend(units);
+    if wrote {
+        st.force = true;
+        st.version += 1;
+    }
+}
+
+/// 埋め込みの手順が作り直しを待っている単位。
+pub(crate) fn vec_pending(inner: &Inner) -> HashSet<Id> {
+    state(inner).vec_pending.clone()
+}
+
 /// 要るか (起動時の突き合わせが済み、確かめていない変更があるとき)。
 pub(crate) fn needed(inner: &Inner) -> bool {
     if inner.unit_index.is_none() || !inner.startup_done.load(std::sync::atomic::Ordering::SeqCst) {
@@ -118,8 +142,11 @@ enum Planned {
     /// この導出の指紋で、この項目の世代を作る。
     Ready {
         derive: String,
+        embed: Option<String>,
         entries: Vec<Entry>,
         entities: BTreeSet<String>,
+        /// 消す埋め込みの記録 (世代に入らない単位・今の本文でない記録)。
+        stale: Vec<Id>,
     },
     /// フェイルクローズ (世代を外す)。
     Closed,
@@ -142,7 +169,20 @@ fn plan(inner: &Inner, store: &Store, ix: &UnitIndex) -> Planned {
     let Some(derive) = super::derive::recorded_fingerprint(&r) else {
         return Planned::Closed;
     };
-    let same = ix.current().is_some_and(|g| g.derive() == derive);
+    // 使う埋め込みのモデル: 繋がっているモデル、無ければ今の世代のもの (05 §2.5 の「ベクトルの細目」)。
+    let connected = crate::embedding::embedder(inner).map(|(_, k)| k);
+    let current = ix.current();
+    let embed = connected.clone().or_else(|| {
+        current
+            .as_ref()
+            .and_then(|g| g.embed_key().map(str::to_owned))
+    });
+    let force = state(inner).force;
+    let same = current.as_ref().is_some_and(|g| {
+        g.derive() == derive
+            && !force
+            && !matches!((connected.as_deref(), g.embed_key()), (Some(c), Some(k)) if c != k)
+    });
     if same
         && state(inner)
             .entities
@@ -152,6 +192,7 @@ fn plan(inner: &Inner, store: &Store, ix: &UnitIndex) -> Planned {
         return Planned::Same(None);
     }
     let mut entries: Vec<Entry> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
     let mut entities: BTreeSet<String> = BTreeSet::new();
     let mut unreadable = 0usize;
     let read = r.for_each(KIND_UNIT, |x| {
@@ -167,7 +208,9 @@ fn plan(inner: &Inner, store: &Store, ix: &UnitIndex) -> Planned {
                         entries.push(Entry {
                             unit: e.id,
                             terms: evorag_retrieval::doc_input(e.id, e.id, &text).terms,
+                            vector: None,
                         });
+                        texts.push(text);
                     }
                 }
                 Err(_) => unreadable += 1,
@@ -189,12 +232,68 @@ fn plan(inner: &Inner, store: &Store, ix: &UnitIndex) -> Planned {
     if same {
         return Planned::Same(Some((derive, entities)));
     }
+    let Some(stale) = attach_vectors(inner, &r, embed.as_deref(), &mut entries, &texts) else {
+        return Planned::Failed;
+    };
     entries.sort_by_key(|e| e.unit);
     Planned::Ready {
         derive,
+        embed,
         entries,
         entities,
+        stale,
     }
+}
+
+/// 項目 `entries` (本文は `texts`、同じ順) に、モデル `embed` の今の本文の埋め込みを添え、消す記録 (世代に入らない
+/// 単位・今の本文でない記録) を返す。読めなければ `None`。
+fn attach_vectors(
+    inner: &Inner,
+    r: &evorag_store::ReadTxn<'_>,
+    embed: Option<&str>,
+    entries: &mut [Entry],
+    texts: &[String],
+) -> Option<Vec<Id>> {
+    let fkey = inner.facts_key.key()?;
+    let want: std::collections::HashMap<Id, String> = entries
+        .iter()
+        .zip(texts)
+        .map(|(e, t)| (e.unit, evorag_memory::value_key(fkey, t).to_hex()))
+        .collect();
+    let mut stale = Vec::new();
+    // 単位 → (記録の ID、新しいもの)。
+    let mut found: std::collections::HashMap<Id, Id> = std::collections::HashMap::new();
+    for (id, b) in evorag_memory::embedding_bodies(r).ok()? {
+        if b.unit != UNIT_UNIT_INDEX {
+            continue;
+        }
+        match want.get(&b.target) {
+            Some(vk) if b.vk.as_deref() == Some(vk.as_str()) => {
+                if embed == Some(b.model_key.as_str()) {
+                    let newer = found.get(&b.target).is_none_or(|kept| *kept < id);
+                    if newer {
+                        if let Some(old) = found.insert(b.target, id) {
+                            stale.push(old);
+                        }
+                    } else {
+                        stale.push(id);
+                    }
+                }
+            }
+            // 世代に入らない単位 (private・無い) と、今の本文でない記録。
+            _ => stale.push(id),
+        }
+    }
+    for e in entries.iter_mut() {
+        if let Some(rec) = found.get(&e.unit) {
+            e.vector = evorag_memory::embedding_vector(r, *rec)
+                .ok()
+                .flatten()
+                .filter(|v| !v.is_empty() && v.iter().all(|x| x.is_finite()));
+        }
+    }
+    stale.sort();
+    Some(stale)
 }
 
 /// 単位の索引を今の単位に合わせる (起動の後と sleep-time の手順、private の操作の中)。合わせられたら `true`。
@@ -219,9 +318,30 @@ pub(crate) async fn sync(inner: &Arc<Inner>) -> bool {
         }
         let worker = inner.clone();
         let ix2 = ix.clone();
-        let done = tokio::task::spawn_blocking(move || {
+        let stale = match &planned {
+            Planned::Ready { stale, .. } => stale.clone(),
+            _ => Vec::new(),
+        };
+        let done = tokio::spawn(async move {
             let _lock = lock;
-            apply(&worker, &ix2, planned)
+            let applied = tokio::task::spawn_blocking({
+                let worker = worker.clone();
+                move || apply(&worker, &ix2, planned)
+            })
+            .await
+            .unwrap_or(false);
+            if applied && !stale.is_empty() {
+                // 世代に入らない単位の埋め込みの記録を消す (private の値のベクトルを残さない、05 §2.5)。
+                let w = crate::writes(&worker);
+                let ops: Vec<_> = stale
+                    .iter()
+                    .flat_map(|id| w.delete_embedding(*id))
+                    .collect();
+                if let Err(e) = crate::write_derived(&worker, ops).await {
+                    tracing::warn!(error = %e, "unit index embeddings could not be deleted");
+                }
+            }
+            applied
         })
         .await
         .unwrap_or(false);
@@ -244,13 +364,17 @@ fn apply(inner: &Inner, ix: &UnitIndex, planned: Planned) -> bool {
         }
         Planned::Ready {
             derive,
+            embed,
             entries,
             entities,
-        } => match ix.publish(&derive, &entries) {
+            stale: _,
+        } => match ix.publish(&derive, embed.as_deref(), &entries) {
             Ok(()) => {
                 let mut st = state(inner);
                 st.built += 1;
                 st.entities = Some((derive, Arc::new(entities)));
+                st.force = false;
+                st.vec_pending.clear();
                 true
             }
             Err(e) => {

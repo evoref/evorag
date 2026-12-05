@@ -128,7 +128,7 @@ pub struct VecSegment {
 }
 
 impl VecSegment {
-    fn build(name: String, dim: usize, inputs: &[VecInput]) -> Self {
+    pub(crate) fn build(name: String, dim: usize, inputs: &[VecInput]) -> Self {
         let mut rows = Vec::with_capacity(inputs.len());
         let mut data = Vec::with_capacity(inputs.len() * dim);
         let mut scales = Vec::with_capacity(inputs.len());
@@ -152,7 +152,7 @@ impl VecSegment {
     }
 
     /// `keep` が真の行だけを残して、いくつかのセグメントを 1 つにする。
-    fn merge(
+    pub(crate) fn merge(
         name: String,
         dim: usize,
         segs: &[Arc<VecSegment>],
@@ -179,7 +179,17 @@ impl VecSegment {
         out
     }
 
-    fn ids_bytes(&self) -> Vec<u8> {
+    /// 次元。
+    pub(crate) fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// 行の数。
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(crate) fn ids_bytes(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(12 + self.rows.len() * 33);
         b.extend_from_slice(IDS_MAGIC);
         b.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -192,7 +202,7 @@ impl VecSegment {
         b
     }
 
-    fn vec_bytes(&self) -> Vec<u8> {
+    pub(crate) fn vec_bytes(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(12 + self.data.len() + self.scales.len() * 4);
         b.extend_from_slice(VEC_MAGIC);
         b.extend_from_slice(&(self.dim as u32).to_le_bytes());
@@ -204,7 +214,7 @@ impl VecSegment {
         b
     }
 
-    fn parse(name: String, dim: usize, ids: &[u8], vecs: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(name: String, dim: usize, ids: &[u8], vecs: &[u8]) -> Option<Self> {
         let u32_at = |b: &[u8], at: usize| -> Option<u32> {
             Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
         };
@@ -255,6 +265,16 @@ pub struct VecSnapshot {
 }
 
 impl VecSnapshot {
+    /// セグメントの一覧から作る (単位の索引の世代、05 §2.5)。
+    pub(crate) fn of(segments: Vec<Arc<VecSegment>>) -> Self {
+        Self { segments }
+    }
+
+    /// セグメントの一覧。
+    pub(crate) fn segments(&self) -> &[Arc<VecSegment>] {
+        &self.segments
+    }
+
     /// 行の数。
     pub fn len(&self) -> usize {
         self.segments.iter().map(|s| s.rows.len()).sum()
