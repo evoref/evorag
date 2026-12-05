@@ -38,7 +38,7 @@ v0.5 の書き込みの経路 (区切り・台帳・関門・導出、04) と統
 | `lang` | データ根のプロンプトの言語 (`ja`・`en`)。省くと `ja`。伏せ字の印は `ja` が `[伏せ字]`・`en` が `[redacted]`、想起の伏せは `ja` が `[非表示]`・`en` が `[hidden]` (04 §7.3・§7.5) |
 | `spec` | 根拠の仕様の節 |
 | `ac` | 確かめる AC の並び |
-| `stage` | 走らせる側を書くステップ (`M5.1`〜`M5.4`)。事例の全体が走るのは、このステップから |
+| `stage` | 走らせる側を書くステップ (`M5.1`〜`M5.4`。v0.6 で足した事例は `M6.7` など、そのステップ)。事例の全体が走るのは、このステップから |
 | `modes` | 任意。`["redact", "keep"]` なら、事例を 2 回流す。1 回目は `redact` を書いていない `forget` の操作をすべて伏せ字にする (`redact = true`)、2 回目は伏せ字にしない (`redact = false`)。09 §3.5.2 の「伏せ字にする忘れるとしない忘れるの両方で流す」 |
 | `points` | 任意 (`faults.toml` だけ)。注入の点の名前の並び。点ごとに事例を 1 回ずつ流す (下の「障害の注入」) |
 | `markers` | 任意。試験の目印の文字列 (他の本文と重ならない値)。`expect` の `scan` で、置き場所のバイト列に無いことを確かめる |
@@ -81,7 +81,7 @@ v0.5 の書き込みの経路 (区切り・台帳・関門・導出、04) と統
 | `op.kind` | 項目 | 意味 |
 |---|---|---|
 | `derive` | `order`、`seed` | 全件の導出 (B3 → B4) を今行う (04 §5.3)。`order = "shuffle"` なら、台帳・指示を読む順 (区切りの到着の順・台帳の書かれた順・同じ区切りの複数の選択の台帳の順) を `seed` で乱す |
-| `forget` | `name`、`target = { entity, aspect, value, free }`、`redact` (既定 true。`modes` があるときは段の側)、`history` (既定 false)、`echo` (既定 true)、`others` (既定 false) | 忘れる (04 §7.1)。見本を作り、計画のハッシュを添えて実行する。`aspect` は辞書の属性の名前か自由記述の属性の文字列で、`free` (省くと、辞書に同じ名前があれば false) で見分ける。`name` は後の `unblock` から指す名前 |
+| `forget` | `name`、`target = { entity, aspect, value, free }`、`redact` (既定 true。`modes` があるときは段の側)、`history` (既定 false)、`echo` (既定 true)、`others` (既定 false。v0.6 の M6.7 から走らせる側が当てる。v0.5 の間は飛ばしていた) | 忘れる (04 §7.1)。見本を作り、計画のハッシュを添えて実行する。`aspect` は辞書の属性の名前か自由記述の属性の文字列で、`free` (省くと、辞書に同じ名前があれば false) で見分ける。`name` は後の `unblock` から指す名前 |
 | `private` | `name`、`target`、`scope` (`successors` 既定 / `value_only`) | private にする (04 §7.5) |
 | `private_off` | `target` | その行に効いているすべての private を解く |
 | `accept` | `target` | `Contested` の値を今の値にする |

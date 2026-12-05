@@ -357,6 +357,215 @@ async fn forget_backup_jobs_scrub_the_ledgers_in_backups() {
     assert!(ledger_has(&after[0].1, "将棋"), "the other value stays");
 }
 
+/// 退避ごと (フォルダの名前) の、区切りの鍵の埋め込み (対象の ID と値の鍵)。
+type KeyEmbeddings = Vec<(String, Vec<(Id, Option<String>)>)>;
+
+/// すべての退避の写しの中の区切りの鍵の埋め込み (単位 `segment_key`) の (台帳の ID, 鍵の値の鍵)。退避ごとに並べる。
+fn backup_key_embeddings(root: &Path) -> KeyEmbeddings {
+    let mut all = Vec::new();
+    for b in evorag_store::restore::list_backups(root, None) {
+        let dir = TempDir::new("backup-scrub-emb");
+        std::fs::copy(
+            b.dir.join(evorag_store::DB_FILE),
+            dir.path().join(evorag_store::DB_FILE),
+        )
+        .expect("copy the backup");
+        let seed = Seed::open(dir.path(), NOW + 300 * MIN, 98);
+        let r = seed.store.read().expect("read");
+        let mut out: Vec<(Id, Option<String>)> = evorag_memory::embedding_bodies(&r)
+            .expect("embeddings")
+            .into_iter()
+            .filter(|(_, b)| b.unit == evorag_memory::UNIT_SEGMENT_KEY)
+            .map(|(_, b)| (b.target, b.vk))
+            .collect();
+        out.sort();
+        all.push((
+            b.dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            out,
+        ));
+    }
+    all
+}
+
+/// 退避の写し直しは、写しの中で掃除した台帳の、掃除で除いた区切りの鍵の埋め込み (ベクトルと値の鍵) も写しから除く。
+/// 残った鍵の埋め込みは残す (v0.6)。前の写し直しが残した、今の台帳に無い鍵の埋め込みも、次の写し直しで除く。
+///
+/// verifies: 03 §7.3 (「v0.6 の掃除の結果の渡し方」・作りの細目 (M6.7)、退避の写しの埋め込みの掃除), 04 §7.2 (「退避」の行), 08 §6 (v0.5 の行の区切りの鍵の埋め込み)
+#[tokio::test(flavor = "multi_thread")]
+async fn forget_backup_jobs_drop_the_scrubbed_key_embeddings_in_backups() {
+    let dir = TempDir::new("backup-scrub-keys");
+    let root = dir.path().to_path_buf();
+    // 区切りの鍵だけが忘れる値を持つ台帳 (単位の候補は将棋だけ。忘れる値の根拠のターンはこの区切りの外): 掃除の 4 で
+    // 霧ヶ丘の鍵だけを除き、将棋の鍵は残る。
+    {
+        let seed = Seed::open(&root, NOW - 30 * MIN, 1);
+        seed.probe();
+        let s = seed.session("暮らし");
+        seed.pair(s, "週末は将棋を指します。", "奥が深いですね。");
+    }
+    let llm = chat(&[output(
+        &["霧ヶ丘の暮らし", "将棋の趣味"],
+        &[unit(1, "hobby", "将棋")],
+    )]);
+    let (core, _rx) = start(&root, NOW, &llm).await;
+    run_background(&core).await;
+    core.shutdown().await;
+    // 台帳の 2 つの鍵の埋め込みを書いてから (埋め込みのモデルの無い構成なので、記録を直に書く)、退避を作る。
+    let (ledger, kept_vk, gone_vk) = {
+        let seed = Seed::open(&root, NOW + MIN / 2, 8);
+        let mut ledgers = Vec::new();
+        seed.store
+            .read()
+            .expect("read")
+            .for_each(KIND_PROPOSAL, |x| {
+                if let Read::Ok(e) = x {
+                    ledgers.push(e.id);
+                }
+                true
+            })
+            .expect("for each");
+        assert_eq!(ledgers.len(), 1);
+        let ledger = ledgers[0];
+        let gone_vk = seed.vk("霧ヶ丘の暮らし");
+        let kept_vk = seed.vk("将棋の趣味");
+        let mut made = Vec::new();
+        for (i, vk) in [&gone_vk, &kept_vk].into_iter().enumerate() {
+            let body = evorag_memory::EmbeddingBody {
+                target: ledger,
+                unit: evorag_memory::UNIT_SEGMENT_KEY.into(),
+                session: Id::from_bytes([0; 16]),
+                model_key: "embed-test".into(),
+                dim: 2,
+                key: Some(u32::try_from(i).expect("small")),
+                src_rev: None,
+                vk: Some(vk.clone()),
+            };
+            let (id, ops) = seed
+                .writes()
+                .embedding(&body, &[0.5, 0.5])
+                .expect("an embedding");
+            seed.write(ops);
+            made.push(id);
+        }
+        seed.store.pre_op_backup("test", &[]).expect("a backup");
+        // 生きている DB からは消す (退避にだけ残る埋め込み: 生きている DB の当て直しが ID を job に書かないので、写しの
+        // 中の台帳の前と後からだけ求まる)。
+        for id in made {
+            seed.write(seed.writes().delete_embedding(id));
+        }
+        (ledger, kept_vk, gone_vk)
+    };
+    let both = {
+        let mut v = vec![
+            (ledger, Some(gone_vk.clone())),
+            (ledger, Some(kept_vk.clone())),
+        ];
+        v.sort();
+        v
+    };
+    let before = backup_key_embeddings(&root);
+    let (name, _) = before
+        .iter()
+        .find(|(_, e)| *e == both)
+        .unwrap_or_else(|| panic!("{before:?}"))
+        .clone();
+    // 伏せ字にしないで忘れる指示と、退避の写し直しの job を書く。
+    {
+        let seed = Seed::open(&root, NOW + MIN, 9);
+        let mut d = DirectiveBody::new(DirectiveOp::Forget);
+        d.entity = Some("self".into());
+        d.aspect = Some("residence".into());
+        d.vks = vec![seed.vk("霧ヶ丘")];
+        d.norm = Some(1);
+        d.turns = Vec::new();
+        d.redact = false;
+        let (forget, ops) = seed.writes().directive(&d).expect("a directive");
+        seed.write(ops);
+        let job = evorag_memory::forget_backups_job(
+            &*seed.ids,
+            Timestamp::from_millis(NOW + MIN),
+            forget,
+            Vec::new(),
+        )
+        .expect("a job");
+        seed.write(vec![job]);
+    }
+    let (core, _rx) = start(&root, NOW + 2 * MIN, &chat(&[])).await;
+    run_background(&core).await;
+    let pending = core.pending_cleanup_jobs();
+    core.shutdown().await;
+    assert_eq!(pending, 0, "the forget backup job is done");
+    let after = backup_ledgers(&root);
+    assert!(
+        !ledger_has(&after[0].1, "霧ヶ丘"),
+        "{:?}",
+        after[0].1.output
+    );
+    assert!(
+        ledger_has(&after[0].1, "将棋の趣味"),
+        "{:?}",
+        after[0].1.output
+    );
+    let after = backup_key_embeddings(&root);
+    assert!(!after.is_empty());
+    // 鍵の埋め込みを持っていた退避の写しで、除いた鍵 (霧ヶ丘の暮らし) の埋め込みだけが消え、残った鍵のものは残る。
+    let copy = after
+        .iter()
+        .find(|(n, _)| *n == name)
+        .unwrap_or_else(|| panic!("{name}: {after:?}"));
+    assert_eq!(copy.1, vec![(ledger, Some(kept_vk.clone()))], "{after:?}");
+
+    // 前の写し直し (v0.5 の版) が除かずに残した埋め込みを模す: 掃除の済んだ写しに、除いた鍵の埋め込みを書き戻す。
+    // 起動の印 (`forget.recheck`、v0.5 の根を v0.6 に移したときに立つ) で写し直しの job を作り直すと、写しの台帳は
+    // もう変わらない (書き換えが無い) が、今の台帳の鍵に無い鍵の埋め込みとして除く (03 §7.3 の作りの細目 (M6.7))。
+    let backup_dir = evorag_store::restore::list_backups(&root, None)
+        .into_iter()
+        .find(|b| {
+            b.dir
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy() == name)
+        })
+        .expect("the backup")
+        .dir;
+    {
+        let seed = Seed::open(&root, NOW + 3 * MIN, 10);
+        let body = evorag_memory::EmbeddingBody {
+            target: ledger,
+            unit: evorag_memory::UNIT_SEGMENT_KEY.into(),
+            session: Id::from_bytes([0; 16]),
+            model_key: "embed-test".into(),
+            dim: 2,
+            key: Some(0),
+            src_rev: None,
+            vk: Some(gone_vk.clone()),
+        };
+        let (_, ops) = seed
+            .writes()
+            .embedding(&body, &[0.5, 0.5])
+            .expect("an embedding");
+        for op in ops {
+            if let evorag_store::WriteOp::Put(e) = op {
+                evorag_store::testutil::raw_put_envelope(&backup_dir, &e);
+            }
+        }
+    }
+    let stale = backup_key_embeddings(&root);
+    let copy = stale.iter().find(|(n, _)| *n == name).expect("the copy");
+    assert_eq!(copy.1.len(), 2, "{stale:?}");
+    raw_set_meta(&root, evorag_store::meta::FORGET_RECHECK, "1");
+    let (core, _rx) = start(&root, NOW + 4 * MIN, &chat(&[])).await;
+    run_background(&core).await;
+    let pending = core.pending_cleanup_jobs();
+    core.shutdown().await;
+    assert_eq!(pending, 0, "the recreated job is done");
+    let last = backup_key_embeddings(&root);
+    let copy = last.iter().find(|(n, _)| *n == name).expect("the copy");
+    assert_eq!(copy.1, vec![(ledger, Some(kept_vk.clone()))], "{last:?}");
+}
+
 /// v0.4 の事実 1 件 (値と状態。値の鍵は `vk` で求めた 16 進)。出典は持たせない (写し直しの判定は値の鍵だけを見る)。
 fn v04_fact(attribute: &str, value: Option<&str>, vk: String, state: &str) -> FactBody {
     FactBody {

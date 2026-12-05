@@ -547,7 +547,7 @@ async fn units_are_made_private_released_reverted_and_unblocked() {
 }
 
 /// 忘れるの見本: 伏せ字にするターンの前と後の本文、忘れる単位、置き換えの履歴の値の数、計画のハッシュを持つ。
-/// 「ほかのターンの一致も伏せる」は、まだ計画にないので断る。記録は変えない。
+/// 「ほかのターンの一致も伏せる」(`others`) も断らずに見本を返す (v0.6、M6.7)。記録は変えない。
 ///
 /// verifies: 04 §7.1 (見本と計画)
 #[tokio::test(flavor = "multi_thread")]
@@ -616,12 +616,21 @@ async fn a_forget_preview_shows_samples_and_a_plan() {
             ..options
         },
     });
-    let Event::UnitForgetRejected { error, .. } =
-        event_of(&mut rx, |e| matches!(e, Event::UnitForgetRejected { .. })).await
-    else {
-        unreachable!()
+    // v0.6 (M6.7) から `others` を断らずに見本を返す。ほかのターンに値の一致は無い。
+    let with_others = match event_of(&mut rx, |e| {
+        matches!(
+            e,
+            Event::UnitForgetPreviewInfo { .. } | Event::UnitForgetRejected { .. }
+        )
+    })
+    .await
+    {
+        Event::UnitForgetPreviewInfo { preview } => preview,
+        other => panic!("no preview with others: {other:?}"),
     };
-    assert_eq!(error.key.as_str(), "error.facts.not_allowed");
+    assert!(with_others.plan.is_ok(), "{:?}", with_others.plan);
+    assert_eq!(with_others.others.matches, 0);
+    assert!(with_others.samples.iter().all(|s| !s.other));
     // 見本は記録を変えない。
     let shown = core.masked_exchange(later).expect("the exchange");
     core.shutdown().await;

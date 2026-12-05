@@ -491,11 +491,14 @@ pub(crate) async fn run(inner: &Arc<Inner>) -> bool {
             changed,
         } => {
             // 見出しの台帳を消すことがあるので、台帳の書き込みと同じく `Immediate` で書く。
+            // 観測の点 (試験のため): 話題の群のコミットの前と後 (09 §4 の v0.6 の注入の点)。
+            inner.points.mark("topics_before_write");
             if let Err(e) = crate::write_outcome(inner, WriteRequest::background_durable(ops)).await
             {
                 tracing::warn!(error = %e, "topics could not be written");
                 return false;
             }
+            inner.points.mark("topics_commit");
             {
                 state(inner).clean = Some(version);
             }

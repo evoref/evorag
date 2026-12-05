@@ -989,12 +989,12 @@ expect = { same_as = "after_delete" }
 
 [[case]]
 id = "FG29"
-title = "置き換えた値を忘れると、前の値は end で終わる。end の前後に根拠のある前の値は、後で今の値になった値に対して Contested に残り、繰り返しは上限の内で収まる"
+title = "置き換えた値を忘れると、忘れた値より後に言い直した前の値は end で終えずに今の値になり (値ごとの位置、v0.6)、繰り返しは上限の内で収まる"
 spec = "04 §7.4 の「end を足すとき」(位置・根拠がすべて位置より後の値・止め方)、§5.3 の同じ単位の言い直し、OQ-49"
 ac = ["AC-FR-317-1", "AC-FR-318-3"]
 stage = "M5.4"
 modes = ["redact", "keep"]
-note = "港南台 (a1) を汐見坂 (b1、引っ越し) が置き換え、霧笛町 (c1) は Contested、港南台を d1 で言い直す (手がかりなし、Contested)。汐見坂を忘れると、導き直しで港南台が Live になるので b1 で終える (根拠 a1 が b1 より前)。霧笛町は end の後で今の値が無いので Live になり、根拠 (c1) がすべて b1 より後なので end を足さない。港南台の d1 の言い直しは、今の値 (霧笛町) があり置き換えの条件を満たさないので Contested (04 §5.3 の同じ単位の言い直し)。2 回目の比べで足すものが無くなる"
+note = "港南台 (a1) を汐見坂 (b1、引っ越し) が置き換え、霧笛町 (c1) は Contested、港南台を d1 で言い直す (手がかりなし、Contested)。汐見坂を忘れると、導き直しで港南台が Live になる。v0.5 は組の全体の位置 b1 で港南台を終えていた (a1 が b1 より前) が、v0.6 の値ごとの位置 (04 §7.4、M6.7 で期待を直した) では、港南台の最も新しい根拠 d1 より後に除いた根拠が無いので end を足さない (港南台は忘れた値より後に言い直した値)。霧笛町も根拠 (c1) がすべて b1 より後なので end を足さない。港南台が今の値のまま、霧笛町は港南台に対して Contested。1 回目の比べで足すものが無い"
 [[case.step]]
 turn = { id = "a1", session = "A", at = "2026-01-22T10:00:00Z", text = "私は港南台に住んでいます。" } # 1
 [[case.step]]
@@ -1031,11 +1031,9 @@ expect = { units = [
 op = { kind = "forget", target = { aspect = "residence", value = "汐見坂" } }
 [[case.step]]
 expect = { label = "after_forget", units = [
-  { aspect = "residence", value = "港南台", state = "Contested", against = "霧笛町", anchors = ["a1", "d1"] },
-  { aspect = "residence", value = "霧笛町", state = "Live", anchors = ["c1"] },
-], not_live = ["self/residence=港南台"], ends = [
-  { aspect = "residence", value = "港南台", turn = "b1" },
-], profile = ["self/residence=霧笛町"] }
+  { aspect = "residence", value = "港南台", state = "Live", anchors = ["a1", "d1"] },
+  { aspect = "residence", value = "霧笛町", state = "Contested", against = "港南台", anchors = ["c1"] },
+], not_live = ["self/residence=霧笛町"], ends = [], profile = ["self/residence=港南台"] }
 [[case.step]]
 op = { kind = "derive", order = "shuffle", seed = 29 }
 [[case.step]]
@@ -1783,4 +1781,275 @@ expect = { mode = "redact", turns = [
 expect = { mode = "keep", recall = [
   { turn = "a3", text = "[非表示]ではありません。白樺台に住んでいます。" },
   { turn = "b3", text = "It's [非表示]!not [非表示]." },
+] }
+
+# ---- v0.6 (M6.7): 訂正の発話に残る古い値と `others` (04 §7.1 の「訂正の発話に残る古い値」、08 §6 の v0.5 の行の (a)〜(d)・(f)、09 §3.5.3) ----
+
+[[case]]
+id = "FG70"
+title = "(a) 同じ発話の前の文が先に新しい値を言って置き換えた訂正: 古い値の根拠にならない訂正の発話の古い値は、others を選ぶと伏せ、選ばなければ残る"
+spec = "04 §7.1 の「訂正の発話に残る古い値」の (a)、「v0.6 で入れるもの」の `others`、09 §3.5.3 の「`others` と繰り上がる行」"
+ac = ["AC-FR-318-1"]
+stage = "M6.7"
+lang = "en"
+markers = ["Kenta"]
+note = "a3 の文 2 (My name is Kenji.) が先に Kenta を置き換えるので、文 3 の訂正 (not Kenta) は Kenta の単位の根拠 (corrected) にならない (08 §6 の v0.5 の行の (a))。1 回目は others を選ばずに忘れて a3 に Kenta が残ることを、2 回目 (FG71) は others で伏せることを見る"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-01T10:00:00Z", text = "My name is Kenta." } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-01T10:01:00Z", text = "My name is Kenji. My name is Kenji, not Kenta." } # 2, 3。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["name"], units = [
+  { sentence = 1, aspect = "name", value = "Kenta" },
+  { sentence = 2, aspect = "name", value = "Kenji" },
+  { sentence = 3, aspect = "name", value = "Kenji", old = "Kenta" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+op = { kind = "revert", target = { aspect = "name", value = "Kenta" } }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "name", value = "Kenta" }, others = false }
+[[case.step]]
+expect = { turns = [
+  { id = "a1", text = "My name is [redacted].", rev = 1 },
+  { id = "a3", text = "My name is Kenji. My name is Kenji, not Kenta.", rev = 0 },
+] }
+
+[[case]]
+id = "FG71"
+title = "(a) を others で忘れる: 訂正の発話の古い値も伏せ、新しい値の単位は残る (戻すで今の値にした古い値を忘れるので、新しい値は戻すの指示の位置で終わる)"
+spec = "04 §7.1 の「訂正の発話に残る古い値」の (a)、「v0.6 で入れるもの」の `others`"
+ac = ["AC-FR-318-1"]
+stage = "M6.7"
+lang = "en"
+markers = ["Kenta"]
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-01T10:00:00Z", text = "My name is Kenta." } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-01T10:01:00Z", text = "My name is Kenji. My name is Kenji, not Kenta." } # 2, 3。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["name"], units = [
+  { sentence = 1, aspect = "name", value = "Kenta" },
+  { sentence = 2, aspect = "name", value = "Kenji" },
+  { sentence = 3, aspect = "name", value = "Kenji", old = "Kenta" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+op = { kind = "revert", target = { aspect = "name", value = "Kenta" } }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "name", value = "Kenta" }, others = true }
+[[case.step]]
+expect = { turns = [
+  { id = "a1", text = "My name is [redacted].", rev = 1 },
+  { id = "a3", text = "My name is Kenji. My name is Kenji, not [redacted].", rev = 1 },
+], units = [
+  { aspect = "name", value = "Kenji", state = "Superseded", by = "(none)", anchors = ["a3"] },
+] }
+
+[[case]]
+id = "FG72"
+title = "(b) 検証済みの訂正にならない言い方 (It's not A. It's B.・「AからBに引っ越しました。」): others を選ぶと、ほかのターンに残る古い値を伏せる"
+spec = "04 §7.1 の「訂正の発話に残る古い値」の (b)、「v0.6 で入れるもの」の `others`"
+ac = ["AC-FR-318-1"]
+stage = "M6.7"
+markers = ["Boulderwood", "鈴懸台"]
+note = "a3 と b2 は古い値の単位の根拠にならない (訂正の候補が無いか、型の訂正でない)。others の探す範囲は、すべてのセッションの発話と応答 (根拠の往復の応答を除く)"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-02T10:00:00Z", text = "I live in Boulderwood." } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-02T10:01:00Z", text = "It's not Boulderwood. It's Denmoor." } # 2, 3
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["home"], units = [
+  { sentence = 1, aspect = "residence", value = "Boulderwood" },
+  { sentence = 3, aspect = "residence", value = "Denmoor" },
+] }
+[[case.step]]
+turn = { id = "b1", session = "B", at = "2026-08-03T10:00:00Z", text = "私は鈴懸台に住んでいます。" } # 1
+[[case.step]]
+turn = { id = "b2", session = "B", at = "2026-08-03T10:01:00Z", text = "鈴懸台から柊ヶ丘に引っ越しました。" } # 2
+[[case.step]]
+segment = { name = "S2", pairs = ["b1", "b2"] }
+[[case.step]]
+ledger = { name = "L2", seg = "S2", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "hometown", value = "鈴懸台" },
+  { sentence = 2, aspect = "hometown", value = "柊ヶ丘" },
+] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "Boulderwood" }, others = true }
+[[case.step]]
+op = { kind = "revert", target = { aspect = "hometown", value = "鈴懸台" } }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "hometown", value = "鈴懸台" }, others = true }
+[[case.step]]
+expect = { turns = [
+  { id = "a1", text = "I live in [伏せ字].", rev = 1 },
+  { id = "a3", text = "It's not [伏せ字]. It's Denmoor.", rev = 1 },
+  { id = "b1", text = "私は[伏せ字]に住んでいます。", rev = 1 },
+  { id = "b2", text = "[伏せ字]から柊ヶ丘に引っ越しました。", rev = 1 },
+] }
+
+[[case]]
+id = "FG73"
+title = "(c) 根拠のターンの根拠の文の外で古い値をもう一度言う: others を選ぶと伏せ、選ばなければ残る"
+spec = "04 §7.1 の「訂正の発話に残る古い値」の (c)、§7.3"
+ac = ["AC-FR-318-1"]
+stage = "M6.7"
+modes = ["redact", "keep"]
+markers = ["霧島台"]
+note = "a3 の文 2 の訂正で霧島台の単位は根拠 (corrected) を持つ。文 3 の霧島台は根拠の文の外なので、others を選んだときだけ伏せる (keep では `[非表示]` の範囲にする)"
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-04T10:00:00Z", text = "霧島台に住んでます" } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-04T10:01:00Z", text = "霧島台じゃなくて港北台です。霧島台は駅から遠かったので。" } # 2, 3。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "霧島台" },
+  { sentence = 2, aspect = "residence", value = "港北台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "霧島台", state = "Superseded", by = "港北台", anchors = ["a1", "a3"] },
+  { aspect = "residence", value = "港北台", state = "Live", anchors = ["a3"] },
+] }
+[[case.step]]
+op = { kind = "revert", target = { aspect = "residence", value = "霧島台" } }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "霧島台" }, others = true }
+[[case.step]]
+expect = { mode = "redact", turns = [
+  { id = "a1", text = "[伏せ字]に住んでます", rev = 1 },
+  { id = "a3", text = "[伏せ字]じゃなくて港北台です。[伏せ字]は駅から遠かったので。", rev = 1 },
+] }
+[[case.step]]
+expect = { mode = "keep", recall = [
+  { turn = "a3", text = "[非表示]じゃなくて港北台です。[非表示]は駅から遠かったので。" },
+] }
+
+[[case]]
+id = "FG74"
+title = "(d) 新しい値を先に忘れ、後で古い値を忘れる: 訂正の発話に残る古い値は、others を選ぶと伏せる"
+spec = "04 §7.1 の「訂正の発話に残る古い値」の (d)"
+ac = ["AC-FR-318-1"]
+stage = "M6.7"
+markers = ["霧島台"]
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-05T10:00:00Z", text = "霧島台に住んでます" } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-05T10:01:00Z", text = "霧島台じゃなくて港北台です" } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["住まい"], units = [
+  { sentence = 1, aspect = "residence", value = "霧島台" },
+  { sentence = 2, aspect = "residence", value = "港北台" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "港北台" } }
+[[case.step]]
+op = { kind = "revert", target = { aspect = "residence", value = "霧島台" } }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "霧島台" }, others = true }
+[[case.step]]
+expect = { turns = [
+  { id = "a1", text = "[伏せ字]に住んでます", rev = 1 },
+  { id = "a3", text = "[伏せ字]じゃなくて[伏せ字]です", rev = 2 },
+], units = [] }
+
+[[case]]
+id = "FG75"
+title = "(f) 古い値を忘れた後の英語の訂正 (it's X, not 古い値): 訂正の判定が掃除で除かれ、手がかりの無い新しい値は関門 3a (no_cue) で消える (既知の穴、M6.9)"
+spec = "04 §7.1 の「訂正の発話に残る古い値」の (f)、§7.2 の台帳の掃除の 3、§5.2 の関門 3a の「訂正の新しい値」"
+note = "M6.7 で確かめた (f) の筋道: a3 は Pinehollow の根拠 (corrected) なので対象のターンになり、掃除の 3 で訂正の判定が除かれる。Maplecrest は手がかりの語を言い直さない訂正の新しい値なので、判定が無くなると関門 3a の手がかりを待つ候補 (no_cue) に落ちる。関門 3b (polarity) ではないので、伏せ字の印を否定の語の探索から外しても直らない。直すには掃除の 3 か関門 3a を変える (関門の版を上げ、今の値の決まり方が変わる) ので、(e) と一緒に M6.9 で扱う (04 §7.1)。ここでは今の振る舞いを書き、直したら期待を改める"
+ac = ["AC-FR-318-1"]
+stage = "M6.7"
+lang = "en"
+modes = ["redact", "keep"]
+markers = ["Pinehollow"]
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-06T10:00:00Z", text = "I live in Pinehollow." } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-06T10:01:00Z", text = "Sorry, it's Maplecrest, not Pinehollow." } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["home"], units = [
+  { sentence = 1, aspect = "residence", value = "Pinehollow" },
+  { sentence = 2, aspect = "residence", value = "Maplecrest" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "Pinehollow", state = "Superseded", by = "Maplecrest", anchors = ["a1", "a3"] },
+  { aspect = "residence", value = "Maplecrest", state = "Live", anchors = ["a3"] },
+] }
+[[case.step]]
+op = { kind = "revert", target = { aspect = "residence", value = "Pinehollow" } }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "Pinehollow" } }
+[[case.step]]
+expect = { units = [], profile = [], counts = { no_cue = 1, polarity = 0 } }
+[[case.step]]
+expect = { mode = "redact", turns = [
+  { id = "a3", text = "Sorry, it's Maplecrest, not [redacted].", rev = 1 },
+] }
+
+[[case]]
+id = "FG76"
+title = "(f) 手がかりのある英語の訂正 (moved to X, not 古い値) の古い値を others で忘れる: 伏せ字にすれば関門 3b に当たらず新しい値の単位が残る。伏せ字にしないと関門 3b で消える (既知の穴、M6.9)"
+spec = "04 §7.1 の「訂正の発話に残る古い値」の (f)、§7.2 の台帳の掃除の 3、§5.2 の関門 3b の「訂正の型の否定」"
+note = "Pinehollow の根拠は a1 だけ (a3 の文は moved で先に置き換える、(a) と同じ形) なので、a3 は others で範囲を足して対象のターンになる。伏せ字にすると a3 の本文から古い値が消え、関門 3b に当たらない (伏せ字の印を否定の語の探索から外す必要は無い)。伏せ字にしないと、本文に not Pinehollow が残ったまま掃除の 3 で訂正の判定が除かれ、訂正の型の否定の例外が効かずに関門 3b (polarity) で Maplecrest が消える。直すには掃除の 3 か関門 3b を変える (関門の版を上げる) ので M6.9 で扱う。戻すで今の値にした Pinehollow を忘れるので、Maplecrest は戻すの指示の位置で終わる (GV07)"
+ac = ["AC-FR-318-1"]
+stage = "M6.7"
+lang = "en"
+modes = ["redact", "keep"]
+markers = ["Pinehollow"]
+[[case.step]]
+turn = { id = "a1", session = "A", at = "2026-08-07T10:00:00Z", text = "I live in Pinehollow." } # 1
+[[case.step]]
+turn = { id = "a3", session = "A", at = "2026-08-07T10:01:00Z", text = "Sorry, I moved to Maplecrest last month, not Pinehollow." } # 2。訂正の候補 1
+[[case.step]]
+segment = { name = "S1", pairs = ["a1", "a3"] }
+[[case.step]]
+ledger = { name = "L1", seg = "S1", keys = ["home"], units = [
+  { sentence = 1, aspect = "residence", value = "Pinehollow" },
+  { sentence = 2, aspect = "residence", value = "Maplecrest" },
+], corrections = [{ id = 1, verdict = "accept" }] }
+[[case.step]]
+op = { kind = "derive" }
+[[case.step]]
+expect = { units = [
+  { aspect = "residence", value = "Pinehollow", state = "Superseded", by = "Maplecrest", anchors = ["a1"] },
+  { aspect = "residence", value = "Maplecrest", state = "Live", anchors = ["a3"] },
+] }
+[[case.step]]
+op = { kind = "revert", target = { aspect = "residence", value = "Pinehollow" } }
+[[case.step]]
+op = { kind = "forget", target = { aspect = "residence", value = "Pinehollow" }, others = true }
+[[case.step]]
+expect = { mode = "redact", units = [
+  { aspect = "residence", value = "Maplecrest", state = "Superseded", by = "(none)", anchors = ["a3"] },
+], counts = { polarity = 0, no_cue = 0 } }
+[[case.step]]
+expect = { mode = "keep", units = [], counts = { polarity = 1 } }
+[[case.step]]
+expect = { mode = "redact", turns = [
+  { id = "a1", text = "I live in [redacted].", rev = 1 },
+  { id = "a3", text = "Sorry, I moved to Maplecrest last month, not [redacted].", rev = 1 },
 ] }

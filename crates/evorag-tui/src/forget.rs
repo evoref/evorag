@@ -17,23 +17,30 @@ use evorag_types::api::{
 use crate::app::{Action, App, Key, Mode, unit_rows};
 use crate::old_root::{OldRootAsk, OldRootThen};
 
-/// 確認の画面の選択の行 (表示の順)。「ほかのターンの値も伏せる」(`others`) は v0.6 で入れるので、v0.5 では出さない
-/// (04 §7.1、OQ-57 の 6。コアはまだ断るので、選べると断られる。文言のキーは v0.6 のために残す)。
+/// 確認の画面の選択の行 (表示の順)。「ほかのターンの値も伏せる」(`others`) は v0.6 から出す (04 §7.1 の「v0.6 で
+/// 入れるもの」。既定は伏せない)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     Redact,
     History,
     Echo,
+    Others,
 }
 
 impl Choice {
-    pub const ALL: [Choice; 3] = [Choice::Redact, Choice::History, Choice::Echo];
+    pub const ALL: [Choice; 4] = [
+        Choice::Redact,
+        Choice::History,
+        Choice::Echo,
+        Choice::Others,
+    ];
 
     pub fn label(self) -> MessageKey {
         match self {
             Choice::Redact => MessageKey::UiForgetChoiceRedact,
             Choice::History => MessageKey::UiForgetChoiceHistory,
             Choice::Echo => MessageKey::UiForgetChoiceEcho,
+            Choice::Others => MessageKey::UiForgetChoiceOthers,
         }
     }
 
@@ -42,6 +49,7 @@ impl Choice {
             Choice::Redact => o.redact,
             Choice::History => o.history,
             Choice::Echo => o.echo,
+            Choice::Others => o.others,
         }
     }
 
@@ -50,6 +58,7 @@ impl Choice {
             Choice::Redact => &mut o.redact,
             Choice::History => &mut o.history,
             Choice::Echo => &mut o.echo,
+            Choice::Others => &mut o.others,
         };
         *v = !*v;
     }
@@ -468,7 +477,19 @@ impl App {
                         if p.samples.is_empty() {
                             lines.push(c.key(MessageKey::UiForgetNoSamples));
                         }
+                        let mut head = false;
                         for s in &p.samples {
+                            // ほかのターンの行は、件数の見出しの後に並べる (最初の 5 行。残りは件数)。
+                            if s.other && !head {
+                                head = true;
+                                lines.push(c.with(
+                                    MessageKey::UiForgetOthers,
+                                    &[
+                                        ("turns", &p.others.turns.to_string()),
+                                        ("matches", &p.others.matches.to_string()),
+                                    ],
+                                ));
+                            }
                             let who = c.key(match s.role {
                                 Role::User => MessageKey::UiYou,
                                 _ => MessageKey::UiAssistant,
@@ -480,6 +501,19 @@ impl App {
                             lines.push(
                                 c.with(MessageKey::UiForgetSampleAfter, &[("text", &s.after)]),
                             );
+                        }
+                        if p.others.more > 0 {
+                            lines.push(c.with(
+                                MessageKey::UiForgetOthersMore,
+                                &[("n", &p.others.more.to_string())],
+                            ));
+                        }
+                        // 値の位置を確かめられず、伏せないほかのターン (本文に残る、04 §7.1)。
+                        if p.others.unplaced > 0 {
+                            lines.push(c.with(
+                                MessageKey::UiForgetOthersUnplaced,
+                                &[("n", &p.others.unplaced.to_string())],
+                            ));
                         }
                         if !p.options.redact {
                             lines.push(c.key(MessageKey::UiForgetKeptNote));
@@ -510,6 +544,13 @@ impl App {
                 if !p.affected.is_empty() {
                     lines.push(c.key(MessageKey::UiForgetAffected));
                     for a in &p.affected {
+                        lines.push(format!("  {}", self.unit_label(a)));
+                    }
+                }
+                // 繰り上がる行: 忘れると今の値になる (v0.6、04 §7.1。利用者が見ずに今の値が替わらないため)。
+                if !p.rising.is_empty() {
+                    lines.push(c.key(MessageKey::UiForgetRising));
+                    for a in &p.rising {
                         lines.push(format!("  {}", self.unit_label(a)));
                     }
                 }

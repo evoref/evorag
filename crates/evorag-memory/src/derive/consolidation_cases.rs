@@ -528,6 +528,7 @@ impl Run {
             redact: op.get("redact").and_then(Value::as_bool).unwrap_or(true),
             history: op.get("history").and_then(Value::as_bool).unwrap_or(false),
             echo: op.get("echo").and_then(Value::as_bool).unwrap_or(true),
+            others: op.get("others").and_then(Value::as_bool).unwrap_or(false),
         };
         let before = self.derive();
         let Some(unit) = before
