@@ -62,6 +62,8 @@ pub struct RecopyView<'a> {
     turns: &'a BTreeMap<Id, TurnInCopy>,
     dropped: &'a BTreeSet<Id>,
     root_id: Option<&'a str>,
+    /// 呼び手の書き換え ([`ForgetRecopy::rewrite`]) で置き換えた記録の、前と後の封筒 (書き換えの後の判定でだけ入る)。
+    rewritten: &'a BTreeMap<Id, (Envelope, Envelope)>,
 }
 
 impl RecopyView<'_> {
@@ -84,6 +86,14 @@ impl RecopyView<'_> {
     #[must_use]
     pub fn root_id(&self) -> Option<&str> {
         self.root_id
+    }
+
+    /// 記録 `id` を、この写しで呼び手の書き換えが置き換えたなら、その前と後の封筒 (v0.6、03 §7.3 の「v0.6 の掃除の
+    /// 結果の渡し方」)。書き換えの後にもう一度当てる判定 ([`ForgetRecopy::drop`]) でだけ `Some` を返しうる (掃除で除いた
+    /// 区切りの鍵の埋め込みを除くため)。
+    #[must_use]
+    pub fn rewritten(&self, id: Id) -> Option<(&Envelope, &Envelope)> {
+        self.rewritten.get(&id).map(|(a, b)| (a, b))
     }
 }
 
@@ -113,7 +123,8 @@ pub struct ForgetRecopy<'a> {
     pub scan_from: Option<Id>,
     /// 写しの記録 (読めるもの。除く ID・伏せ字にするターン・`quarantine` を除く) ごとに呼ぶ。真なら除く。
     /// 印に当たる事実、`vks` に当たる訂正、伏せ字にしたターンを出典とし出典の改訂の番号が写しのターンと合わない
-    /// 派生の記録などを、ここで判定する (03 §7.3)。
+    /// 派生の記録などを、ここで判定する (03 §7.3)。[`Self::rewrite`] が記録を置き換えたときは、書き換えの後に
+    /// (置き換えた記録を除いて) もう一度呼ぶ ([`RecopyView::rewritten`] で前と後を見られる)。
     pub drop: &'a dyn Fn(&Envelope, &RecopyView<'_>) -> bool,
     /// 写しの記録 (除かなかった読めるもの。伏せ字にしたターン・`quarantine` を除く) ごとに呼ぶ。新しい封筒を返せば、
     /// 写しの中でその記録を置き換える (v0.5 の根の台帳の掃除、03 §7.3。関係と副索引は変えない)。`None` なら書き換え
@@ -472,6 +483,7 @@ impl Changes {
                 turns: &turns,
                 dropped: &out.drop,
                 root_id: root_id.as_deref(),
+                rewritten: &BTreeMap::new(),
             };
             for item in records.iter().map_err(db)? {
                 let (k, v) = item.map_err(db)?;
@@ -499,12 +511,15 @@ impl Changes {
         }
         // 呼び手の書き換え (除かなかった記録。v0.5 の根の台帳の掃除)。
         if let Some(rewrite) = plan.rewrite {
+            let empty = BTreeMap::new();
             let view = RecopyView {
                 turns: &turns,
                 dropped: &out.drop,
                 root_id: root_id.as_deref(),
+                rewritten: &empty,
             };
             let mut changed: Vec<(Id, Vec<u8>)> = Vec::new();
+            let mut pairs: BTreeMap<Id, (Envelope, Envelope)> = BTreeMap::new();
             for item in records.iter().map_err(db)? {
                 let (k, v) = item.map_err(db)?;
                 let (k, v) = (k.value(), v.value());
@@ -523,9 +538,47 @@ impl Changes {
                     && new.id == id
                 {
                     changed.push((id, new.encode(k)));
+                    pairs.insert(id, (env, new));
                 }
             }
             out.rewritten.extend(changed);
+            // 書き換えの後の判定 (v0.6): 置き換えた記録の前と後を見て、その派生の記録 (掃除で除いた区切りの鍵の
+            // 埋め込み) を除く。除く記録が増えなくなるまで繰り返す。
+            if !pairs.is_empty() {
+                for _ in 0..DROP_ROUNDS {
+                    let view = RecopyView {
+                        turns: &turns,
+                        dropped: &out.drop,
+                        root_id: root_id.as_deref(),
+                        rewritten: &pairs,
+                    };
+                    let mut more = Vec::new();
+                    for item in records.iter().map_err(db)? {
+                        let (k, v) = item.map_err(db)?;
+                        let (k, v) = (k.value(), v.value());
+                        let Some((kind, id)) = crate::store::split_record_key(k) else {
+                            continue;
+                        };
+                        if kind == KIND_QUARANTINE
+                            || out.drop.contains(&id)
+                            || out.drop_record.contains(&id)
+                            || turns.contains_key(&id)
+                            || pairs.contains_key(&id)
+                        {
+                            continue;
+                        }
+                        if let Ok(env) = Envelope::decode(k, v)
+                            && (plan.drop)(&env, &view)
+                        {
+                            more.push(id);
+                        }
+                    }
+                    if more.is_empty() {
+                        break;
+                    }
+                    out.drop.extend(more);
+                }
+            }
         }
         // 除く記録・除く ID・伏せ字にするターンの隔離の記録 (隔離した原文に伏せる前の本文が残るため、04 §7.2)。
         // 写しに元の記録が無くても、計画の ID なら除く。

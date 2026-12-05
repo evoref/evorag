@@ -24,6 +24,9 @@ use evorag_types::api::{Command, Event, UnitList, UnitRef, UnitRow};
 use evorag_types::{Id, ManualClock, Timestamp, UuidV7Gen};
 use tokio::sync::mpsc::UnboundedReceiver;
 
+#[path = "kill/mod.rs"]
+mod kill;
+
 const NOW: i64 = 1_795_000_000_000;
 const MIN: i64 = 60_000;
 const WAIT: Duration = Duration::from_secs(30);
@@ -760,4 +763,272 @@ async fn a_bad_rating_while_switched_off_stops_the_alias_after_switching_on() {
     let obs = ask(&core, &mut rx, LATER).await;
     core.shutdown().await;
     assert!(obs.alias_hits.is_empty(), "{obs:?}");
+}
+
+/// 学習の事例と候補を書く (M6.8 までは書き手が無いので、試験で直接書く)。返すのは、(対象の往復を出典に持つ事例、
+/// ほかの往復の事例、対象の往復だけが支える候補、ほかの往復も支える候補、支えの無い候補)。
+fn plant_learning(seed: &Seed, target: Id, other: Id) -> [(&'static str, Id); 5] {
+    use evorag_memory::{
+        CandidateKey, CaseBody, CaseInput, CaseLabel, CaseTarget, LearnedBody, LearnedPayload,
+        LearnedSupport, SrcRev, case_id, case_ops, learned_id, learned_ops,
+    };
+    let now = Timestamp::from_millis(NOW - MIN);
+    let case = |turn: Id| {
+        let src = vec![SrcRev { turn, rev: 0 }];
+        let target = CaseTarget {
+            pair: Some(turn),
+            units: Vec::new(),
+        };
+        let id = case_id("recall", &src, &target);
+        let body = CaseBody {
+            stage: "recall".into(),
+            src,
+            input: CaseInput::default(),
+            target,
+            label: CaseLabel {
+                positive: true,
+                record: turn,
+            },
+            at: NOW - MIN,
+            rules: 1,
+        };
+        seed.write(case_ops(id, now, &body, None).expect("case"));
+        id
+    };
+    let learned = |term: &str, turns: &[Id]| {
+        let id = learned_id("analysis", "root", &CandidateKey::Term(term));
+        let body = LearnedBody {
+            stage: "analysis".into(),
+            scope: "root".into(),
+            payload: LearnedPayload::default(),
+            support: LearnedSupport {
+                src: turns.iter().map(|&turn| SrcRev { turn, rev: 0 }).collect(),
+                units: Vec::new(),
+                count: u32::try_from(turns.len()).expect("small"),
+            },
+            eval: None,
+            state: evorag_memory::LEARNED_CANDIDATE.into(),
+            rules: 1,
+        };
+        seed.write(learned_ops(id, now, &body, None).expect("learned"));
+        id
+    };
+    [
+        (evorag_memory::KIND_CASE, case(target)),
+        (evorag_memory::KIND_CASE, case(other)),
+        (evorag_memory::KIND_LEARNED, learned("aa", &[target])),
+        (evorag_memory::KIND_LEARNED, learned("bb", &[target, other])),
+        (evorag_memory::KIND_LEARNED, learned("cc", &[])),
+    ]
+}
+
+fn has(core: &Core, (kind, id): (&str, Id)) -> bool {
+    core.records(kind).iter().any(|e| e.id == id)
+}
+
+/// 忘れると、対象のターンを出典か目当てに持つ学習の事例と、支えがすべて消える候補を、同じ依頼で消す。ほかの往復の
+/// 事例と、ほかの支えが残る候補と、支えの無い候補は残す。
+///
+/// verifies: 04 §7.9 (学習の事例・学習の結果と候補の行), 04 §5.10
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_a_value_deletes_the_learning_records_built_on_it() {
+    let dir = TempDir::new("learning-forget");
+    let s = seed(dir.path(), true, false);
+    let planted = {
+        let seed = Seed::open(dir.path(), NOW - MIN, 11);
+        plant_learning(&seed, s.color, s.answer)
+    };
+    let ledgers = vec![
+        units_only(&[world(1, "好きな色", "青")]),
+        units_only(&[]),
+        units_only(&[]),
+    ];
+    let (core, mut rx) = start_with(dir.path(), ON, ledgers, 0).await;
+    assert!(planted.iter().all(|&p| has(&core, p)));
+    let l = list(&core, &mut rx).await;
+    let target = rows(&l, "青").into_iter().next().expect("a row").0;
+    let options = evorag_types::api::ForgetOptions {
+        redact: true,
+        history: false,
+        echo: true,
+        others: false,
+    };
+    core.command(Command::PreviewUnitForget {
+        target: target.clone(),
+        options,
+    });
+    let Event::UnitForgetPreviewInfo { preview } = until(&mut rx, |e| {
+        matches!(e, Event::UnitForgetPreviewInfo { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    core.command(Command::ForgetUnit {
+        target,
+        options,
+        plan: preview.plan.expect("a plan"),
+    });
+    let ev = until(&mut rx, |e| {
+        matches!(
+            e,
+            Event::UnitForgotten { .. } | Event::UnitForgetRejected { .. }
+        )
+    })
+    .await;
+    assert!(matches!(ev, Event::UnitForgotten { .. }), "{ev:?}");
+    let left: Vec<bool> = planted.iter().map(|&p| has(&core, p)).collect();
+    core.shutdown().await;
+    assert_eq!(left, [false, true, false, true, true]);
+}
+
+/// セッションを消すと、そのターンを出典か目当てに持つ学習の事例と、支えがすべて消える候補を消す。
+///
+/// verifies: 04 §7.9 (学習の事例・学習の結果と候補の行), 04 §7.1 (セッションの削除)
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_session_deletes_the_learning_records_built_on_it() {
+    let dir = TempDir::new("learning-delete");
+    let s = seed(dir.path(), true, false);
+    let planted = {
+        let seed = Seed::open(dir.path(), NOW - MIN, 11);
+        plant_learning(&seed, s.color, s.answer)
+    };
+    let (core, mut rx) = start(dir.path(), ON, 0).await;
+    assert!(planted.iter().all(|&p| has(&core, p)));
+    core.command(Command::OpenSession {
+        id: s.color_session,
+    });
+    until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
+    core.command(Command::DeleteSession);
+    until(&mut rx, |e| matches!(e, Event::SessionDeleted { .. })).await;
+    core.settle().await;
+    let left: Vec<bool> = planted.iter().map(|&p| has(&core, p)).collect();
+    core.shutdown().await;
+    assert_eq!(left, [false, true, false, true, true]);
+}
+
+/// 別名の形 (語の鍵は根の鍵の HMAC なので根ごとに違う。数だけを比べる)。
+fn alias_shapes(core: &Core) -> Vec<(String, Id, Id, usize, Id)> {
+    aliases(core)
+        .into_iter()
+        .map(|(_, b)| (b.trigger, b.src.turn, b.to, b.terms.len(), b.cause))
+        .collect()
+}
+
+/// 強制終了の子: 起動して裏の処理 (別名の全件の作り直し) を `kill` の点まで流す。
+#[tokio::test(flavor = "multi_thread")]
+async fn v06_alias_fault_child() {
+    let Some((point, root)) = kill::child() else {
+        return;
+    };
+    Core::record_points_at_start(&root, kill::stop_at(&point));
+    let (core, _rx) = start(&root, ON, 0).await;
+    core.record_points(Some(kill::stop_at(&point)));
+    background(&core).await;
+    kill::not_reached();
+    core.shutdown().await;
+}
+
+/// v0.6 の注入の点: 別名の鍵の書き込みのコミットの前と後で子のプロセスを強制終了し、起動し直すと、会話を失わず、
+/// 別名が止めずに通したときと同じに作り直される。作り直した後に目当てのセッションを消すと別名が消え、もう一度
+/// 起動して作り直しても戻らない (消した会話から作った別名が残らない)。
+///
+/// verifies: 09 §4 (v0.6 の注入の点), 04 §5.9 (導出として作り直す・セッションの削除)
+#[tokio::test(flavor = "multi_thread")]
+async fn v06_alias_commits_killed_midway_are_rebuilt() {
+    let reference = {
+        let dir = TempDir::new("alias-fault-ref");
+        seed(dir.path(), true, false);
+        let (core, _rx) = start(dir.path(), ON, 0).await;
+        let a = alias_shapes(&core);
+        core.shutdown().await;
+        a
+    };
+    assert_eq!(reference.len(), 1);
+    for point in ["alias_before_write", "alias_commit"] {
+        let dir = TempDir::new("alias-fault");
+        let s = seed(dir.path(), true, false);
+        let ended = kill::run_child("v06_alias_fault_child", point, dir.path());
+        assert_eq!(ended, kill::Ended::Killed, "{point}");
+        let (core, mut rx) = start(dir.path(), ON, 0).await;
+        let got = alias_shapes(&core);
+        assert_eq!(got, reference, "{point}");
+        for turn in [s.color, s.earlier, s.answer] {
+            assert!(
+                core.records(KIND_TURN).iter().any(|e| e.id == turn),
+                "{point}: {turn}"
+            );
+        }
+        core.command(Command::OpenSession {
+            id: s.color_session,
+        });
+        until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
+        core.command(Command::DeleteSession);
+        until(&mut rx, |e| matches!(e, Event::SessionDeleted { .. })).await;
+        core.settle().await;
+        assert!(aliases(&core).is_empty(), "{point}");
+        core.shutdown().await;
+        let (core, _rx) = start(dir.path(), ON, 0).await;
+        let left = aliases(&core);
+        core.shutdown().await;
+        assert!(left.is_empty(), "{point}: {left:?}");
+    }
+}
+
+/// v0.6 の注入の点 (採用の記録): 採用の記録 (`adoption`) は正本で、ジャーナルの行を書いてから DB にコミットする。
+/// 行を書いた後・コミットの前に止まった形 (DB を書く前の写しに戻し、ジャーナルの行を残す) から開き直すと、ジャーナルの
+/// 取り込みで同じ記録が戻る。行を書く前に止まった形 (DB もジャーナルも書く前) では、記録は無く、ほかの記録も変わらない。
+/// 採用の記録を書く手順は M6.8 で足すので、ここでは記録を直接書く。
+///
+/// verifies: 09 §4 (v0.6 の注入の点の `adoption`), 03 §3.3 (正本は DB とジャーナルの 2 か所), 04 §5.10
+#[tokio::test(flavor = "multi_thread")]
+async fn v06_an_adoption_killed_before_its_commit_comes_back_from_the_journal() {
+    use evorag_memory::{AdoptionBody, KIND_ADOPTION};
+    let dir = TempDir::new("adoption-fault");
+    let s = seed(dir.path(), true, false);
+    let db = dir.path().join(evorag_store::DB_FILE);
+    let journal = dir.path().join(evorag_store::JOURNAL_DIR);
+    let copy = |from: &Path, to: &Path| {
+        std::fs::create_dir_all(to).expect("a folder");
+        for e in std::fs::read_dir(from).expect("read").flatten() {
+            std::fs::copy(e.path(), to.join(e.file_name())).expect("copy");
+        }
+    };
+    let saved = dir.path().join("saved");
+    std::fs::create_dir_all(&saved).expect("a folder");
+    std::fs::copy(&db, saved.join("db")).expect("copy the db");
+    copy(&journal, &saved.join("journal"));
+    let mut body = AdoptionBody::new("recall", "root", evorag_memory::ACTION_EVALUATE);
+    body.versions = std::collections::BTreeMap::from([("recall".to_owned(), 1)]);
+    let id = {
+        let seed = Seed::open(dir.path(), NOW - MIN, 13);
+        let (id, req) = seed.writes().adoption(&body).expect("an adoption");
+        seed.handle.submit_wait(req).expect("write");
+        id
+    };
+    // 行を書いた後・コミットの前: DB だけを書く前に戻す。
+    std::fs::copy(saved.join("db"), &db).expect("restore the db");
+    {
+        let (core, _rx) = start(dir.path(), ON, 0).await;
+        let back: Vec<AdoptionBody> = core
+            .records(KIND_ADOPTION)
+            .into_iter()
+            .filter(|e| e.id == id)
+            .filter_map(|e| e.body_as::<AdoptionBody>().ok())
+            .collect();
+        let turns = core.records(KIND_TURN).len();
+        core.shutdown().await;
+        assert_eq!(back, vec![body.clone()]);
+        assert!(turns >= 6, "{turns}");
+    }
+    // 行を書く前: DB もジャーナルも書く前に戻す。
+    std::fs::copy(saved.join("db"), &db).expect("restore the db");
+    std::fs::remove_dir_all(&journal).expect("remove the journal");
+    copy(&saved.join("journal"), &journal);
+    let (core, _rx) = start(dir.path(), ON, 0).await;
+    let none = core.records(KIND_ADOPTION).is_empty();
+    let color = core.records(KIND_TURN).iter().any(|e| e.id == s.color);
+    core.shutdown().await;
+    assert!(none);
+    assert!(color);
 }

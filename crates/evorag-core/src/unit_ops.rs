@@ -733,16 +733,12 @@ fn forget_options(inner: &Inner, options: ApiForgetOptions) -> Option<ForgetOpti
         forget_rejected(inner, MessageKey::FactsDisabled, None, None);
         return None;
     }
-    // 「ほかのターンの一致もまとめて伏せる」は、計画の関数にまだ無い。黙って無視すると伏せたと誤解させるので断る
-    // (04 §7.1 の「計画の細目」)。
-    if options.others {
-        forget_rejected(inner, MessageKey::FactsNotAllowed, None, None);
-        return None;
-    }
+    // 「ほかのターンの一致もまとめて伏せる」(`others`) は v0.6 から計画に入れた (04 §7.1 の「v0.6 で入れるもの」)。
     Some(ForgetOptions {
         redact: options.redact,
         history: options.history,
         echo: options.echo,
+        others: options.others,
     })
 }
 
@@ -772,36 +768,63 @@ pub(crate) fn preview_of(
     old_root: OldRootState,
 ) -> UnitForgetPreview {
     let plan = &ready.plan;
-    let mut samples: Vec<ForgetSample> = Vec::new();
+    // 見本の行 (04 §7.1 の「見本の行」): 伏せ字か `[非表示]` にする範囲ごとに 1 行。伏せ字のターンは伏せ字の印で、
+    // 伏せ字にしないターンは `[非表示]` の印で、まとめた範囲を置き換える。
+    let mut ranges: BTreeMap<Id, Vec<std::ops::Range<usize>>> = BTreeMap::new();
     for t in &plan.turns {
-        if let Some((r, before)) = ready.before_texts.get(&t.id) {
-            samples.push(ForgetSample {
-                turn: t.id,
-                role: role(*r),
-                before: before.clone(),
-                after: t.text.clone(),
-            });
-        }
+        ranges
+            .entry(t.id)
+            .or_default()
+            .extend(t.ranges.iter().cloned());
     }
-    let mut hidden: BTreeMap<Id, Vec<std::ops::Range<usize>>> = BTreeMap::new();
     for h in &plan.directive.hidden {
-        hidden
+        ranges
             .entry(h.turn)
             .or_default()
             .push(h.start as usize..h.end as usize);
     }
-    let marker = evorag_memory::hidden_marker(inner.language.as_str());
-    for (turn, ranges) in hidden {
-        if let Some((r, before)) = ready.before_texts.get(&turn) {
-            samples.push(ForgetSample {
-                turn,
-                role: role(*r),
-                before: before.clone(),
-                after: evorag_memory::apply_ranges(before, &ranges, marker),
+    let marker = if plan.directive.redact {
+        evorag_memory::redaction_marker(inner.language.as_str())
+    } else {
+        evorag_memory::hidden_marker(inner.language.as_str())
+    };
+    let mut samples: Vec<ForgetSample> = Vec::new();
+    let mut others: Vec<ForgetSample> = Vec::new();
+    let mut other_turns: std::collections::BTreeSet<Id> = std::collections::BTreeSet::new();
+    for (turn, rs) in &ranges {
+        let Some((r, before)) = ready.before_texts.get(turn) else {
+            continue;
+        };
+        let theirs = plan.others.get(turn);
+        for line in evorag_memory::govern::sample_lines(before, rs, marker) {
+            // 範囲がすべて `others` で足した範囲の中にあれば「ほかのターン」の行 (根拠の文の外の範囲を含む)。
+            let other = theirs.is_some_and(|os| {
+                os.iter()
+                    .any(|o| o.start <= line.range.start && line.range.end <= o.end)
             });
+            let sample = ForgetSample {
+                turn: *turn,
+                role: role(*r),
+                before: line.before,
+                after: line.after,
+                other,
+            };
+            if other {
+                other_turns.insert(*turn);
+                others.push(sample);
+            } else {
+                samples.push(sample);
+            }
         }
     }
-    samples.sort_by_key(|s| s.turn);
+    // ほかのターンの範囲は、件数と、最初の 5 行だけを示す (残りは件数)。
+    const OTHER_LINES: usize = 5;
+    let counts = evorag_types::api::ForgetOthers {
+        turns: other_turns.len(),
+        matches: others.len(),
+        more: others.len().saturating_sub(OTHER_LINES),
+    };
+    samples.extend(others.into_iter().take(OTHER_LINES));
     UnitForgetPreview {
         target: target.clone(),
         options,
@@ -817,6 +840,12 @@ pub(crate) fn preview_of(
             .iter()
             .map(crate::ledgers::forget::label)
             .collect(),
+        rising: ready
+            .rising
+            .iter()
+            .map(crate::ledgers::forget::label)
+            .collect(),
+        others: counts,
         unredacted_sources: plan.unredacted.clone(),
         skipped_unreadable: ready.facts.skipped_unreadable,
         old_root: match old_root {
@@ -842,6 +871,8 @@ fn aborted_preview(
         forgotten: vec![crate::ledgers::forget::label(&facts.unit)],
         history_values: facts.history_values,
         affected: Vec::new(),
+        rising: Vec::new(),
+        others: evorag_types::api::ForgetOthers::default(),
         unredacted_sources: Vec::new(),
         skipped_unreadable: facts.skipped_unreadable,
         old_root: match old_root {

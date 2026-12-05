@@ -15,7 +15,8 @@
 //! ([`super::plan_ends`])・影響するほかの単位 ([`affected_units`])・計画のハッシュ ([`plan_hash`]) は、呼び手が計画を
 //! 当てた入力で導き直してから求める (導出は呼び手が持つ。`import_ends` と同じ形)。
 //!
-//! まだ入れていないもの: ほかのターンの一致をまとめて伏せる選択 (`others`)、見本の行 (前後 24 字)。
+//! v0.6 (M6.7) から、ほかのターンの一致もまとめて伏せる選択 (`others`、§7.1 の「v0.6 で入れるもの」) と、見本の行
+//! ([`sample_lines`]。前後 24 書記素) を入れた。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -44,6 +45,10 @@ pub struct ForgetOptions {
     pub history: bool,
     /// 同じ往復の応答の中で、値の鍵が一致する範囲も伏せる (既定)。
     pub echo: bool,
+    /// ほかのターン (根拠のターンと同じ往復の応答に入らない、すべてのセッションの発話と応答) と、根拠のターンの根拠の
+    /// 文の外で、値の鍵が一致する範囲も伏せる (v0.6、§7.1 の「v0.6 で入れるもの」の `others` と「訂正の発話に残る古い
+    /// 値」の (c))。既定は伏せない。
+    pub others: bool,
 }
 
 impl Default for ForgetOptions {
@@ -52,6 +57,7 @@ impl Default for ForgetOptions {
             redact: true,
             history: false,
             echo: true,
+            others: false,
         }
     }
 }
@@ -133,6 +139,9 @@ pub struct ForgetPlan {
     pub forgotten: Vec<Id>,
     /// 伏せ字にしない出典のターン (値はあるが書記素の境界で切り出せない・すでに伏せ字の印を含む、§7.1)。
     pub unredacted: Vec<Id>,
+    /// `others` で足した範囲 (ほかのターンと、根拠のターンの根拠の文の外。伏せ字の前の本文の位置で、書記素の境界に
+    /// 広げたもの)。見本で「ほかのターン」の件数と行に入れる (§7.1)。
+    pub others: BTreeMap<Id, Vec<Range<usize>>>,
 }
 
 /// 中止の理由 (04 §7.1 の「中止」、§7.3)。値は持たない。
@@ -311,6 +320,43 @@ pub fn plan_forget(
             }
         }
     }
+    // ほかのターンの一致 (`others`、§7.1 の「v0.6 で入れるもの」): 根拠のターンと同じ往復の応答に入らないすべての
+    // ターンの本文の全体と、根拠のターンの根拠の文の外 (「訂正の発話に残る古い値」の (c))。読めないターンは飛ばす (呼び手が
+    // 数を示す)。値の一致の無いターン・書記素の境界に合わない一致・本文が値の鍵と食い違う一致 (Mismatch) のあるターンは
+    // 変えない (作りの細目 (M6.7): 中止の理由にしない)。伏せ字の印をすでに含む範囲は除く。
+    let mut others: BTreeMap<Id, Vec<Range<usize>>> = BTreeMap::new();
+    if options.others {
+        for view in world.turns.values() {
+            if view.reply_to.is_some_and(|to| evidence.contains_key(&to)) {
+                continue;
+            }
+            let Some(text) = view.text else {
+                continue;
+            };
+            let Located::Ranges(found) = locate_forgotten(key, &keys, text, None, &values) else {
+                continue;
+            };
+            let sentences = evidence.get(&view.id);
+            let found: Vec<Range<usize>> = found
+                .into_iter()
+                .filter(|r| {
+                    sentences.is_none_or(|ss| {
+                        !ss.iter().any(|(_, s)| r.start < s.end && s.start < r.end)
+                    })
+                })
+                .filter(|r| !(options.redact && text[r.clone()].contains(world.marker)))
+                .collect();
+            if found.is_empty() {
+                continue;
+            }
+            ranges
+                .entry(view.id)
+                .or_insert((view.rev, Vec::new()))
+                .1
+                .extend(found.iter().cloned());
+            others.entry(view.id).or_default().extend(found);
+        }
+    }
     unredacted.sort();
     unredacted.dedup();
     // 伏せ字 (§7.3) か `[非表示]` の範囲。
@@ -423,6 +469,7 @@ pub fn plan_forget(
         ledgers,
         forgotten,
         unredacted,
+        others,
     })))
 }
 
@@ -441,17 +488,97 @@ pub fn affected_units<'a>(
         .collect()
 }
 
-/// 計画のハッシュ (04 §7.1): 実行で変わるものだけを覆う。伏せ字にするか、ターンごとの伏せ字の範囲と伏せ字の前の
-/// 改訂の番号 (伏せ字にしないときは `[非表示]` の範囲)、消える単位 (まとめる履歴を含む)、影響するほかの単位、足す
-/// `end` (位置と値の鍵。指示の ID は覆わない)。消す派生の記録・掃除の数・仮の ID は覆わない。
+/// 繰り上がる行 (04 §7.1 の「v0.6 で入れるもの」): 計画を当てて導き直した結果 `after` で `Live` になり、導き直す
+/// 前 `before` では `Live` でなかった (か、無かった) 単位。ID の順。
 #[must_use]
-pub fn plan_hash(plan: &ForgetPlan, affected: &[Id], ends: &[PlannedEnd]) -> String {
+pub fn rising_units<'a>(before: &Derived, after: &'a Derived) -> Vec<&'a DerivedUnit> {
+    after
+        .units
+        .iter()
+        .filter(|u| {
+            u.body.state == Some(UnitState::Live)
+                && before
+                    .get(u.id)
+                    .is_none_or(|b| b.body.state != Some(UnitState::Live))
+        })
+        .collect()
+}
+
+/// 見本の行の前後に添える書記素の数 (04 §7.1 の「見本の行」)。
+pub const SAMPLE_CONTEXT: usize = 24;
+/// 見本の 1 行の書記素の数の上限。
+pub const SAMPLE_MAX: usize = 120;
+
+/// 見本の 1 行 (伏せ字か `[非表示]` にする範囲ごと)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SampleLine {
+    /// 範囲 (伏せ字の前の本文の位置)。
+    pub range: Range<usize>,
+    /// 伏せ字の前の行。
+    pub before: String,
+    /// 伏せ字の後の行 (範囲を `marker` に置き換えたもの)。
+    pub after: String,
+}
+
+/// 見本の行 (04 §7.1 の「見本の行」): 本文 `text` の範囲 `ranges` (書記素の境界にあるもの。重なり・接するものは
+/// まとめる) ごとに 1 行を作る。範囲の前と後の [`SAMPLE_CONTEXT`] 書記素 (本文の端で切る) を添え、範囲の中と前後の
+/// 改行は空白にする。伏せ字の後の行は、同じ本文のすべての範囲を `marker` に置き換えた本文で、同じ範囲の前後を取る
+/// (前後の別の範囲も印になる)。1 行は [`SAMPLE_MAX`] 書記素までにし、範囲の側を残して前後を短くする (範囲だけで上限を
+/// 超えれば、範囲の頭を上限まで残す)。位置の順。
+#[must_use]
+pub fn sample_lines(text: &str, ranges: &[Range<usize>], marker: &str) -> Vec<SampleLine> {
+    let ranges = evorag_store::forget::merge_ranges(ranges.to_vec());
+    let after = crate::mask::apply_ranges(text, &ranges, marker);
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut shift: isize = 0;
+    for r in &ranges {
+        let at = r.start.saturating_add_signed(shift);
+        let a = at..at + marker.len();
+        shift += isize::try_from(marker.len()).unwrap_or(0) - isize::try_from(r.len()).unwrap_or(0);
+        out.push(SampleLine {
+            range: r.clone(),
+            before: window(text, r),
+            after: window(&after, &a),
+        });
+    }
+    out
+}
+
+/// `text` の範囲 `r` の前後に書記素を添えた 1 行 ([`sample_lines`])。
+fn window(text: &str, r: &Range<usize>) -> String {
+    let gs = crate::chars::graphemes(text);
+    let first = gs
+        .iter()
+        .position(|g| g.start >= r.start)
+        .unwrap_or(gs.len());
+    let last = gs.iter().position(|g| g.start >= r.end).unwrap_or(gs.len());
+    let middle = last - first;
+    let room = SAMPLE_MAX.saturating_sub(middle);
+    let side = SAMPLE_CONTEXT.min(room / 2);
+    let (from, to) = if middle >= SAMPLE_MAX {
+        (first, first + SAMPLE_MAX)
+    } else {
+        (first.saturating_sub(side), (last + side).min(gs.len()))
+    };
+    let take = |i: usize| gs.get(i).map_or(text.len(), |g| g.start);
+    let s = &text[take(from)..take(to)];
+    s.chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect()
+}
+
+/// 計画のハッシュ (04 §7.1): 実行で変わるものだけを覆う。伏せ字にするか、ターンごとの伏せ字の範囲と伏せ字の前の
+/// 改訂の番号 (伏せ字にしないときは `[非表示]` の範囲。`others` を選んだときは、ほかのターンの範囲も入る)、消える
+/// 単位 (まとめる履歴を含む)、影響するほかの単位、繰り上がる行 (v0.6、`rising`)、足す `end` (位置と値の鍵。指示の ID
+/// は覆わない)。消す派生の記録・掃除の数・仮の ID は覆わない。
+#[must_use]
+pub fn plan_hash(plan: &ForgetPlan, affected: &[Id], rising: &[Id], ends: &[PlannedEnd]) -> String {
     let mut h = Sha256::new();
     let mut put = |b: &[u8]| {
         h.update(u32::try_from(b.len()).unwrap_or(u32::MAX).to_be_bytes());
         h.update(b);
     };
-    put(b"evorag.forget-plan.1");
+    put(b"evorag.forget-plan.2");
     put(&[u8::from(plan.directive.redact)]);
     for t in &plan.turns {
         put(t.id.as_bytes());
@@ -475,6 +602,12 @@ pub fn plan_hash(plan: &ForgetPlan, affected: &[Id], ends: &[PlannedEnd]) -> Str
     let mut affected = affected.to_vec();
     affected.sort();
     for id in &affected {
+        put(id.as_bytes());
+    }
+    put(b"rising");
+    let mut rising = rising.to_vec();
+    rising.sort();
+    for id in &rising {
         put(id.as_bytes());
     }
     put(b"ends");

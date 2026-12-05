@@ -23,6 +23,8 @@ pub(crate) struct BackupScrub {
     directives: DirectiveSet,
     /// 生きている DB のターンの今の本文 (改訂の番号と本文)。
     turns: HashMap<Id, (u32, String)>,
+    /// 区切りの鍵の検査の規則 (掃除で除いた鍵の埋め込みを求める、v0.6)。
+    rules: evorag_memory::b3::Rules<'static>,
 }
 
 impl BackupScrub {
@@ -44,6 +46,7 @@ impl BackupScrub {
             key,
             directives,
             turns,
+            rules: evorag_memory::b3::Rules::bundled(),
         })
     }
 
@@ -113,6 +116,30 @@ impl BackupScrub {
                 Some(scan_raw_ledger(&self.key, &self.directives, e) == RawLedger::Delete)
             }
         }
+    }
+
+    /// 写しの台帳を `old` から `new` に掃除したとき、その台帳を指す区切りの鍵の埋め込み (値の鍵 `vk`) を写しから除くか
+    /// (v0.6、03 §7.3 の「v0.6 の掃除の結果の渡し方」)。掃除の前と後に区切りの鍵の検査を当てた結果の差 (前にあって
+    /// 後に無い鍵の値の鍵) に `vk` があれば除く。どの鍵のものか分からない埋め込み (`vk` が無い・読めない) も除く
+    /// (生きている DB の当て直しと同じ、04 §7.2 の「当て直しの一覧」の 4)。台帳として読めなければ除かない。
+    pub(crate) fn stale_key_embedding(
+        &self,
+        old: &Envelope,
+        new: &Envelope,
+        vk: Option<&str>,
+    ) -> bool {
+        let (LedgerShape::Scrubbable(old), LedgerShape::Scrubbable(new)) =
+            (ledger_shape(old), ledger_shape(new))
+        else {
+            return false;
+        };
+        let Some(vk) = vk.and_then(evorag_memory::ValueKey::from_hex) else {
+            return true;
+        };
+        let check = |b: &LedgerBody| {
+            evorag_memory::segment_keys::check_keys(&self.rules, &self.key, &b.output)
+        };
+        evorag_memory::segment_keys::stale_embeddings(&check(&old), &check(&new)).contains(&vk)
     }
 
     /// 台帳の出典のターン (`sentences`・`refs`・`corr` のターン) の今の本文。無いターンは「本文が無い」として渡す。

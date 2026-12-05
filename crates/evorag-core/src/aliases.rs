@@ -515,13 +515,20 @@ async fn write_locked(
         .ok()
         .flatten();
         match ops {
-            Some(ops) if !ops.is_empty() => match crate::write_derived(&worker, ops).await {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::warn!(error = %e, "alias keys not written");
-                    false
+            Some(ops) if !ops.is_empty() => {
+                // 観測の点 (試験のため): 別名の書き込みのコミットの前と後 (09 §4 の v0.6 の注入の点)。
+                worker.points.mark("alias_before_write");
+                match crate::write_derived(&worker, ops).await {
+                    Ok(()) => {
+                        worker.points.mark("alias_commit");
+                        true
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "alias keys not written");
+                        false
+                    }
                 }
-            },
+            }
             _ => false,
         }
     })

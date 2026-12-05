@@ -310,6 +310,11 @@ async fn recheck_locked(inner: &Arc<Inner>) -> Outcome {
                 let vks: Vec<&std::collections::BTreeSet<evorag_memory::ValueKey>> =
                     set.forgets().iter().map(|f| f.vks()).collect();
                 extra.extend(crate::aliases::forget_deletes(&r, k, &turns, &vks));
+                // 学習の事例と候補 (04 §7.9、§5.10。v0.6、M6.7): 当て直しでも同じ判定で消す。
+                extra.extend(
+                    evorag_memory::learning_forget_deletes(&r, &turns, &vks)
+                        .map_err(|e| e.to_string())?,
+                );
             }
             if !extra.is_empty() {
                 replay.deleted.extend(evorag_memory::deleted_ids(&extra));
@@ -964,10 +969,18 @@ impl RecopyRules {
             KIND_CHUNK => e
                 .body_as::<ChunkBody>()
                 .is_ok_and(|b| stale(b.turn, b.src_rev())),
-            // 除いたチャンク・ノートの埋め込み (前の回の判定で除いたものを見る)。
-            KIND_EMBEDDING => e
-                .body_as::<EmbeddingBody>()
-                .is_ok_and(|b| view.is_dropped(b.target)),
+            // 除いたチャンク・ノートの埋め込み (前の回の判定で除いたものを見る)。v0.6 から、写しの中で掃除した台帳の、
+            // 掃除で除いた区切りの鍵の埋め込みも除く (03 §7.3 の「v0.6 の掃除の結果の渡し方」。書き換えの後の判定で、
+            // 写しの中の台帳の前と後から求める)。
+            KIND_EMBEDDING => e.body_as::<EmbeddingBody>().is_ok_and(|b| {
+                view.is_dropped(b.target)
+                    || (b.unit == evorag_memory::UNIT_SEGMENT_KEY
+                        && view.rewritten(b.target).is_some_and(|(old, new)| {
+                            self.ledger_scrub
+                                .as_ref()
+                                .is_some_and(|s| s.stale_key_embedding(old, new, b.vk.as_deref()))
+                        }))
+            }),
             // 掃除できない台帳のうち、本体を生のまま走査して忘れた値に当たるもの (04 §7.2 の「掃除の補い」、v0.5 の根)。
             evorag_memory::KIND_PROPOSAL => self
                 .ledger_scrub

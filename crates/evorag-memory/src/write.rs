@@ -565,6 +565,8 @@ pub fn delete_session(
     ops.extend(organize_deletes(tx, session.id, &turns)?);
     // `src` か `to` がそのセッションのターンである別名 (04 §5.9 の「忘れる・private・削除」)。
     ops.extend(crate::alias::alias_deletes_for_turns(tx, &turns)?);
+    // そのセッションのターンを出典か支えに持つ学習の事例と候補 (04 §7.9、§5.10。v0.6、M6.7)。
+    ops.extend(crate::learning::learning_forget_deletes(tx, &turns, &[])?);
     ops.push(WriteOp::DeleteLookup {
         kind: KIND_SESSION.into(),
         field: LOOKUP_UPDATED_AT.into(),

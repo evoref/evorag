@@ -100,7 +100,8 @@ pub use learning::{
     LEARNED_CANDIDATE, LEARNED_REJECTED, LEARNED_V, LOOKUP_LEARNING_SCOPE, LOOKUP_LEARNING_SRC,
     LOOKUP_LEARNING_STAGE, LearnedBody, LearnedPayload, LearnedSupport, NamedNumber,
     ORIGIN_LEARNING_AUTO, ORIGIN_LEARNING_USER, REL_ADOPTION_CANCELS, TurnRange, UnitKeyRef,
-    case_delete_ops, case_id, case_ops, learned_delete_ops, learned_id, learned_ops, named_numbers,
+    case_delete_ops, case_id, case_ops, learned_delete_ops, learned_id, learned_ops,
+    learning_forget_deletes, named_numbers,
 };
 pub use ledger::{
     ByteRange, CALL_SEGMENT, CALL_TOPIC_TITLE, CorrInput, KIND_PROPOSAL, LEDGER_SCHEMA,

@@ -549,3 +549,57 @@ impl Writes<'_> {
         Ok((id, WriteRequest::conversation(ops)))
     }
 }
+
+/// 忘れる・セッションの削除で消す学習の記録 (04 §7.9 の「学習の事例・学習の結果と候補」と「entity の別名の候補」の
+/// 行、§5.10。v0.6、M6.7): 対象のターン `turns` (伏せ字・`[非表示]`・忘れた単位の根拠のターン、または消すセッションの
+/// ターン) か忘れる値の鍵 `vks` に当たるものを消す操作。
+///
+/// - 事例 (`case`): 出典のターン (`src`)・問い・入力の候補の往復・目当ての往復のどれかが `turns` にあるか、目当ての
+///   単位の鍵 (`target.units` の `vk`) がどれかの `vks` に当たるもの。
+/// - 候補 (`learned`): 支え (`support`) がすべて消えるもの (支えの根拠のターンがすべて `turns` にあり、支えの単位の鍵が
+///   すべて `vks` に当たる。支えが空の候補は消さない)。entity の別名の候補も、支えの発話が対象なら消える。
+/// - 採用の記録 (`adoption`) は値と言葉を持たないので消さない (§7.9)。
+///
+/// 読めない記録 (新しい版・壊れた記録) は、中を確かめられないので消さない (派生で、値の文字列を持たない、§5.10)。
+///
+/// # Errors
+/// 読み取りに失敗したとき。
+pub fn learning_forget_deletes(
+    tx: &evorag_store::ReadTxn<'_>,
+    turns: &BTreeSet<Id>,
+    vks: &[&BTreeSet<crate::value_key::ValueKey>],
+) -> Result<Vec<WriteOp>, crate::MemoryError> {
+    let hit_vk = |vk: &str| {
+        crate::value_key::ValueKey::from_hex(vk).is_some_and(|v| vks.iter().any(|s| s.contains(&v)))
+    };
+    let mut ops = Vec::new();
+    tx.for_each(KIND_CASE, |x| {
+        if let evorag_store::Read::Ok(e) = x
+            && let Ok(b) = e.body_as::<CaseBody>()
+        {
+            let by_turn = b.src.iter().any(|s| turns.contains(&s.turn))
+                || b.input.query.is_some_and(|q| turns.contains(&q))
+                || b.input.candidates.iter().any(|c| turns.contains(&c.pair))
+                || b.target.pair.is_some_and(|p| turns.contains(&p));
+            if by_turn || b.target.units.iter().any(|u| hit_vk(&u.vk)) {
+                ops.extend(case_delete_ops(&e));
+            }
+        }
+        true
+    })?;
+    tx.for_each(KIND_LEARNED, |x| {
+        if let evorag_store::Read::Ok(e) = x
+            && let Ok(b) = e.body_as::<LearnedBody>()
+        {
+            let s = &b.support;
+            let some = !s.src.is_empty() || !s.units.is_empty();
+            let gone = s.src.iter().all(|t| turns.contains(&t.turn))
+                && s.units.iter().all(|u| hit_vk(&u.vk));
+            if some && gone {
+                ops.extend(learned_delete_ops(&e));
+            }
+        }
+        true
+    })?;
+    Ok(ops)
+}

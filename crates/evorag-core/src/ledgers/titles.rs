@@ -522,10 +522,13 @@ pub(crate) async fn run(inner: &Arc<Inner>, generation: u64) -> Option<Ran> {
             let Some(req) = checked_request(inner, &mut body) else {
                 continue;
             };
+            // 観測の点 (試験のため): 見出しの台帳のコミットの前と後 (09 §4 の v0.6 の注入の点)。
+            inner.points.mark("title_before_write");
             crate::write_outcome(inner, req).await
         };
         match req {
             Ok(_) => {
+                inner.points.mark("title_commit");
                 progressed = true;
                 crate::ledgers::title_keys::touch(inner);
                 tracing::info!(status = %body.status, "a topic title ledger was written");

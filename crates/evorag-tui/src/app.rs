@@ -4706,10 +4706,13 @@ mod tests {
                 } else {
                     "私は[非表示]に住んでいます".into()
                 },
+                other: false,
             }],
             forgotten: vec![label(target, "大阪")],
             history_values: 1,
             affected: vec![label(ukey("dietary", 'd', UnitStatus::Live), "かに")],
+            rising: Vec::new(),
+            others: evorag_types::api::ForgetOthers::default(),
             unredacted_sources: Vec::new(),
             skipped_unreadable: 1,
             old_root: None,
@@ -4731,7 +4734,7 @@ mod tests {
     ///
     /// verifies: AC-FR-310-3 (番号で `/forget`), 04 §7.1 (確認の画面、見本と計画)、07 §3 (`/forget`)
     /// verifies: AC-NFR-506-3 (確認の約束しない範囲に、llama-server のキャッシュが再起動まで残りうることを書く)
-    /// verifies: 04 §7.1 (v0.5 は `others` の選択を出さない、OQ-57 の 6)
+    /// verifies: 04 §7.1 (v0.6 は `others` の選択を出す。既定は伏せない)
     #[test]
     fn forget_confirms_with_a_preview_and_sends_the_plan_hash() {
         let mut a = app();
@@ -4789,10 +4792,10 @@ mod tests {
 
         // 選択を開き、「伏せ字にする」を外すと、見本を求め直す。古い選択の見本は使わない。
         a.on_key(Key::Tab);
-        // 「ほかのターンの値も伏せる」は v0.6 で入れるので、選択に出さない (04 §7.1、OQ-57 の 6)。
+        // 「ほかのターンの値も伏せる」は v0.6 から選択に出す (既定は外れている、04 §7.1)。
         let text = a.forget_text(confirm(&a));
         assert!(text.contains("伏せ字にする"), "{text}");
-        assert!(!text.contains("ほかのターンの値も伏せる"), "{text}");
+        assert!(text.contains("[ ] ほかのターンの値も伏せる"), "{text}");
         let kept = ForgetOptions {
             redact: false,
             ..defaults
@@ -6434,12 +6437,22 @@ mod tests {
         let mut preview = UnitForgetPreview {
             target: target.clone(),
             options: ForgetOptions::default(),
-            samples: vec![ForgetSample {
-                turn: id(1),
-                role: Role::User,
-                before: "I live in Osaka".into(),
-                after: "I live in [redacted]".into(),
-            }],
+            samples: vec![
+                ForgetSample {
+                    turn: id(1),
+                    role: Role::User,
+                    before: "I live in Osaka".into(),
+                    after: "I live in [redacted]".into(),
+                    other: false,
+                },
+                ForgetSample {
+                    turn: id(5),
+                    role: Role::Assistant,
+                    before: "Osaka is busy".into(),
+                    after: "[redacted] is busy".into(),
+                    other: true,
+                },
+            ],
             forgotten: vec![
                 label(target.clone(), "Osaka"),
                 label(ukey("residence", 'z', UnitStatus::Superseded), "Osaka-fu"),
@@ -6449,6 +6462,12 @@ mod tests {
                 label(ukey("dietary", 'd', UnitStatus::Live), "crab"),
                 label(episode_key("trip", 'y'), "Nagoya"),
             ],
+            rising: vec![label(ukey("residence", 'q', UnitStatus::Contested), "Kobe")],
+            others: evorag_types::api::ForgetOthers {
+                turns: 1,
+                matches: 7,
+                more: 2,
+            },
             unredacted_sources: vec![id(3)],
             skipped_unreadable: 1,
             old_root: None,

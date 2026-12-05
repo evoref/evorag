@@ -183,17 +183,48 @@ fn values_said_only_after_the_position_are_not_ended() {
         .map(|e| (&e.aspect, e.vks.as_slice(), e.turn))
         .collect();
     let residence = PlannedAspect::Dict("residence".into());
-    let hobby = PlannedAspect::Dict("hobby".into());
     let kounandai = ValueKeys::of(&KEY, "港南台").to_hex();
-    let shogi = ValueKeys::of(&KEY, "将棋").to_hex();
+    // 将棋は 40 で言い直していて、除いた根拠 (20) がすべて将棋の最も新しい根拠より前なので、値ごとの位置 (v0.6) では
+    // 終えない (除いた値より後に言った値)。
     assert_eq!(
         ended,
-        [
-            (&hobby, shogi.as_slice(), Some(id(20))),
-            (&residence, kounandai.as_slice(), Some(id(20))),
-        ],
-        "霧笛町 (said only at 30, after the position 20) is not ended: {ends:?}"
+        [(&residence, kounandai.as_slice(), Some(id(20)))],
+        "霧笛町 (said only at 30) and 将棋 (said again at 40) are not ended: {ends:?}"
     );
+}
+
+/// 値ごとの位置 (v0.6、#347): 消すセッションに同じ組の別の値の根拠があっても、その間に言った値を終えない。値の位置は、
+/// 除いた根拠のうち、その値の最も新しい根拠より後で最も古いターン。
+///
+/// verifies: AC-FR-325-1, 04 §7.4 (「値ごとの位置」)
+#[test]
+fn the_end_position_is_found_per_value() {
+    // 港南台 (10) → 汐見坂 (20、消すセッション) → 霧笛町 (30) → 青葉台 (40、消すセッション)。
+    let before = derived(vec![
+        unit(1, "residence", "港南台", UnitState::Superseded, &[10]),
+        unit(2, "residence", "汐見坂", UnitState::Superseded, &[20]),
+        unit(3, "residence", "霧笛町", UnitState::Superseded, &[30]),
+        unit(4, "residence", "青葉台", UnitState::Live, &[40]),
+    ]);
+    let after = derived(vec![
+        unit(1, "residence", "港南台", UnitState::Superseded, &[10]),
+        unit(3, "residence", "霧笛町", UnitState::Live, &[30]),
+    ]);
+    let ends = plan_ends(&before, &after, &KEY, DirectiveOrigin::Delete);
+    // 組の全体の位置なら 40 で、霧笛町と同じく港南台も 40 で終えることになる。値ごとでは、霧笛町は 40 (霧笛町の後の
+    // 除いた根拠) で終える。
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0].vks, ValueKeys::of(&KEY, "霧笛町").to_hex());
+    assert_eq!(ends[0].turn, Some(id(40)));
+    // 港南台が戻るときは、港南台の後で最も古い除いた根拠 (20) で終える (霧笛町 (30) を巻き込まない)。
+    let after = derived(vec![
+        unit(1, "residence", "港南台", UnitState::Live, &[10]),
+        unit(3, "residence", "霧笛町", UnitState::Superseded, &[30]),
+    ]);
+    let ends = plan_ends(&before, &after, &KEY, DirectiveOrigin::Delete);
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0].vks, ValueKeys::of(&KEY, "港南台").to_hex());
+    assert_eq!(ends[0].turn, Some(id(20)));
 }
 
 /// 今の結果では当たり、導き直すと当たらなくなる採る・戻すの指示があれば、その ID と除いた候補の根拠のターンの新しい
@@ -314,16 +345,10 @@ fn ends_are_added_until_nothing_comes_back() {
 #[test]
 fn the_same_end_is_not_added_again() {
     let before = settle_before();
-    // `end` の後 (30) で言い直されて Live に戻る: 足した `end` は 1 つで止まる。
-    let again = || {
-        derived(vec![unit(
-            1,
-            "residence",
-            "港南台",
-            UnitState::Live,
-            &[10, 30],
-        )])
-    };
+    // `end` を足しても Live のまま (偽の導出が `end` を効かせない): 足した `end` は 1 つで止まる。v0.6 の値ごとの位置
+    // では、`end` の後で言い直された値 (根拠が位置より後にもある値) にはそもそも足さないので、ここでは足し直さない
+    // 規則だけを確かめる。
+    let again = || derived(vec![unit(1, "residence", "港南台", UnitState::Live, &[10])]);
     let mut calls = 0;
     let settled = settle_ends(settle_input(&before, &[]), |_, _| {
         calls += 1;
@@ -431,6 +456,7 @@ fn plan_with(range: std::ops::Range<usize>) -> ForgetPlan {
         ledgers: Vec::new(),
         forgotten: vec![id(1)],
         unredacted: Vec::new(),
+        others: BTreeMap::new(),
     }
 }
 
@@ -446,31 +472,36 @@ fn the_plan_hash_covers_what_the_execution_changes() {
         turn: Some(id(10)),
         origin: DirectiveOrigin::User,
     };
-    let h = plan_hash(&base, &[], std::slice::from_ref(&end));
-    assert_eq!(h, plan_hash(&base, &[], std::slice::from_ref(&end)));
+    let h = plan_hash(&base, &[], &[], std::slice::from_ref(&end));
+    assert_eq!(h, plan_hash(&base, &[], &[], std::slice::from_ref(&end)));
     assert_ne!(
         h,
-        plan_hash(&plan_with(3..10), &[], std::slice::from_ref(&end)),
+        plan_hash(&plan_with(3..10), &[], &[], std::slice::from_ref(&end)),
         "ranges"
     );
     assert_ne!(
         h,
-        plan_hash(&base, &[id(2)], std::slice::from_ref(&end)),
+        plan_hash(&base, &[id(2)], &[], std::slice::from_ref(&end)),
         "affected"
     );
-    assert_ne!(h, plan_hash(&base, &[], &[]), "ends");
+    assert_ne!(h, plan_hash(&base, &[], &[], &[]), "ends");
+    assert_ne!(
+        h,
+        plan_hash(&base, &[], &[id(3)], std::slice::from_ref(&end)),
+        "rising rows (v0.6)"
+    );
     let mut other_id = base.clone();
     other_id.directive.cause = Some(id(99));
     assert_eq!(
         h,
-        plan_hash(&other_id, &[], std::slice::from_ref(&end)),
+        plan_hash(&other_id, &[], &[], std::slice::from_ref(&end)),
         "ids are not covered"
     );
     let mut keep = base;
     keep.directive.redact = true;
     assert_ne!(
         h,
-        plan_hash(&keep, &[], std::slice::from_ref(&end)),
+        plan_hash(&keep, &[], &[], std::slice::from_ref(&end)),
         "the mode"
     );
 }
@@ -728,4 +759,82 @@ fn a_row_reference_finds_only_the_same_state_and_history_is_newest_first() {
     let hist = unit_history(&[a, b, live], &set_of(Vec::new()), &KEY, &group);
     let vals: Vec<&str> = hist.iter().map(|h| h.value.as_str()).collect();
     assert_eq!(vals, ["霧ヶ丘", "汐見坂"]);
+}
+
+/// 見本の行 (v0.6): 範囲ごとに 1 行、前後 24 書記素、改行は空白、1 行は 120 書記素まで。伏せ字の後の行は、同じ本文の
+/// ほかの範囲も印になる。
+///
+/// verifies: 04 §7.1 (「v0.6 で入れるもの」の見本の行)
+#[test]
+fn sample_lines_window_each_range() {
+    let text = format!(
+        "{}港南台\nに住む。{}港南台です。",
+        "あ".repeat(30),
+        "い".repeat(3)
+    );
+    let first = text.find("港南台").expect("first");
+    let second = text.rfind("港南台").expect("second");
+    let ranges = vec![
+        first..first + "港南台".len(),
+        second..second + "港南台".len(),
+    ];
+    let lines = sample_lines(&text, &ranges, "[伏せ字]");
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].range, ranges[0]);
+    assert_eq!(
+        lines[0].before,
+        format!(
+            "{}港南台 に住む。{}港南台です。",
+            "あ".repeat(24),
+            "い".repeat(3)
+        )
+    );
+    // 後の行は、2 つ目の範囲も印になり、印の前後 24 書記素を取る。
+    assert_eq!(
+        lines[0].after,
+        format!(
+            "{}[伏せ字] に住む。{}[伏せ字]です。",
+            "あ".repeat(24),
+            "い".repeat(3)
+        )
+    );
+    assert!(lines[1].after.starts_with("あ"));
+    assert!(lines[1].after.ends_with("[伏せ字]です。"));
+    // 範囲が長いときは前後を短くし、範囲だけで上限を超えれば範囲の頭を残す。
+    let long = "う".repeat(100);
+    let text = format!("{}{long}{}", "え".repeat(30), "お".repeat(30));
+    let start = "え".repeat(30).len();
+    let lines = sample_lines(
+        &text,
+        std::slice::from_ref(&(start..start + long.len())),
+        "[伏せ字]",
+    );
+    assert_eq!(lines[0].before.chars().count(), 120);
+    assert_eq!(
+        lines[0].before,
+        format!("{}{long}{}", "え".repeat(10), "お".repeat(10))
+    );
+    let huge = "か".repeat(200);
+    let lines = sample_lines(&huge, std::slice::from_ref(&(0..huge.len())), "[伏せ字]");
+    assert_eq!(lines[0].before.chars().count(), 120);
+    assert_eq!(lines[0].after, "[伏せ字]");
+}
+
+/// 繰り上がる行 (v0.6): 後に `Live` になり、前は `Live` でなかった (か、無かった) 単位。
+///
+/// verifies: 04 §7.1 (「v0.6 で入れるもの」の繰り上がる行)
+#[test]
+fn rising_units_are_those_that_become_live() {
+    let before = derived(vec![
+        unit(1, "residence", "港南台", UnitState::Superseded, &[10]),
+        unit(2, "residence", "汐見坂", UnitState::Live, &[20]),
+        unit(3, "hobby", "将棋", UnitState::Live, &[10]),
+    ]);
+    let after = derived(vec![
+        unit(1, "residence", "港南台", UnitState::Live, &[10]),
+        unit(3, "hobby", "将棋", UnitState::Live, &[10]),
+        unit(4, "hobby", "囲碁", UnitState::Live, &[30]),
+    ]);
+    let ids: Vec<Id> = rising_units(&before, &after).iter().map(|u| u.id).collect();
+    assert_eq!(ids, [id(1), id(4)]);
 }

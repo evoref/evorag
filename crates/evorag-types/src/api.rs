@@ -202,9 +202,10 @@ pub struct ForgetOptions {
     pub redact: bool,
     /// 同じ (主語, 属性) の置き換えの履歴の値もまとめて忘れる。
     pub history: bool,
-    /// 同じ往復の応答の中で値の鍵が一致する範囲も伏せる (既定)。出典の発話の根拠の外の一致も含む。
+    /// 同じ往復の応答の中で値の鍵が一致する範囲も伏せる (既定)。出典の発話の根拠の文の外の一致は `others` で伏せる
+    /// (04 §7.3)。
     pub echo: bool,
-    /// ほかのターンで値の鍵が一致する範囲も伏せる。
+    /// ほかのターンで値の鍵が一致する範囲も伏せる (出典の発話の根拠の文の外を含む、04 §7.1)。
     pub others: bool,
 }
 
@@ -248,14 +249,16 @@ impl OldRootHash {
     }
 }
 
-/// 見本の 1 件: 伏せ字 (か `[非表示]`) にするターンの、前と後の本文を 1 行ずつ (変わる箇所の周り)。`Debug` は
-/// 本文を出さない (ログに忘れる値を残さないため)。
+/// 見本の 1 件: 伏せ字 (か `[非表示]`) にする範囲ごとの、前と後の 1 行 (範囲の前後 24 書記素、1 行 120 書記素まで、
+/// 04 §7.1 の「見本の行」)。`Debug` は本文を出さない (ログに忘れる値を残さないため)。
 #[derive(Clone, PartialEq, Eq)]
 pub struct ForgetSample {
     pub turn: Id,
     pub role: Role,
     pub before: String,
     pub after: String,
+    /// 「ほかのターン」の行 (`others` で足した範囲。根拠のターンの根拠の文の外を含む)。
+    pub other: bool,
 }
 
 impl std::fmt::Debug for ForgetSample {
@@ -265,6 +268,7 @@ impl std::fmt::Debug for ForgetSample {
             .field("role", &self.role)
             .field("before_len", &self.before.len())
             .field("after_len", &self.after.len())
+            .field("other", &self.other)
             .finish()
     }
 }
@@ -822,6 +826,10 @@ pub struct UnitForgetPreview {
     pub history_values: usize,
     /// 影響するほかの単位 (導き直すと消える、04 §7.1)。
     pub affected: Vec<UnitLabel>,
+    /// 繰り上がる行 (忘れると今の値になる単位。v0.6、04 §7.1 の「繰り上がる行」)。
+    pub rising: Vec<UnitLabel>,
+    /// 「ほかのターン」の範囲の数 (`others` を選んだとき。行は `samples` に最初の 5 行だけを入れる)。
+    pub others: ForgetOthers,
     /// 伏せ字にしない出典のターン (書記素の境界で切り出せない・すでに伏せ字の印を含む)。
     pub unredacted_sources: Vec<Id>,
     /// 探さずに飛ばした読めないターンの数 (応答を含む)。
@@ -830,6 +838,17 @@ pub struct UnitForgetPreview {
     pub old_root: Option<OldRootNotice>,
     /// 実行できる計画のハッシュ。中止に当たれば、その理由のすべて (計画は無い)。
     pub plan: Result<ForgetPlanHash, Vec<UnitForgetWarning>>,
+}
+
+/// 見本の「ほかのターン」の数 (04 §7.1 の「見本の行」)。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ForgetOthers {
+    /// 範囲を足したターンの数。
+    pub turns: usize,
+    /// 範囲 (行) の数。
+    pub matches: usize,
+    /// 見本に入れなかった行の数 (最初の 5 行の後の残り)。
+    pub more: usize,
 }
 
 /// 単位への操作 (結果の知らせを選ぶため)。

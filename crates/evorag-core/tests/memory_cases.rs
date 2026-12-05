@@ -150,18 +150,6 @@ const SKIPPED_FIELDS: &[(&str, &str, &str)] = &[
          とも合わない。L1・L2 は、コアが書いた S1 の台帳を型にして走らせる側が書く",
     ),
     (
-        "FG15",
-        "forget.others",
-        "コアの口が無い: 忘れるの計画の関数に「ほかのターンの一致もまとめて伏せる」が無く、コアは `others` の \
-         見本と実行を断る (`unit_ops::forget_options`、04 §7.1 の計画の細目)。b1 を伏せずに忘れ、`scan` は残った \
-         b1 の本文を除いてから目印を探す",
-    ),
-    (
-        "FG15",
-        "turns.b1",
-        "コアの口が無い: `forget.others` と同じ (b1 は伏せない)",
-    ),
-    (
         "FG32",
         "extra_call.S1",
         "事例の時機: S1 は末尾を開いたまま (`closed = false`) なので、セッション A の `send` の発話が S1 に入り、L2 の段の \
@@ -5003,12 +4991,12 @@ async fn fg28_deleting_the_current_value_promotes_a_later_contested_value() {
     run_case("forget.toml", "FG28").await;
 }
 
-/// 置き換えた値を忘れると、`end` の前後に根拠のある前の値は終わり、後で今の値になった値に対して `Contested` に残る。
+/// 置き換えた値を忘れると、忘れた値より後に言い直した前の値は `end` で終えずに今の値になる (値ごとの位置、v0.6)。
 /// 繰り返しは上限の内で収まる。
 ///
-/// verifies: AC-FR-317-1, AC-FR-318-3, 04 §7.4 (end を足すとき: 位置・止め方), 04 §5.3 (同じ単位の言い直し)
+/// verifies: AC-FR-317-1, AC-FR-318-3, AC-FR-325-1, 04 §7.4 (end を足すとき: 値ごとの位置・止め方), 04 §5.3 (同じ単位の言い直し)
 #[tokio::test(flavor = "multi_thread")]
-async fn fg29_a_restated_previous_value_stays_contested() {
+async fn fg29_a_previous_value_restated_after_the_forgotten_one_becomes_current() {
     run_case("forget.toml", "FG29").await;
 }
 
@@ -5086,6 +5074,21 @@ async fn fg54_forgetting_with_the_history() {
 #[tokio::test(flavor = "multi_thread")]
 async fn fg55_a_mismatched_span_aborts_the_forget() {
     run_case("forget.toml", "FG55").await;
+}
+
+/// 訂正の発話に残る古い値 (08 §6 の v0.5 の行の (a)〜(d)・(f)、v0.6): `others` を選ぶと、古い値の根拠にならない訂正の
+/// 発話と根拠の文の外の古い値も伏せ、選ばなければ残る。(f) は今の振る舞い (既知の穴、M6.9) を確かめる。
+///
+/// verifies: AC-FR-318-1, 04 §7.1 (「訂正の発話に残る古い値」・「v0.6 で入れるもの」の `others`), 09 §3.5.3
+#[tokio::test(flavor = "multi_thread")]
+async fn fg70_to_fg76_old_values_left_in_corrections() {
+    run_case("forget.toml", "FG70").await;
+    run_case("forget.toml", "FG71").await;
+    run_case("forget.toml", "FG72").await;
+    run_case("forget.toml", "FG73").await;
+    run_case("forget.toml", "FG74").await;
+    run_case("forget.toml", "FG75").await;
+    run_case("forget.toml", "FG76").await;
 }
 
 /// 同じ往復の応答の中の一致を伏せない選択では、利用者の発話だけを伏せる (v0.3 の F02 から移した)。
@@ -5292,7 +5295,7 @@ const CASE_FILES: &[&str] = &[
 /// もの (ファイル, 事例の ID, 理由)。事例の一部の段や期待を流せないものは、ここではなく [`SKIPPED_FIELDS`] に書く。
 const NOT_RUN: &[(&str, &str, &str)] = &[];
 
-/// `stage = "M5.4"` の事例と `faults.toml` のすべての事例は、この走らせる側の試験 (`run_case` を呼ぶ試験の関数) で
+/// `stage = "M5.4"`・`"M6.7"` の事例と `faults.toml` のすべての事例は、この走らせる側の試験 (`run_case` を呼ぶ試験の関数) で
 /// 走らせるか、[`NOT_RUN`] に理由と並べる。名前を挙げるだけでは数えず、この試験のファイルで実際に `run_case` に渡す
 /// (ファイル, 事例の ID) と突き合わせる。
 #[test]
@@ -5322,7 +5325,7 @@ fn every_m5_4_case_and_every_fault_case_is_run() {
         let doc: Table = toml::from_str(&text).expect("parses");
         for c in doc["case"].as_array().expect("cases").iter() {
             let c = c.as_table().expect("a case");
-            if str_of(c, "stage") == Some("M5.4") || *file == "faults.toml" {
+            if matches!(str_of(c, "stage"), Some("M5.4" | "M6.7")) || *file == "faults.toml" {
                 staged.insert(((*file).to_owned(), str_of(c, "id").expect("id").to_owned()));
             }
         }

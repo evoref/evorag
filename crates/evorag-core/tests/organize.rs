@@ -26,6 +26,9 @@ use evorag_types::api::{
 use evorag_types::{Id, IdGen, ManualClock, Timestamp, UuidV7Gen};
 use tokio::sync::mpsc::UnboundedReceiver;
 
+#[path = "kill/mod.rs"]
+mod kill;
+
 const NOW: i64 = 1_795_000_000_000;
 const MIN: i64 = 60_000;
 const WAIT: Duration = Duration::from_secs(30);
@@ -835,4 +838,133 @@ async fn forgetting_a_word_of_a_heading_removes_the_heading_and_its_key() {
         vec![(all[0].0, "太郎と登山".to_owned())]
     );
     core.shutdown().await;
+}
+
+/// 群の (単位の値, 区切り, セッションの数, 期間の初め, 終わり)。
+type TopicRow = (Vec<String>, Vec<Id>, u32, Option<String>, Option<String>);
+
+/// 裏の処理を終えた後の根の状態 (強制終了の後に作り直したものと比べる)。単位と群の ID は根の鍵から作るので根ごとに
+/// 違い、見出しの台帳の ID と時刻は呼ぶたびに変わるので、値・群の中身・見出しで比べる。
+#[derive(Debug, PartialEq)]
+struct Rebuilt {
+    turns: usize,
+    units: Vec<String>,
+    /// 群ごとの (単位の値, 区切り, セッションの数, 期間)。
+    topics: Vec<TopicRow>,
+    /// 見出しの台帳ごとの (群の単位の値, 状態, 見出し)。
+    titles: Vec<(Vec<String>, String, Option<String>)>,
+}
+
+fn rebuilt(core: &Core) -> Rebuilt {
+    let values: std::collections::BTreeMap<Id, String> = core
+        .records(KIND_UNIT)
+        .into_iter()
+        .filter_map(|e| e.body_as::<UnitBody>().ok().map(|b| (e.id, b.value)))
+        .collect();
+    let named = |ids: &[Id]| {
+        let mut v: Vec<String> = ids
+            .iter()
+            .map(|i| values.get(i).cloned().unwrap_or_else(|| format!("?{i}")))
+            .collect();
+        v.sort();
+        v
+    };
+    let all = topics(core);
+    let mut topic_rows: Vec<_> = all
+        .iter()
+        .map(|(_, b)| {
+            (
+                named(&b.units),
+                b.segments.clone(),
+                b.sessions,
+                b.from.clone(),
+                b.to.clone(),
+            )
+        })
+        .collect();
+    topic_rows.sort();
+    let mut titles: Vec<(Vec<String>, String, Option<String>)> = title_ledgers(core)
+        .into_iter()
+        .map(|(_, t)| {
+            let units = all
+                .iter()
+                .find(|(id, _)| Some(*id) == t.topic)
+                .map(|(_, b)| named(&b.units))
+                .unwrap_or_default();
+            (units, t.status, t.output.title)
+        })
+        .collect();
+    titles.sort();
+    let mut units: Vec<String> = values.into_values().collect();
+    units.sort();
+    Rebuilt {
+        turns: core.records(KIND_TURN).len(),
+        units,
+        topics: topic_rows,
+        titles,
+    }
+}
+
+/// 強制終了の子: `kill` の点まで、3 つの区切りの台帳・導出・話題の群・見出しを流す。
+#[tokio::test(flavor = "multi_thread")]
+async fn v06_fault_child() {
+    let Some((point, root)) = kill::child() else {
+        return;
+    };
+    let mut chats = b2_three();
+    chats.push(title("太郎と登山", &[1]));
+    let llm = chat(&chats);
+    Core::record_points_at_start(&root, kill::stop_at(&point));
+    let (core, _rx) = start(&root, &llm, true, true).await;
+    core.record_points(Some(kill::stop_at(&point)));
+    run_background(&core).await;
+    kill::not_reached();
+    core.shutdown().await;
+}
+
+/// v0.6 の注入の点: 区切りの台帳 (`index.changed` を同じコミットで書く)・話題の群・見出しの台帳の書き込みのコミットの
+/// 前と後で子のプロセスを強制終了し、起動し直して裏の処理を流すと、会話を失わず、単位・群・見出しが止めずに通したときと
+/// 同じに作り直される。
+///
+/// verifies: 09 §4 (v0.6 の注入の点), 04 §5.7 (話題の群と見出しは作り直せる派生), 04 §5.5 (`index.changed`)
+#[tokio::test(flavor = "multi_thread")]
+async fn v06_commits_killed_midway_are_rebuilt() {
+    let reference = {
+        let dir = TempDir::new("organize-fault-ref");
+        seed_three(dir.path());
+        let mut chats = b2_three();
+        chats.push(title("太郎と登山", &[1]));
+        let llm = chat(&chats);
+        let (core, _rx) = start(dir.path(), &llm, true, true).await;
+        run_background(&core).await;
+        let r = rebuilt(&core);
+        core.shutdown().await;
+        r
+    };
+    assert_eq!(reference.topics.len(), 1, "{reference:?}");
+    assert_eq!(reference.titles.len(), 1, "{reference:?}");
+    // 点と、起動し直した後にまだ呼ぶ答え (区切りは順に呼ぶ)。
+    let tail = |from: usize| {
+        let mut v = b2_three().split_off(from);
+        v.push(title("太郎と登山", &[1]));
+        v
+    };
+    for (point, rest) in [
+        ("ledger_commit", tail(1)),
+        ("topics_before_write", tail(3)),
+        ("topics_commit", tail(3)),
+        ("title_before_write", tail(3)),
+        ("title_commit", Vec::new()),
+    ] {
+        let dir = TempDir::new("organize-fault");
+        seed_three(dir.path());
+        let ended = kill::run_child("v06_fault_child", point, dir.path());
+        assert_eq!(ended, kill::Ended::Killed, "{point}");
+        let llm = chat(&rest);
+        let (core, _rx) = start(dir.path(), &llm, true, true).await;
+        run_background(&core).await;
+        let got = rebuilt(&core);
+        core.shutdown().await;
+        assert_eq!(got, reference, "{point}");
+    }
 }
