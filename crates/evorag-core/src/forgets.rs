@@ -307,13 +307,45 @@ async fn recheck_locked(inner: &Arc<Inner>) -> Outcome {
                     .iter()
                     .flat_map(|f| f.targets().iter().copied())
                     .collect();
-                let vks: Vec<&std::collections::BTreeSet<evorag_memory::ValueKey>> =
-                    set.forgets().iter().map(|f| f.vks()).collect();
-                extra.extend(crate::aliases::forget_deletes(&r, k, &turns, &vks));
-                // 学習の事例と候補 (04 §7.9、§5.10。v0.6、M6.7): 当て直しでも同じ判定で消す。
+                // 別名と学習の事例・候補 (04 §5.9・§7.9、§5.10。v0.6、M6.7): 当て直しでも、忘れるの操作と同じ判定で
+                // 消す。印を解いた忘れる (`unblock`) の値の鍵は、出典 (別名はきっかけの問い) がその指示より前の記録
+                // だけに当てる (解いた後に言い直した値の記録を起動のたびに消さない、04 §7.2)。消える単位の鍵は、当て
+                // 直しで消す単位の鍵。
+                let forgets: Vec<evorag_memory::PurgeForget<'_>> = set
+                    .forgets()
+                    .iter()
+                    .map(|f| evorag_memory::PurgeForget {
+                        vks: f.vks(),
+                        unblocked: f.unblocked(),
+                    })
+                    .collect();
+                extra.extend(crate::aliases::forget_deletes(&r, k, &turns, &forgets));
+                let mut before = Vec::new();
+                let mut after = Vec::new();
+                r.for_each(evorag_memory::KIND_UNIT, |x| {
+                    if let evorag_store::Read::Ok(e) = x
+                        && let Ok(b) = e.body_as::<evorag_memory::UnitBody>()
+                    {
+                        if !units.contains(&e.id) {
+                            after.push(b.clone());
+                        }
+                        before.push(b);
+                    }
+                    true
+                })
+                .map_err(|e| e.to_string())?;
+                let vanished = evorag_memory::UnitKeys::of(&before, Some(k))
+                    .minus(&evorag_memory::UnitKeys::of(&after, Some(k)));
                 extra.extend(
-                    evorag_memory::learning_forget_deletes(&r, &turns, &vks)
-                        .map_err(|e| e.to_string())?,
+                    evorag_memory::learning_forget_deletes(
+                        &r,
+                        &evorag_memory::LearningPurge {
+                            turns: &turns,
+                            forgets: &forgets,
+                            vanished: &vanished,
+                        },
+                    )
+                    .map_err(|e| e.to_string())?,
                 );
             }
             if !extra.is_empty() {
@@ -688,6 +720,13 @@ fn recopy_backups(inner: &Inner) -> Result<Recopied, String> {
         } else {
             BTreeSet::new()
         },
+        // 書き換えの後の判定で、写しの今の台帳を見て、今の台帳の鍵に無い区切りの鍵の埋め込みを除く (前の写し直しで
+        // 残ったものを含む。03 §7.3 の作りの細目 (M6.7))。
+        current_kinds: if rules.ledger_scrub.is_some() {
+            std::iter::once(evorag_memory::KIND_PROPOSAL.to_owned()).collect()
+        } else {
+            BTreeSet::new()
+        },
     };
     // 試験の観測の点: 退避を 1 つ写すたびの前 (2 回目は 1 つ目を写した後)。
     let stop = || {
@@ -975,11 +1014,15 @@ impl RecopyRules {
             KIND_EMBEDDING => e.body_as::<EmbeddingBody>().is_ok_and(|b| {
                 view.is_dropped(b.target)
                     || (b.unit == evorag_memory::UNIT_SEGMENT_KEY
-                        && view.rewritten(b.target).is_some_and(|(old, new)| {
+                        && (view.rewritten(b.target).is_some_and(|(old, new)| {
                             self.ledger_scrub
                                 .as_ref()
                                 .is_some_and(|s| s.stale_key_embedding(old, new, b.vk.as_deref()))
-                        }))
+                        }) || view.current(b.target).is_some_and(|cur| {
+                            self.ledger_scrub
+                                .as_ref()
+                                .is_some_and(|s| s.absent_key_embedding(cur, b.vk.as_deref()))
+                        })))
             }),
             // 掃除できない台帳のうち、本体を生のまま走査して忘れた値に当たるもの (04 §7.2 の「掃除の補い」、v0.5 の根)。
             evorag_memory::KIND_PROPOSAL => self

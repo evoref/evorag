@@ -64,6 +64,8 @@ pub struct RecopyView<'a> {
     root_id: Option<&'a str>,
     /// 呼び手の書き換え ([`ForgetRecopy::rewrite`]) で置き換えた記録の、前と後の封筒 (書き換えの後の判定でだけ入る)。
     rewritten: &'a BTreeMap<Id, (Envelope, Envelope)>,
+    /// [`ForgetRecopy::current_kinds`] の種類の記録の、書き換えの後の封筒 (書き換えの後の判定でだけ入る)。
+    current: &'a BTreeMap<Id, Envelope>,
 }
 
 impl RecopyView<'_> {
@@ -94,6 +96,14 @@ impl RecopyView<'_> {
     #[must_use]
     pub fn rewritten(&self, id: Id) -> Option<(&Envelope, &Envelope)> {
         self.rewritten.get(&id).map(|(a, b)| (a, b))
+    }
+
+    /// 記録 `id` が [`ForgetRecopy::current_kinds`] の種類で、この写しに残るなら、書き換えの後の封筒 (書き換えなければ
+    /// 写しのまま)。書き換えの後の判定でだけ `Some` を返しうる (v0.6、03 §7.3 の作りの細目 (M6.7): 前の写し直しで
+    /// 残った、今の台帳に無い区切りの鍵の埋め込みを除くため)。
+    #[must_use]
+    pub fn current(&self, id: Id) -> Option<&Envelope> {
+        self.current.get(&id)
     }
 }
 
@@ -133,6 +143,9 @@ pub struct ForgetRecopy<'a> {
     /// 写しの中の隔離の記録のうち、元の記録の種類がこれに入るものを写さない (v0.5 の根の台帳 `proposal`。隔離した
     /// 台帳に忘れた値が残りうるため、03 §7.3)。
     pub drop_quarantined: BTreeSet<String>,
+    /// 書き換えの後の判定で、書き換えの後の封筒を [`RecopyView::current`] で見せる種類 (v0.6 の根の台帳 `proposal`)。
+    /// 空でなければ、書き換えた記録が無くても書き換えの後の判定を回す。
+    pub current_kinds: BTreeSet<String>,
 }
 
 impl fmt::Debug for ForgetRecopy<'_> {
@@ -484,6 +497,7 @@ impl Changes {
                 dropped: &out.drop,
                 root_id: root_id.as_deref(),
                 rewritten: &BTreeMap::new(),
+                current: &BTreeMap::new(),
             };
             for item in records.iter().map_err(db)? {
                 let (k, v) = item.map_err(db)?;
@@ -512,11 +526,13 @@ impl Changes {
         // 呼び手の書き換え (除かなかった記録。v0.5 の根の台帳の掃除)。
         if let Some(rewrite) = plan.rewrite {
             let empty = BTreeMap::new();
+            let none = BTreeMap::new();
             let view = RecopyView {
                 turns: &turns,
                 dropped: &out.drop,
                 root_id: root_id.as_deref(),
                 rewritten: &empty,
+                current: &none,
             };
             let mut changed: Vec<(Id, Vec<u8>)> = Vec::new();
             let mut pairs: BTreeMap<Id, (Envelope, Envelope)> = BTreeMap::new();
@@ -542,15 +558,38 @@ impl Changes {
                 }
             }
             out.rewritten.extend(changed);
-            // 書き換えの後の判定 (v0.6): 置き換えた記録の前と後を見て、その派生の記録 (掃除で除いた区切りの鍵の
-            // 埋め込み) を除く。除く記録が増えなくなるまで繰り返す。
-            if !pairs.is_empty() {
+            // 書き換えの後に見せる記録 (`current_kinds` の種類で、除かなかったもの)。
+            let mut current: BTreeMap<Id, Envelope> = BTreeMap::new();
+            if !plan.current_kinds.is_empty() {
+                for item in records.iter().map_err(db)? {
+                    let (k, v) = item.map_err(db)?;
+                    let (k, v) = (k.value(), v.value());
+                    let Some((kind, id)) = crate::store::split_record_key(k) else {
+                        continue;
+                    };
+                    if !plan.current_kinds.contains(&kind)
+                        || out.drop.contains(&id)
+                        || out.drop_record.contains(&id)
+                    {
+                        continue;
+                    }
+                    if let Some((_, new)) = pairs.get(&id) {
+                        current.insert(id, new.clone());
+                    } else if let Ok(env) = Envelope::decode(k, v) {
+                        current.insert(id, env);
+                    }
+                }
+            }
+            // 書き換えの後の判定 (v0.6): 置き換えた記録の前と後と、書き換えの後の記録を見て、その派生の記録 (掃除で
+            // 除いた区切りの鍵の埋め込み、今の台帳に無い鍵の埋め込み) を除く。除く記録が増えなくなるまで繰り返す。
+            if !pairs.is_empty() || !current.is_empty() {
                 for _ in 0..DROP_ROUNDS {
                     let view = RecopyView {
                         turns: &turns,
                         dropped: &out.drop,
                         root_id: root_id.as_deref(),
                         rewritten: &pairs,
+                        current: &current,
                     };
                     let mut more = Vec::new();
                     for item in records.iter().map_err(db)? {

@@ -14,7 +14,7 @@ use evorag_llm::{Generation, LlmClient};
 use evorag_memory::{
     AliasBody, AssistantTurn, KIND_ALIAS, KIND_SESSION, KIND_TURN, METHOD_BUNDLED, ModelProbeBody,
     RecallCandidate, SignalKind, TARGET_CONVERSATION, ThresholdBody, TurnBody, TurnObs, TurnState,
-    Writes,
+    UnitKeyRef, Writes,
 };
 use evorag_store::testutil::TempDir;
 use evorag_store::{
@@ -1031,4 +1031,284 @@ async fn v06_an_adoption_killed_before_its_commit_comes_back_from_the_journal() 
     core.shutdown().await;
     assert!(none);
     assert!(color);
+}
+
+/// 根の忘れるの鍵 (試験で単位の鍵と値の鍵を作るため)。
+fn root_key(seed: &Seed) -> evorag_memory::ForgetKey {
+    let k = evorag_core::forget_key::ensure(&seed.store, Some(&seed.handle)).expect("a key");
+    k.key().expect("ready").clone()
+}
+
+/// 単位の記録の単位の鍵 (`UnitKeyRef` の書き方。自由記述の属性は属性の鍵)。
+fn unit_key_of(core: &Core, key: &evorag_memory::ForgetKey, value: &str) -> UnitKeyRef {
+    let b = core
+        .records(evorag_memory::KIND_UNIT)
+        .into_iter()
+        .filter_map(|e| e.body_as::<evorag_memory::UnitBody>().ok())
+        .find(|b| b.value == value)
+        .unwrap_or_else(|| panic!("a unit of {value}"));
+    UnitKeyRef {
+        aspect: if b.free {
+            evorag_memory::aspect_key(key, &b.aspect).to_hex()
+        } else {
+            b.aspect.clone()
+        },
+        entity: b.entity,
+        vk: b.vk,
+    }
+}
+
+/// 支え (`support`) を `turns` と `units` にした学習の候補を書く。
+fn plant_learned(seed: &Seed, term: &str, turns: &[Id], units: Vec<UnitKeyRef>) -> Id {
+    use evorag_memory::{
+        CandidateKey, LearnedBody, LearnedPayload, LearnedSupport, SrcRev, learned_id, learned_ops,
+    };
+    let id = learned_id("analysis", "root", &CandidateKey::Term(term));
+    let body = LearnedBody {
+        stage: "analysis".into(),
+        scope: "root".into(),
+        payload: LearnedPayload::default(),
+        support: LearnedSupport {
+            src: turns.iter().map(|&turn| SrcRev { turn, rev: 0 }).collect(),
+            count: u32::try_from(turns.len() + units.len()).expect("small"),
+            units,
+        },
+        eval: None,
+        state: evorag_memory::LEARNED_CANDIDATE.into(),
+        rules: 1,
+    };
+    seed.write(learned_ops(id, Timestamp::from_millis(NOW), &body, None).expect("learned"));
+    id
+}
+
+/// 目当ての単位の鍵を `units` にし、出典を `turn` にした学習の事例を書く。
+fn plant_case(seed: &Seed, turn: Id, units: Vec<UnitKeyRef>) -> Id {
+    use evorag_memory::{CaseBody, CaseInput, CaseLabel, CaseTarget, SrcRev, case_id, case_ops};
+    let src = vec![SrcRev { turn, rev: 0 }];
+    let target = CaseTarget { pair: None, units };
+    let id = case_id("dictionary", &src, &target);
+    let body = CaseBody {
+        stage: "dictionary".into(),
+        src,
+        input: CaseInput::default(),
+        target,
+        label: CaseLabel {
+            positive: true,
+            record: turn,
+        },
+        at: NOW,
+        rules: 1,
+    };
+    seed.write(case_ops(id, Timestamp::from_millis(NOW), &body, None).expect("case"));
+    id
+}
+
+const COLOR_LEDGERS: fn() -> Vec<String> = || {
+    vec![
+        units_only(&[world(1, "好きな色", "青")]),
+        units_only(&[]),
+        units_only(&[]),
+    ]
+};
+
+/// 色の往復の「青」を伏せ字にして忘れ (応答も伏せる)、その印を解く。終えたコアは止める。
+async fn forget_and_unblock_blue(root: &Path) -> Seeded {
+    let s = seed(root, true, false);
+    let (core, mut rx) = start_with(root, ON, COLOR_LEDGERS(), 0).await;
+    let l = list(&core, &mut rx).await;
+    let target = rows(&l, "青").into_iter().next().expect("a row").0;
+    let options = evorag_types::api::ForgetOptions {
+        redact: true,
+        history: false,
+        echo: true,
+        others: false,
+    };
+    core.command(Command::PreviewUnitForget {
+        target: target.clone(),
+        options,
+    });
+    let Event::UnitForgetPreviewInfo { preview } = until(&mut rx, |e| {
+        matches!(e, Event::UnitForgetPreviewInfo { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    core.command(Command::ForgetUnit {
+        target,
+        options,
+        plan: preview.plan.expect("a plan"),
+    });
+    let ev = until(&mut rx, |e| {
+        matches!(
+            e,
+            Event::UnitForgotten { .. } | Event::UnitForgetRejected { .. }
+        )
+    })
+    .await;
+    assert!(matches!(ev, Event::UnitForgotten { .. }), "{ev:?}");
+    core.command(Command::ShowForgottenUnits);
+    let Event::ForgottenUnitsInfo { items } =
+        until(&mut rx, |e| matches!(e, Event::ForgottenUnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(items.len(), 1, "{items:?}");
+    core.command(Command::UnblockUnit {
+        target: items[0].target,
+    });
+    until(&mut rx, |e| matches!(e, Event::ForgottenUnitsInfo { .. })).await;
+    core.shutdown().await;
+    s
+}
+
+/// セッションを消すと、支えの根拠のターンがすべてそのセッションにあり、支えの単位がそのセッションだけから導いた
+/// 単位の鍵である候補を消す (値の鍵の指示が無くても、単位が消えるので支えが消える)。支えの単位の鍵だけの候補も
+/// 同じ。ほかに残る単位の鍵を支えに持つ候補は残す。
+///
+/// verifies: 04 §7.9 (学習の結果と候補の行: 支えがすべて消える候補を消す), 04 §5.10, 04 §7.1 (セッションの削除)
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_session_deletes_candidates_supported_by_its_units() {
+    let dir = TempDir::new("learning-delete-units");
+    let s = seed(dir.path(), true, false);
+    let (core, _rx) = start_with(dir.path(), ON, COLOR_LEDGERS(), 0).await;
+    core.shutdown().await;
+    let planted = {
+        let seed = Seed::open(dir.path(), NOW + MIN, 17);
+        let key = root_key(&seed);
+        let (core, _rx) = {
+            drop(seed);
+            start(dir.path(), ON, 0).await
+        };
+        let blue = unit_key_of(&core, &key, "青");
+        core.shutdown().await;
+        let seed = Seed::open(dir.path(), NOW + MIN, 18);
+        let other = UnitKeyRef {
+            entity: "self".into(),
+            aspect: "pet".into(),
+            vk: "00".repeat(32),
+        };
+        [
+            plant_learned(&seed, "both", &[s.color], vec![blue.clone()]),
+            plant_learned(&seed, "units", &[], vec![blue]),
+            plant_learned(&seed, "kept", &[s.color], vec![other]),
+        ]
+    };
+    let (core, mut rx) = start(dir.path(), ON, 0).await;
+    assert!(
+        planted
+            .iter()
+            .all(|&id| has(&core, (evorag_memory::KIND_LEARNED, id)))
+    );
+    core.command(Command::OpenSession {
+        id: s.color_session,
+    });
+    until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
+    core.command(Command::DeleteSession);
+    until(&mut rx, |e| matches!(e, Event::SessionDeleted { .. })).await;
+    core.settle().await;
+    let left: Vec<bool> = planted
+        .iter()
+        .map(|&id| has(&core, (evorag_memory::KIND_LEARNED, id)))
+        .collect();
+    core.shutdown().await;
+    assert_eq!(left, [false, false, true]);
+}
+
+/// 忘れた値の印を `unblock` で解いた後に、言い直したターンから学んだ事例は、起動の当て直しで消えない (印を解いた
+/// 忘れるは、根拠のターンが `unblock` の指示より前のものだけに当たる)。解く前のターンから学んだ同じ値の事例は、
+/// 当て直しで消える。
+///
+/// verifies: 04 §7.2 (当て直し・印を解いた忘れる), 04 §7.5 (`unblock`), 04 §7.9 (学習の事例の行)
+#[tokio::test(flavor = "multi_thread")]
+async fn cases_learned_after_an_unblock_survive_the_startup_replay() {
+    let dir = TempDir::new("learning-unblock");
+    let s = forget_and_unblock_blue(dir.path()).await;
+    let (later, before) = {
+        let seed = Seed::open(dir.path(), NOW + 30 * MIN, 19);
+        let key = root_key(&seed);
+        let blue = UnitKeyRef {
+            entity: "self".into(),
+            aspect: evorag_memory::aspect_key(&key, "好きな色").to_hex(),
+            vk: evorag_memory::value_key(&key, "青").to_hex(),
+        };
+        let again = seed.session("また色の話");
+        let (said, _) = seed.pair(
+            again,
+            "やっぱり好きな色は青です。",
+            "そうでしたか。",
+            None,
+            Vec::new(),
+        );
+        (
+            plant_case(&seed, said, vec![blue.clone()]),
+            plant_case(&seed, s.answer, vec![blue]),
+        )
+    };
+    let (core, _rx) = start(dir.path(), ON, 0).await;
+    let kept = has(&core, (evorag_memory::KIND_CASE, later));
+    let old = has(&core, (evorag_memory::KIND_CASE, before));
+    core.shutdown().await;
+    assert!(kept, "a case learned after the unblock was deleted");
+    assert!(!old, "a case from before the unblock was kept");
+}
+
+/// 忘れる → 印を解く → 値を言い直す → 言い直した値を含む問いから別名ができる → 起動し直す、で別名が残る。印を
+/// 解いた忘れるは、解く前のきっかけの問いにだけ当てる (別名を足すときのふるいと、忘れる・起動時の当て直しで消す
+/// 判定の両方)。
+///
+/// verifies: 04 §5.9 (「忘れる・private・削除」), 04 §7.2 (当て直し・印を解いた指示), 04 §7.5 (`unblock`)
+#[tokio::test(flavor = "multi_thread")]
+async fn aliases_built_after_an_unblock_survive_the_startup_replay() {
+    let dir = TempDir::new("alias-unblock");
+    forget_and_unblock_blue(dir.path()).await;
+    let earlier = {
+        let seed = Seed::open(dir.path(), NOW + 30 * MIN, 19);
+        let again = seed.session("また色の話");
+        let (said, _) = seed.pair(
+            again,
+            "やっぱり好きな色は青です。",
+            "そうでしたか。",
+            None,
+            Vec::new(),
+        );
+        seed.clock.advance(20 * MIN);
+        let talk = seed.session("もう一度思い出す");
+        let (earlier, _) = seed.pair(
+            talk,
+            "群青の空模様と青について覚えてる？",
+            "覚えていません。",
+            Some(TurnObs::default()),
+            Vec::new(),
+        );
+        seed.pair(
+            talk,
+            "好きな色は何だったかな？",
+            "青と話していました。",
+            Some(TurnObs {
+                rephrase: Some(earlier),
+                ..TurnObs::default()
+            }),
+            vec![said],
+        );
+        seed.pair(talk, "ありがとう。", "どういたしまして。", None, Vec::new());
+        earlier
+    };
+    // 書き足したターンからも別名を求めるよう、全件の作り直しにする (ふつうは発話の確定の後に足す)。
+    evorag_store::testutil::raw_remove_meta(dir.path(), evorag_store::meta::ALIAS_STATE);
+    let (core, _rx) = start(dir.path(), ON, 0).await;
+    let built: Vec<Id> = aliases(&core)
+        .into_iter()
+        .filter(|(_, b)| b.src.turn == earlier)
+        .map(|(id, _)| id)
+        .collect();
+    core.shutdown().await;
+    assert_eq!(built.len(), 1, "no alias was built from the re-said value");
+    let (core, _rx) = start(dir.path(), ON, 0).await;
+    let kept = aliases(&core).into_iter().any(|(id, _)| id == built[0]);
+    core.shutdown().await;
+    assert!(
+        kept,
+        "the alias built after the unblock was deleted at startup"
+    );
 }

@@ -550,14 +550,100 @@ impl Writes<'_> {
     }
 }
 
+/// 単位の鍵 (entity, 属性, 値の鍵) の集合 ([`UnitKeyRef`] と同じ書き方)。自由記述の属性は属性の鍵 (16 進) で持つ
+/// ので、作るには忘れるの鍵が要る。鍵が無いときは自由記述の属性の単位を入れない (その単位の鍵は当たらない)。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnitKeys(BTreeSet<UnitKeyRef>);
+
+impl UnitKeys {
+    /// 単位の本体の並びから作る。
+    #[must_use]
+    pub fn of<'a>(
+        units: impl IntoIterator<Item = &'a crate::unit::UnitBody>,
+        key: Option<&crate::value_key::ForgetKey>,
+    ) -> Self {
+        Self(
+            units
+                .into_iter()
+                .filter_map(|u| {
+                    let aspect = if u.free {
+                        crate::value_key::aspect_key(key?, &u.aspect).to_hex()
+                    } else {
+                        u.aspect.clone()
+                    };
+                    Some(UnitKeyRef {
+                        entity: u.entity.clone(),
+                        aspect,
+                        vk: u.vk.clone(),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// `self` にあって `after` に無い鍵 (消える単位の鍵)。
+    #[must_use]
+    pub fn minus(&self, after: &Self) -> Self {
+        Self(self.0.difference(&after.0).cloned().collect())
+    }
+
+    /// 鍵 `u` を持つか。
+    #[must_use]
+    pub fn contains(&self, u: &UnitKeyRef) -> bool {
+        self.0.contains(u)
+    }
+
+    /// 空か。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// 学習の記録の判定に使う忘れるの指示 1 つ (値の鍵と、印を解いた `unblock` の指示の ID)。
+#[derive(Debug, Clone, Copy)]
+pub struct PurgeForget<'a> {
+    pub vks: &'a BTreeSet<crate::value_key::ValueKey>,
+    /// 印を解いた `unblock` の指示の ID。あれば、根拠のターンがそれより前の記録だけに当てる (04 §7.2・§7.5)。
+    pub unblocked: Option<Id>,
+}
+
+/// 忘れる・セッションの削除で消す学習の記録の判定の材料。
+#[derive(Debug, Clone, Copy)]
+pub struct LearningPurge<'a> {
+    /// 対象のターン (伏せ字・`[非表示]`・忘れた単位の根拠、または消すセッションのターン)。すべての効いている忘れるの
+    /// 分を入れる (`unblock` は伏せ字・`[非表示]` を戻さないので、印を解いた忘れるの対象のターンも入れる)。
+    pub turns: &'a BTreeSet<Id>,
+    /// 効いているすべての忘れるの指示 (この操作の分を含む)。
+    pub forgets: &'a [PurgeForget<'a>],
+    /// この操作で消える単位の鍵 (導き直す前にあり、後に無い鍵)。
+    pub vanished: &'a UnitKeys,
+}
+
+impl LearningPurge<'_> {
+    /// 値の鍵 `vk` (16 進) が、根拠のターン `at` (記録の出典の最も新しいターン。無ければ `None`) に当たる忘れるの
+    /// `vks` にあるか。印を解いた忘れるは、`at` が `unblock` の指示の ID より前のときだけ当てる (`at` が無い記録は
+    /// 当てる側に倒す)。
+    fn hit(&self, vk: &str, at: Option<Id>) -> bool {
+        let Some(v) = crate::value_key::ValueKey::from_hex(vk) else {
+            return false;
+        };
+        self.forgets
+            .iter()
+            .any(|f| f.vks.contains(&v) && f.unblocked.is_none_or(|u| at.is_none_or(|t| t < u)))
+    }
+}
+
 /// 忘れる・セッションの削除で消す学習の記録 (04 §7.9 の「学習の事例・学習の結果と候補」と「entity の別名の候補」の
-/// 行、§5.10。v0.6、M6.7): 対象のターン `turns` (伏せ字・`[非表示]`・忘れた単位の根拠のターン、または消すセッションの
-/// ターン) か忘れる値の鍵 `vks` に当たるものを消す操作。
+/// 行、§5.10。v0.6、M6.7): 対象のターンか忘れる値の鍵に当たるもの、支えがすべて消えるものを消す操作。
 ///
-/// - 事例 (`case`): 出典のターン (`src`)・問い・入力の候補の往復・目当ての往復のどれかが `turns` にあるか、目当ての
-///   単位の鍵 (`target.units` の `vk`) がどれかの `vks` に当たるもの。
-/// - 候補 (`learned`): 支え (`support`) がすべて消えるもの (支えの根拠のターンがすべて `turns` にあり、支えの単位の鍵が
-///   すべて `vks` に当たる。支えが空の候補は消さない)。entity の別名の候補も、支えの発話が対象なら消える。
+/// - 事例 (`case`): 出典のターン (`src`)・問い・入力の候補の往復・目当ての往復のどれかが対象のターンにあるか、目当ての
+///   単位の鍵 (`target.units` の `vk`) が忘れるの `vks` に当たるもの。
+/// - 候補 (`learned`): 支え (`support`) がすべて消えるもの。支えの根拠のターンがすべて対象のターンにあり、支えの
+///   単位の鍵がすべて「忘れるの `vks` に当たる」か「この操作で消える単位の鍵」であるもの (支えが空の候補は消さない)。
+///   entity の別名の候補も、支えの発話が対象なら消える。
+/// - 印を解いた忘れる (`unblock`) の値の鍵は、出典の最も新しいターンが `unblock` の指示より前の記録だけに当てる
+///   (解いた後に言い直して学んだ記録を、起動のたびの当て直しで消さないため、04 §7.2)。
 /// - 採用の記録 (`adoption`) は値と言葉を持たないので消さない (§7.9)。
 ///
 /// 読めない記録 (新しい版・壊れた記録) は、中を確かめられないので消さない (派生で、値の文字列を持たない、§5.10)。
@@ -566,12 +652,9 @@ impl Writes<'_> {
 /// 読み取りに失敗したとき。
 pub fn learning_forget_deletes(
     tx: &evorag_store::ReadTxn<'_>,
-    turns: &BTreeSet<Id>,
-    vks: &[&BTreeSet<crate::value_key::ValueKey>],
+    p: &LearningPurge<'_>,
 ) -> Result<Vec<WriteOp>, crate::MemoryError> {
-    let hit_vk = |vk: &str| {
-        crate::value_key::ValueKey::from_hex(vk).is_some_and(|v| vks.iter().any(|s| s.contains(&v)))
-    };
+    let turns = p.turns;
     let mut ops = Vec::new();
     tx.for_each(KIND_CASE, |x| {
         if let evorag_store::Read::Ok(e) = x
@@ -580,8 +663,9 @@ pub fn learning_forget_deletes(
             let by_turn = b.src.iter().any(|s| turns.contains(&s.turn))
                 || b.input.query.is_some_and(|q| turns.contains(&q))
                 || b.input.candidates.iter().any(|c| turns.contains(&c.pair))
-                || b.target.pair.is_some_and(|p| turns.contains(&p));
-            if by_turn || b.target.units.iter().any(|u| hit_vk(&u.vk)) {
+                || b.target.pair.is_some_and(|q| turns.contains(&q));
+            let at = b.src.iter().map(|s| s.turn).max();
+            if by_turn || b.target.units.iter().any(|u| p.hit(&u.vk, at)) {
                 ops.extend(case_delete_ops(&e));
             }
         }
@@ -592,9 +676,12 @@ pub fn learning_forget_deletes(
             && let Ok(b) = e.body_as::<LearnedBody>()
         {
             let s = &b.support;
+            let at = s.src.iter().map(|t| t.turn).max();
             let some = !s.src.is_empty() || !s.units.is_empty();
             let gone = s.src.iter().all(|t| turns.contains(&t.turn))
-                && s.units.iter().all(|u| hit_vk(&u.vk));
+                && s.units
+                    .iter()
+                    .all(|u| p.hit(&u.vk, at) || p.vanished.contains(u));
             if some && gone {
                 ops.extend(learned_delete_ops(&e));
             }

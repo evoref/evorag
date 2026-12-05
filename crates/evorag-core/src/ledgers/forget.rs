@@ -174,11 +174,43 @@ impl Ready {
             .iter()
             .filter_map(|h| evorag_memory::ValueKey::from_hex(h))
             .collect();
-        ops.extend(crate::aliases::forget_deletes(r, key, &turns, &[&vks]));
-        // 学習の事例と候補 (04 §7.9、§5.10): 対象のターンか忘れる値の鍵に当たるものを、同じ依頼で消す (v0.6、M6.7)。
+        // 別名と学習の事例・候補 (04 §7.9、§5.10): 対象のターンか忘れる値の鍵に当たるもの (学習の候補は支えがすべて
+        // 消えるもの) を、同じ依頼で消す (v0.6、M6.7)。起動の当て直し (`forgets.rs`) と同じ判定にするため、効いている
+        // すべての忘れる (この操作の分を足す。印を解いた忘れるは解く前の記録にだけ当てる) で判定する。
+        let set = crate::ledgers::directive_set(r, inner.language);
+        let mut all_turns = turns.clone();
+        let mut forgets = vec![evorag_memory::PurgeForget {
+            vks: &vks,
+            unblocked: None,
+        }];
+        if let Some(set) = set.as_ref() {
+            for f in set.forgets() {
+                all_turns.extend(f.targets().iter().copied());
+                forgets.push(evorag_memory::PurgeForget {
+                    vks: f.vks(),
+                    unblocked: f.unblocked(),
+                });
+            }
+        }
+        ops.extend(crate::aliases::forget_deletes(r, key, &all_turns, &forgets));
+        let before = evorag_memory::UnitKeys::of(
+            self.old.values().filter_map(|o| o.as_ref().map(|(_, b)| b)),
+            Some(key),
+        );
+        let vanished = before.minus(&evorag_memory::UnitKeys::of(
+            self.after.units.iter().map(|u| &u.body),
+            Some(key),
+        ));
         ops.extend(
-            evorag_memory::learning_forget_deletes(r, &turns, &[&vks])
-                .map_err(|e| e.to_string())?,
+            evorag_memory::learning_forget_deletes(
+                r,
+                &evorag_memory::LearningPurge {
+                    turns: &all_turns,
+                    forgets: &forgets,
+                    vanished: &vanished,
+                },
+            )
+            .map_err(|e| e.to_string())?,
         );
         Ok((ops, made.index_ids))
     }
@@ -404,8 +436,8 @@ fn every_turn(inner: &Inner, known: &[Turn]) -> Result<(Vec<Turn>, usize), Strin
                 }
             }
             evorag_store::Read::Ok(_) => {}
-            evorag_store::Read::Newer { .. } => skipped += 1,
-            evorag_store::Read::Corrupt { .. } => {}
+            // 新しい版の記録と壊れた記録は、ターンかどうかを確かめずに探さないので、飛ばした数に入れる (04 §7.1)。
+            evorag_store::Read::Newer { .. } | evorag_store::Read::Corrupt { .. } => skipped += 1,
         }
         true
     })

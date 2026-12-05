@@ -508,6 +508,13 @@ impl App {
                                 &[("n", &p.others.more.to_string())],
                             ));
                         }
+                        // 値の位置を確かめられず、伏せないほかのターン (本文に残る、04 §7.1)。
+                        if p.others.unplaced > 0 {
+                            lines.push(c.with(
+                                MessageKey::UiForgetOthersUnplaced,
+                                &[("n", &p.others.unplaced.to_string())],
+                            ));
+                        }
                         if !p.options.redact {
                             lines.push(c.key(MessageKey::UiForgetKeptNote));
                         }

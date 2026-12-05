@@ -98,10 +98,10 @@ pub use learning::{
     ACTION_UNMERGE, AdoptionBody, AdoptionReason, CASE_V, CandidateKey, CaseBody, CaseCandidate,
     CaseInput, CaseLabel, CaseTarget, EvalSummary, KIND_ADOPTION, KIND_CASE, KIND_LEARNED,
     LEARNED_CANDIDATE, LEARNED_REJECTED, LEARNED_V, LOOKUP_LEARNING_SCOPE, LOOKUP_LEARNING_SRC,
-    LOOKUP_LEARNING_STAGE, LearnedBody, LearnedPayload, LearnedSupport, NamedNumber,
-    ORIGIN_LEARNING_AUTO, ORIGIN_LEARNING_USER, REL_ADOPTION_CANCELS, TurnRange, UnitKeyRef,
-    case_delete_ops, case_id, case_ops, learned_delete_ops, learned_id, learned_ops,
-    learning_forget_deletes, named_numbers,
+    LOOKUP_LEARNING_STAGE, LearnedBody, LearnedPayload, LearnedSupport, LearningPurge, NamedNumber,
+    ORIGIN_LEARNING_AUTO, ORIGIN_LEARNING_USER, PurgeForget, REL_ADOPTION_CANCELS, TurnRange,
+    UnitKeyRef, UnitKeys, case_delete_ops, case_id, case_ops, learned_delete_ops, learned_id,
+    learned_ops, learning_forget_deletes, named_numbers,
 };
 pub use ledger::{
     ByteRange, CALL_SEGMENT, CALL_TOPIC_TITLE, CorrInput, KIND_PROPOSAL, LEDGER_SCHEMA,
@@ -162,7 +162,7 @@ pub use value_key::{
     normalize_loose, normalize_v1, value_key,
 };
 pub use write::{
-    AssistantTurn, CleanupJob, Writes, delete_segment_or_ledger, delete_session, deleted_ids,
-    expect_record, expect_turn, index_job, ledger_embedding_deletes, pending_cleanup_jobs,
-    pending_purge_jobs, purge_job,
+    AssistantTurn, CleanupJob, Writes, delete_segment_or_ledger, delete_session,
+    delete_session_keyed, deleted_ids, expect_record, expect_turn, index_job,
+    ledger_embedding_deletes, pending_cleanup_jobs, pending_purge_jobs, purge_job,
 };

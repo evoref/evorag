@@ -823,6 +823,7 @@ pub(crate) fn preview_of(
         turns: other_turns.len(),
         matches: others.len(),
         more: others.len().saturating_sub(OTHER_LINES),
+        unplaced: plan.others_unplaced.len(),
     };
     samples.extend(others.into_iter().take(OTHER_LINES));
     UnitForgetPreview {

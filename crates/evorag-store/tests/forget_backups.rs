@@ -257,6 +257,7 @@ fn plan<'a>(
         drop,
         rewrite: None,
         drop_quarantined: BTreeSet::new(),
+        current_kinds: BTreeSet::new(),
     }
 }
 
@@ -395,6 +396,7 @@ fn backups_proven_to_hold_no_target_are_skipped() {
         drop: &never,
         rewrite: None,
         drop_quarantined: BTreeSet::new(),
+        current_kinds: BTreeSet::new(),
     };
     let n = store.forget_backups(None, &p, &|| false).unwrap();
     assert_eq!(n.rewritten, 0);
@@ -424,6 +426,7 @@ fn backups_proven_to_hold_no_target_are_skipped() {
         drop: &never,
         rewrite: None,
         drop_quarantined: BTreeSet::new(),
+        current_kinds: BTreeSet::new(),
     };
     assert_eq!(
         store.forget_backups(None, &p, &|| false).unwrap().rewritten,
@@ -446,6 +449,7 @@ fn backups_proven_to_hold_no_target_are_skipped() {
         drop: &rule,
         rewrite: None,
         drop_quarantined: BTreeSet::new(),
+        current_kinds: BTreeSet::new(),
     };
     assert_eq!(
         store.forget_backups(None, &p, &|| false).unwrap().rewritten,
@@ -528,6 +532,7 @@ fn a_quarantined_copy_of_a_turn_is_dropped_even_without_the_turn() {
         drop: &never,
         rewrite: None,
         drop_quarantined: BTreeSet::new(),
+        current_kinds: BTreeSet::new(),
     };
     let n = store.forget_backups(None, &p, &|| false).unwrap();
     // 日次は写し直す。週次はターンを持つので、伏せ字にして写し直す。
@@ -559,6 +564,7 @@ fn unreadable_records_naming_a_target_are_dropped() {
         drop: &rule,
         rewrite: None,
         drop_quarantined: BTreeSet::new(),
+        current_kinds: BTreeSet::new(),
     };
     store.forget_backups(None, &p, &|| false).unwrap();
     let records = rows(&daily.join(DB_FILE), RECORDS);
@@ -693,6 +699,7 @@ fn a_turn_with_a_broken_directive_is_dropped_as_a_record_only() {
         drop: &rule,
         rewrite: None,
         drop_quarantined: BTreeSet::new(),
+        current_kinds: BTreeSet::new(),
     };
     assert_eq!(
         store.forget_backups(None, &p, &|| false).unwrap().rewritten,
@@ -750,6 +757,7 @@ fn backups_newer_than_the_directive_are_scanned() {
         drop: &count,
         rewrite: None,
         drop_quarantined: BTreeSet::new(),
+        current_kinds: BTreeSet::new(),
     };
     // 退避の記録がすべて指示より前なら飛ばす。
     store.forget_backups(None, &plan(later), &|| false).unwrap();
@@ -793,6 +801,7 @@ fn the_caller_can_rewrite_a_record_inside_the_copy() {
         rewrite: Some(&rewrite),
         // 元の種類が `turn` の隔離の記録を写さない (v0.5 の根では台帳 `proposal`)。
         drop_quarantined: BTreeSet::from(["turn".to_owned()]),
+        current_kinds: BTreeSet::new(),
     };
     let n = store.forget_backups(None, &p, &|| false).unwrap();
     assert_eq!(n.rewritten, 2, "the daily and the weekly copy");

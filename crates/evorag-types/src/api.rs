@@ -830,7 +830,8 @@ pub struct UnitForgetPreview {
     pub rising: Vec<UnitLabel>,
     /// 「ほかのターン」の範囲の数 (`others` を選んだとき。行は `samples` に最初の 5 行だけを入れる)。
     pub others: ForgetOthers,
-    /// 伏せ字にしない出典のターン (書記素の境界で切り出せない・すでに伏せ字の印を含む)。
+    /// 根拠の文を伏せ字にしない出典のターン (書記素の境界で切り出せない・すでに伏せ字の印を含む)。`others` を
+    /// 選んだときは、根拠の文の外の一致を伏せることがある (その行は「ほかのターン」の行に入る)。
     pub unredacted_sources: Vec<Id>,
     /// 探さずに飛ばした読めないターンの数 (応答を含む)。
     pub skipped_unreadable: usize,
@@ -849,6 +850,8 @@ pub struct ForgetOthers {
     pub matches: usize,
     /// 見本に入れなかった行の数 (最初の 5 行の後の残り)。
     pub more: usize,
+    /// 値の一致の位置を確かめられず、その一致を伏せないターンの数 (本文に残る。04 §7.1 の作りの細目 (M6.7))。
+    pub unplaced: usize,
 }
 
 /// 単位への操作 (結果の知らせを選ぶため)。

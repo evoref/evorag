@@ -391,9 +391,9 @@ fn backup_key_embeddings(root: &Path) -> KeyEmbeddings {
 }
 
 /// 退避の写し直しは、写しの中で掃除した台帳の、掃除で除いた区切りの鍵の埋め込み (ベクトルと値の鍵) も写しから除く。
-/// 残った鍵の埋め込みは残す (v0.6)。
+/// 残った鍵の埋め込みは残す (v0.6)。前の写し直しが残した、今の台帳に無い鍵の埋め込みも、次の写し直しで除く。
 ///
-/// verifies: 03 §7.3 (「v0.6 の掃除の結果の渡し方」、退避の写しの埋め込みの掃除), 04 §7.2 (「退避」の行), 08 §6 (v0.5 の行の区切りの鍵の埋め込み)
+/// verifies: 03 §7.3 (「v0.6 の掃除の結果の渡し方」・作りの細目 (M6.7)、退避の写しの埋め込みの掃除), 04 §7.2 (「退避」の行), 08 §6 (v0.5 の行の区切りの鍵の埋め込み)
 #[tokio::test(flavor = "multi_thread")]
 async fn forget_backup_jobs_drop_the_scrubbed_key_embeddings_in_backups() {
     let dir = TempDir::new("backup-scrub-keys");
@@ -517,6 +517,53 @@ async fn forget_backup_jobs_drop_the_scrubbed_key_embeddings_in_backups() {
         .find(|(n, _)| *n == name)
         .unwrap_or_else(|| panic!("{name}: {after:?}"));
     assert_eq!(copy.1, vec![(ledger, Some(kept_vk.clone()))], "{after:?}");
+
+    // 前の写し直し (v0.5 の版) が除かずに残した埋め込みを模す: 掃除の済んだ写しに、除いた鍵の埋め込みを書き戻す。
+    // 起動の印 (`forget.recheck`、v0.5 の根を v0.6 に移したときに立つ) で写し直しの job を作り直すと、写しの台帳は
+    // もう変わらない (書き換えが無い) が、今の台帳の鍵に無い鍵の埋め込みとして除く (03 §7.3 の作りの細目 (M6.7))。
+    let backup_dir = evorag_store::restore::list_backups(&root, None)
+        .into_iter()
+        .find(|b| {
+            b.dir
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy() == name)
+        })
+        .expect("the backup")
+        .dir;
+    {
+        let seed = Seed::open(&root, NOW + 3 * MIN, 10);
+        let body = evorag_memory::EmbeddingBody {
+            target: ledger,
+            unit: evorag_memory::UNIT_SEGMENT_KEY.into(),
+            session: Id::from_bytes([0; 16]),
+            model_key: "embed-test".into(),
+            dim: 2,
+            key: Some(0),
+            src_rev: None,
+            vk: Some(gone_vk.clone()),
+        };
+        let (_, ops) = seed
+            .writes()
+            .embedding(&body, &[0.5, 0.5])
+            .expect("an embedding");
+        for op in ops {
+            if let evorag_store::WriteOp::Put(e) = op {
+                evorag_store::testutil::raw_put_envelope(&backup_dir, &e);
+            }
+        }
+    }
+    let stale = backup_key_embeddings(&root);
+    let copy = stale.iter().find(|(n, _)| *n == name).expect("the copy");
+    assert_eq!(copy.1.len(), 2, "{stale:?}");
+    raw_set_meta(&root, evorag_store::meta::FORGET_RECHECK, "1");
+    let (core, _rx) = start(&root, NOW + 4 * MIN, &chat(&[])).await;
+    run_background(&core).await;
+    let pending = core.pending_cleanup_jobs();
+    core.shutdown().await;
+    assert_eq!(pending, 0, "the recreated job is done");
+    let last = backup_key_embeddings(&root);
+    let copy = last.iter().find(|(n, _)| *n == name).expect("the copy");
+    assert_eq!(copy.1, vec![(ledger, Some(kept_vk.clone()))], "{last:?}");
 }
 
 /// v0.4 の事実 1 件 (値と状態。値の鍵は `vk` で求めた 16 進)。出典は持たせない (写し直しの判定は値の鍵だけを見る)。

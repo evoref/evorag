@@ -6467,6 +6467,7 @@ mod tests {
                 turns: 1,
                 matches: 7,
                 more: 2,
+                unplaced: 1,
             },
             unredacted_sources: vec![id(3)],
             skipped_unreadable: 1,

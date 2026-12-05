@@ -137,11 +137,16 @@ pub struct ForgetPlan {
     pub ledgers: Vec<ScrubbedLedger>,
     /// 忘れる単位 (まとめる履歴を含む。ID の順)。
     pub forgotten: Vec<Id>,
-    /// 伏せ字にしない出典のターン (値はあるが書記素の境界で切り出せない・すでに伏せ字の印を含む、§7.1)。
+    /// 根拠の文を伏せ字にしない出典のターン (値はあるが書記素の境界で切り出せない・すでに伏せ字の印を含む、§7.1)。
+    /// `others` を選んだときは、根拠の文の外の一致を伏せることがある (その範囲は [`Self::others`] に入る)。
     pub unredacted: Vec<Id>,
     /// `others` で足した範囲 (ほかのターンと、根拠のターンの根拠の文の外。伏せ字の前の本文の位置で、書記素の境界に
     /// 広げたもの)。見本で「ほかのターン」の件数と行に入れる (§7.1)。
     pub others: BTreeMap<Id, Vec<Range<usize>>>,
+    /// `others` で探したターンのうち、値の一致の位置を確かめられず (書記素の境界で切り出せない・本文が値の鍵と
+    /// 食い違う)、その一致を伏せないターン (ターンの順)。同じターンのほかの値の確かめられた一致は伏せる。見本で
+    /// 件数を示す (§7.1。本文に残ることを知らせる)。
+    pub others_unplaced: Vec<Id>,
 }
 
 /// 中止の理由 (04 §7.1 の「中止」、§7.3)。値は持たない。
@@ -182,9 +187,29 @@ fn same_target(target: &DerivedUnit, u: &DerivedUnit) -> bool {
         && (target.body.free || (!u.body.free && target.body.aspect == u.body.aspect))
 }
 
-fn keys_of(key: &ForgetKey, value: &str) -> [ValueKey; 2] {
+pub(crate) fn keys_of(key: &ForgetKey, value: &str) -> [ValueKey; 2] {
     let k = ValueKeys::of(key, value);
     [k.vk, k.loose]
+}
+
+/// `others` で探すターンの本文 `text` の、忘れる値 `values` の一致 (§7.1 の作りの細目 (M6.7) の (2))。値ごとに
+/// 探し、ある値の一致の位置を確かめられなくても (書記素の境界で切り出せない・本文が値の鍵と食い違う)、ほかの値の
+/// 確かめた一致は返す。確かめられない一致があったかを 2 つ目に返す (呼び手は見本に件数を示す)。
+pub(crate) fn other_matches(
+    key: &ForgetKey,
+    keys: &BTreeSet<ValueKey>,
+    text: &str,
+    values: &[&str],
+) -> (Vec<Range<usize>>, bool) {
+    let mut found: Vec<Range<usize>> = Vec::new();
+    let mut unplaced = false;
+    for v in values {
+        match locate_forgotten(key, keys, text, None, std::slice::from_ref(v)) {
+            Located::Ranges(r) => found.extend(r),
+            Located::Mismatch | Located::Unplaceable => unplaced = true,
+        }
+    }
+    (evorag_store::forget::merge_ranges(found), unplaced)
 }
 
 /// 単位 `target` (導き直す前の結果 `world.before` の単位) を忘れる計画を作る。`id` は足す忘れるの指示の仮の ID (今の
@@ -325,6 +350,7 @@ pub fn plan_forget(
     // 数を示す)。値の一致の無いターン・書記素の境界に合わない一致・本文が値の鍵と食い違う一致 (Mismatch) のあるターンは
     // 変えない (作りの細目 (M6.7): 中止の理由にしない)。伏せ字の印をすでに含む範囲は除く。
     let mut others: BTreeMap<Id, Vec<Range<usize>>> = BTreeMap::new();
+    let mut others_unplaced: Vec<Id> = Vec::new();
     if options.others {
         for view in world.turns.values() {
             if view.reply_to.is_some_and(|to| evidence.contains_key(&to)) {
@@ -333,9 +359,10 @@ pub fn plan_forget(
             let Some(text) = view.text else {
                 continue;
             };
-            let Located::Ranges(found) = locate_forgotten(key, &keys, text, None, &values) else {
-                continue;
-            };
+            let (found, unplaced) = other_matches(key, &keys, text, &values);
+            if unplaced {
+                others_unplaced.push(view.id);
+            }
             let sentences = evidence.get(&view.id);
             let found: Vec<Range<usize>> = found
                 .into_iter()
@@ -470,6 +497,7 @@ pub fn plan_forget(
         forgotten,
         unredacted,
         others,
+        others_unplaced,
     })))
 }
 

@@ -705,6 +705,7 @@ fn a_forget_recopy_waits_for_a_detached_previous_place() {
         drop: &drop_none,
         rewrite: None,
         drop_quarantined: BTreeSet::new(),
+        current_kinds: BTreeSet::new(),
     };
     // 置き場所のディスクを外した (置き場所も親も無い): 写し直しは失敗し、job を残す。
     let detached = dir.path().join("drive-off");
@@ -861,10 +862,13 @@ fn a_v05_root_does_not_note_index_changes() {
     assert!(meta_of(&store, meta::INDEX_CHANGED).is_none());
 }
 
-/// v0.6 の注入の点 (形式 `0.6` への移行のコミット、09 §4): 移行の途中で強制終了した後のファイルの形 (書き手の中に止める
-/// 口が無いので、`migration.rs` の v0.2 の試験と同じく、止まった後の形を作って模す) から開き直すと、v0.5 の根の正本を
-/// 失わずに `0.6` へ移し、移行の跡を残さない。
+/// v0.6 の注入の点 (形式 `0.6` への移行のコミット、09 §4): 移行の途中で強制終了した後のファイルの形 (移行の処理の中に
+/// 止める口が無いので、`migration.rs` の v0.2 の試験と同じく、止まった後の形を作って模す) から開き直すと、v0.5 の根の
+/// 正本を失わずに `0.6` へ移し、移行の跡を残さない。`0.5` から `0.6` は在り場所で 1 つのコミットにする (03 §12.1) ので、
+/// その途中で止まった形は 0 の 1 つ (コミットの後なら移った根)。1〜3 は、写して入れ替える移行 (前の版の形式から) の
+/// 途中の跡が残る根を、v0.6 の版が開くときの形。
 ///
+/// 0. 移行の前の退避を作った後、コミットの前 (v0.5 の根のままで、退避が 1 つある)。
 /// 1. 移行先を書いている途中 (`evorag.redb.migrating` が書きかけ、本体は v0.5 のまま)。
 /// 2. 元を退けた後、移行先を置く前 (本体が無く、`pre-migration` と書きかけの移行先がある)。
 /// 3. 移行先を書き終えて (`migration.state` が `none`)、置く前 (本体が無く、`pre-migration` と書き終えた移行先がある)。
@@ -895,6 +899,23 @@ fn an_interrupted_v06_migration_recovers_without_losing_records() {
         drop(store);
         leftovers(root);
     };
+
+    // 0. 移行の前の退避だけがある。
+    let dir = TempDir::new("v06-migrate-crash-before-commit");
+    let rid = v05_root_with_a_record(dir.path());
+    {
+        let (store, _) = open_v05(dir.path());
+        store.pre_op_backup("migrate", &[]).unwrap();
+    }
+    check(dir.path(), rid, "before-commit");
+    // 移した根は、すべての忘れるの指示の退避の写し直しを作り直させる印を持つ (03 §7.3 の作りの細目 (M6.7))。
+    {
+        let (store, _) = open_v06(dir.path());
+        assert_eq!(
+            meta_of(&store, meta::FORGET_RECHECK).as_deref(),
+            Some(meta::FORGET_RECHECK_SET)
+        );
+    }
 
     // 1. 移行先の書きかけ。
     let dir = TempDir::new("v06-migrate-crash-writing");

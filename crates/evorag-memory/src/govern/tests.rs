@@ -457,6 +457,7 @@ fn plan_with(range: std::ops::Range<usize>) -> ForgetPlan {
         forgotten: vec![id(1)],
         unredacted: Vec::new(),
         others: BTreeMap::new(),
+        others_unplaced: Vec::new(),
     }
 }
 
@@ -837,4 +838,23 @@ fn rising_units_are_those_that_become_live() {
     ]);
     let ids: Vec<Id> = rising_units(&before, &after).iter().map(|u| u.id).collect();
     assert_eq!(ids, [id(1), id(4)]);
+}
+
+/// `others` で探すほかのターンで、ある値の一致を確かめられない (本文が値の鍵と食い違う) とき、そのターンのほかの
+/// 値の確かめた一致は返し、確かめられない一致があったことを知らせる (黙って落とさない)。
+///
+/// verifies: 04 §7.1 (`others`・作りの細目 (M6.7) の (2))
+#[test]
+fn unplaced_matches_in_other_turns_are_reported_and_the_rest_kept() {
+    let text = "港北台と商会の話。";
+    // 「港北台」の鍵を渡さない: 本文の「港北台」は、値の鍵と食い違う一致になる。
+    let keys: std::collections::BTreeSet<crate::value_key::ValueKey> =
+        super::forget::keys_of(&KEY, "商会").into();
+    let (found, unplaced) = super::forget::other_matches(&KEY, &keys, text, &["港北台", "商会"]);
+    let start = text.find("商会").expect("the value");
+    assert_eq!(found, vec![start..start + "商会".len()]);
+    assert!(unplaced);
+    let (found, unplaced) = super::forget::other_matches(&KEY, &keys, text, &["商会"]);
+    assert_eq!(found, vec![start..start + "商会".len()]);
+    assert!(!unplaced);
 }
