@@ -37,6 +37,7 @@ pub(crate) fn report(
             // 呼ぶ先に繋がないので、要求の付け足しと思考の予算は比べない。
             extra_hash: None,
             reasoning_budget: None,
+            n_ctx: None,
             previous: c.choice.previous.clone(),
             unsent: &unsent,
         };

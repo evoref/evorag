@@ -684,6 +684,14 @@ pub struct TurnObs {
     /// 写し直す (04 §7.3)。無ければ書かない。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub long_inputs: Vec<crate::ledger::ByteRange>,
+    /// 思考するモデルの、送ってから最初の思考の断片までの時間 (ms。応答のターン、v0.6、05 §3.6・06 §6.1)。思考の
+    /// 断片が届かなければ書かない。思考の本文は書かない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_first_ms: Option<u32>,
+    /// 思考に使った時間 (ms。最初の思考の断片から最初の本文の断片まで、本文が無ければ終わりまで。応答のターン、v0.6、
+    /// 05 §3.6)。思考の断片が届かなければ書かない。TTFT (`prefetch` の `ttft_ms`) は最初の本文の断片までで数える。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_ms: Option<u32>,
 }
 
 impl TurnObs {

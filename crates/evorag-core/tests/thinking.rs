@@ -787,3 +787,193 @@ async fn the_foreground_sleep_ends_with_zero_when_only_given_up_segments_are_lef
     );
     core.shutdown().await;
 }
+
+// ---- 応答の経路 (06 §6.1 の「応答の経路」) ----
+
+/// 応答 1 つの結果: 画面に流した本文の断片、「考えています」を知らせた回数、書いた応答、知らせ。
+struct Replied {
+    tokens: Vec<String>,
+    thinking: usize,
+    turn: evorag_types::api::TurnView,
+    notice: Option<evorag_types::Message>,
+}
+
+/// 新しいセッションで `text` を送り、応答が終わるまで待つ。
+async fn reply(
+    core: &Core,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
+    text: &str,
+) -> Replied {
+    core.command(Command::NewSession {
+        title: "試験".into(),
+    });
+    let (mut tokens, mut thinking) = (Vec::new(), 0);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match rx.recv().await.expect("events") {
+                Event::SessionOpened { .. } => core.command(Command::Send {
+                    text: text.into(),
+                    long_inputs: Vec::new(),
+                }),
+                Event::Token { text, .. } => tokens.push(text),
+                Event::Thinking { .. } => thinking += 1,
+                Event::ResponseFinished { turn, notice } => {
+                    return Replied {
+                        tokens,
+                        thinking,
+                        turn,
+                        notice,
+                    };
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the reply finishes")
+}
+
+/// 書いた応答のターンの本体 (コアを閉じた後に読む)。
+fn reply_bodies(root: &Path) -> Vec<evorag_memory::TurnBody> {
+    let seed = Seed::open(root);
+    let r = seed.store.read().expect("read");
+    evorag_memory::list_sessions(&r, usize::MAX)
+        .expect("sessions")
+        .into_iter()
+        .flat_map(|s| evorag_memory::session_turns(&r, s.envelope.id).expect("turns"))
+        .map(|t| t.body)
+        .filter(|t| t.role == evorag_memory::TurnRole::Assistant)
+        .collect()
+}
+
+/// 思考するモデルの TTFT は最初の本文の断片までで数え、観測値に最初の思考の断片までの時間 (`reasoning_first_ms`) と
+/// 思考の時間 (`thinking_ms`) を残す。思考しないモデルは書かない。本文が空のまま思考で上限を使い切った応答は、失敗の
+/// ターンとして記録し、理由を知らせる (再試行しない)。
+///
+/// verifies: AC-FR-517-2, FR-517, 06 §6.1 (応答の経路の TTFT と思考で使い切った応答), 05 §3.6 (`reasoning_first_ms`・
+/// `thinking_ms`)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thinking_reply_counts_the_ttft_to_the_first_text_and_keeps_the_thinking_time() {
+    let dir = TempDir::new("thinking-ttft");
+    let root = dir.path().join("a");
+    let thinks = format!(
+        r#"{{"events": [{{"reasoning": "{MARK}"}}, {{"wait_ms": 60}}, {{"reasoning": "{MARK}"}},
+                       {{"wait_ms": 60}}, {{"delta": "答えです"}}, {{"done": {{"finish_reason": "stop"}}}}]}}"#
+    );
+    let llm = server(8192, &[thinks, answer(0, "はい"), exhausted(5)]);
+    let (core, mut rx, _) = Core::start(
+        config(&root, NOW, BUDGET, evorag_core::SleepConfig::immediate()),
+        Arc::new(llm.clone()),
+    )
+    .await
+    .expect("start");
+    core.settle().await;
+    let first = reply(&core, &mut rx, "考えて答えて").await;
+    assert_eq!(first.turn.text, "答えです");
+    assert_eq!(first.thinking, 1, "announced once");
+    assert!(first.tokens.iter().all(|t| !t.contains(MARK)));
+    let plain = reply(&core, &mut rx, "すぐ答えて").await;
+    assert_eq!(plain.turn.text, "はい");
+    assert_eq!(plain.thinking, 0);
+    let used_up = reply(&core, &mut rx, "考え続けて").await;
+    assert_eq!(used_up.turn.status, evorag_types::api::TurnStatus::Failed);
+    assert_eq!(used_up.turn.text, "");
+    assert_eq!(
+        used_up.notice.map(|m| m.key),
+        Some(evorag_types::MessageKey::ResponseThinkingExhausted)
+    );
+    core.shutdown().await;
+    assert_eq!(llm.requests().len(), 3, "the used-up reply is not retried");
+
+    let bodies = reply_bodies(&root);
+    let by_text = |t: &str| {
+        bodies
+            .iter()
+            .find(|b| b.text == t)
+            .and_then(|b| b.obs.clone())
+            .expect("observations")
+    };
+    let o = by_text("答えです");
+    let first_ms = o.reasoning_first_ms.expect("time to the first thinking");
+    let thinking_ms = o.thinking_ms.expect("thinking time");
+    let ttft = o.prefetch.and_then(|p| p.ttft_ms).expect("ttft");
+    assert!(thinking_ms >= 120, "{thinking_ms}");
+    assert!(
+        ttft >= first_ms + thinking_ms,
+        "{ttft} {first_ms} {thinking_ms}"
+    );
+    let o = by_text("はい");
+    assert_eq!((o.reasoning_first_ms, o.thinking_ms), (None, None));
+    assert!(o.prefetch.and_then(|p| p.ttft_ms).is_some());
+    let failed = bodies
+        .iter()
+        .find(|b| b.state == TurnState::Failed)
+        .expect("the failed turn");
+    assert_eq!(failed.error.as_deref(), Some("thinking_exhausted"));
+    let o = failed.obs.clone().expect("observations");
+    assert!(o.thinking_ms.is_some());
+    assert_eq!(o.prefetch.and_then(|p| p.ttft_ms), None, "no text");
+    assert!(assert_absent_under(dir.path(), MARK) > 0);
+}
+
+/// 本文が (先頭の空白を除いて) `<think>` で始まる応答は、`</think>` までを思考として除き、残りを表示し保存する (除いた
+/// 分は画面にも保存にも出ない。`</think>` が来るまでは「考えています」)。本文の途中の `<think>` は除かない。
+/// `</think>` が無いまま終わった応答は、失敗のターンとして記録する。
+///
+/// verifies: AC-FR-517-3, FR-517, 06 §6.1 (本文に混ざった思考)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_think_head_in_the_text_is_dropped_and_an_unclosed_one_fails() {
+    let dir = TempDir::new("thinking-inline");
+    let root = dir.path().join("a");
+    let inline = format!(
+        r#"{{"events": [{{"delta": "\n<thi"}}, {{"delta": "nk>{MARK}"}}, {{"delta": "{MARK}</th"}},
+                       {{"delta": "ink>\n\n本文"}}, {{"delta": "です"}}, {{"done": {{"finish_reason": "stop"}}}}]}}"#
+    );
+    let middle = r#"{"events": [{"delta": "式は <think> と書きます"}, {"done": {"finish_reason": "stop"}}]}"#
+        .to_owned();
+    let unclosed = format!(
+        r#"{{"events": [{{"delta": "<think>{MARK}"}}, {{"delta": "{MARK}"}}, {{"done": {{"finish_reason": "stop"}}}}]}}"#
+    );
+    let llm = server(8192, &[inline, middle, unclosed]);
+    let (core, mut rx, _) = Core::start(
+        config(&root, NOW, BUDGET, evorag_core::SleepConfig::immediate()),
+        Arc::new(llm.clone()),
+    )
+    .await
+    .expect("start");
+    core.settle().await;
+    let first = reply(&core, &mut rx, "答えて").await;
+    assert_eq!(first.turn.text, "本文です");
+    assert_eq!(first.tokens.concat(), "本文です", "shown");
+    assert_eq!(first.thinking, 1);
+    let middle = reply(&core, &mut rx, "書き方は").await;
+    assert_eq!(middle.turn.text, "式は <think> と書きます");
+    assert_eq!(middle.thinking, 0);
+    let unclosed = reply(&core, &mut rx, "答えて").await;
+    assert_eq!(unclosed.turn.status, evorag_types::api::TurnStatus::Failed);
+    assert_eq!(unclosed.turn.text, "");
+    assert!(unclosed.tokens.is_empty(), "nothing shown");
+    assert_eq!(
+        unclosed.notice.map(|m| m.key),
+        Some(evorag_types::MessageKey::ResponseThinkingUnclosed)
+    );
+    core.shutdown().await;
+    assert_eq!(llm.requests().len(), 3);
+    // 要求の本文にも無い。
+    assert_no_mark_in(&llm.requests());
+
+    let bodies = reply_bodies(&root);
+    let o = bodies
+        .iter()
+        .find(|b| b.text == "本文です")
+        .and_then(|b| b.obs.clone())
+        .expect("observations");
+    assert!(o.reasoning_first_ms.is_some() && o.thinking_ms.is_some());
+    let failed = bodies
+        .iter()
+        .find(|b| b.state == TurnState::Failed)
+        .expect("the failed turn");
+    assert_eq!(failed.error.as_deref(), Some("thinking_unclosed"));
+    // DB・ジャーナル・ログのどこにも目印が無い。
+    assert!(assert_absent_under(dir.path(), MARK) > 0);
+}

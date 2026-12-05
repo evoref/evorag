@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use evorag_llm::{ChatEvent, ChatRequest, LlmClient, LlmError};
+use evorag_llm::{ChatEvent, ChatRequest, LlmClient, LlmError, ServerInfo};
 use evorag_memory::b2::{
     self, Call, CallerInputs, Candidate, CountMismatch, Counting, Input, InvalidReason, Layout,
     LedgerMeta, Pair, Plan, StreamEnd,
@@ -374,10 +374,17 @@ impl Calling<'_> {
         })
     }
 
-    /// v0.6 で足した台帳の項目 (`reasoning`・`extra_hash`) を入れる。
-    fn finish_body(&self, mut body: LedgerBody, reasoning: Option<LedgerReasoning>) -> LedgerBody {
+    /// v0.6 で足した台帳の項目 (`reasoning`・`extra_hash`・`n_ctx`) を入れる。`n_ctx` は、送ったとき (送らなかった
+    /// 台帳は判定したとき) のスロットの文脈の長さ (04 §5.2.1 の「呼ぶのをやめた区切りの記録」)。
+    fn finish_body(
+        &self,
+        mut body: LedgerBody,
+        reasoning: Option<LedgerReasoning>,
+        n_ctx: u32,
+    ) -> LedgerBody {
         body.reasoning = reasoning;
         body.extra_hash = Some(self.target.extra_hash.clone());
+        body.n_ctx = Some(n_ctx);
         body
     }
 
@@ -390,7 +397,7 @@ impl Calling<'_> {
         call: &Call,
         sent: usize,
         reason: InvalidReason,
-        build_info: &str,
+        to: &ServerInfo,
         tokens: LedgerTokens,
         reasoning: Option<LedgerReasoning>,
     ) -> bool {
@@ -398,13 +405,13 @@ impl Calling<'_> {
         let meta = LedgerMeta {
             segment: work.id,
             model_key: &self.target.model_key,
-            build_info: Some(build_info).filter(|b| !b.is_empty()),
+            build_info: Some(to.build_info.as_str()).filter(|b| !b.is_empty()),
             caller: &caller,
             attempts: 0,
             tokens,
         };
         let body = match b2::failed_ledger(call, sent, reason, &meta) {
-            Ok(b) => self.finish_body(b, reasoning),
+            Ok(b) => self.finish_body(b, reasoning, to.n_ctx),
             Err(e) => {
                 tracing::warn!(error = %e, "a failed ledger could not be assembled");
                 return false;
@@ -424,14 +431,9 @@ impl Calling<'_> {
         }
     }
 
-    /// 区切り 1 つを呼び、台帳を書く (04 §5.2.1 の「呼び出しの進め方」)。`build_info` は、呼ぶ前に確かめた呼ぶ先の
-    /// `build_info` (台帳に書く)。
-    pub(super) async fn segment(
-        &self,
-        work: &Work,
-        build_info: &str,
-        stop: &mut Yield<'_>,
-    ) -> Done {
+    /// 区切り 1 つを呼び、台帳を書く (04 §5.2.1 の「呼び出しの進め方」)。`to` は、呼ぶ前に確かめた呼ぶ先の能力
+    /// (`build_info` とスロットの文脈の長さを台帳に書く)。
+    pub(super) async fn segment(&self, work: &Work, to: &ServerInfo, stop: &mut Yield<'_>) -> Done {
         let inner = self.inner;
         let pairs: Vec<Pair<'_>> = work
             .pairs
@@ -498,7 +500,7 @@ impl Calling<'_> {
                         &call,
                         0,
                         InvalidReason::Unsendable,
-                        build_info,
+                        to,
                         LedgerTokens::default(),
                         None,
                     )
@@ -559,7 +561,7 @@ impl Calling<'_> {
                         &call,
                         sent_requests,
                         InvalidReason::RequestRejected,
-                        build_info,
+                        to,
                         LedgerTokens::default(),
                         None,
                     )
@@ -583,7 +585,7 @@ impl Calling<'_> {
                             &call,
                             sent_requests,
                             InvalidReason::ThinkingExhausted,
-                            build_info,
+                            to,
                             tokens,
                             reasoning,
                         )
@@ -686,14 +688,14 @@ impl Calling<'_> {
         let meta = LedgerMeta {
             segment: work.id,
             model_key: &self.target.model_key,
-            build_info: Some(build_info).filter(|b| !b.is_empty()),
+            build_info: Some(to.build_info.as_str()).filter(|b| !b.is_empty()),
             caller: &caller,
             attempts,
             tokens,
         };
         let reasoning = self.reasoning(deltas, thought_ms);
         let body = match b2::ledger_body(&call, &results, &meta) {
-            Ok(b) => self.finish_body(b, reasoning),
+            Ok(b) => self.finish_body(b, reasoning, to.n_ctx),
             Err(b2::AssembleError::NoResult) if stopped => return Done::Stopped,
             Err(e) => {
                 tracing::warn!(error = %e, "a ledger could not be assembled");

@@ -230,6 +230,7 @@ fn sample_ledger() -> LedgerBody {
         // v0.6 の任意の項目。見本には無い。
         reasoning: None,
         extra_hash: None,
+        n_ctx: None,
         extra: Default::default(),
     }
 }

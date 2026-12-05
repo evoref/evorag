@@ -43,6 +43,7 @@ pub mod rebind;
 pub mod rebuild;
 mod recall;
 pub mod repair;
+mod reply_thinking;
 mod roles;
 mod root_format;
 pub mod root_report;
@@ -4111,6 +4112,8 @@ fn outcome_error_kind(o: &Outcome) -> String {
         Outcome::Failed(LlmError::Cut(_)) => "cut".into(),
         Outcome::Failed(LlmError::Server(_)) => "server".into(),
         Outcome::Failed(_) => "protocol".into(),
+        Outcome::ThinkingExhausted => THINKING_EXHAUSTED.into(),
+        Outcome::ThinkingUnclosed => THINKING_UNCLOSED.into(),
         _ => String::new(),
     }
 }
@@ -4119,6 +4122,20 @@ enum Outcome {
     Completed,
     Interrupted(Cancel),
     Failed(LlmError),
+    /// 本文が空のまま思考で生成の上限を使い切った (06 §6.1)。
+    ThinkingExhausted,
+    /// 本文の頭の `<think>` が、`</think>` の無いまま終わった (06 §6.1)。
+    ThinkingUnclosed,
+}
+
+/// 思考で上限を使い切った応答のターンの `error` (06 §6.1)。
+const THINKING_EXHAUSTED: &str = "thinking_exhausted";
+/// 本文の頭の思考が閉じなかった応答のターンの `error` (06 §6.1)。
+const THINKING_UNCLOSED: &str = "thinking_unclosed";
+
+/// 時間をミリ秒の `u32` にする (観測値の形。入らなければ `None`)。
+fn as_ms(d: std::time::Duration) -> Option<u32> {
+    u32::try_from(d.as_millis()).ok()
 }
 
 /// 言い直して引けた問いか (05 §3.6 の `rephrase`、v0.4): 同じセッションの直前の発話の応答の候補 (v0.4 の
@@ -4345,9 +4362,30 @@ async fn generate(
     };
 
     let mut text = String::new();
-    let mut thinking = false;
-    let mut first_token: Option<std::time::Duration> = None;
+    // 思考の断片と本文の頭の思考は数えて捨て、TTFT は最初の本文の断片までで数える (06 §6.1 の「応答の経路」)。
+    let mut thought = reply_thinking::ReplyThinking::default();
     let mut processed: Option<u64> = None;
+    let fed = |inner: &Arc<Inner>, text: &mut String, f: reply_thinking::Fed| {
+        if f.thinking {
+            // 考えていることだけを 1 回知らせる (07 §2.2)。経過の秒は画面が数える。
+            emit(
+                inner,
+                Event::Thinking {
+                    reply_to: user_turn,
+                },
+            );
+        }
+        if let Some(d) = f.body {
+            text.push_str(&d);
+            emit(
+                inner,
+                Event::Token {
+                    reply_to: user_turn,
+                    text: d,
+                },
+            );
+        }
+    };
     let outcome = tokio::select! {
         c = &mut cancel => Outcome::Interrupted(c.unwrap_or(Cancel::User)),
         started = llm.chat(req) => match started {
@@ -4361,22 +4399,32 @@ async fn generate(
                     }
                     ev = stream.next() => match ev {
                         Some(Ok(ChatEvent::Delta(d))) => {
-                            if first_token.is_none() {
-                                first_token = Some(started_at.elapsed());
-                            }
-                            text.push_str(&d);
-                            emit(inner, Event::Token { reply_to: user_turn, text: d });
+                            let f = thought.delta(&d, started_at.elapsed());
+                            fed(inner, &mut text, f);
                         }
                         Some(Ok(ChatEvent::Reasoning(_))) => {
-                            // 思考の本文は見せも保存もしない。考えていることだけを 1 回知らせる (07 §2.2)。
-                            if !thinking && text.is_empty() {
-                                thinking = true;
-                                emit(inner, Event::Thinking { reply_to: user_turn });
-                            }
+                            // 思考の本文は見せも保存もしない (数えるだけ)。
+                            let f = thought.reasoning(started_at.elapsed());
+                            fed(inner, &mut text, f);
                         }
-                        Some(Ok(ChatEvent::Done { usage, .. })) => {
+                        Some(Ok(ChatEvent::Done { finish_reason, usage })) => {
                             processed = usage.and_then(|u| u.processed);
-                            break Outcome::Completed;
+                            let length = finish_reason.as_deref() == Some("length");
+                            break match thought.finish(&text, length) {
+                                reply_thinking::End::Text { rest } => {
+                                    if !rest.is_empty() {
+                                        fed(inner, &mut text, reply_thinking::Fed {
+                                            thinking: false,
+                                            body: Some(rest),
+                                        });
+                                    }
+                                    Outcome::Completed
+                                }
+                                // 思考で上限を使い切った・本文の頭の思考が閉じなかった応答は失敗のターン (06
+                                // §6.1)。再試行しない (06 §7)。
+                                reply_thinking::End::Exhausted => Outcome::ThinkingExhausted,
+                                reply_thinking::End::Unclosed => Outcome::ThinkingUnclosed,
+                            };
                         }
                         Some(Err(e)) => break Outcome::Failed(e),
                         None => break Outcome::Failed(LlmError::Cut("the stream ended".into())),
@@ -4385,6 +4433,7 @@ async fn generate(
             },
         },
     };
+    let ended_at = started_at.elapsed();
 
     // 本文は出さない。長さ・件数・時間・分類だけ (NFR-502)。
     tracing::info!(
@@ -4393,9 +4442,10 @@ async fn generate(
             Outcome::Completed => "completed",
             Outcome::Interrupted(Cancel::User) => "interrupted",
             Outcome::Interrupted(Cancel::Shutdown) => "shutdown",
-            Outcome::Failed(_) => "failed",
+            Outcome::Failed(_) | Outcome::ThinkingExhausted | Outcome::ThinkingUnclosed => "failed",
         },
         error = outcome_error_kind(&outcome),
+        reasoning_deltas = thought.deltas(),
         decision = memory.as_ref().map_or("off", |m| match m.record.decision {
             evorag_memory::RecallDecision::Fire => "fire",
             evorag_memory::RecallDecision::Abstain => "abstain",
@@ -4420,13 +4470,26 @@ async fn generate(
             )
         }
         Outcome::Failed(e) => (TurnState::Failed, Some(llm_message(e)), Some(e.to_string())),
+        Outcome::ThinkingExhausted => (
+            TurnState::Failed,
+            Some(Message::new(MessageKey::ResponseThinkingExhausted)),
+            Some(THINKING_EXHAUSTED.to_owned()),
+        ),
+        Outcome::ThinkingUnclosed => (
+            TurnState::Failed,
+            Some(Message::new(MessageKey::ResponseThinkingUnclosed)),
+            Some(THINKING_UNCLOSED.to_owned()),
+        ),
     };
     // 応答の経路を始めてから最初の本文までの時間と、処理したトークン数 (05 §3.6、v0.4)。
     obs.prefetch = Some(evorag_memory::PrefetchObs {
         kind: prefetch_kind.to_owned(),
-        ttft_ms: first_token.and_then(|d| u32::try_from(d.as_millis()).ok()),
+        ttft_ms: thought.ttft().and_then(as_ms),
         processed: processed.and_then(|n| u32::try_from(n).ok()),
     });
+    // 思考するモデルの、最初の思考の断片までの時間と思考の時間 (05 §3.6、v0.6。思考しなければ書かない)。
+    obs.reasoning_first_ms = thought.reasoning_first().and_then(as_ms);
+    obs.thinking_ms = thought.thinking(ended_at).and_then(as_ms);
     let g = &inner.generation;
     let turn = AssistantTurn {
         state,

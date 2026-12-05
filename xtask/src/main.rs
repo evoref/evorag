@@ -27,7 +27,8 @@ commands:
       [--manifest-only]    only rewrite SHA256SUMS and release.json for the archives in --out
   bench [--out DIR]        benchmarks BM-101..104, 106, 109, 201 in release (09 §5.1); results to docs/perf/<X.Y.Z>
   verify-tag TAG           check a release tag before building (09 §9.2 step 4)
-  live-llm [--out DIR]     tests against real llama-servers (09 §3.4): chat, the fact recall eval
+  live-llm [--out DIR]     tests against real llama-servers (09 §3.4): chat, the thinking checks
+                           (the expected kind in EVORAG_LIVE_THINKING), the fact recall eval
                            (09 §5.2) and BM-108 (09 §5.1; a memory role at EVORAG_LIVE_MEMORY_URL)
                            at EVORAG_LIVE_LLM_URL, recall and BM-107 at EVORAG_LIVE_EMBED_URL and
                            EVORAG_LIVE_RERANK_URL; results (EVAL-*.json, BM-107/108.json) to --out
@@ -280,6 +281,8 @@ fn live_llm(root: &Path, args: &[String]) -> bool {
     let mut ok = true;
     for (on, test) in [
         (chat, "live_llm"),
+        // 思考の分け方と、思考するモデルでの区切りの呼び出し (AC-FR-516-4)。期待する型は EVORAG_LIVE_THINKING。
+        (chat, "live_thinking"),
         (chat, "live_facts"),
         (recall, "live_recall"),
         // BM-107 (TTFT、09 §5.1): 応答・埋め込み・リランカーのすべてが要る。

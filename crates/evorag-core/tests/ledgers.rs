@@ -920,6 +920,8 @@ async fn a_segment_with_nothing_sendable_is_counted_without_a_ledger() {
     );
     assert_eq!((l.tokens.input, l.tokens.output), (0, 0));
     assert!(l.extra_hash.is_some());
+    // 判定したときのスロットの文脈の長さを書く (04 §5.2.1 の「呼ぶのをやめた区切りの記録」)。
+    assert!(l.n_ctx.is_some());
     assert_eq!(core.ledger_stats().nothing_sent, 0);
     assert_eq!(core.ledger_stats().halted, None, "not counted as a failure");
     // 呼ぶのをやめた区切りは残りに数えない (07 §5)。
@@ -1325,6 +1327,39 @@ async fn rejected_calls_write_nothing_and_halt_after_three_segments() {
     core.settle_background().await;
     assert_eq!(llm.requests().len(), 3, "stays halted for the same target");
     core.shutdown().await;
+}
+
+/// 要求が受け付けられなかった区切りの `failed` の台帳には、送ったときのスロットの文脈の長さ (`n_ctx`) を書く。サーバの
+/// スロットの文脈の長さが同じなら次の起動でも呼ばず、大きくなれば呼び直す (`-c`・`-np` を直しただけでは、model_key
+/// も `build_info` も要求の付け足しも変わらないため)。
+///
+/// verifies: 04 §5.2.1 (`needs_call` の (v0.6) の `request_rejected`・呼ぶのをやめた区切りの記録の `n_ctx`)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_segment_is_called_again_after_the_slot_context_grows() {
+    let dir = TempDir::new("b2-4xx-ctx");
+    let root = dir.path().to_path_buf();
+    seed_sessions(&root, 1);
+    let rejected = r#"{"http_error": {"status": 400, "body": "too long"}}"#.to_owned();
+    let llm = chat(&[rejected]);
+    let ledgers = run_core(&root, NOW, &llm).await;
+    assert_eq!(llm.requests().len(), 1);
+    assert_eq!(ledgers.len(), 1);
+    assert_eq!(ledgers[0].1.status, "failed");
+    assert_eq!(ledgers[0].1.n_ctx, Some(8192));
+    // 同じ長さなら呼ばない。
+    let same = chat(&[out(&ok_output())]);
+    run_core(&root, NOW + MIN, &same).await;
+    assert!(same.requests().is_empty(), "the same slot context");
+    // 長くなったら呼び直し、`complete` の台帳で置き換える。
+    let grown = server("chat.gguf", 2, 16_384, true, &[out(&ok_output())]);
+    let ledgers = run_core(&root, NOW + 2 * MIN, &grown).await;
+    assert_eq!(grown.requests().len(), 1, "called again");
+    let complete: Vec<_> = ledgers
+        .iter()
+        .filter(|(_, l)| l.status == "complete")
+        .collect();
+    assert_eq!(complete.len(), 1, "{ledgers:?}");
+    assert_eq!(complete[0].1.n_ctx, Some(16_384));
 }
 
 /// 状態の行に知らせた残りの区切りの数 (`BackgroundPending` の `segments`)。ほかのイベントは `None`。

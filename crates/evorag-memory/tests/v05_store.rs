@@ -201,6 +201,7 @@ fn ledger_for(segment: Id, u1: Id, u2: Id, status: LedgerStatus) -> LedgerBody {
         // v0.6 の任意の項目。見本には無い。
         reasoning: None,
         extra_hash: None,
+        n_ctx: None,
         extra: Default::default(),
     }
 }
