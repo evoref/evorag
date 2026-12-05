@@ -3,11 +3,11 @@
 //! キーとコアのイベントを受けて状態を変え、コアへの命令 (`Action`) を返す。描画は `render`。
 
 use evorag_types::api::{
-    BackgroundState, Command, Event, FactGroupKey, FactStatus, FactSubject, FactTense, ForgetState,
-    ForgottenAspect, ForgottenUnit, MemoryFallback, MemoryState, ModelRoleInfo, OldRootState,
-    PrivateCause, PrivateScope, RecallState, Role, RoleStatus, SessionView, StyleItem, TurnStatus,
-    TurnView, UnitAspect, UnitDate, UnitDateBasis, UnitGroup, UnitHistory, UnitLayer, UnitList,
-    UnitOp, UnitRef, UnitRow, UnitRowRef, UnitsNote,
+    BackgroundState, Command, Event, ForgetState, ForgottenAspect, ForgottenUnit, MemoryFallback,
+    MemoryState, ModelRoleInfo, OldRootState, PrivateCause, PrivateScope, RecallState, Role,
+    RoleStatus, SessionView, StyleItem, TurnStatus, TurnView, UnitAspect, UnitDate, UnitDateBasis,
+    UnitGroup, UnitGroupKey, UnitHistory, UnitLayer, UnitList, UnitOp, UnitRef, UnitRow,
+    UnitRowRef, UnitStatus, UnitSubject, UnitTenseKind, UnitsNote,
 };
 use evorag_types::{Id, MessageKey};
 
@@ -229,10 +229,10 @@ fn row_directives(r: &UnitRow) -> &[Id] {
 
 /// `/memory history` で照会する (entity, 辞書の属性)。置き換えの履歴を持ちうる行だけ (辞書の属性の `world`。
 /// 自由記述の属性と出来事は置き換えないので履歴を持たない、04 §7.1)。
-fn history_group(r: &UnitRow) -> Option<FactGroupKey> {
+fn history_group(r: &UnitRow) -> Option<UnitGroupKey> {
     match r {
         UnitRow::Value { key, .. } if key.has_history() => match &key.aspect {
-            UnitAspect::Dict(a) => Some(FactGroupKey {
+            UnitAspect::Dict(a) => Some(UnitGroupKey {
                 subject: key.entity.clone(),
                 attribute: a.clone(),
             }),
@@ -409,10 +409,10 @@ impl App {
         }
     }
 
-    pub(crate) fn subject_label(&self, s: &FactSubject) -> String {
+    pub(crate) fn subject_label(&self, s: &UnitSubject) -> String {
         match s {
-            FactSubject::User => self.catalog.key(MessageKey::UiFactsSelf),
-            FactSubject::Named(n) => n.clone(),
+            UnitSubject::User => self.catalog.key(MessageKey::UiFactsSelf),
+            UnitSubject::Named(n) => n.clone(),
         }
     }
 
@@ -471,15 +471,15 @@ impl App {
             return marks;
         };
         match key.state {
-            Some(FactStatus::Contested) => {
+            Some(UnitStatus::Contested) => {
                 marks.push_str(&c.key(MessageKey::UiFactsMarkContested));
             }
-            Some(FactStatus::Superseded) => {
+            Some(UnitStatus::Superseded) => {
                 marks.push_str(&c.key(MessageKey::UiUnitsMarkSuperseded));
             }
-            Some(FactStatus::Live) | None => {}
+            Some(UnitStatus::Live) | None => {}
         }
-        if key.tense == FactTense::Planned {
+        if key.tense == UnitTenseKind::Planned {
             marks.push_str(&c.key(MessageKey::UiFactsMarkPlanned));
         }
         for cause in private.iter().flat_map(|p| p.causes.iter()) {
@@ -2886,15 +2886,15 @@ mod tests {
     };
 
     /// 辞書の属性の `world` の単位の参照 (単位の ID は値の鍵の文字から作る)。
-    fn ukey(aspect: &str, vk: char, state: FactStatus) -> UnitRef {
+    fn ukey(aspect: &str, vk: char, state: UnitStatus) -> UnitRef {
         UnitRef {
             unit: Id::from_bytes([u8::try_from(vk).unwrap(); 16]),
             layer: UnitLayer::World,
-            entity: FactSubject::User,
+            entity: UnitSubject::User,
             aspect: UnitAspect::Dict(aspect.into()),
             vk: vk.to_string().repeat(64),
             state: Some(state),
-            tense: FactTense::Current,
+            tense: UnitTenseKind::Current,
         }
     }
 
@@ -2902,7 +2902,7 @@ mod tests {
     fn free_key(aspect: &str, vk: char) -> UnitRef {
         UnitRef {
             aspect: UnitAspect::Free(aspect.into()),
-            ..ukey("unused", vk, FactStatus::Live)
+            ..ukey("unused", vk, UnitStatus::Live)
         }
     }
 
@@ -2912,13 +2912,13 @@ mod tests {
             layer: UnitLayer::Episode,
             aspect: UnitAspect::Free(aspect.into()),
             state: None,
-            ..ukey("unused", vk, FactStatus::Live)
+            ..ukey("unused", vk, UnitStatus::Live)
         }
     }
 
-    fn fgroup(attribute: &str) -> FactGroupKey {
-        FactGroupKey {
-            subject: FactSubject::User,
+    fn fgroup(attribute: &str) -> UnitGroupKey {
+        UnitGroupKey {
+            subject: UnitSubject::User,
             attribute: attribute.into(),
         }
     }
@@ -2935,7 +2935,7 @@ mod tests {
     fn group(attribute: &str, multi: bool, rows: Vec<UnitRow>, history: usize) -> UnitGroup {
         UnitGroup {
             layer: UnitLayer::World,
-            entity: FactSubject::User,
+            entity: UnitSubject::User,
             aspect: UnitAspect::Dict(attribute.into()),
             multi,
             rows,
@@ -3015,8 +3015,8 @@ mod tests {
                     "residence",
                     false,
                     vec![
-                        value_row(ukey("residence", 'a', FactStatus::Live), "大阪", None),
-                        value_row(ukey("residence", 'b', FactStatus::Contested), "東京", None),
+                        value_row(ukey("residence", 'a', UnitStatus::Live), "大阪", None),
+                        value_row(ukey("residence", 'b', UnitStatus::Contested), "東京", None),
                     ],
                     1,
                 ),
@@ -3024,9 +3024,9 @@ mod tests {
                     "dietary",
                     true,
                     vec![
-                        value_row(ukey("dietary", 'c', FactStatus::Live), "えび", Some(shared)),
+                        value_row(ukey("dietary", 'c', UnitStatus::Live), "えび", Some(shared)),
                         value_row(
-                            ukey("dietary", 'd', FactStatus::Live),
+                            ukey("dietary", 'd', UnitStatus::Live),
                             "かに",
                             Some(successor),
                         ),
@@ -3155,7 +3155,7 @@ mod tests {
             },
         });
         let mut next = sample_list();
-        next.groups[0].rows[0] = value_row(ukey("residence", 'e', FactStatus::Live), "京都", None);
+        next.groups[0].rows[0] = value_row(ukey("residence", 'e', UnitStatus::Live), "京都", None);
         a.on_event(Event::UnitsInfo { list: next });
         let body = panel(&a);
         assert!(
@@ -3185,7 +3185,7 @@ mod tests {
         list.old_root = OldRootState::Kept(old_root(OldRootStatus::Disposable));
         list.groups[4].rows[0] = value_row(
             UnitRef {
-                state: Some(FactStatus::Superseded),
+                state: Some(UnitStatus::Superseded),
                 ..free_key("通っているジム", 'g')
             },
             "駅前のジム",
@@ -3290,7 +3290,7 @@ mod tests {
         assert_eq!(
             a.on_key(Key::Enter { newline: false }),
             vec![Action::Command(Command::SetUnitPrivate {
-                target: ukey("residence", 'a', FactStatus::Live),
+                target: ukey("residence", 'a', UnitStatus::Live),
                 scope: PrivateScope::Successors,
             })]
         );
@@ -3323,7 +3323,7 @@ mod tests {
         assert_eq!(
             a.on_key(Key::Enter { newline: false }),
             vec![Action::Command(Command::SetUnitPrivate {
-                target: ukey("residence", 'b', FactStatus::Contested),
+                target: ukey("residence", 'b', UnitStatus::Contested),
                 scope: PrivateScope::ValueOnly,
             })]
         );
@@ -3336,7 +3336,7 @@ mod tests {
         assert!(a.notices.last().unwrap().contains("F13"));
         // 多値の属性では、兄弟の値が対象にならないことを書く。
         a.units.list.as_mut().unwrap().groups[1].rows[0] =
-            value_row(ukey("dietary", 'c', FactStatus::Live), "えび", None);
+            value_row(ukey("dietary", 'c', UnitStatus::Live), "えび", None);
         run(&mut a, "/private F3");
         let Mode::ConfirmPrivate {
             target,
@@ -3452,7 +3452,7 @@ mod tests {
         assert_eq!(
             a.on_key(Key::Enter { newline: false }),
             vec![Action::Command(Command::UnsetUnitPrivate {
-                target: UnitRowRef::Value(ukey("dietary", 'c', FactStatus::Live)),
+                target: UnitRowRef::Value(ukey("dietary", 'c', UnitStatus::Live)),
                 directives: vec![id(50)],
             })]
         );
@@ -3482,7 +3482,7 @@ mod tests {
         assert_eq!(
             run(&mut a, "/memory accept F2"),
             vec![Action::Command(Command::AcceptUnit {
-                target: ukey("residence", 'b', FactStatus::Contested),
+                target: ukey("residence", 'b', UnitStatus::Contested),
             })]
         );
         assert!(run(&mut a, "/memory accept F1").is_empty(), "not contested");
@@ -3505,7 +3505,7 @@ mod tests {
                 group: fgroup("pet"),
             })]
         );
-        let old = ukey("pet", 'f', FactStatus::Superseded);
+        let old = ukey("pet", 'f', UnitStatus::Superseded);
         a.on_event(Event::UnitHistoryInfo {
             history: UnitHistory {
                 group: fgroup("pet"),
@@ -3518,7 +3518,7 @@ mod tests {
                         private: false,
                     },
                     UnitHistoryRow {
-                        key: ukey("pet", 'h', FactStatus::Superseded),
+                        key: ukey("pet", 'h', UnitStatus::Superseded),
                         value: "三毛猫".into(),
                         superseded_at: None,
                         private: true,
@@ -3659,12 +3659,12 @@ mod tests {
             items: vec![
                 item(
                     target,
-                    Some(FactSubject::Named("妻".into())),
+                    Some(UnitSubject::Named("妻".into())),
                     Some(ForgottenAspect::Dict("hobby".into())),
                 ),
                 item(
                     ForgottenRef { directive: id(71) },
-                    Some(FactSubject::User),
+                    Some(UnitSubject::User),
                     Some(ForgottenAspect::Free),
                 ),
                 item(ForgottenRef { directive: id(72) }, None, None),
@@ -3721,7 +3721,7 @@ mod tests {
             }],
             forgotten: vec![label(target, "大阪")],
             history_values: 1,
-            affected: vec![label(ukey("dietary", 'd', FactStatus::Live), "かに")],
+            affected: vec![label(ukey("dietary", 'd', UnitStatus::Live), "かに")],
             unredacted_sources: Vec::new(),
             skipped_unreadable: 1,
             old_root: None,
@@ -3752,7 +3752,7 @@ mod tests {
         a.on_event(Event::UnitsInfo {
             list: sample_list(),
         });
-        let target = ukey("residence", 'a', FactStatus::Live);
+        let target = ukey("residence", 'a', UnitStatus::Live);
         let defaults = ForgetOptions::default();
         assert_eq!(
             run(&mut a, "/forget 1"),
@@ -3823,7 +3823,7 @@ mod tests {
         assert!(confirm(&a).preview.is_none(), "a stale preview is ignored");
         let mut p = forget_preview(target.clone(), kept, "h2");
         p.forgotten.push(label(
-            ukey("residence", 'z', FactStatus::Superseded),
+            ukey("residence", 'z', UnitStatus::Superseded),
             "大阪府",
         ));
         a.on_event(Event::UnitForgetPreviewInfo { preview: p });
@@ -3939,7 +3939,7 @@ mod tests {
         a.on_event(Event::UnitsInfo {
             list: sample_list(),
         });
-        let target = ukey("residence", 'a', FactStatus::Live);
+        let target = ukey("residence", 'a', UnitStatus::Live);
         run(&mut a, "/forget F1");
         a.on_event(Event::UnitForgetPreviewInfo {
             preview: forget_preview(target, ForgetOptions::default(), "h"),
@@ -3979,7 +3979,7 @@ mod tests {
         a.on_event(Event::UnitsInfo {
             list: sample_list(),
         });
-        let target = ukey("residence", 'b', FactStatus::Contested);
+        let target = ukey("residence", 'b', UnitStatus::Contested);
         run(&mut a, "/forget F2");
         let mut p = forget_preview(target, ForgetOptions::default(), "h");
         p.plan = Err(vec![
@@ -4132,7 +4132,7 @@ mod tests {
         });
         run(&mut a, "/forget F1");
         let mut p = forget_preview(
-            ukey("residence", 'a', FactStatus::Live),
+            ukey("residence", 'a', UnitStatus::Live),
             ForgetOptions::default(),
             "h1",
         );
@@ -4217,7 +4217,7 @@ mod tests {
 
         // /forget: 打った数を送った Enter の押しっぱなしは、忘れるを通らない。離せば受ける。
         let enter = Key::Enter { newline: false };
-        let target = ukey("residence", 'a', FactStatus::Live);
+        let target = ukey("residence", 'a', UnitStatus::Live);
         for released in [false, true] {
             let mut a = app();
             a.on_event(Event::UnitsInfo {
@@ -4469,7 +4469,7 @@ mod tests {
             list: sample_list(),
         });
         run(&mut a, "/forget F1");
-        let target = ukey("residence", 'a', FactStatus::Live);
+        let target = ukey("residence", 'a', UnitStatus::Live);
         let mut p = forget_preview(target, ForgetOptions::default(), "h1");
         let mut unchecked = old_root(OldRootStatus::Disposable);
         unchecked.seen = None;
@@ -4611,7 +4611,7 @@ mod tests {
             "{sent:?}"
         );
         let mut p = forget_preview(
-            ukey("residence", 'a', FactStatus::Live),
+            ukey("residence", 'a', UnitStatus::Live),
             ForgetOptions::default(),
             "h1",
         );
@@ -4636,7 +4636,7 @@ mod tests {
         let mut list = sample_list();
         list.old_root = OldRootState::Kept(old_root(OldRootStatus::Disposable));
         a.on_event(Event::UnitsInfo { list });
-        let target = ukey("residence", 'a', FactStatus::Live);
+        let target = ukey("residence", 'a', UnitStatus::Live);
         let defaults = ForgetOptions::default();
         assert_eq!(run(&mut a, "/forget F1").len(), 1);
         let mut p = forget_preview(target.clone(), defaults, "h1");
@@ -5376,13 +5376,13 @@ mod tests {
             multi: false,
             items: vec![
                 UnitHistoryRow {
-                    key: ukey("residence", 'e', FactStatus::Superseded),
+                    key: ukey("residence", 'e', UnitStatus::Superseded),
                     value: "Kyoto".into(),
                     superseded_at: Some(Timestamp::from_millis(0)),
                     private: true,
                 },
                 UnitHistoryRow {
-                    key: ukey("residence", 'f', FactStatus::Superseded),
+                    key: ukey("residence", 'f', UnitStatus::Superseded),
                     value: "Nara".into(),
                     superseded_at: None,
                     private: false,
@@ -5401,10 +5401,10 @@ mod tests {
         };
         let forgotten = a.forgotten_text(&[
             forgotten_item(
-                Some(FactSubject::Named("wife".into())),
+                Some(UnitSubject::Named("wife".into())),
                 Some(ForgottenAspect::Dict("hobby".into())),
             ),
-            forgotten_item(Some(FactSubject::User), Some(ForgottenAspect::Free)),
+            forgotten_item(Some(UnitSubject::User), Some(ForgottenAspect::Free)),
             forgotten_item(None, None),
         ]);
         assert!(!evorag_types::has_cjk(&forgotten), "{forgotten}");
@@ -5440,7 +5440,7 @@ mod tests {
         // 忘れるの確認: 数えている間・見本・選択と約束を開いたところ・伏せ字にできないとき・古い根。
         run(&mut a, "/forget 1");
         assert_english(&a, "forget (counting)");
-        let target = ukey("residence", 'a', FactStatus::Live);
+        let target = ukey("residence", 'a', UnitStatus::Live);
         let mut preview = UnitForgetPreview {
             target: target.clone(),
             options: ForgetOptions::default(),
@@ -5452,11 +5452,11 @@ mod tests {
             }],
             forgotten: vec![
                 label(target.clone(), "Osaka"),
-                label(ukey("residence", 'z', FactStatus::Superseded), "Osaka-fu"),
+                label(ukey("residence", 'z', UnitStatus::Superseded), "Osaka-fu"),
             ],
             history_values: 1,
             affected: vec![
-                label(ukey("dietary", 'd', FactStatus::Live), "crab"),
+                label(ukey("dietary", 'd', UnitStatus::Live), "crab"),
                 label(episode_key("trip", 'y'), "Nagoya"),
             ],
             unredacted_sources: vec![id(3)],

@@ -695,7 +695,6 @@ pub fn run(
     let clock = Arc::new(SystemClock);
     let models = match DataRootModels::open(
         data_root,
-        evorag_core::RootFormat::V05,
         env!("CARGO_PKG_VERSION"),
         clock.clone(),
         Arc::new(UuidV7Gen::new(clock)),

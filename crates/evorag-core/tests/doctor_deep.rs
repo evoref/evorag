@@ -10,7 +10,7 @@ use evorag_core::deep::{
     LinkFaults, LookupFaults, RootCopy, SelectionBasis, Sourceless, derive_check, forget_scan,
     integrity_check,
 };
-use evorag_core::{Core, CoreConfig, MemoryConfig, PromptLanguage, RootFormat};
+use evorag_core::{Core, CoreConfig, MemoryConfig, PromptLanguage};
 use evorag_llm::Generation;
 use evorag_llm::replay::ReplayClient;
 use evorag_memory::{
@@ -236,7 +236,6 @@ fn config(root: &Path, at: i64) -> CoreConfig {
     );
     CoreConfig {
         data_root: root.to_path_buf(),
-        root_format: RootFormat::V05,
         config_file: None,
         evorag_version: "0.5.0".into(),
         prompt_language: PromptLanguage::Ja,
@@ -431,7 +430,6 @@ async fn the_derive_check_finds_changed_and_missing_units_without_writing() {
     // (e) `evorag rebuild` は導出の指紋を消す (次の起動で全件を導き直す。照合の案内の「単位が違う」の直し方)。
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(NOW + 4 * MIN)));
     evorag_core::rebuild::run(evorag_core::rebuild::RebuildOptions {
-        root_format: evorag_core::RootFormat::V05,
         data_root: root.clone(),
         evorag_version: "0.5.0".into(),
         config_file: None,
@@ -1135,7 +1133,6 @@ async fn the_plain_doctor_counts_ledgers_stages_and_remaining_segments() {
         let clock = Arc::new(ManualClock::new(Timestamp::from_millis(NOW + MIN)));
         let redo = LedgerRedo::open(LedgersOptions {
             data_root: root.clone(),
-            root_format: RootFormat::V05,
             evorag_version: "0.5.0".into(),
             config_file: None,
             memory_configured: false,

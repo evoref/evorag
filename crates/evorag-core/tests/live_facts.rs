@@ -872,11 +872,11 @@ async fn live_facts_appear_without_a_thinking_off_setting() {
 #[test]
 fn v05_fact_lines_take_dictionary_world_units_in_the_v04_form() {
     use evorag_types::api::{
-        FactGroupKey, FactStatus, FactSubject, FactTense, OldRootState, UnitAspect, UnitGroup,
-        UnitLayer, UnitList, UnitRef, UnitRow, UnitsNote,
+        OldRootState, UnitAspect, UnitGroup, UnitGroupKey, UnitLayer, UnitList, UnitRef, UnitRow,
+        UnitStatus, UnitSubject, UnitTenseKind, UnitsNote,
     };
     let value =
-        |layer, entity: &FactSubject, aspect: &UnitAspect, v: &str, state, tense| UnitRow::Value {
+        |layer, entity: &UnitSubject, aspect: &UnitAspect, v: &str, state, tense| UnitRow::Value {
             key: UnitRef {
                 unit: evorag_types::Id::from_bytes([1; 16]),
                 layer,
@@ -890,7 +890,7 @@ fn v05_fact_lines_take_dictionary_world_units_in_the_v04_form() {
             when: None,
             private: None,
         };
-    let group = |layer, entity: &FactSubject, aspect: &UnitAspect, rows| UnitGroup {
+    let group = |layer, entity: &UnitSubject, aspect: &UnitAspect, rows| UnitGroup {
         layer,
         entity: entity.clone(),
         aspect: aspect.clone(),
@@ -899,14 +899,14 @@ fn v05_fact_lines_take_dictionary_world_units_in_the_v04_form() {
         history: 1,
         private_history: Vec::new(),
     };
-    let me = FactSubject::User;
-    let sister = FactSubject::Named("妹".into());
+    let me = UnitSubject::User;
+    let sister = UnitSubject::Named("妹".into());
     let residence = UnitAspect::Dict("residence".into());
     let occupation = UnitAspect::Dict("occupation".into());
     let free = UnitAspect::Free("好きな季節".into());
     let event = UnitAspect::Dict("event".into());
-    let key = |attribute: &str| FactGroupKey {
-        subject: FactSubject::User,
+    let key = |attribute: &str| UnitGroupKey {
+        subject: UnitSubject::User,
         attribute: attribute.into(),
     };
     let list = UnitList {
@@ -921,16 +921,16 @@ fn v05_fact_lines_take_dictionary_world_units_in_the_v04_form() {
                         &me,
                         &residence,
                         "福岡",
-                        Some(FactStatus::Live),
-                        FactTense::Current,
+                        Some(UnitStatus::Live),
+                        UnitTenseKind::Current,
                     ),
                     value(
                         UnitLayer::World,
                         &me,
                         &residence,
                         "札幌",
-                        Some(FactStatus::Contested),
-                        FactTense::Planned,
+                        Some(UnitStatus::Contested),
+                        UnitTenseKind::Planned,
                     ),
                 ],
             ),
@@ -943,8 +943,8 @@ fn v05_fact_lines_take_dictionary_world_units_in_the_v04_form() {
                     &sister,
                     &occupation,
                     "看護師",
-                    Some(FactStatus::Live),
-                    FactTense::Past,
+                    Some(UnitStatus::Live),
+                    UnitTenseKind::Past,
                 )],
             ),
             group(
@@ -974,8 +974,8 @@ fn v05_fact_lines_take_dictionary_world_units_in_the_v04_form() {
                     &me,
                     &free,
                     "秋",
-                    Some(FactStatus::Live),
-                    FactTense::Current,
+                    Some(UnitStatus::Live),
+                    UnitTenseKind::Current,
                 )],
             ),
             group(
@@ -988,7 +988,7 @@ fn v05_fact_lines_take_dictionary_world_units_in_the_v04_form() {
                     &event,
                     "金沢へ一人旅",
                     None,
-                    FactTense::Planned,
+                    UnitTenseKind::Planned,
                 )],
             ),
         ],

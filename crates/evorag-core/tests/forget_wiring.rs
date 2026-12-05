@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use evorag_core::export_checks::ExportFilter;
 use evorag_core::rebind::DataRootModels;
-use evorag_core::{Core, CoreConfig, MemoryConfig, PromptLanguage, RootFormat, StartReport};
+use evorag_core::{Core, CoreConfig, MemoryConfig, PromptLanguage, StartReport};
 use evorag_llm::Generation;
 use evorag_llm::replay::ReplayClient;
 use evorag_memory::{
@@ -67,7 +67,6 @@ fn prepare(root: &Path) {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(T0 - 10_000_000)));
     let m = DataRootModels::open(
         root,
-        evorag_core::RootFormat::V05,
         "0.0.6",
         clock.clone(),
         Arc::new(UuidV7Gen::with_seed(clock, 3)),
@@ -86,7 +85,6 @@ fn prepare(root: &Path) {
 
 fn config(root: &Path, seed: u64, clock: Arc<ManualClock>) -> CoreConfig {
     CoreConfig {
-        root_format: evorag_core::RootFormat::V05,
         data_root: root.to_path_buf(),
         config_file: None,
         evorag_version: "0.0.6".into(),
@@ -391,7 +389,6 @@ fn v05_config(root: &Path, at: i64, embed: Option<&ReplayClient>) -> CoreConfig 
     );
     CoreConfig {
         data_root: root.to_path_buf(),
-        root_format: RootFormat::V05,
         config_file: None,
         evorag_version: "0.5.0".into(),
         prompt_language: PromptLanguage::Ja,

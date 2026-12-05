@@ -47,7 +47,6 @@ mod reply_thinking;
 mod roles;
 mod root_format;
 pub mod root_report;
-pub use root_format::RootFormat;
 mod views;
 
 use std::path::PathBuf;
@@ -73,9 +72,6 @@ pub use recall::{RecallTuning, set_tuning};
 /// コアの設定。
 pub struct CoreConfig {
     pub data_root: PathBuf,
-    /// 開く (無ければ作る) データ根の形式 (03 §12.4)。製品は [`RootFormat::V05`]。v0.4 の根は
-    /// [`StartError::Store`] の [`OpenError::NeedsImport`] で断る (何も書かない)。
-    pub root_format: RootFormat,
     /// `config.toml` (移行の前の退避に含める、03 §7.2)。
     pub config_file: Option<PathBuf>,
     pub evorag_version: String,
@@ -572,7 +568,7 @@ impl Core {
             ids: cfg.ids.clone(),
             config_file: cfg.config_file.clone(),
         };
-        let (store, mut open_report) = cfg.root_format.open(opts, lock)?;
+        let (store, mut open_report) = root_format::open(opts, lock)?;
         if let Some(r) = store.read_only() {
             return Err(StartError::ReadOnly(format!("{r:?}")));
         }

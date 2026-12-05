@@ -720,8 +720,8 @@ fn a_row_reference_finds_only_the_same_state_and_history_is_newest_first() {
     a.body.state_at = Some(100);
     let mut b = unit(3, "residence", "霧ヶ丘", UnitState::Superseded, &[30]);
     b.body.state_at = Some(200);
-    let group = evorag_types::api::FactGroupKey {
-        subject: evorag_types::api::FactSubject::User,
+    let group = evorag_types::api::UnitGroupKey {
+        subject: evorag_types::api::UnitSubject::User,
         attribute: "residence".into(),
     };
     let hist = unit_history(&[a, b, live], &set_of(Vec::new()), &KEY, &group);

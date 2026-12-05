@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use evorag_core::rebind::DataRootModels;
-use evorag_core::{Core, CoreConfig, PromptLanguage, RootFormat};
+use evorag_core::{Core, CoreConfig, PromptLanguage};
 use evorag_llm::Generation;
 use evorag_llm::replay::ReplayClient;
 use evorag_memory::{
@@ -57,7 +57,6 @@ fn prepare(root: &Path, structured_ok: bool) {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_640_000_000)));
     let m = DataRootModels::open(
         root,
-        RootFormat::V05,
         "0.0.6",
         clock.clone(),
         Arc::new(UuidV7Gen::with_seed(clock, 3)),
@@ -78,7 +77,6 @@ fn prepare(root: &Path, structured_ok: bool) {
 
 fn config(root: &Path, clock: Arc<ManualClock>) -> CoreConfig {
     CoreConfig {
-        root_format: RootFormat::V05,
         data_root: root.to_path_buf(),
         config_file: None,
         evorag_version: "0.0.6".into(),

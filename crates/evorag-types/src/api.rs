@@ -57,7 +57,7 @@ pub enum Command {
     /// 単位の一覧を照会する (v0.5 の根の `/memory`、04 §7.1)。答えは [`Event::UnitsInfo`]。
     ShowUnits,
     /// (entity, 辞書の属性) の置き換えの履歴を照会する (`/memory history`)。答えは [`Event::UnitHistoryInfo`]。
-    ShowUnitHistory { group: FactGroupKey },
+    ShowUnitHistory { group: UnitGroupKey },
     /// 忘れた単位の一覧を照会する (`/memory forgotten`)。答えは [`Event::ForgottenUnitsInfo`]。
     ShowForgottenUnits,
     /// 値の行を private にする (`/private`、04 §7.5)。画面が確認した後に送る。
@@ -272,18 +272,18 @@ pub struct ForgetState {
     pub key_missing: bool,
 }
 
-/// 事実の主語 (04 §5.1)。
+/// 単位の主語 (04 §5.1)。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum FactSubject {
+pub enum UnitSubject {
     /// 利用者本人 (`self`)。
     User,
     /// 発話にある呼び名 (正規化 v1 の後)。
     Named(String),
 }
 
-/// 事実の時制 (04 §5.1)。
+/// 単位の時制 (04 §5.1)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FactTense {
+pub enum UnitTenseKind {
     Current,
     Past,
     Planned,
@@ -291,7 +291,7 @@ pub enum FactTense {
 
 /// 一覧に示した行の状態の種類 (04 §7.1 の行の参照)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FactStatus {
+pub enum UnitStatus {
     Live,
     Contested,
     Superseded,
@@ -299,8 +299,8 @@ pub enum FactStatus {
 
 /// (主語, 属性) の参照 (今の値が消えた属性・後継まで効く private の指示だけが残る属性の行、履歴の照会)。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct FactGroupKey {
-    pub subject: FactSubject,
+pub struct UnitGroupKey {
+    pub subject: UnitSubject,
     pub attribute: String,
 }
 
@@ -348,8 +348,8 @@ pub struct PrivateHistoryValue {
 
 // ---- 単位への統治の操作 (04 §7、07 §3。08 §2.6 の M5.4) ----
 //
-// v0.4 の事実の型 (`Fact*`) の一覧・操作の型は、旧エンジンと一緒に外した (M5.5)。値の型 (`FactSubject`・
-// `FactStatus`・`FactTense`・`FactGroupKey`・`PrivateInfo` など) は、単位の型が名前のまま使い回す。
+// v0.4 の事実の型 (`Fact*`) の一覧・操作の型は、旧エンジンと一緒に外した (M5.5)。値の型 (`UnitSubject`・
+// `UnitStatus`・`UnitTenseKind`・`UnitGroupKey`・`PrivateInfo` など) は、単位の型が名前のまま使い回す。
 
 /// 単位の層 (04 §5.1)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -376,13 +376,13 @@ pub enum UnitAspect {
 pub struct UnitRef {
     pub unit: Id,
     pub layer: UnitLayer,
-    pub entity: FactSubject,
+    pub entity: UnitSubject,
     pub aspect: UnitAspect,
     /// 値の鍵 (64 桁の小文字の 16 進)。
     pub vk: String,
     /// 状態の種類 (出来事は `None`)。
-    pub state: Option<FactStatus>,
-    pub tense: FactTense,
+    pub state: Option<UnitStatus>,
+    pub tense: UnitTenseKind,
 }
 
 impl UnitRef {
@@ -392,13 +392,13 @@ impl UnitRef {
     pub fn forgettable(&self) -> bool {
         !(self.layer == UnitLayer::World
             && matches!(self.aspect, UnitAspect::Dict(_))
-            && self.state == Some(FactStatus::Superseded))
+            && self.state == Some(UnitStatus::Superseded))
     }
 
     /// `/memory accept` を当てられるか (`Contested` の値だけ)。
     #[must_use]
     pub fn acceptable(&self) -> bool {
-        self.state == Some(FactStatus::Contested)
+        self.state == Some(UnitStatus::Contested)
     }
 
     /// 選べる private の効く範囲 (04 §7.5: 「後継まで」は辞書の属性の `world` だけ)。
@@ -450,10 +450,10 @@ pub enum UnitRow {
         private: Option<PrivateInfo>,
     },
     /// 今の値が消えた属性 (04 §7.4)。履歴に届く。
-    Vacant { group: FactGroupKey },
+    Vacant { group: UnitGroupKey },
     /// 値が 1 つも無く、後継まで効く private の指示だけが残る属性。
     RuleOnly {
-        group: FactGroupKey,
+        group: UnitGroupKey,
         directives: Vec<Id>,
     },
 }
@@ -462,14 +462,14 @@ pub enum UnitRow {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum UnitRowRef {
     Value(UnitRef),
-    RuleOnly(FactGroupKey),
+    RuleOnly(UnitGroupKey),
 }
 
 /// (層, entity, 属性) ごとの行。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnitGroup {
     pub layer: UnitLayer,
-    pub entity: FactSubject,
+    pub entity: UnitSubject,
     pub aspect: UnitAspect,
     /// 辞書の属性が多値か (自由記述の属性と出来事は偽)。
     pub multi: bool,
@@ -639,7 +639,7 @@ pub struct UnitHistoryRow {
 /// (entity, 辞書の属性) の置き換えの履歴 (新しい順)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnitHistory {
-    pub group: FactGroupKey,
+    pub group: UnitGroupKey,
     pub multi: bool,
     pub items: Vec<UnitHistoryRow>,
 }
@@ -656,7 +656,7 @@ pub enum ForgottenAspect {
 pub struct ForgottenUnit {
     pub target: ForgottenRef,
     /// 指示の entity (無い指示は `None`)。
-    pub entity: Option<FactSubject>,
+    pub entity: Option<UnitSubject>,
     pub aspect: Option<ForgottenAspect>,
     /// 忘れた日時。
     pub at: Timestamp,
@@ -1172,15 +1172,15 @@ pub enum Event {
 mod unit_ref_tests {
     use super::*;
 
-    fn unit_ref(layer: UnitLayer, aspect: UnitAspect, state: Option<FactStatus>) -> UnitRef {
+    fn unit_ref(layer: UnitLayer, aspect: UnitAspect, state: Option<UnitStatus>) -> UnitRef {
         UnitRef {
             unit: Id::from_bytes([1; 16]),
             layer,
-            entity: FactSubject::User,
+            entity: UnitSubject::User,
             aspect,
             vk: "ab".repeat(32),
             state,
-            tense: FactTense::Current,
+            tense: UnitTenseKind::Current,
         }
     }
 
@@ -1190,15 +1190,15 @@ mod unit_ref_tests {
     fn row_capabilities_follow_the_layer_and_the_aspect() {
         let dict = || UnitAspect::Dict("residence".into());
         let free = || UnitAspect::Free("通っているジム".into());
-        let live = unit_ref(UnitLayer::World, dict(), Some(FactStatus::Live));
+        let live = unit_ref(UnitLayer::World, dict(), Some(UnitStatus::Live));
         assert!(live.forgettable() && !live.acceptable() && live.has_history());
         assert_eq!(
             live.private_scopes(),
             [PrivateScope::Successors, PrivateScope::ValueOnly]
         );
-        assert!(unit_ref(UnitLayer::World, dict(), Some(FactStatus::Contested)).acceptable());
-        assert!(!unit_ref(UnitLayer::World, dict(), Some(FactStatus::Superseded)).forgettable());
-        let ended_free = unit_ref(UnitLayer::World, free(), Some(FactStatus::Superseded));
+        assert!(unit_ref(UnitLayer::World, dict(), Some(UnitStatus::Contested)).acceptable());
+        assert!(!unit_ref(UnitLayer::World, dict(), Some(UnitStatus::Superseded)).forgettable());
+        let ended_free = unit_ref(UnitLayer::World, free(), Some(UnitStatus::Superseded));
         assert!(
             ended_free.forgettable(),
             "a free unit is a value row even when ended"

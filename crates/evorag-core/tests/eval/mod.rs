@@ -2,7 +2,7 @@
 //! 持ち越し、事実の一覧と単位の読み出し、決定論の判定。`live_facts.rs`・`live_ttft.rs`・`live_background.rs`・
 //! `longmemeval.rs` が使う。
 //!
-//! データ根は v0.5 の根 ([`ROOT_FORMAT`]) で作る (09 §5.3: v0.5 は書き込みの経路を変えた版なので、取り込みから
+//! データ根は v0.5 の根 (`ROOT_FORMAT_NAME`) で作る (09 §5.3: v0.5 は書き込みの経路を変えた版なので、取り込みから
 //! やり直す)。起点 (v0.4.0 のエンジン) は、コミット `03ad9ac` の別の作業ツリーで流す (08 §2.6 の「M5.5 の PR の
 //! 単位と順」の 4)。部品は、新しい根を作って書き込みの入口で書く ([`write_sessions`]) → 落ち着くまで待つ
 //! ([`settle`]) → 読む ([`facts`]・[`units`]) に分けてあり、ほかの計測 (BM-108 など) も使える。
@@ -17,21 +17,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use evorag_core::rebind::DataRootModels;
-use evorag_core::{Core, CoreConfig, PromptLanguage, RootFormat};
+use evorag_core::{Core, CoreConfig, PromptLanguage};
 use evorag_llm::{Endpoint, Generation, HttpClient, LlmClient, RequestExtra, RetryPolicy};
 use evorag_memory::{
     AssistantTurn, ModelProbeBody, ThresholdBody, TurnObs, TurnState, UnitBody, Writes,
 };
 use evorag_store::{OpenOptions, Read, Store, WriteRequest, Writer};
 use evorag_types::api::{
-    Command, Event, FactStatus, FactSubject, TurnView, UnitAspect, UnitLayer, UnitList, UnitRow,
+    Command, Event, TurnView, UnitAspect, UnitLayer, UnitList, UnitRow, UnitStatus, UnitSubject,
 };
 use evorag_types::{Clock, Id, ManualClock, SystemClock, Timestamp, UuidV7Gen};
 use tokio::sync::mpsc::UnboundedReceiver;
 use unicode_normalization::UnicodeNormalization;
 
 /// 評価のデータ根の形式 (v0.5 の根)。
-pub const ROOT_FORMAT: RootFormat = RootFormat::V05;
 /// 結果に書く、データ根の形式の名前。
 pub const ROOT_FORMAT_NAME: &str = "0.5";
 
@@ -147,7 +146,6 @@ pub fn config(
         None => (None, None),
     };
     CoreConfig {
-        root_format: ROOT_FORMAT,
         data_root: root.to_path_buf(),
         config_file: None,
         evorag_version: env!("CARGO_PKG_VERSION").into(),
@@ -331,23 +329,12 @@ impl Checks {
     ///
     /// データ根を開けない・書けないとき。
     pub fn seed(&self, root: &Path) {
-        self.seed_as(root, ROOT_FORMAT);
-    }
-
-    /// [`Self::seed`] と同じに書く。データ根を `format` の形式で開く (BM-108 は、比較の台の v0.4 の形式の根にも
-    /// 書く)。
-    ///
-    /// # Panics
-    ///
-    /// データ根を開けない・書けないとき。
-    pub fn seed_as(&self, root: &Path, format: RootFormat) {
         if self.probes.is_empty() && self.threshold.is_none() {
             return;
         }
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let m = DataRootModels::open(
             root,
-            format,
             env!("CARGO_PKG_VERSION"),
             clock.clone(),
             Arc::new(UuidV7Gen::new(clock)),
@@ -540,13 +527,13 @@ pub fn fact_lines(list: &UnitList) -> Vec<String> {
             continue;
         }
         let entity = match &g.entity {
-            FactSubject::User => "self",
-            FactSubject::Named(n) => n.as_str(),
+            UnitSubject::User => "self",
+            UnitSubject::Named(n) => n.as_str(),
         };
         for row in &g.rows {
             match row {
                 UnitRow::Value { key, value, .. } => {
-                    let state = key.state.unwrap_or(FactStatus::Live);
+                    let state = key.state.unwrap_or(UnitStatus::Live);
                     out.push(format!(
                         "{entity}/{attribute}={value} ({state:?}, {:?})",
                         key.tense

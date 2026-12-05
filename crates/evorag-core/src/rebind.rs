@@ -50,16 +50,15 @@ pub struct DataRootModels {
 }
 
 impl DataRootModels {
-    /// データ根を `root_format` の形式で開く (製品は [`crate::RootFormat::V05`])。TUI が動いていれば、ロックが取れずに
+    /// データ根を v0.5 の形式で開く。TUI が動いていれば、ロックが取れずに
     /// `OpenError::Lock` になる。v0.5 の形式で v0.4 の根を開こうとすると `OpenError::NeedsImport` (何も書かない)。
     pub fn open(
         data_root: &Path,
-        root_format: crate::RootFormat,
         evorag_version: &str,
         clock: Arc<dyn Clock>,
         ids: Arc<dyn IdGen>,
     ) -> Result<Self, OpenError> {
-        let (store, _) = root_format.open(
+        let (store, _) = crate::root_format::open(
             OpenOptions {
                 data_root: data_root.to_path_buf(),
                 evorag_version: evorag_version.to_owned(),

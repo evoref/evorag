@@ -85,7 +85,6 @@ fn config(
 ) -> CoreConfig {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_650_000_000)));
     CoreConfig {
-        root_format: evorag_core::RootFormat::V05,
         data_root: root.to_path_buf(),
         config_file: None,
         evorag_version: "0.0.6".into(),
@@ -268,7 +267,6 @@ async fn switching_the_embedding_model_rebuilds_and_keeps_one_previous_generatio
         let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_660_000_000)));
         let m = DataRootModels::open(
             dir.path(),
-            evorag_core::RootFormat::V05,
             "0.0.6",
             clock.clone(),
             Arc::new(UuidV7Gen::with_seed(clock, seed)),
@@ -410,7 +408,6 @@ async fn deleting_a_session_also_cleans_the_previous_generation() {
         let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_660_000_000)));
         let m = DataRootModels::open(
             dir.path(),
-            evorag_core::RootFormat::V05,
             "0.0.6",
             clock.clone(),
             Arc::new(UuidV7Gen::with_seed(clock, 3)),
@@ -513,7 +510,6 @@ async fn two_generations(root: &Path) -> evorag_types::Id {
         let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_660_000_000)));
         let m = DataRootModels::open(
             root,
-            evorag_core::RootFormat::V05,
             "0.0.6",
             clock.clone(),
             Arc::new(UuidV7Gen::with_seed(clock, 3)),

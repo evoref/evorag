@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use evorag_core::{Core, CoreConfig, MemoryConfig, PromptLanguage, RootFormat};
+use evorag_core::{Core, CoreConfig, MemoryConfig, PromptLanguage};
 use evorag_llm::replay::ReplayClient;
 use evorag_llm::{ChatRequest, Generation};
 use evorag_memory::{
@@ -236,7 +236,6 @@ fn config(root: &Path, at: i64) -> CoreConfig {
     );
     CoreConfig {
         data_root: root.to_path_buf(),
-        root_format: RootFormat::V05,
         config_file: None,
         evorag_version: "0.5.0".into(),
         prompt_language: PromptLanguage::Ja,

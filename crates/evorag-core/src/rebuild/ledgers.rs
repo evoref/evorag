@@ -28,9 +28,6 @@ const TYPICAL_INPUT_TOKENS: u64 = 2_000;
 /// `evorag rebuild --ledgers` の設定。
 pub struct LedgersOptions {
     pub data_root: PathBuf,
-    /// 開くデータ根の形式 (製品は [`crate::RootFormat::V05`]。v0.4 の根は [`evorag_store::OpenError::NeedsImport`] で
-    /// 断る)。
-    pub root_format: crate::RootFormat,
     pub evorag_version: String,
     /// 退避に含める `config.toml`。
     pub config_file: Option<PathBuf>,
@@ -66,7 +63,7 @@ impl LedgerRedo {
     /// # Errors
     /// データ根を開けない・読むだけで開いた・区切りを読めないとき。
     pub fn open(o: LedgersOptions) -> Result<Self, RebuildError> {
-        let (store, _) = o.root_format.open(
+        let (store, _) = crate::root_format::open(
             OpenOptions {
                 data_root: o.data_root.clone(),
                 evorag_version: o.evorag_version.clone(),

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use evorag_core::probe::{self, Thinking};
-use evorag_core::{Core, CoreConfig, MemoryConfig, PromptLanguage, RootFormat};
+use evorag_core::{Core, CoreConfig, MemoryConfig, PromptLanguage};
 use evorag_llm::replay::ReplayClient;
 use evorag_llm::{ChatRequest, Generation, RequestExtra};
 use evorag_memory::{
@@ -462,7 +462,6 @@ fn config(root: &Path, at: i64, budget: u32, sleep: evorag_core::SleepConfig) ->
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
     CoreConfig {
         data_root: root.to_path_buf(),
-        root_format: RootFormat::V05,
         config_file: None,
         evorag_version: "0.5.0".into(),
         prompt_language: PromptLanguage::Ja,
