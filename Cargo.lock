@@ -677,6 +677,8 @@ version = "0.5.0"
 dependencies = [
  "evorag-memory",
  "evorag-types",
+ "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]
@@ -3276,13 +3278,20 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 name = "xtask"
 version = "0.5.0"
 dependencies = [
+ "evorag-core",
+ "evorag-learn",
+ "evorag-llm",
+ "evorag-memory",
+ "evorag-retrieval",
  "evorag-store",
  "evorag-types",
  "evorag-update",
  "flate2",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tar",
+ "tokio",
  "toml",
  "unicode-normalization",
  "zip",

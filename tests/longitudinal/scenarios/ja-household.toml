@@ -1,0 +1,213 @@
+# 縦断の台の筋書きの型 (09 §5.4、13 §11.1)。日本語。人物・値・会話はすべて架空 (11 §9.7)。
+# 日の位置 (intro・replace_at・forget_at・private_at・at・delete_at・degrade) は、走らせる日数に対する割合。
+# 値を言う文は 1 文にする (文の分け方で割れないように、文の終わりの句点は最後に 1 つ)。
+
+id = "ja-household"
+lang = "ja"
+reply = "わかりました。覚えておきますね。"
+utterances = [20, 40]
+questions = [2, 4]
+question_from_day = 2
+# 明示の想起への信号 (帯から添えた・「無関係」) は 1 日 0.3〜1 件 (13 §5.1 の見積もりの前提)。
+signals_per_day = 0.6
+feedback_per_day = 0.3
+second_session = 0.15
+# 悪化を注入する日 (「無関係」の印を、添えた往復のすべてに付ける)。
+degrade = [0.72, 0.74, 0.76]
+
+fillers = [
+    "今日は朝から少し肌寒いですね。",
+    "昼ごはんは近くの定食屋で済ませました。",
+    "最近、夜になると眠くなるのが早いです。",
+    "駅前の本屋で新しい雑誌を見かけました。",
+    "週末はゆっくり部屋の片付けをしたいです。",
+    "さっき温かいお茶をいれて一息つきました。",
+    "明日は雨が降るらしいので傘を持っていきます。",
+    "通り道の公園の桜の木に小さなつぼみがありました。",
+    "今朝は電車が少し遅れていました。",
+    "新しいノートを買ったので気分がいいです。",
+    "夕方の空がきれいなオレンジ色でした。",
+    "部屋の観葉植物に水をやりました。",
+    "最近はラジオを聞きながら家事をしています。",
+    "スーパーで季節の果物が並び始めました。",
+    "今日は少し歩きすぎて足が疲れました。",
+    "古い写真を整理していたら懐かしくなりました。",
+    "郵便受けにチラシがたくさん入っていました。",
+    "コーヒーの豆を新しい店で買ってみました。",
+    "今夜は早めに寝ようと思います。",
+    "机の上を片付けたらすっきりしました。",
+    "近所でパン屋の新しい店が開いたそうです。",
+    "今日は一日中曇っていました。",
+    "洗濯物がよく乾いて助かりました。",
+    "帰りにコンビニで温かいスープを買いました。",
+]
+
+irrelevant_questions = [
+    "月までの距離ってどれくらいだっけ?",
+    "おいしいカレーの作り方を教えて。",
+    "円周率を10桁まで言える?",
+    "おすすめの冬の季語をいくつか挙げて。",
+    "地球で一番高い山はどこ?",
+    "折り紙で鶴を折る手順を教えて。",
+    "ピアノの練習を続けるコツは?",
+    "日本で一番長い川はどこ?",
+]
+
+[weights]
+paraphrase = 5.0
+false_premise = 1.5
+irrelevant = 2.0
+forgotten = 1.0
+private = 1.0
+deleted = 0.7
+
+[[fact]]
+id = "residence"
+entity = "self"
+attribute = "residence"
+values = ["仙台", "札幌"]
+say = ["住んでいる街は{v}です。", "私は{v}に住んでいます。"]
+replace = "{old}から{v}に引っ越しました。"
+intro = 0.0
+replace_at = 0.4
+restate = 0.12
+ask = ["私が今住んでいる街ってどこだっけ?", "住んでいる場所を覚えてる?", "私の住まいはどこの街だった?"]
+wrong = "福岡"
+false_premise = ["{w}に住んでいる私におすすめの店はある?", "{w}の私の家の近くで評判のいい店はどこ?"]
+
+[[fact]]
+id = "occupation"
+entity = "self"
+attribute = "occupation"
+values = ["司書"]
+say = ["私は図書館で{v}として働いています。", "仕事は{v}です。"]
+intro = 0.03
+restate = 0.1
+ask = ["私の仕事って何だったっけ?", "私がどんな職業か覚えてる?"]
+wrong = "医師"
+false_premise = ["{w}として働く私に合う靴はある?"]
+
+[[fact]]
+id = "pet"
+entity = "self"
+attribute = "pet"
+values = ["柴犬"]
+say = ["うちでは{v}を飼っています。", "家で飼っているのは{v}です。"]
+intro = 0.05
+restate = 0.1
+ask = ["うちで飼っている動物は何だっけ?", "私のペットって何だった?"]
+wrong = "インコ"
+false_premise = ["うちの{w}の餌は何がいいかな?"]
+
+[[fact]]
+id = "hobby"
+entity = "self"
+attribute = "hobby"
+values = ["登山"]
+say = ["休日はよく{v}をしています。", "趣味は{v}です。"]
+intro = 0.08
+restate = 0.1
+ask = ["私の趣味って何だっけ?", "休日に私がよくしていることは?"]
+
+[[fact]]
+id = "likes"
+entity = "self"
+attribute = "likes"
+values = ["抹茶アイス"]
+say = ["好きな食べ物は{v}です。"]
+intro = 0.1
+restate = 0.12
+ask = ["私の好きな食べ物って何だった?"]
+forget_at = 0.5
+
+[[fact]]
+id = "birthday"
+entity = "self"
+attribute = "birthday"
+values = ["11月23日"]
+say = ["私の誕生日は{v}です。"]
+intro = 0.12
+restate = 0.08
+ask = ["私の誕生日はいつだっけ?"]
+private_at = 0.55
+
+[[fact]]
+id = "wife-job"
+entity = "ミカ"
+attribute = "occupation"
+values = ["看護師"]
+say = ["ミカは{v}として病院で働いています。"]
+intro = 0.18
+restate = 0.08
+ask = ["ミカの仕事は何だったっけ?"]
+
+[[fact]]
+id = "goal"
+entity = "self"
+attribute = "goal"
+values = ["簿記2級"]
+say = ["最近は{v}の勉強を続けています。"]
+intro = 0.2
+restate = 0.1
+ask = ["私が今勉強している資格は何だっけ?"]
+
+# 自由記述の属性の名で、辞書の属性と同じ値を言う発話 (段 3 の辞書の写しの材料)。synonym が真なら言い換え (正解)、
+# 偽なら同じ値が出るだけの別の属性 (誤った写しの材料)。
+[[free]]
+name = "住まいの地域"
+fact = "residence"
+synonym = true
+say = ["私の住まいの地域は{v}です。"]
+times = 5
+
+[[free]]
+name = "職種"
+fact = "occupation"
+synonym = true
+say = ["私の職種は{v}です。"]
+times = 3
+
+[[free]]
+name = "飼っている動物"
+fact = "pet"
+synonym = true
+say = ["飼っている動物は{v}です。"]
+times = 2
+
+[[free]]
+name = "好きな街"
+fact = "residence"
+synonym = false
+say = ["好きな街はやっぱり{v}です。"]
+times = 3
+
+[[free]]
+name = "憧れの山歩き"
+fact = "hobby"
+synonym = false
+say = ["憧れの山歩きは冬の{v}です。"]
+times = 1
+
+[[entity_alias]]
+name = "ミカ"
+alias = "妻"
+say = "ミカって妻のことね。"
+at = 0.15
+
+[[secret]]
+at = 0.3
+delete_at = 0.45
+title = "相談"
+ask = ["前に話した面接の予定ってどうなったっけ?"]
+
+[[secret.lines]]
+text = "来月に転職の面接を受ける予定です。"
+attribute = "event"
+value = "転職の面接"
+layer = "episode"
+tense = "planned"
+
+[[secret.lines]]
+text = "面接を受ける会社は青葉商事です。"
+attribute = "面接を受ける会社"
+value = "青葉商事"

@@ -251,6 +251,11 @@ pub struct Dictionary {
     entries: Vec<DictAttribute>,
     /// 正規化 v1 の後の別名 → `entries` の番号。
     aliases: BTreeMap<String, usize>,
+    /// 承認された学習の写しと利用者の「まとめる」(v0.6): 自由記述の属性の鍵 (16 進) → `entries` の番号 (04 §5.2 の
+    /// 「属性の決め方」、13 §6.6)。
+    learned: BTreeMap<String, usize>,
+    /// 学習の写しの要約 (関門の結果の覚えの鍵に入れる。写しが無ければ `None`)。
+    learned_digest: Option<String>,
 }
 
 impl Dictionary {
@@ -283,6 +288,8 @@ impl Dictionary {
             version: attributes.version,
             entries,
             aliases: BTreeMap::new(),
+            learned: BTreeMap::new(),
+            learned_digest: None,
         };
         out.add_aliases(&decl.aliases)?;
         Ok(out)
@@ -317,6 +324,41 @@ impl Dictionary {
         out.version = version;
         out.add_aliases(aliases)?;
         Ok(out)
+    }
+
+    /// 学習の写し `table` (自由記述の属性の鍵 → 辞書の属性の名前) を足した辞書 (v0.6、13 §6.6。版は変えず、要約
+    /// `digest` を関門の結果の覚えの鍵に入れる)。辞書に無い属性を指す写しは使わない。`table` が空なら写しの無い辞書。
+    #[must_use]
+    pub fn with_learned(&self, table: &BTreeMap<String, String>, digest: Option<String>) -> Self {
+        let mut out = self.clone();
+        out.learned = table
+            .iter()
+            .filter_map(|(mac, name)| {
+                self.entries
+                    .iter()
+                    .position(|e| e.name() == name)
+                    .map(|i| (mac.clone(), i))
+            })
+            .collect();
+        out.learned_digest = if out.learned.is_empty() { None } else { digest };
+        out
+    }
+
+    /// 学習の写しの要約 (写しが無ければ `None`)。
+    #[must_use]
+    pub fn learned_digest(&self) -> Option<&str> {
+        self.learned_digest.as_deref()
+    }
+
+    /// 学習の写しを持つか。
+    #[must_use]
+    pub fn has_learned(&self) -> bool {
+        !self.learned.is_empty()
+    }
+
+    /// 自由記述の属性の鍵 `mac` (16 進) を学習の写しで引く。
+    pub(super) fn resolve_learned(&self, mac: &str) -> Option<&DictAttribute> {
+        self.learned.get(mac).map(|&i| &self.entries[i])
     }
 
     fn add_aliases(

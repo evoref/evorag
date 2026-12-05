@@ -550,6 +550,11 @@ pub(crate) async fn run(inner: &Arc<Inner>, generation: u64) -> Option<Ran> {
                 inner.points.mark("title_commit");
                 progressed = true;
                 crate::ledgers::title_keys::touch(inner);
+                // 見出しの台帳も台帳 (`proposal`) なので、導出の指紋の成分 (台帳の件数と最大の ID、04 §5.3) が変わる。
+                // 導き直して指紋を書き直さないと、単位が今の入力で導き終えていないとみなされ、プロファイルと窓の
+                // 日付が応答から落ちる (フェイルクローズ、04 §5.4)。単位は変わらないので、導き直しは指紋だけを
+                // 書き直す。
+                crate::ledgers::derive::touch(inner);
                 tracing::info!(status = %body.status, "a topic title ledger was written");
             }
             Err(e) => {

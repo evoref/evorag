@@ -7,15 +7,21 @@
 //! - [`ledger`]: 採用の記録 (`adoption`) を ID の順に当て、承認待ち・使っている採用・巻き戻し・評価の回数・切片を
 //!   使った回数を決める (13 §5.2・§5.4・§6.2)。
 //! - [`watch`]: 採用の後の見張りと自動の巻き戻しの判定 (13 §5.5)。
+//! - [`dictionary`]: 段 3 の辞書の写しの候補を、単位の区切りの数から決定論で作る (13 §7.3)。
+//! - [`variant`]: 段 2 の採点と採否 (13 §4.4・§7.2)。変種を流す口 ([`variant::VariantRunner`]) を持つ。
+//! - [`purge`]: 段 3 の候補への忘れる・削除の波及 (13 §12)。
 //!
-//! 種類の型と置き場所の形は `evorag-memory` (04 §5.10)、呼び出しと裏の段取りと書き込みは `evorag-core`。段 2・段 3・
-//! 開発側の表 (13 §7.2・§7.3・§10) は M6.8 の後半で足す (段の名前と上流・下流の関係は [`Stage`] に先に置く)。
+//! 種類の型と置き場所の形は `evorag-memory` (04 §5.10)、呼び出しと裏の段取りと書き込みは `evorag-core`。
 
 pub mod cases;
+pub mod dictionary;
 pub mod ledger;
+pub mod purge;
 pub mod recall;
 pub mod slices;
 pub mod stats;
+pub mod table;
+pub mod variant;
 pub mod watch;
 
 /// 段の名前 (`case`・`learned`・`adoption` の `stage`、04 §5.10。足すだけの文字列)。段 1: 想起の数値。
@@ -106,15 +112,12 @@ impl Stage {
         }
     }
 
-    /// 単位と想起の候補を変える上流の段か (段 2・段 3、13 §5.4)。段 1 と知らない段は下流として扱う (知らない段を
-    /// 上流とみなすと、その巻き戻しで段 1 まで戻すことになるため。下流とみなせば、上流の巻き戻しで一緒に戻る側に
-    /// 倒れる)。
+    /// 単位と想起の候補を変える上流の段か (段 2 と段 3 の辞書の写し・entity の別名、13 §5.4 の作りの細目)。段 1・問いの
+    /// 分析の語と知らない段は下流として扱う (知らない段を上流とみなすと、その巻き戻しで段 1 まで戻すことになるため。
+    /// 下流とみなせば、上流の巻き戻しで一緒に戻る側に倒れる)。
     #[must_use]
     pub fn is_upstream(&self) -> bool {
-        matches!(
-            self,
-            Self::Variant | Self::Dictionary | Self::EntityAlias | Self::QueryWords
-        )
+        matches!(self, Self::Variant | Self::Dictionary | Self::EntityAlias)
     }
 
     /// `self` を巻き戻すとき、後に採った `other` も一緒に戻すか (13 §5.4 の「上流を巻き戻すときは、その後に採用した

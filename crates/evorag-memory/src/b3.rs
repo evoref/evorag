@@ -550,6 +550,8 @@ pub struct CacheKey {
     turn: Option<TurnState>,
     rules: RuleVersions,
     dictionary: u32,
+    /// 辞書の学習の写しの要約 (v0.6。写しが無ければ `None`)。
+    learned: Option<String>,
     /// 値の鍵の鍵の由来 (鍵そのものではなく、鍵から作った識別。記録する値の鍵が鍵で変わるため)。
     key_id: ValueKey,
 }
@@ -576,6 +578,7 @@ pub fn cache_key(env: &Env<'_>, evidence: &Evidence<'_>, unit: &LedgerUnit) -> C
         turn: span.map(|s| evidence.turn_state(s.turn)),
         rules: env.rules.versions(),
         dictionary: env.dictionary.version(),
+        learned: env.dictionary.learned_digest().map(str::to_owned),
         key_id: aspect_key(env.key, KEY_ID_LABEL),
     }
 }
@@ -779,6 +782,26 @@ pub fn alias_source_text(stored: &str, long: &[Range<usize>]) -> String {
     blank(filtered.text(), &inner)
 }
 
+/// 学習の段 3 の候補の語 (自由記述の属性の名前) が関門 6 と関門 6a (機微) を通るか (13 §7.3 の「守り」)。
+#[must_use]
+pub fn learned_aspect_passes(aspect: &str) -> bool {
+    let rules = Rules::bundled();
+    let n = normalize_v1(aspect);
+    !n.is_empty()
+        && n.chars().count() <= FREE_ASPECT_MAX_CHARS
+        && check_title(&rules, aspect).is_ok()
+        && check_title(&rules, &n).is_ok()
+}
+
+/// 学習の段 3 の entity の別名の呼び名 (04 §5.10 の「呼び名として読める」): 関門 5 の主語の検査 (本人・応答する側・
+/// 二人称・役割の語を除く。長さの上限と関門 6) を通り、本人 (`self`) でない呼び名を正規化 v1 の後の形で返す。
+#[must_use]
+pub fn learned_name(raw: &str) -> Option<String> {
+    let rules = Rules::bundled();
+    let name = check_subject(&rules, true, raw.trim()).ok()?;
+    (name != SELF && !is_sensitive(&rules, &name)).then_some(name)
+}
+
 /// 別名の語の並び (印を外して空白でつないだもの) が関門 6 を通るか (04 §5.9。貼られた攻撃者の文の語を鍵にしない)。
 #[must_use]
 pub fn alias_terms_pass(joined: &str) -> bool {
@@ -843,11 +866,25 @@ fn screen_with(
     // 属性の決め方: 正規化 v1 の後に、辞書の属性の名前か別名なら辞書の属性。ほかは自由記述の属性で、空・40 文字
     // を超える・関門 6 に通らないものを捨てる。写した後の属性の宣言で、以下の関門を当てる。
     let normalized = normalize_v1(&unit.aspect);
+    let learned = || {
+        if !env.dictionary.has_learned() || normalized.is_empty() {
+            return None;
+        }
+        let free = FreeAspect::new(env.key, &normalized);
+        env.dictionary.resolve_learned(&free.mac).map(|d| (d, free))
+    };
     let (aspect, dict) = if let Some((d, via_alias)) = env.dictionary.resolve(&normalized) {
         let from_free = via_alias.then(|| FreeAspect::new(env.key, &normalized));
         let aspect = Aspect::Dict {
             name: d.name().to_owned(),
             from_free,
+        };
+        (aspect, Some(d))
+    } else if let Some((d, free)) = learned() {
+        // 承認された学習の写し (v0.6、13 §6.6): 辞書の別名と同じに使う。
+        let aspect = Aspect::Dict {
+            name: d.name().to_owned(),
+            from_free: Some(free),
         };
         (aspect, Some(d))
     } else {

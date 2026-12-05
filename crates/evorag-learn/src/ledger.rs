@@ -10,6 +10,11 @@
 //!   範囲では最も新しいものの値を使う (段 1 は較正の値からの差を丸ごと持つので、前の採用に積まない)。
 //! - **巻き戻しの範囲**: 上流の段の採用を戻すと、その後に採った下流の段の使っている採用も戻す (13 §5.4)。利用者の
 //!   「まとめる」(`merge`) は採用ではないので戻さない (13 §6.4)。
+//! - **候補の鍵** (M6.8 の後半、13 §6.3 に書いた): 1 つの範囲に複数の候補を持つ段 (辞書の写し・entity の別名・
+//!   問いの分析の語) は、承認待ちと「置き換わった」を (段, 範囲, 候補の鍵) ごとに決める ([`candidate_key`])。段 1・段 2
+//!   の候補の鍵は空 (範囲ごとに 1 件)。
+//! - **評価の回数** (13 §5.2): 裏の評価が書いた評価 (`origin = auto`) だけを数える。段 3 の承認・却下で書く評価
+//!   (利用者の操作、`origin = user`) は数えない。
 //! - **切片を使った回数**: 評価と確かめ直しの記録の `eval.holdout` の範囲ごとに数える。却下した候補・巻き戻した
 //!   採用の評価に使った切片は、使い直さない (同じ材料では作り直さない)。
 
@@ -21,8 +26,27 @@ use evorag_memory::{
 };
 use evorag_types::{Id, Timestamp};
 
-use crate::Stage;
 use crate::slices::UsedSlice;
+use crate::{STAGE_DICTIONARY, STAGE_ENTITY_ALIAS, STAGE_QUERY_WORDS, Stage};
+
+/// 候補の鍵 (04 §5.10 の `learned` の ID の候補の鍵と同じ中身): 辞書の写しは自由記述の属性の鍵、entity の別名は 2 つの
+/// 呼び名の鍵を辞書順に 0x00 で区切ったもの、問いの分析の語は語の鍵。ほかの段は空。
+#[must_use]
+pub fn candidate_key(stage: &str, payload: Option<&LearnedPayload>) -> String {
+    let Some(p) = payload else {
+        return String::new();
+    };
+    match stage {
+        STAGE_DICTIONARY => p.aspect_mac.clone().unwrap_or_default(),
+        STAGE_ENTITY_ALIAS => {
+            let mut n = p.names.clone();
+            n.sort();
+            n.join("\0")
+        }
+        STAGE_QUERY_WORDS => p.term.clone().unwrap_or_default(),
+        _ => String::new(),
+    }
+}
 
 /// 評価した候補の状態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,10 +171,14 @@ impl Ledger {
             .map(|(id, b)| (*id, b))
     }
 
-    /// 段と範囲の最も新しい評価。
-    fn latest_evaluation(&self, stage: &str, scope: &str) -> Option<Id> {
+    /// 段と範囲と候補の鍵の最も新しい評価。
+    fn latest_evaluation(&self, stage: &str, scope: &str, key: &str) -> Option<Id> {
         self.evaluations()
-            .filter(|(_, b)| b.stage == stage && b.scope == scope)
+            .filter(|(_, b)| {
+                b.stage == stage
+                    && b.scope == scope
+                    && candidate_key(&b.stage, b.payload.as_ref()) == key
+            })
             .map(|(id, _)| id)
             .last()
     }
@@ -172,7 +200,8 @@ impl Ledger {
         if b.eval.as_ref().and_then(|e| e.passed) != Some(true) {
             return Some(CandidateState::Failed);
         }
-        if self.latest_evaluation(&b.stage, &b.scope) != Some(eval) {
+        let key = candidate_key(&b.stage, b.payload.as_ref());
+        if self.latest_evaluation(&b.stage, &b.scope, &key) != Some(eval) {
             return Some(CandidateState::Superseded);
         }
         Some(CandidateState::Pending)
@@ -272,12 +301,51 @@ impl Ledger {
         )
     }
 
-    /// 時刻 `since` より後の評価の数 (13 §5.2 の 1 日の上限。確かめ直しは数えない、13 §8.3)。
+    /// 時刻 `since` より後の裏の評価 (`origin = auto`) の数 (13 §5.2 の 1 日の上限。確かめ直しと、段 3 の承認・却下で
+    /// 書く利用者の評価は数えない)。
     #[must_use]
     pub fn evaluations_since(&self, since: Timestamp) -> usize {
         self.evaluations()
-            .filter(|(id, _)| id.timestamp() > since)
+            .filter(|(id, b)| id.timestamp() > since && b.is_auto())
             .count()
+    }
+
+    /// 段 `stage` の、評価の記録がある候補の鍵 (承認待ちを除く。採った・戻した・却下した・通らなかった候補は、同じ
+    /// 材料では作り直さない、13 §5.5・§6.3)。
+    #[must_use]
+    pub fn settled_keys(&self, stage: &str) -> BTreeSet<String> {
+        self.evaluations()
+            .filter(|(id, b)| b.stage == stage && self.state(*id) != Some(CandidateState::Pending))
+            .map(|(_, b)| candidate_key(&b.stage, b.payload.as_ref()))
+            .collect()
+    }
+
+    /// 段 `stage` の、却下した評価 (ID の順。段 3 の却下の写し (`learned` の `rejected`) を作る)。
+    #[must_use]
+    pub fn rejected_of(&self, stage: &str) -> Vec<(Id, &AdoptionBody)> {
+        self.evaluations()
+            .filter(|(id, b)| b.stage == stage && self.rejected.contains(id))
+            .collect()
+    }
+
+    /// 使っている段 `stage` の採用 (範囲・候補の鍵を問わない。ID の順)。
+    #[must_use]
+    pub fn active_of(&self, stage: &str) -> Vec<Adoption<'_>> {
+        self.active()
+            .into_iter()
+            .filter(|a| a.stage.name() == stage)
+            .collect()
+    }
+
+    /// 外していない利用者の「まとめる」の記録と中身 (ID の順)。
+    #[must_use]
+    pub fn merge_records(&self) -> Vec<(Id, &AdoptionBody)> {
+        let live: BTreeSet<Id> = self.merges().into_iter().collect();
+        self.records
+            .iter()
+            .filter(|(id, _)| live.contains(id))
+            .map(|(id, b)| (*id, b))
+            .collect()
     }
 
     /// 段と範囲で使った切片 (評価と確かめ直しの `eval.holdout` ごと)。
@@ -392,6 +460,7 @@ mod tests {
 
     fn evaluate(stage: &str, passed: bool, holdout: (u8, u8)) -> AdoptionBody {
         let mut b = AdoptionBody::new(stage, "s", ACTION_EVALUATE);
+        b.origin = Some(ORIGIN_LEARNING_AUTO.to_owned());
         b.eval = Some(EvalSummary {
             passed: Some(passed),
             holdout: Some(TurnRange {
@@ -493,6 +562,33 @@ mod tests {
         assert_eq!(l.base_version(a2, "threshold"), Some(2));
         assert_eq!(l.watch_from(a2), c1);
         assert_eq!(l.used_slices(STAGE_RECALL, "s")[0].uses, 2);
+    }
+
+    /// 1 つの範囲に複数の候補を持つ段は、候補の鍵ごとに承認待ちを決める。利用者の評価は 1 日の上限に数えない。
+    #[test]
+    fn candidates_of_one_scope_are_kept_apart_by_their_key() {
+        let dict = |mac: &str| {
+            let mut b = AdoptionBody::new(STAGE_DICTIONARY, "root", ACTION_EVALUATE);
+            b.payload = Some(LearnedPayload {
+                aspect_mac: Some(mac.into()),
+                ..LearnedPayload::default()
+            });
+            b.eval = Some(EvalSummary {
+                passed: Some(true),
+                ..EvalSummary::default()
+            });
+            b
+        };
+        let (e1, e2, e3) = (id(1, 1), id(2, 1), id(3, 1));
+        let l = Ledger::new(vec![(e1, dict("m1")), (e2, dict("m2")), (e3, dict("m1"))]);
+        assert_eq!(l.state(e1), Some(CandidateState::Superseded));
+        assert_eq!(l.state(e2), Some(CandidateState::Pending));
+        assert_eq!(l.state(e3), Some(CandidateState::Pending));
+        assert_eq!(l.evaluations_since(Timestamp::from_millis(0)), 0);
+        assert_eq!(
+            l.settled_keys(STAGE_DICTIONARY),
+            BTreeSet::from(["m1".to_owned()])
+        );
     }
 
     #[test]

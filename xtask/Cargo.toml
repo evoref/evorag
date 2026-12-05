@@ -19,6 +19,15 @@ unicode-normalization = { workspace = true }
 # 配布物の release.json・署名・実行ファイルの検証 (cargo xtask dist / verify-release、12 §5)。本体の更新と
 # 同じ読み手を使う。
 evorag-update = { workspace = true, features = ["unverified-dist"] }
+# 開発側の表の検査と計測 (cargo xtask learn-table、13 §10.2)。計測は実際のリランカーで同梱の較正の事例を流す。
+evorag-learn = { workspace = true }
+evorag-llm = { workspace = true }
+evorag-retrieval = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
+# 縦断の台 (cargo xtask longitudinal、09 §5.4): コアを注入した時計で動かし、学習の記録と単位を読む。
+evorag-core = { workspace = true }
+evorag-memory = { workspace = true }
 
 [dev-dependencies]
 # 試験の配布物を作る。

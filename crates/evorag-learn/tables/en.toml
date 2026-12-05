@@ -1,0 +1,50 @@
+# 開発側の表 (docs/13-learning.md §10)。プロンプトの言語 `en` の表。書き方は ja.toml の頭の説明と同じ。
+#
+# v0.6 の初版は既定の行だけ (今のコードの定数と同じ値)。モデルの行の計測は M6.10 (`cargo xtask learn-table measure`)。
+
+lang = "en"
+
+[b2_variant]
+version = 1
+
+[[b2_variant.row]]
+default = true
+variant = "sr2"
+
+[keys_variant]
+version = 1
+
+[[keys_variant.row]]
+default = true
+variant = "sr2"
+
+[recall]
+version = 1
+
+[[recall.row]]
+default = true
+floor = 0.5
+top = 6
+count_top = 10
+priority_r = 0.25
+
+[enumerate]
+version = 1
+
+[[enumerate.row]]
+default = true
+
+[budget]
+version = 1
+
+[[budget.row]]
+default = true
+small = 800
+large = 800
+
+[instruction]
+version = 1
+
+[[instruction.row]]
+default = true
+variant = "core1"

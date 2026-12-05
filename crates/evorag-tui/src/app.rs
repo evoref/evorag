@@ -2667,9 +2667,11 @@ impl App {
             | Slash::PrivateOff(_)
             | Slash::Forget(_)) => self.unit_command(cmd),
             cmd @ (Slash::Learned
-            | Slash::LearnedApprove(_)
+            | Slash::LearnedApprove(..)
             | Slash::LearnedReject(_)
-            | Slash::LearnedRollback(_)) => self.learned_command(cmd),
+            | Slash::LearnedRollback(_)
+            | Slash::LearnedMerge(..)
+            | Slash::LearnedUnmerge(_)) => self.learned_command(cmd),
             Slash::Style(set) => {
                 self.style_picker = set.is_none();
                 c(Command::Style { set })

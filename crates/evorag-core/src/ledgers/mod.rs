@@ -659,6 +659,12 @@ async fn run_inner(inner: &Arc<Inner>, generation: u64, busy: &mut bool) -> Opti
     Some(progressed)
 }
 
+/// 区切りの呼び出しの役割の、今の選択のモデル (縮退の間は意図した model_key。学習の段 2 の止まっている理由を
+/// 決める、13 §7.2)。
+pub(crate) fn memory_model(inner: &Inner) -> String {
+    keys::Choice::of(inner).intended_model().to_owned()
+}
+
 /// 効いている指示の集合 (読めない指示があれば `None`。core の単位の照会と操作が使う)。
 pub(crate) fn directive_set(
     r: &evorag_store::ReadTxn<'_>,

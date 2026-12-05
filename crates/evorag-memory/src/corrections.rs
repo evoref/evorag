@@ -250,3 +250,43 @@ pub fn find_candidate<'a>(
         previous,
     })
 }
+
+/// entity の別名の型 (`rules/<言語>.toml` の `[entity_alias]`、04 §5.10 の「entity の別名の候補」) が当たった発話の、
+/// 別名 (`{A}`) と指す相手 (`{B}`) の範囲 (保存した本文のバイト位置)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AliasHoles {
+    pub alias: Range<usize>,
+    pub target: Range<usize>,
+}
+
+/// 保存した発話 `stored` に entity の別名の型を当てる (学習の段 3、13 §7.3)。照合は訂正の型と同じ手順
+/// ([`find_holes`] と同じ前のふるい・照合の形・型の順) で、本文の文字種から決めた言語の型を、固定の部分の長いものから
+/// 試し、最初に当たった型の最初の一致だけを返す。チャットのセッションでなければ探さない。
+#[must_use]
+pub fn find_entity_alias(mode: &str, stored: &str) -> Option<AliasHoles> {
+    if mode != MODE_CHAT {
+        return None;
+    }
+    let filtered = Prefiltered::from_stored(stored);
+    let text = filtered.text();
+    if text.trim().is_empty() || !matchable(text) {
+        return None;
+    }
+    let rules = &language_rules(evidence_language(text))?.entity_alias;
+    let view = View::new(text)?;
+    for pattern in rules.compiled_longest_first() {
+        let Some(compiled) = compile(&pattern) else {
+            continue;
+        };
+        let Some(m) = first_match(&compiled, &view) else {
+            continue;
+        };
+        let alias = m.hole(Side::Old)?.source(&view)?;
+        let target = m.hole(Side::New)?.source(&view)?;
+        return Some(AliasHoles {
+            alias: filtered.to_stored(alias)?,
+            target: filtered.to_stored(target)?,
+        });
+    }
+    None
+}

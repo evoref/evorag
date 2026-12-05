@@ -165,9 +165,106 @@ pub fn judge(after: &[Sample], before: &[Sample]) -> Verdict {
     Verdict::Fine
 }
 
+/// 段 2・段 3 の見張りの悪化の符号: `/memory revert`・忘れるの操作の率 (13 §5.5 の表)。
+pub const REASON_GOVERNANCE: &str = "governance";
+
+/// 段 2・段 3 の見張りの標本 1 つ (応答 1 つ。値と本文は持たない、13 §5.5)。
+///
+/// 作りの細目 (M6.8、13 §5.5 に書いた): 標本は Fire したかに依らないすべての応答。`governed` は、その応答の後 (次の
+/// 応答まで) に利用者が忘れるか `/memory revert` の指示を書いたこと。関門で捨てた率は、導出の数えが最後の導出の
+/// ものしか残らず期間ごとに比べられないので、v0.6 では見ない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpstreamSample {
+    pub at: Timestamp,
+    pub governed: bool,
+    pub bad_or_retry: bool,
+}
+
+fn as_sample(u: &UpstreamSample) -> Sample {
+    Sample {
+        at: u.at,
+        irrelevant: u.governed,
+        bad_or_retry: u.bad_or_retry,
+        tokens: None,
+        ttft: None,
+    }
+}
+
+/// 段 2・段 3 の見張りの期間の標本 ([`in_period`] と同じ数え方。応答 [`WATCH_FIRES`] 件か [`WATCH_DAYS`] 日)。
+#[must_use]
+pub fn upstream_in_period(samples: &[UpstreamSample], start: Timestamp) -> Vec<UpstreamSample> {
+    let until = start.as_millis().saturating_add(WATCH_DAYS * DAY_MS);
+    samples
+        .iter()
+        .filter(|s| s.at >= start && s.at.as_millis() < until)
+        .take(WATCH_FIRES)
+        .copied()
+        .collect()
+}
+
+/// 段 2・段 3 の比べる前の期間 ([`before_period`] と同じ)。
+#[must_use]
+pub fn upstream_before(
+    samples: &[UpstreamSample],
+    start: Timestamp,
+    n: usize,
+) -> Vec<UpstreamSample> {
+    let before: Vec<UpstreamSample> = samples.iter().filter(|s| s.at < start).copied().collect();
+    before[before.len().saturating_sub(n)..].to_vec()
+}
+
+/// 段 2・段 3 の後の期間 `after` を前の期間 `before` と比べる (13 §5.5 の表: 忘れる・`/memory revert` の率、
+/// `/bad`・`/retry` の率)。
+#[must_use]
+pub fn judge_upstream(after: &[UpstreamSample], before: &[UpstreamSample]) -> Verdict {
+    let a: Vec<Sample> = after.iter().map(as_sample).collect();
+    let b: Vec<Sample> = before.iter().map(as_sample).collect();
+    if let Some(rate) = rate_worse(&a, &b, |s| s.irrelevant) {
+        return Verdict::Worse {
+            code: REASON_GOVERNANCE,
+            rate,
+        };
+    }
+    if let Some(rate) = rate_worse(&a, &b, |s| s.bad_or_retry) {
+        return Verdict::Worse {
+            code: REASON_BAD_RETRY,
+            rate,
+        };
+    }
+    Verdict::Fine
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 段 3 の採用の後に忘れるの操作が増えたら、悪化と判定する (13 §5.5 の表の段 2・段 3)。
+    #[test]
+    fn more_forgets_after_an_upstream_adoption_are_worse() {
+        let s = |at: i64, governed: bool| UpstreamSample {
+            at: Timestamp::from_millis(at),
+            governed,
+            bad_or_retry: false,
+        };
+        let before: Vec<UpstreamSample> = (0..100).map(|i| s(i, i % 25 == 0)).collect();
+        let after: Vec<UpstreamSample> = (100..200).map(|i| s(i, i % 4 == 0)).collect();
+        assert!(matches!(
+            judge_upstream(&after, &before),
+            Verdict::Worse {
+                code: REASON_GOVERNANCE,
+                ..
+            }
+        ));
+        assert_eq!(judge_upstream(&before, &before), Verdict::Fine);
+        assert_eq!(
+            upstream_in_period(&after, Timestamp::from_millis(150)).len(),
+            50
+        );
+        assert_eq!(
+            upstream_before(&after, Timestamp::from_millis(150), 10).len(),
+            10
+        );
+    }
 
     fn sample(at: i64, irrelevant: bool) -> Sample {
         Sample {

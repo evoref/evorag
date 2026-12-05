@@ -16,8 +16,9 @@ use evorag_llm::replay::ReplayClient;
 use evorag_llm::{Generation, LlmClient};
 use evorag_memory::{
     AdoptionBody, AssistantTurn, CaseBody, EvalSummary, KIND_ADOPTION, KIND_CASE, KIND_SESSION,
-    KIND_TURN, LearnedPayload, METHOD_BUNDLED, RecallDecision, RecallFeedbackBody, RecallRecord,
-    Reranked, TARGET_CONVERSATION, ThresholdBody, TurnObs, TurnState, Writes,
+    KIND_TURN, LearnedPayload, METHOD_BUNDLED, ORIGIN_LEARNING_AUTO, RecallDecision,
+    RecallFeedbackBody, RecallRecord, Reranked, TARGET_CONVERSATION, ThresholdBody, TurnObs,
+    TurnState, Writes,
 };
 use evorag_store::testutil::TempDir;
 use evorag_store::{
@@ -520,9 +521,16 @@ async fn stage_one_is_learned_adopted_restored_and_rechecked() {
     let e = &list.pending[0].evidence;
     assert_eq!((e.cases, e.improved, e.worsened), (30, Some(6), Some(0)));
     let id = list.pending[0].id;
-    let list = answer(&core, &mut rx, Command::ApproveLearned { id })
-        .await
-        .expect("approved");
+    let list = answer(
+        &core,
+        &mut rx,
+        Command::ApproveLearned {
+            id,
+            canonical: None,
+        },
+    )
+    .await
+    .expect("approved");
     assert_eq!(list.adopted.len(), 1);
     assert!(list.adopted[0].in_use && list.adopted[0].watch.is_some());
     let adoption = list.adopted[0].id;
@@ -727,9 +735,16 @@ async fn a_worse_watch_rolls_back_and_approval_waits_for_the_watch() {
     .await
     .expect("start");
     core.settle_background().await;
-    let err = answer(&core, &mut rx, Command::ApproveLearned { id: second })
-        .await
-        .expect_err("refused while watching");
+    let err = answer(
+        &core,
+        &mut rx,
+        Command::ApproveLearned {
+            id: second,
+            canonical: None,
+        },
+    )
+    .await
+    .expect_err("refused while watching");
     assert_eq!(err, MessageKey::LearnedWatching);
     let list = learned(&core, &mut rx).await;
     assert!(
@@ -802,6 +817,8 @@ async fn evaluations_stop_at_the_daily_limit() {
                 passed: Some(false),
                 ..EvalSummary::default()
             });
+            // 裏の評価 (`origin = auto`) だけを数える (13 §5.2)。
+            e.origin = Some(ORIGIN_LEARNING_AUTO.to_owned());
             seed.adoption(&e);
         }
         let pool = memory_pairs(&seed);
@@ -815,7 +832,11 @@ async fn evaluations_stop_at_the_daily_limit() {
     .expect("start");
     core.settle_background().await;
     let list = learned(&core, &mut rx).await;
-    assert_eq!(list.stops, [LearningStop::DailyLimit]);
+    // 段 2 (変種) の止まっている理由が後に続く (v0.6 は動かない、13 §7.2)。
+    assert_eq!(
+        list.stops,
+        [LearningStop::DailyLimit, LearningStop::VariantOnlyOne]
+    );
     core.shutdown().await;
     assert_eq!(adoptions(root).len(), 3, "no evaluation ran");
     assert_eq!(cases(root).len(), 60);

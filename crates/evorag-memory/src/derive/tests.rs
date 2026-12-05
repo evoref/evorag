@@ -1,7 +1,7 @@
 //! 導出の試験: 畳みの規則ごとの試験、決定性の性質の試験 (09 §3.5.1)、`import-v04` の `end`、1 万件の合成データの
 //! ベンチ (`#[ignore]`)。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use serde_json::{Value, json};
@@ -50,6 +50,8 @@ struct World {
     /// 台帳ごとの候補 (wire の形。順を乱すときに使う)。
     units: Vec<Vec<Value>>,
     directives: Vec<(Id, DirectiveBody)>,
+    /// 採った対応付け (v0.6)。
+    maps: crate::LearnedMaps,
     clock: i64,
     seq: u16,
 }
@@ -234,6 +236,7 @@ impl World {
                 key: &KEY,
             },
             dates: dates::date_rules(),
+            maps: &self.maps,
         };
         derive(&inputs, cache)
     }
@@ -1100,6 +1103,7 @@ fn a_correction_without_its_session_context_is_not_applied() {
                 key: &KEY,
             },
             dates: dates::date_rules(),
+            maps: crate::LearnedMaps::none(),
         },
         &mut GateCache::new(),
     );
@@ -2067,4 +2071,91 @@ fn the_sentence_of_the_old_value_is_of_its_own_turn() {
         corrected_anchors(&w, "residence", "霧島台"),
         [("霧島台".to_owned(), "霧島台ではありません。".to_owned())]
     );
+}
+
+// ---- 採った対応付け (v0.6、04 §5.10・13 §6.6) ----
+
+fn name_hex(name: &str) -> String {
+    crate::value_key::name_key(&KEY, name).to_hex()
+}
+
+/// verifies: AC-FR-610-2 (承認した辞書の写しは属性の決め方で辞書の別名と同じに使い、写しの無い導出は変わらない)
+#[test]
+fn an_adopted_dictionary_map_resolves_the_free_aspect() {
+    let mut w = World::default();
+    let a = w.say("柴犬を飼っています。");
+    w.ledger(&[a], &[u(1, "飼っている動物", "柴犬")]);
+    let plain = w.derive();
+    let x = find(&plain, "飼っている動物", "柴犬");
+    assert!(x.body.free);
+    w.maps.aspects.push(crate::AspectMap {
+        mac: aspect_key(&KEY, "飼っている動物").to_hex(),
+        attribute: "pet".to_owned(),
+        src_vks: vec![x.body.vk.clone()],
+    });
+    let mapped = w.derive();
+    let y = find(&mapped, "pet", "柴犬");
+    assert!(!y.body.free);
+    assert_ne!(x.id, y.id);
+    // 出典の値が忘れるの `vks` に当たる写しは使わない (13 §12)。
+    w.directive(dict_directive(DirectiveOp::Forget, "pet", "三毛猫"));
+    let mut f = DirectiveBody::new(DirectiveOp::Forget);
+    f.entity = Some("self".to_owned());
+    f.aspect_mac = Some("00".repeat(32));
+    f.vks = vec![x.body.vk.clone()];
+    w.directive(f);
+    let gone = w.derive();
+    assert!(gone.units.iter().all(|u| u.body.aspect != "pet"));
+}
+
+/// verifies: 04 §5.10 (採った entity の別名は、呼び名の鍵が対のどちらかに当たる entity をまとめた後の呼び名へ写す)
+#[test]
+fn an_adopted_entity_alias_renames_the_entity() {
+    let mut w = World::default();
+    let a = w.say("タロは将棋が好きです。");
+    w.ledger(&[a], &[with(u(1, "好きなこと", "将棋"), "e", "タロ")]);
+    let b = w.say("太郎は釣りが好きです。");
+    w.ledger(&[b], &[with(u(1, "好きなこと", "釣り"), "e", "太郎")]);
+    let plain = w.derive();
+    assert_eq!(find(&plain, "好きなこと", "将棋").body.entity, "タロ");
+    w.maps.names.push(crate::NameMap {
+        names: [name_hex("タロ"), name_hex("太郎")],
+        canonical: name_hex("太郎"),
+        src_vks: Vec::new(),
+    });
+    let renamed = w.derive();
+    assert_eq!(find(&renamed, "好きなこと", "将棋").body.entity, "太郎");
+    assert_eq!(find(&renamed, "好きなこと", "釣り").body.entity, "太郎");
+    // まとめた後の呼び名に当たる候補が無ければ写さない。
+    w.maps.names[0].canonical = name_hex("次郎");
+    w.maps.names[0].names[1] = name_hex("次郎");
+    assert_eq!(find(&w.derive(), "好きなこと", "将棋").body.entity, "タロ");
+}
+
+/// verifies: AC-FR-610-1 (指示の当たる単位の集合を根拠で比べ、対応付けで縮むことを見つける)
+#[test]
+fn a_map_that_moves_a_value_out_of_a_directive_is_seen_as_shrinking() {
+    let mut w = World::default();
+    let a = w.say("タロは将棋が好きです。");
+    w.ledger(&[a], &[with(u(1, "好きなこと", "将棋"), "e", "タロ")]);
+    let b = w.say("太郎は釣りが好きです。");
+    w.ledger(&[b], &[with(u(1, "好きなこと", "釣り"), "e", "太郎")]);
+    let mut p = DirectiveBody::new(DirectiveOp::Private);
+    p.entity = Some("タロ".to_owned());
+    p.aspect_mac = Some(aspect_key(&KEY, "好きなこと").to_hex());
+    p.vks = vks("将棋");
+    p.scope = Some("value_only".to_owned());
+    let pid = w.directive(p);
+    let before = w.derive();
+    assert!(find(&before, "好きなこと", "将棋").body.private);
+    assert_eq!(before.reach.by.get(&pid).map(BTreeSet::len), Some(1));
+    // 写しの無い導出どうしは縮まない。
+    assert!(w.derive().reach.shrunk_from(&before.reach).is_empty());
+    w.maps.names.push(crate::NameMap {
+        names: [name_hex("タロ"), name_hex("太郎")],
+        canonical: name_hex("太郎"),
+        src_vks: Vec::new(),
+    });
+    let after = w.derive();
+    assert_eq!(after.reach.shrunk_from(&before.reach), vec![pid]);
 }

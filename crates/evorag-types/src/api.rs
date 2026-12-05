@@ -120,14 +120,22 @@ pub enum Command {
     StopSleep,
     /// 学習 (13) の候補と採用の一覧を照会する (`/learned`、13 §6.3、v0.6)。答えは [`Event::LearnedInfo`]。
     ShowLearned,
-    /// 承認待ちの候補 (評価の記録 `id`) を採る (`/learned approve`)。答えは [`Event::LearnedUpdated`] か
-    /// [`Event::LearnedRejected`]。
-    ApproveLearned { id: Id },
-    /// 承認待ちの候補 (評価の記録 `id`) を捨てる (`/learned reject`)。答えは同じ。
+    /// 承認待ちの候補 (段 1・段 2 は評価の記録 `id`、段 3 は候補 (`learned`) の `id`) を採る (`/learned approve`)。
+    /// `canonical` は entity の別名の候補で、まとめた後の呼び名に選ぶ側 (0 は 1 つ目の呼び名、1 は 2 つ目。`None`
+    /// は 2 つ目 (言い換えた先の呼び名)、13 §7.3 の作りの細目)。ほかの段では見ない。答えは
+    /// [`Event::LearnedUpdated`] か [`Event::LearnedRejected`]。
+    ApproveLearned { id: Id, canonical: Option<u8> },
+    /// 承認待ちの候補 (`ApproveLearned` と同じ `id`) を捨てる (`/learned reject`)。答えは同じ。
     RejectLearned { id: Id },
     /// 採用 (採用の記録 `id`。`None` は最後の採用) を、下流の採用と一緒に戻す (`/learned rollback`)。
     /// `learning.enabled = false` でも戻せる。答えは同じ。
     RollbackLearned { id: Option<Id> },
+    /// 利用者の明示の「まとめる」(`/learned merge`、13 §6.4・07 §3)。`/memory` の 2 つの値の行 `a`・`b` の、
+    /// entity が違えば呼び名を (まとめた後は `b` の呼び名)、entity が同じで自由記述の属性と辞書の属性の組なら、
+    /// 自由記述の属性を辞書の属性へまとめる。答えは同じ (`LearnedOp::Merged`)。学習のスイッチに依らない。
+    MergeLearned { a: Box<UnitRef>, b: Box<UnitRef> },
+    /// まとめるを外す (`/learned unmerge`。まとめるの記録 `id`)。答えは同じ (`LearnedOp::Unmerged`)。
+    UnmergeLearned { id: Id },
 }
 
 /// 前景の実行 (`evorag sleep`) の手順の名前 (進み具合と残りの行に出す、07 §5・04 §4 の手順)。
@@ -1392,10 +1400,12 @@ pub struct LearnedEvidence {
     pub false_rate: Option<String>,
 }
 
-/// 承認待ちの候補 1 つ (`L` の番号)。
+/// 承認待ちの候補 1 つ (`L` の番号)。段 3 の変わるものは、`name` が `aspect` (自由記述の属性 → 辞書の属性) か
+/// `entity` (別名 → まとめた後の呼び名) で、語は鍵に当たる今の単位から引く (当たらなければ `None`。画面は「忘れたか
+/// 消えた呼び名」と示す、13 §6.2)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LearnedCandidate {
-    /// 評価の記録の ID (`ApproveLearned`・`RejectLearned` に渡す)。
+    /// 評価の記録の ID (段 1・段 2) か、候補 (`learned`) の ID (段 3)。`ApproveLearned`・`RejectLearned` に渡す。
     pub id: Id,
     pub stage: LearnedStage,
     pub changes: Vec<LearnedChange>,
@@ -1468,6 +1478,12 @@ pub enum LearningStop {
     Watching { until: Timestamp },
     /// 承認待ちの候補がある (新しい評価をしない)。
     Pending,
+    /// 段 2: memory の役割のモデルが開発側の表にある (表の変種を使う、13 §7.2)。
+    VariantInTable,
+    /// 段 2: 同梱の変種が 1 つだけで、選ぶものが無い (M6.9 で変種を足すまで)。
+    VariantOnlyOne,
+    /// 段 2: 同梱の事例が無い (M6.10 で事例を足すまで)。
+    VariantNoCases,
 }
 
 /// 学習の一覧 (`/learned`、07 §3)。
@@ -1482,6 +1498,22 @@ pub struct LearnedList {
     pub adopted: Vec<LearnedAdoption>,
     /// 最近戻したもの (新しい順、10 件まで)。
     pub rolled_back: Vec<LearnedRollback>,
+    /// 利用者の明示の「まとめる」(`M1` から、古い順。学習の巻き戻しでは戻らない、13 §6.4)。
+    pub merges: Vec<LearnedMerge>,
+}
+
+/// 利用者の明示の「まとめる」1 つ (`M` の番号)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LearnedMerge {
+    /// まとめるの記録の ID (`UnmergeLearned` に渡す)。
+    pub id: Id,
+    pub at: Timestamp,
+    /// `Dictionary` (属性) か `EntityAlias` (呼び名)。
+    pub stage: LearnedStage,
+    /// まとめたもの (前 → 後)。段 3 の候補と同じ書き方。
+    pub changes: Vec<LearnedChange>,
+    /// 対応付けの出典の値を忘れたので、導出で使っていない (13 §12)。
+    pub unused: bool,
 }
 
 /// 学習の操作。
@@ -1490,6 +1522,8 @@ pub enum LearnedOp {
     Approved,
     Rejected,
     RolledBack,
+    Merged,
+    Unmerged,
 }
 
 #[cfg(test)]

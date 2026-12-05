@@ -105,6 +105,9 @@ pub struct Versions {
     pub profile: u32,
     /// 区切りの鍵の作り方の版 ([`SEGMENT_KEYS_VERSION`])。
     pub segment_keys: u32,
+    /// 採った対応付け (学習の段 3 と「まとめる」、v0.6) の要約 ([`crate::LearnedMaps::digest`])。無ければ `None` で、
+    /// そのときは指紋に入れない (対応付けの無い根の指紋を変えない、13 §6.6 の作りの細目)。
+    pub learned: Option<String>,
 }
 
 impl Versions {
@@ -117,7 +120,15 @@ impl Versions {
             derive: DERIVE_VERSION,
             profile,
             segment_keys: SEGMENT_KEYS_VERSION,
+            learned: None,
         }
+    }
+
+    /// 採った対応付けの要約 `digest` を入れたもの。
+    #[must_use]
+    pub fn with_learned(mut self, digest: Option<String>) -> Self {
+        self.learned = digest;
+        self
     }
 
     fn pairs(&self) -> Vec<(String, Vec<u8>)> {
@@ -143,6 +154,9 @@ impl Versions {
             ("version.profile".to_owned(), n(self.profile)),
             ("version.segment_keys".to_owned(), n(self.segment_keys)),
         ]);
+        if let Some(d) = &self.learned {
+            out.push(("learned.maps".to_owned(), d.clone().into_bytes()));
+        }
         out
     }
 }

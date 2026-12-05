@@ -49,12 +49,17 @@ pub enum Slash {
     Style(Option<(StyleItem, String)>),
     /// `/learned` (13 §6.3、v0.6)。
     Learned,
-    /// `/learned approve <L の番号>`。
-    LearnedApprove(usize),
+    /// `/learned approve <L の番号> [1|2]`。2 つ目は entity の別名の候補で、まとめた後の呼び名に選ぶ側 (1 は 1 つ目の
+    /// 呼び名、2 は 2 つ目。省くと 2 つ目、07 §3 の作りの細目)。値は 0 から数えた位置。
+    LearnedApprove(usize, Option<u8>),
     /// `/learned reject <L の番号>`。
     LearnedReject(usize),
     /// `/learned rollback [<A の番号>]`。番号を省くと最後の採用。
     LearnedRollback(Option<usize>),
+    /// `/learned merge <F の番号> <F の番号>` (13 §6.4、07 §3 の作りの細目)。
+    LearnedMerge(usize, usize),
+    /// `/learned unmerge <M の番号>`。
+    LearnedUnmerge(usize),
     /// 名前は予約してあるが、この版ではまだ使えない (`/precepts`)。
     NotYet(String),
     /// 知らないコマンド・引数の誤り。
@@ -145,7 +150,9 @@ pub fn parse(input: &str) -> Option<Slash> {
         ("forget", Some(a)) => numbered(a, 'F', Slash::Forget),
         ("learned", None) => Slash::Learned,
         ("learned", Some(a)) => match a.split_once(char::is_whitespace) {
-            Some(("approve", n)) => numbered(n.trim(), 'L', Slash::LearnedApprove),
+            Some(("approve", n)) => approve_arg(n.trim()),
+            Some(("merge", n)) => merge_arg(n.trim()),
+            Some(("unmerge", n)) => numbered(n.trim(), 'M', Slash::LearnedUnmerge),
             Some(("reject", n)) => numbered(n.trim(), 'L', Slash::LearnedReject),
             Some(("rollback", n)) => numbered(n.trim(), 'A', |k| Slash::LearnedRollback(Some(k))),
             None if a == "rollback" => Slash::LearnedRollback(None),
@@ -164,6 +171,37 @@ pub fn parse(input: &str) -> Option<Slash> {
         (n, _) if RESERVED.contains(&n) => Slash::NotYet(format!("/{n}")),
         _ => Slash::Invalid(format!("/{name}")),
     })
+}
+
+/// `/learned approve` の引数 (`L1` か `L1 2`)。
+fn approve_arg(arg: &str) -> Slash {
+    let (n, pick) = match arg.split_once(char::is_whitespace) {
+        Some((n, p)) => (n, Some(p.trim())),
+        None => (arg, None),
+    };
+    let Some(n) = parse_number(n, 'L') else {
+        return Slash::BadNumber(n.to_owned());
+    };
+    match pick {
+        None => Slash::LearnedApprove(n, None),
+        Some("1") => Slash::LearnedApprove(n, Some(0)),
+        Some("2") => Slash::LearnedApprove(n, Some(1)),
+        Some(_) => Slash::Invalid("/learned".into()),
+    }
+}
+
+/// `/learned merge` の引数 (`F1 F2`)。
+fn merge_arg(arg: &str) -> Slash {
+    let mut parts = arg.split_whitespace();
+    let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Slash::Invalid("/learned".into());
+    };
+    match (parse_number(a, 'F'), parse_number(b, 'F')) {
+        (Some(x), Some(y)) if x != y => Slash::LearnedMerge(x, y),
+        (Some(_), Some(_)) => Slash::Invalid("/learned".into()),
+        (None, _) => Slash::BadNumber(a.to_owned()),
+        (_, None) => Slash::BadNumber(b.to_owned()),
+    }
 }
 
 /// `/memory timeline` の引数 (空でない)。頭に `T`・`t` があって番号として読めれば目次の番号、ほかは entity の名前。
@@ -214,7 +252,27 @@ mod tests {
         assert_eq!(parse("/model big"), Some(Slash::Model(Some("big".into()))));
         assert_eq!(parse("/precepts"), Some(Slash::NotYet("/precepts".into())));
         assert_eq!(parse("/learned"), Some(Slash::Learned));
-        assert_eq!(parse("/learned approve L2"), Some(Slash::LearnedApprove(2)));
+        assert_eq!(
+            parse("/learned approve L2"),
+            Some(Slash::LearnedApprove(2, None))
+        );
+        assert_eq!(
+            parse("/learned approve L2 1"),
+            Some(Slash::LearnedApprove(2, Some(0)))
+        );
+        assert_eq!(
+            parse("/learned approve L2 3"),
+            Some(Slash::Invalid("/learned".into()))
+        );
+        assert_eq!(
+            parse("/learned merge F1 F3"),
+            Some(Slash::LearnedMerge(1, 3))
+        );
+        assert_eq!(
+            parse("/learned merge F1"),
+            Some(Slash::Invalid("/learned".into()))
+        );
+        assert_eq!(parse("/learned unmerge M2"), Some(Slash::LearnedUnmerge(2)));
         assert_eq!(parse("/learned reject 1"), Some(Slash::LearnedReject(1)));
         assert_eq!(
             parse("/learned rollback"),

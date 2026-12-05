@@ -1,0 +1,68 @@
+# 開発側の表 (docs/13-learning.md §10)。プロンプトの言語 `ja` の表。実行ファイルに埋め込む (`include_str!`)。
+#
+# 表ごとに版 (`version`) と行 (`row`) を持つ。行は、既定の行 (`default = true`、表ごとにちょうど 1 つ) と、
+# モデルの行 (`model_key` と `/v1/models` の meta の 3 値 `n_params`・`size`・`n_vocab`、測った evorag のコミット
+# `commit`・事例の組のハッシュ `cases`・測った日 `measured`) に分ける。`model_key` は 06 §5 の値の先頭 12 桁以上
+# (先頭の一致で当てる。全体を書くと秘密の検出に誤検知されるため 12 桁にする)。
+# 行が指す変種の名前は、同梱の変種 (`evorag_learn::table` の `*_VARIANTS`) にあるものだけ (無い名は読み込みの誤り)。
+# 表の中身を変えたら、その表の `version` を上げる (13 §10.4。替わったものを /learned に示すため)。
+#
+# v0.6 の初版は既定の行だけ (今のコードの定数と同じ値)。モデルの行の計測は M6.10 (`cargo xtask learn-table measure`)。
+
+lang = "ja"
+
+# B2 の変種 (04 §5.2.1 の台帳の `variant`) × memory のモデル。
+[b2_variant]
+version = 1
+
+[[b2_variant.row]]
+default = true
+variant = "sr2"
+
+# `keys` の変種 (B2 の `keys` の書かせ方) × memory のモデル。今は B2 の変種のプロンプトの一部 (台帳の `variant` で
+# 見分ける、04 §5.2.1) なので、名前は B2 の変種と同じ。
+[keys_variant]
+version = 1
+
+[[keys_variant.row]]
+default = true
+variant = "sr2"
+
+# 想起の数値の既定 × リランカー (05 §3.4・§3.8・§3.10)。
+# floor: 2 件目の下限の位置 (しきい値から帯の下限へ向けた割合。0.5 は中点、OQ-51)。
+# top: リランクの往復の数。count_top: 件数・一覧の意図がある問いのリランクの往復の数。
+# priority_r: 優先度で詰める組の幅の倍数 r (05 §3.8 の 4)。
+[recall]
+version = 1
+
+[[recall.row]]
+default = true
+floor = 0.5
+top = 6
+count_top = 10
+priority_r = 0.25
+
+# 列挙用のしきい値 × リランカー (05 §3.7・§3.9)。`threshold` を書かない行は、同梱の列挙の事例で求めた値を使う。
+[enumerate]
+version = 1
+
+[[enumerate.row]]
+default = true
+
+# 想起の予算 (トークン) × chat のモデル (05 §3.8 の 5)。small: 先読みが当たらなかったとき、large: 当たったとき
+# (件数の意図の予算は large の 1.5 倍)。
+[budget]
+version = 1
+
+[[budget.row]]
+default = true
+small = 800
+large = 800
+
+# 応答の指示の変種 × chat のモデル (凍結の核と選べる既定の文の言い回し、13 §10.1)。
+[instruction]
+version = 1
+
+[[instruction.row]]
+default = true
+variant = "core1"

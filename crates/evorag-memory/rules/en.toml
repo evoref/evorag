@@ -425,6 +425,16 @@ patterns = [
   "i meant {new}",
 ]
 
+[entity_alias]
+# Entity alias patterns (v0.6, 04 §5.10 "entity alias candidates", 13 §7.3). {A} is the alias, {B} the name it refers to.
+# A match only makes a learning candidate (stage 3); it is not used by the derivation until approved, so changing this
+# does not raise `version`. Matching is the same as for correction patterns (case folded, longer fixed text first).
+patterns = [
+  "by {A} i mean {B}",
+  "when i say {A} i mean {B}",
+  "{A} is what i call {B}",
+]
+
 [polarity]
 # Gate 3b negation marks. English puts the negation before or after the value, so the whole clause (minus the value)
 # is checked.

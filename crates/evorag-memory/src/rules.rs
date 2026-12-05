@@ -837,6 +837,30 @@ impl CorrectionRules {
     }
 }
 
+/// entity の別名の型 (04 §5.10 の「entity の別名の候補」、13 §7.3。v0.6)。`{A}` は別名、`{B}` は指す相手の呼び名。
+/// 導出には使わない (学習の段 3 の候補を作るだけ) ので、変えても言語の規則の版 (導出の指紋) は上げない。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntityAliasRules {
+    /// 型。`{A}` と `{B}` をちょうど 1 つずつ含み、固定の部分を持つ。
+    #[serde(default)]
+    pub patterns: Vec<String>,
+}
+
+impl EntityAliasRules {
+    /// 型を固定の部分の長い順に並べ、訂正の型と同じ照合の形 (`{A}` → `{old}`、`{B}` → `{new}`) にする。
+    #[must_use]
+    pub fn compiled_longest_first(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .patterns
+            .iter()
+            .map(|p| p.replace("{A}", "{old}").replace("{B}", "{new}"))
+            .collect();
+        v.sort_by_key(|p| std::cmp::Reverse(fixed_len(p)));
+        v
+    }
+}
+
 /// 型の固定の部分の長さ。読点と空白は照合で区別しないので数えない (04 §6。数えると「{new}、{old}ではなく」が
 /// 「{old}ではなく{new}」より先に当たり、「いや、大阪ではなく京都です」の新しい値の穴が「いや」になる)。
 /// 同じ長さの型は TOML の順に試す (並べ替えは安定)。
@@ -867,6 +891,9 @@ pub struct LanguageRules {
     pub sensitive: Sensitive,
     /// 日付の表現の規則 (04 §5.1 の「日付」)。
     pub dates: LanguageDates,
+    /// entity の別名の型 (v0.6、学習の段 3。無ければ空)。
+    #[serde(default)]
+    pub entity_alias: EntityAliasRules,
 }
 
 impl LanguageRules {
@@ -991,6 +1018,18 @@ impl LanguageRules {
             {
                 out.push(at(&format!(
                     "correction.patterns `{p}` contains no trigger (it would never be tried)"
+                )));
+            }
+        }
+        for p in &self.entity_alias.patterns {
+            let fixed = p.replace("{A}", "").replace("{B}", "");
+            if p.matches("{A}").count() != 1
+                || p.matches("{B}").count() != 1
+                || fixed.trim().is_empty()
+                || fold(&fixed) != fixed
+            {
+                out.push(at(&format!(
+                    "entity_alias.patterns `{p}` needs one {{A}}, one {{B}}, fixed text and no change under NFKC"
                 )));
             }
         }

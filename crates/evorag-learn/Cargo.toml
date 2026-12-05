@@ -8,10 +8,12 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-# 開発側の表 (13 §10、toml) は、表を入れるステップ (M6.8 の後半) で足す。
 [dependencies]
 evorag-types = { workspace = true }
 evorag-memory = { workspace = true }
+# 開発側の表 (13 §10) を TOML で同梱して読む。
+toml = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 

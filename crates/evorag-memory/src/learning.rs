@@ -560,6 +560,44 @@ impl Writes<'_> {
         .new_ops()?;
         Ok((id, WriteRequest::conversation(ops)))
     }
+
+    /// 評価 `eval` と、それを指す記録 `then` (採用か却下。`target` はここで評価の ID にする) を 1 つの依頼で足す
+    /// (段 3 の承認・却下、13 §6.3 の作りの細目。途中で落ちても、承認待ちの評価だけが残ることがない)。
+    ///
+    /// # Errors
+    /// 本体を CBOR にできないとき。
+    pub fn adoption_pair(
+        &self,
+        eval: &AdoptionBody,
+        then: &AdoptionBody,
+    ) -> Result<([Id; 2], WriteRequest), BodyError> {
+        let first = self.ids.next_id();
+        let second = self.ids.next_id();
+        let now = self.clock.now();
+        let mut ops = Record {
+            kind: KIND_ADOPTION,
+            v: ADOPTION_V,
+            id: first,
+            now,
+            body: eval,
+            derive: derive_adoption,
+        }
+        .new_ops()?;
+        let mut then = then.clone();
+        then.target = Some(first);
+        ops.extend(
+            Record {
+                kind: KIND_ADOPTION,
+                v: ADOPTION_V,
+                id: second,
+                now,
+                body: &then,
+                derive: derive_adoption,
+            }
+            .new_ops()?,
+        );
+        Ok(([first, second], WriteRequest::conversation(ops)))
+    }
 }
 
 /// 単位の鍵 (entity, 属性, 値の鍵) の集合 ([`UnitKeyRef`] と同じ書き方)。自由記述の属性は属性の鍵 (16 進) で持つ

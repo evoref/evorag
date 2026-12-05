@@ -146,10 +146,16 @@ impl Calibrated {
     /// [帯の下限, しきい値] の範囲。
     #[must_use]
     pub fn guards(&self, p: Params) -> bool {
+        self.guards_within(p, TOTAL_WIDTH)
+    }
+
+    /// [`Self::guards`] の累積の幅を `total` 倍にしたもの (縦断の台が幅を変えて探すため、13 §11.1)。
+    #[must_use]
+    pub fn guards_within(&self, p: Params, total: f64) -> bool {
         let w = self.width();
         p.threshold.is_finite()
             && p.floor.is_finite()
-            && (p.threshold - self.threshold).abs() <= TOTAL_WIDTH * w + EPS
+            && (p.threshold - self.threshold).abs() <= total * w + EPS
             && p.floor >= self.band_low - EPS
             && p.floor <= p.threshold + EPS
     }
@@ -295,25 +301,76 @@ fn points(cur: f64, lo: f64, hi: f64, scores: &[f64]) -> Vec<f64> {
 /// 同じ値の点は、変わりの小さいもの、しきい値と下限の高いもの (添える側に動かさないもの) の順に選ぶ。
 #[must_use]
 pub fn propose(material: &[&RecallCase], cal: &Calibrated, current: Delta) -> Option<Delta> {
+    propose_with(
+        material,
+        cal,
+        current,
+        Widths {
+            step: STEP_WIDTH,
+            total: TOTAL_WIDTH,
+        },
+    )
+}
+
+/// 変化の幅の上限 (13 §5.3。較正の差の何倍か)。上限を外すときは `f64::INFINITY`。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Widths {
+    /// 1 回の幅。
+    pub step: f64,
+    /// 同梱の既定からの累積の幅 (読むときの守りも同じ幅にする)。
+    pub total: f64,
+}
+
+/// [`propose`] の幅を変えたもの (縦断の台が段 1 の幅を決めるために、幅を変えて探す、13 §11.1)。
+#[must_use]
+pub fn propose_with(
+    material: &[&RecallCase],
+    cal: &Calibrated,
+    current: Delta,
+    widths: Widths,
+) -> Option<Delta> {
+    let Widths {
+        step: step_width,
+        total: total_width,
+    } = widths;
     let w = cal.width();
     if w <= 0.0 || material.is_empty() {
         return None;
     }
     let base = cal.base();
     let cur = cal.with(current);
-    let t_lo = (cur.threshold - STEP_WIDTH * w).max(cal.threshold - TOTAL_WIDTH * w);
-    let t_hi = (cur.threshold + STEP_WIDTH * w).min(cal.threshold + TOTAL_WIDTH * w);
-    let f_lo = (cur.floor - STEP_WIDTH * w)
-        .max(base.floor - TOTAL_WIDTH * w)
-        .max(cal.band_low);
-    let f_hi = (cur.floor + STEP_WIDTH * w).min(base.floor + TOTAL_WIDTH * w);
-    if t_lo > t_hi + EPS || f_lo > f_hi + EPS {
-        return None;
-    }
     let scores: Vec<f64> = material
         .iter()
         .flat_map(|c| c.scores.iter().map(|(_, s)| f64::from(*s)))
         .collect();
+    // 幅の上限を外したとき (無限) は、記録した値の範囲の外へ較正の差 1 つ分までを探す。
+    let (lo_s, hi_s) = scores
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), s| {
+            (a.min(*s), b.max(*s))
+        });
+    let finite_lo = |x: f64, c: f64| if x.is_finite() { x } else { c.min(lo_s) - w };
+    let finite_hi = |x: f64, c: f64| if x.is_finite() { x } else { c.max(hi_s) + w };
+    let t_lo = finite_lo(
+        (cur.threshold - step_width * w).max(cal.threshold - total_width * w),
+        cur.threshold,
+    );
+    let t_hi = finite_hi(
+        (cur.threshold + step_width * w).min(cal.threshold + total_width * w),
+        cur.threshold,
+    );
+    let f_lo = finite_lo(
+        (cur.floor - step_width * w).max(base.floor - total_width * w),
+        cur.floor,
+    )
+    .max(cal.band_low);
+    let f_hi = finite_hi(
+        (cur.floor + step_width * w).min(base.floor + total_width * w),
+        cur.floor,
+    );
+    if t_lo > t_hi + EPS || f_lo > f_hi + EPS {
+        return None;
+    }
     let ts = points(cur.threshold, t_lo, t_hi, &scores);
     let fs = points(cur.floor, f_lo, f_hi.max(f_lo), &scores);
     let now = objective(material, cur);
@@ -324,7 +381,7 @@ pub fn propose(material: &[&RecallCase], cal: &Calibrated, current: Delta) -> Op
                 threshold: t,
                 floor: f,
             };
-            if !cal.guards(p) {
+            if !cal.guards_within(p, total_width) {
                 continue;
             }
             let j = objective(material, p);

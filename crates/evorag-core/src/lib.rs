@@ -56,6 +56,7 @@ mod reply_thinking;
 mod roles;
 mod root_format;
 pub mod root_report;
+pub mod switch_report;
 mod views;
 
 use std::path::PathBuf;
@@ -2764,7 +2765,13 @@ async fn handle_command(inner: &Arc<Inner>, cmd: Command) {
         Command::StopSleep => inner.activity.touch(),
         // 学習の照会と操作 (13 §6.3、07 §3 の `/learned`、v0.6)。
         Command::ShowLearned => learning::show(inner),
-        Command::ApproveLearned { id } => learning::run(inner, learning::Op::Approve(id)),
+        Command::ApproveLearned { id, canonical } => {
+            learning::run(inner, learning::Op::Approve(id, canonical));
+        }
+        Command::MergeLearned { a, b } => {
+            learning::run(inner, learning::Op::Merge(Box::new((*a, *b))));
+        }
+        Command::UnmergeLearned { id } => learning::run(inner, learning::Op::Unmerge(id)),
         Command::RejectLearned { id } => learning::run(inner, learning::Op::Reject(id)),
         Command::RollbackLearned { id } => learning::run(inner, learning::Op::Rollback(id)),
         _ => {}

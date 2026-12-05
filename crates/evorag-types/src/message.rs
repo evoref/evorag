@@ -1686,6 +1686,60 @@ message_keys! {
     /// 呼び出しに足りない。引数: `role`・`needed` (要る長さ)・`n_ctx` (今のスロットの長さ)・`c` (`n_ctx` × スロットの
     /// 数)・`np` (スロットの数)・`c_needed` (要る長さ × スロットの数)。
     DoctorB2Context => "doctor.b2_context",
+    /// `doctor` の機能のスイッチの行 (v0.6、07 §5 の「機能のスイッチ」): どの機能も切っていない。
+    DoctorSwitchesOn => "doctor.switches_on",
+    /// 機能を切っていて、その機能の記録が残っている。引数: `feature` (機能の名前)・`key` (設定のキー)・`items` (記録の
+    /// 種類と数の並び)。
+    DoctorSwitchOff => "doctor.switch_off",
+    /// 機能を切っていて、その機能の記録は残っていない。引数: `feature`・`key`。
+    DoctorSwitchOffNone => "doctor.switch_off_none",
+    /// 機能の名前: 学習の輪 (全体、`learning.enabled`)。
+    DoctorFeatureLearning => "doctor.feature_learning",
+    /// 機能の名前: 段 1 (`learning.recall`)。
+    DoctorFeatureRecall => "doctor.feature_recall",
+    /// 機能の名前: 段 2 (`learning.variant`)。
+    DoctorFeatureVariant => "doctor.feature_variant",
+    /// 機能の名前: 段 3 の辞書と entity の別名 (`learning.dictionary`)。
+    DoctorFeatureDictionary => "doctor.feature_dictionary",
+    /// 機能の名前: 問いの分析の語 (`learning.query_words`)。
+    DoctorFeatureQueryWords => "doctor.feature_query_words",
+    /// 機能の名前: 別名の鍵 (`learning.alias_keys`)。
+    DoctorFeatureAliasKeys => "doctor.feature_alias_keys",
+    /// 機能の名前: 優先度の明示の対 (`learning.pair_priority`)。
+    DoctorFeaturePairPriority => "doctor.feature_pair_priority",
+    /// 機能の名前: 記憶の整理 (`memory.organize`)。
+    DoctorFeatureOrganize => "doctor.feature_organize",
+    /// 機能の名前: 話題の見出し (`memory.topic_titles`)。
+    DoctorFeatureTopicTitles => "doctor.feature_topic_titles",
+    /// 機能の名前: 優先度 (`memory.priority`)。
+    DoctorFeaturePriority => "doctor.feature_priority",
+    /// 残っている記録: 学習の事例。引数: `count`。
+    DoctorRecordCases => "doctor.record_cases",
+    /// 残っている記録: 学習の候補と結果。引数: `count`。
+    DoctorRecordLearned => "doctor.record_learned",
+    /// 残っている記録: 採用の記録。引数: `count`。
+    DoctorRecordAdoptions => "doctor.record_adoptions",
+    /// 残っている記録: 別名の鍵。引数: `count`。
+    DoctorRecordAliases => "doctor.record_aliases",
+    /// 残っている記録: 話題の群。引数: `count`。
+    DoctorRecordTopics => "doctor.record_topics",
+    /// 残っている記録: 見出しの台帳。引数: `count`。
+    DoctorRecordTitles => "doctor.record_titles",
+    /// 残っている記録: 固定の指示。引数: `count`。
+    DoctorRecordPins => "doctor.record_pins",
+    /// `doctor` の学習の行 (v0.6、07 §5 の「学習」): 確認待ちの候補の数。引数: `pending`。
+    DoctorLearning => "doctor.learning",
+    /// 学習の行: 見張りの間の採用。引数: `stage`・`fires`・`need`・`until`。
+    DoctorLearningWatching => "doctor.learning_watching",
+    /// 学習の行: 最後の自動の巻き戻し。引数: `stage`・`at`・`reason`。
+    DoctorLearningRolledBack => "doctor.learning_rolled_back",
+    /// 学習の行: 採用の記録に読めないものがあり、数えられない。
+    DoctorLearningUnreadable => "doctor.learning_unreadable",
+    /// 学習の行: `learning.require_approval = false` を書いた (v0.6 は承認制だけで動く、07 §4.2)。
+    DoctorLearningApprovalIgnored => "doctor.learning_approval_ignored",
+    /// 開発側の表で、モデルが `meta` で行に当たった (13 §10.3、AC-FR-611-1)。引数: `table`・`role`・`model`
+    /// (ファイル名)・`row` (行の model_key の先頭)。
+    DoctorTableMeta => "doctor.table_meta",
     /// `doctor --deep` の退避の行 (v0.6、07 §5 の #363): 共有の置き場所に残った v0.4 の退避の、忘れた値に当たる事実の
     /// 数。引数: `left`・`unknown`。
     DoctorDeepForgetBackupFacts => "doctor.deep_forget_backup_facts",
@@ -1734,6 +1788,12 @@ message_keys! {
     LearnedNotSaved => "error.learned.not_saved",
     /// 引数: `have`, `need`。
     LearnedNoSlice => "error.learned.no_slice",
+    /// 採る前後で指示の当たる単位が縮む (13 §6.5)。
+    LearnedShrinks => "error.learned.shrinks",
+    /// まとめられない 2 つの行 (13 §6.4)。
+    LearnedMergeUnsupported => "error.learned.merge_unsupported",
+    /// 同じまとめるがもうある。
+    LearnedMergeExists => "error.learned.merge_exists",
     UiLearnedTitle => "ui.learned.title",
     UiLearnedOff => "ui.learned.off",
     UiLearnedPending => "ui.learned.pending",
@@ -1784,9 +1844,24 @@ message_keys! {
     /// 引数: `until`。
     UiLearnedStopWatching => "ui.learned.stop_watching",
     UiLearnedStopPending => "ui.learned.stop_pending",
+    UiLearnedStopVariantInTable => "ui.learned.stop_variant_in_table",
+    UiLearnedStopVariantOnlyOne => "ui.learned.stop_variant_only_one",
+    UiLearnedStopVariantNoCases => "ui.learned.stop_variant_no_cases",
+    UiLearnedMerges => "ui.learned.merges",
+    UiLearnedNameAspect => "ui.learned.name_aspect",
+    UiLearnedScopeRecall => "ui.learned.scope_recall",
+    UiLearnedScopeMemory => "ui.learned.scope_memory",
+    UiLearnedNameEntity => "ui.learned.name_entity",
+    UiLearnedGone => "ui.learned.gone",
+    UiLearnedUnused => "ui.learned.unused",
+    UiLearnedMerged => "ui.learned.merged",
+    UiLearnedUnmerged => "ui.learned.unmerged",
+    UiLearnedReasonGovernance => "ui.learned.reason_governance",
+    /// 引数: `first`, `second`。
+    UiLearnedCanonicalHint => "ui.learned.canonical_hint",
     UiLearnedHint => "ui.learned.hint",
     UiLearnedApproveTitle => "ui.learned.approve_title",
-    /// 引数: `stage`, `changes`, `fires`, `days`。
+    /// 引数: `stage`, `changes`, `scope`, `fires`, `days`。
     UiLearnedApproveConfirm => "ui.learned.approve_confirm",
     UiLearnedRollbackTitle => "ui.learned.rollback_title",
     /// 引数: `stage`, `at`, `also`。

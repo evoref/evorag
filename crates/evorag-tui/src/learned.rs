@@ -14,8 +14,8 @@ use crate::slash::Slash;
 /// 学習の確認の画面で、Enter で送るもの。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LearnedConfirm {
-    /// 承認待ちの候補 (評価の記録) を採る。
-    Approve { id: Id },
+    /// 承認待ちの候補を採る (`canonical` は entity の別名の候補で選んだ呼び名の位置)。
+    Approve { id: Id, canonical: Option<u8> },
     /// 採用を戻す (`None` は最後の採用)。
     Rollback { id: Option<Id> },
 }
@@ -46,6 +46,7 @@ impl App {
             Some("tokens") => MessageKey::UiLearnedReasonTokens,
             Some("ttft") => MessageKey::UiLearnedReasonTtft,
             Some("recheck") => MessageKey::UiLearnedReasonRecheck,
+            Some("governance") => MessageKey::UiLearnedReasonGovernance,
             other => {
                 return self.catalog.with(
                     MessageKey::UiLearnedReasonOther,
@@ -60,17 +61,26 @@ impl App {
         changes
             .iter()
             .map(|c| {
+                // 段 3 の語は今の単位から引く。当たらなければ「忘れたか消えた呼び名」(13 §6.2)。
+                let words = matches!(c.name.as_str(), "aspect" | "entity");
                 let name = match c.name.as_str() {
                     "threshold" => self.catalog.key(MessageKey::UiLearnedNameThreshold),
                     "floor" => self.catalog.key(MessageKey::UiLearnedNameFloor),
+                    "aspect" => self.catalog.key(MessageKey::UiLearnedNameAspect),
+                    "entity" => self.catalog.key(MessageKey::UiLearnedNameEntity),
                     other => other.to_owned(),
+                };
+                let missing = if words {
+                    self.catalog.key(MessageKey::UiLearnedGone)
+                } else {
+                    "-".to_owned()
                 };
                 self.catalog.with(
                     MessageKey::UiLearnedChange,
                     &[
                         ("name", &name),
-                        ("before", c.before.as_deref().unwrap_or("-")),
-                        ("after", c.after.as_deref().unwrap_or("-")),
+                        ("before", c.before.as_deref().unwrap_or(&missing)),
+                        ("after", c.after.as_deref().unwrap_or(&missing)),
                     ],
                 )
             })
@@ -110,6 +120,15 @@ impl App {
                 &[("until", &at_text(*until))],
             ),
             LearningStop::Pending => self.catalog.key(MessageKey::UiLearnedStopPending),
+            LearningStop::VariantInTable => {
+                self.catalog.key(MessageKey::UiLearnedStopVariantInTable)
+            }
+            LearningStop::VariantOnlyOne => {
+                self.catalog.key(MessageKey::UiLearnedStopVariantOnlyOne)
+            }
+            LearningStop::VariantNoCases => {
+                self.catalog.key(MessageKey::UiLearnedStopVariantNoCases)
+            }
         }
     }
 
@@ -241,6 +260,28 @@ impl App {
                 at_text(r.at)
             ));
         }
+        if !list.merges.is_empty() {
+            out.push(String::new());
+            out.push(format!("■ {}", c.key(MessageKey::UiLearnedMerges)));
+            for (i, m) in list.merges.iter().enumerate() {
+                out.push(c.with(
+                    MessageKey::UiLearnedRow,
+                    &[
+                        ("n", &format!("M{}", i + 1)),
+                        ("stage", &self.stage_label(&m.stage)),
+                        ("at", &at_text(m.at)),
+                    ],
+                ));
+                out.extend(
+                    self.change_lines(&m.changes)
+                        .into_iter()
+                        .map(|l| format!("    {l}")),
+                );
+                if m.unused {
+                    out.push(format!("    {}", c.key(MessageKey::UiLearnedUnused)));
+                }
+            }
+        }
         out.push(String::new());
         out.push(c.key(MessageKey::UiLearnedHint));
         out.join("\n")
@@ -259,6 +300,9 @@ impl App {
         if matches!(cmd, Slash::Learned) {
             return c(Command::ShowLearned);
         }
+        if let Slash::LearnedMerge(a, b) = cmd {
+            return self.learned_merge(a, b);
+        }
         let Some(list) = self.learned.clone() else {
             let m = self.catalog.key(MessageKey::UiLearnedNoList);
             self.notice(m);
@@ -270,22 +314,61 @@ impl App {
             Vec::new()
         };
         match cmd {
-            Slash::LearnedApprove(n) => {
+            Slash::LearnedApprove(n, canonical) => {
                 let Some(p) = list.pending.get(n - 1) else {
                     return not_found(self);
                 };
                 let (fires, days) = evorag_core::LEARNING_WATCH_PERIOD;
+                let mut changes = p.changes.clone();
+                let mut lines = Vec::new();
+                if p.stage == LearnedStage::EntityAlias {
+                    // 1 つ目の呼び名を選んだら、前と後を入れ替えて示す (07 §3 の作りの細目)。
+                    if canonical == Some(0) {
+                        for ch in &mut changes {
+                            std::mem::swap(&mut ch.before, &mut ch.after);
+                        }
+                    }
+                    let gone = self.catalog.key(MessageKey::UiLearnedGone);
+                    let first = p.changes.first();
+                    lines.push(self.catalog.with(
+                        MessageKey::UiLearnedCanonicalHint,
+                        &[
+                            (
+                                "first",
+                                first.and_then(|c| c.before.as_deref()).unwrap_or(&gone),
+                            ),
+                            (
+                                "second",
+                                first.and_then(|c| c.after.as_deref()).unwrap_or(&gone),
+                            ),
+                        ],
+                    ));
+                }
+                let mut shown = self.change_lines(&changes);
+                shown.extend(lines);
+                let scope = if matches!(
+                    p.stage,
+                    LearnedStage::Dictionary | LearnedStage::EntityAlias
+                ) {
+                    self.catalog.key(MessageKey::UiLearnedScopeMemory)
+                } else {
+                    self.catalog.key(MessageKey::UiLearnedScopeRecall)
+                };
                 let body = self.catalog.with(
                     MessageKey::UiLearnedApproveConfirm,
                     &[
                         ("stage", &self.stage_label(&p.stage)),
-                        ("changes", &self.change_lines(&p.changes).join("\n")),
+                        ("changes", &shown.join("\n")),
+                        ("scope", &scope),
                         ("fires", &fires.to_string()),
                         ("days", &days.to_string()),
                     ],
                 );
                 self.mode = Mode::ConfirmLearned {
-                    action: LearnedConfirm::Approve { id: p.id },
+                    action: LearnedConfirm::Approve {
+                        id: p.id,
+                        canonical,
+                    },
                     title: self.catalog.key(MessageKey::UiLearnedApproveTitle),
                     body,
                 };
@@ -328,7 +411,36 @@ impl App {
                 };
                 Vec::new()
             }
+            Slash::LearnedUnmerge(n) => match list.merges.get(n - 1) {
+                Some(m) => c(Command::UnmergeLearned { id: m.id }),
+                None => not_found(self),
+            },
             _ => Vec::new(),
+        }
+    }
+
+    /// `/learned merge F<n> F<m>` (13 §6.4)。`/memory` の一覧の値の行を 2 つ取り、確認なしで送る (断るかはコアが
+    /// 決める)。
+    fn learned_merge(&mut self, a: usize, b: usize) -> Vec<Action> {
+        use evorag_types::api::UnitRow;
+        let Some((_, ra)) = self.unit_row(a) else {
+            return Vec::new();
+        };
+        let Some((_, rb)) = self.unit_row(b) else {
+            return Vec::new();
+        };
+        match (ra, rb) {
+            (UnitRow::Value { key: ka, .. }, UnitRow::Value { key: kb, .. }) => {
+                vec![Action::Command(Command::MergeLearned {
+                    a: Box::new(ka),
+                    b: Box::new(kb),
+                })]
+            }
+            _ => {
+                let m = self.catalog.key(MessageKey::LearnedMergeUnsupported);
+                self.notice(m);
+                Vec::new()
+            }
         }
     }
 
@@ -348,7 +460,7 @@ impl App {
             return Vec::new();
         }
         vec![Action::Command(match action {
-            LearnedConfirm::Approve { id } => Command::ApproveLearned { id },
+            LearnedConfirm::Approve { id, canonical } => Command::ApproveLearned { id, canonical },
             LearnedConfirm::Rollback { id } => Command::RollbackLearned { id },
         })]
     }
@@ -362,6 +474,8 @@ impl App {
                     LearnedOp::Approved => MessageKey::UiLearnedApproved,
                     LearnedOp::Rejected => MessageKey::UiLearnedRejected,
                     LearnedOp::RolledBack => MessageKey::UiLearnedRolled,
+                    LearnedOp::Merged => MessageKey::UiLearnedMerged,
+                    LearnedOp::Unmerged => MessageKey::UiLearnedUnmerged,
                 };
                 let m = self.catalog.key(k);
                 self.notice(m);
@@ -445,6 +559,7 @@ mod tests {
                 downstream: Vec::new(),
             }],
             rolled_back: Vec::new(),
+            merges: Vec::new(),
         }
     }
 
@@ -459,12 +574,15 @@ mod tests {
         assert!(body.contains("L1") && body.contains("0.650") && body.contains("A1"));
         assert!(body.contains("30"));
         a.mode = Mode::Chat;
-        assert!(a.learned_command(Slash::LearnedApprove(1)).is_empty());
+        assert!(a.learned_command(Slash::LearnedApprove(1, None)).is_empty());
         assert!(matches!(a.mode, Mode::ConfirmLearned { .. }));
         let sent = a.on_learned_key(Key::Enter { newline: false });
         assert_eq!(
             sent,
-            vec![Action::Command(Command::ApproveLearned { id: id(1) })]
+            vec![Action::Command(Command::ApproveLearned {
+                id: id(1),
+                canonical: None
+            })]
         );
         // 戻すのも確認を経る。Esc でやめる。
         a.learned_command(Slash::LearnedRollback(None));

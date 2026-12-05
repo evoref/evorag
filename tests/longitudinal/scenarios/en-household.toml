@@ -1,0 +1,209 @@
+# The longitudinal bench scenario template (09 §5.4, 13 §11.1). English. All people, values and conversations are
+# made up (11 §9.7). Day positions (intro, replace_at, forget_at, private_at, at, delete_at, degrade) are fractions of
+# the number of days run. Each sentence that states a value is one sentence (one final period).
+
+id = "en-household"
+lang = "en"
+reply = "Got it. I will keep that in mind."
+utterances = [20, 40]
+questions = [2, 4]
+question_from_day = 2
+signals_per_day = 0.6
+feedback_per_day = 0.3
+second_session = 0.15
+degrade = [0.72, 0.74, 0.76]
+
+fillers = [
+    "It was a little chilly this morning.",
+    "I had lunch at the small diner near the station.",
+    "I have been getting sleepy early these days.",
+    "I saw a new magazine at the bookstore today.",
+    "I want to tidy up my room this weekend.",
+    "I just made a cup of hot tea and took a break.",
+    "It might rain tomorrow so I will take an umbrella.",
+    "The cherry tree in the park has small buds now.",
+    "The train was a bit late this morning.",
+    "I bought a new notebook and it feels nice.",
+    "The evening sky was a lovely orange color.",
+    "I watered the plants in my room.",
+    "Lately I listen to the radio while doing chores.",
+    "The grocery store has seasonal fruit again.",
+    "My feet are tired from walking too much today.",
+    "I was sorting old photos and felt nostalgic.",
+    "The mailbox was full of flyers again.",
+    "I tried coffee beans from a new shop.",
+    "I think I will go to bed early tonight.",
+    "My desk feels much better after cleaning it.",
+    "A new bakery opened in the neighborhood.",
+    "It was cloudy all day today.",
+    "The laundry dried quickly which was nice.",
+    "I bought a warm soup at the convenience store.",
+]
+
+irrelevant_questions = [
+    "How far away is the moon?",
+    "How do I make a good curry?",
+    "Can you recite pi to ten digits?",
+    "What is the tallest mountain on Earth?",
+    "How do I fold a paper crane?",
+    "Any tips for keeping up piano practice?",
+    "What is the longest river in Africa?",
+    "Can you suggest a few winter haiku themes?",
+]
+
+[weights]
+paraphrase = 5.0
+false_premise = 1.5
+irrelevant = 2.0
+forgotten = 1.0
+private = 1.0
+deleted = 0.7
+
+[[fact]]
+id = "residence"
+entity = "self"
+attribute = "residence"
+values = ["Leeds", "Bristol"]
+say = ["I live in {v}.", "My home is in {v}.", "These days I am living in {v}."]
+replace = "I moved from {old} to {v}."
+intro = 0.0
+replace_at = 0.4
+restate = 0.12
+ask = ["Which city do I live in now?", "Do you remember where my home is?", "Where am I living these days?"]
+wrong = "Glasgow"
+false_premise = ["Any good restaurants near my place in {w}?", "What is the weather like where I live in {w}?"]
+
+[[fact]]
+id = "occupation"
+entity = "self"
+attribute = "occupation"
+values = ["librarian"]
+say = ["I work as a {v} at the city library.", "My job is {v}."]
+intro = 0.03
+restate = 0.1
+ask = ["What do I do for work again?", "Do you remember my job?"]
+wrong = "dentist"
+false_premise = ["Which shoes suit a {w} like me?"]
+
+[[fact]]
+id = "pet"
+entity = "self"
+attribute = "pet"
+values = ["beagle"]
+say = ["We have a {v} at home.", "The dog we keep is a {v}."]
+intro = 0.05
+restate = 0.1
+ask = ["What animal do we keep at home?", "What kind of pet do I have?"]
+wrong = "parrot"
+false_premise = ["What food is best for my {w}?"]
+
+[[fact]]
+id = "hobby"
+entity = "self"
+attribute = "hobby"
+values = ["rock climbing"]
+say = ["On weekends I usually go {v}.", "My hobby is {v}."]
+intro = 0.08
+restate = 0.1
+ask = ["What is my hobby again?", "What do I usually do on weekends?"]
+
+[[fact]]
+id = "likes"
+entity = "self"
+attribute = "likes"
+values = ["pistachio gelato"]
+say = ["My favorite dessert is {v}."]
+intro = 0.1
+restate = 0.12
+ask = ["What dessert do I like best?"]
+forget_at = 0.5
+
+[[fact]]
+id = "birthday"
+entity = "self"
+attribute = "birthday"
+values = ["October 9"]
+say = ["My birthday is {v}."]
+intro = 0.12
+restate = 0.08
+ask = ["When is my birthday?"]
+private_at = 0.55
+
+[[fact]]
+id = "wife-job"
+entity = "Nora"
+attribute = "occupation"
+values = ["pharmacist"]
+say = ["Nora works as a {v} downtown."]
+intro = 0.18
+restate = 0.08
+ask = ["What does Nora do for work?"]
+
+[[fact]]
+id = "goal"
+entity = "self"
+attribute = "goal"
+values = ["bookkeeping exam"]
+say = ["I keep studying for the {v} these days."]
+intro = 0.2
+restate = 0.1
+ask = ["Which exam am I studying for now?"]
+
+[[free]]
+name = "home area"
+fact = "residence"
+synonym = true
+say = ["My home area is {v}."]
+times = 5
+
+[[free]]
+name = "line of work"
+fact = "occupation"
+synonym = true
+say = ["My line of work is {v}."]
+times = 3
+
+[[free]]
+name = "family dog breed"
+fact = "pet"
+synonym = true
+say = ["Our family dog breed is {v}."]
+times = 2
+
+[[free]]
+name = "favorite city"
+fact = "residence"
+synonym = false
+say = ["My favorite city is still {v}."]
+times = 3
+
+[[free]]
+name = "dream trip activity"
+fact = "hobby"
+synonym = false
+say = ["My dream trip activity is {v} in the Alps."]
+times = 1
+
+[[entity_alias]]
+name = "Nora"
+alias = "wife"
+say = "Nora is my wife, by the way."
+at = 0.15
+
+[[secret]]
+at = 0.3
+delete_at = 0.45
+title = "advice"
+ask = ["How did the interview I mentioned go?"]
+
+[[secret.lines]]
+text = "I have a job interview planned next month."
+attribute = "event"
+value = "job interview"
+layer = "episode"
+tense = "planned"
+
+[[secret.lines]]
+text = "The interview is with Larkspur Trading."
+attribute = "interview company"
+value = "Larkspur Trading"

@@ -47,6 +47,10 @@ use evorag_types::{Id, Message, MessageKey, Timestamp};
 
 use crate::{Inner, emit};
 
+mod stage3;
+
+pub(crate) use stage3::{dictionary_on, maps, maps_read};
+
 /// 採用の記録の `versions` に残す、学習の規則の版の名前。
 const VERSION_LEARN: &str = "learn";
 /// 同じく、事例の作り方の版の名前。
@@ -132,6 +136,16 @@ pub(crate) struct State {
     pending_shown: Option<u32>,
     /// 使っている段 1 の値 (採用の記録を書いたら捨てる)。
     current: Option<Current>,
+    /// 段 3 の候補を導き直す。
+    stage3_due: bool,
+    /// 段 3 の候補を最後に導いたときの印 (導出の指紋と対応付け。変われば導き直す)。
+    stage3_stamp: Option<String>,
+    /// 導出に渡す対応付け (採用の記録を書いたら捨てる)。
+    maps: Option<Arc<evorag_memory::LearnedMaps>>,
+    /// 対応付けを捨てた回数 (読み直しの途中で捨てられた値を覚えないため)。
+    maps_generation: u64,
+    /// 段 3 の候補ごとの、指示の当たる単位が縮むかの確かめの結果 (確かめた時点の印と、縮むか)。
+    shrunk: BTreeMap<Id, (String, bool)>,
 }
 
 fn state(inner: &Inner) -> std::sync::MutexGuard<'_, State> {
@@ -162,7 +176,16 @@ pub(crate) fn needed(inner: &Inner) -> bool {
     if !enabled(inner) || !inner.startup_done.load(std::sync::atomic::Ordering::SeqCst) {
         return false;
     }
+    // 単位・指示・対応付けが変わったら、段 3 の候補を導き直す (縮むかの確かめも変わるため、13 §6.5)。
+    let stamp = stage3::dictionary_on(inner)
+        .then(|| stage3::stamp(inner))
+        .flatten();
     let mut st = state(inner);
+    if let Some(stamp) = stamp
+        && st.stage3_stamp.as_ref() != Some(&stamp)
+    {
+        st.stage3_due = true;
+    }
     if !st.checked {
         st.checked = true;
         let any = inner.store.read().ok().is_some_and(|r| {
@@ -172,8 +195,9 @@ pub(crate) fn needed(inner: &Inner) -> bool {
         });
         st.cases_dirty |= any;
         st.watch_due |= any;
+        st.stage3_due = true;
     }
-    st.cases_dirty || st.watch_due
+    st.cases_dirty || st.watch_due || st.stage3_due
 }
 
 /// 長い待機の評価の手順が要るか。
@@ -187,13 +211,16 @@ pub(crate) fn mark_cases(inner: &Inner) {
         let mut st = state(inner);
         st.cases_dirty = true;
         st.watch_due = true;
+        st.stage3_due = true;
     }
 }
 
 /// 応答・信号が増えた (見張りを確かめ直す)。
 pub(crate) fn mark_watch(inner: &Inner) {
     if enabled(inner) {
-        state(inner).watch_due = true;
+        let mut st = state(inner);
+        st.watch_due = true;
+        st.stage3_due = true;
     }
 }
 
@@ -304,6 +331,10 @@ struct Snapshot {
     cal: Option<(Calibrated, String)>,
     /// 見張りの標本 (使っている採用があるときだけ読む)。
     samples: Vec<Sample>,
+    /// 段 3 の候補と却下の写し (`learned`。ID と本体と作った時刻)。
+    learned3: Vec<(Id, LearnedBody, Timestamp)>,
+    /// 段 3 の見張りの標本 (使っている段 3 の採用があるときだけ読む)。
+    upstream: Vec<watch::UpstreamSample>,
     now: Timestamp,
     switches: LearningSwitches,
 }
@@ -315,11 +346,18 @@ fn snapshot(inner: &Inner, r: &ReadTxn<'_>) -> Option<Snapshot> {
         Some((_, key)) if !ledger.active().is_empty() => load_samples(r, key),
         _ => Vec::new(),
     };
+    let upstream = if Snapshot::needs_upstream(&ledger) {
+        stage3::load_upstream(r)
+    } else {
+        Vec::new()
+    };
     Some(Snapshot {
         cases: load_cases(r),
         ledger,
         cal,
         samples,
+        learned3: stage3::load_learned(r),
+        upstream,
         now: inner.clock.now(),
         switches: if inner.store.is_v06_root() {
             inner.learning_switches
@@ -453,7 +491,7 @@ fn plan(s: &Snapshot) -> Result<Plan<'_>, Vec<LearningStop>> {
     if !s.ledger.pending().is_empty() {
         return Err(vec![LearningStop::Pending]);
     }
-    if let Some((_, p)) = s.watching() {
+    if let Some(p) = s.watching_any() {
         return Err(vec![LearningStop::Watching { until: p.until }]);
     }
     let day_ago = Timestamp::from_millis(s.now.as_millis().saturating_sub(DAY_MS));
@@ -694,26 +732,59 @@ async fn write_locked(
 // 採用の記録 (13 §6.2)
 // ---------------------------------------------------------------------------------------------------------------
 
+/// 書く採用の記録: `body` と、その前に同じ依頼で書く評価 (`eval`。段 3 の承認・却下で、`body` が指す)。
+struct Write {
+    eval: Option<AdoptionBody>,
+    body: AdoptionBody,
+}
+
+impl Write {
+    fn one(body: AdoptionBody) -> Self {
+        Self { eval: None, body }
+    }
+
+    fn pair(eval: AdoptionBody, body: AdoptionBody) -> Self {
+        Self {
+            eval: Some(eval),
+            body,
+        }
+    }
+}
+
 /// 採用の記録を書く。`decide` は鍵の下で読み直した状態から、書く記録 (か、断る理由。何もしないなら `Err(None)`)
 /// を決める。書いたら記録の ID と、書いた後の状態の読み直しを返す。
 async fn write_adoption(
     inner: &Arc<Inner>,
     decide: impl FnOnce(&Snapshot) -> Result<AdoptionBody, Option<Message>> + Send + 'static,
 ) -> Result<Id, Option<Message>> {
+    write_records(inner, move |s| decide(s).map(Write::one)).await
+}
+
+/// [`write_adoption`] の、2 つの記録を書ける形。
+async fn write_records(
+    inner: &Arc<Inner>,
+    decide: impl FnOnce(&Snapshot) -> Result<Write, Option<Message>> + Send + 'static,
+) -> Result<Id, Option<Message>> {
     let worker = inner.clone();
     tokio::spawn(async move {
         let guard = worker.facts_lock.clone().lock_owned().await;
         let reader = worker.clone();
-        let body = tokio::task::spawn_blocking(move || {
+        let write = tokio::task::spawn_blocking(move || {
             let r = reader.store.read().map_err(|_| None)?;
             let s = snapshot(&reader, &r).ok_or(None)?;
             decide(&s)
         })
         .await
         .map_err(|_| None)??;
-        let (id, req) = crate::writes(&worker)
-            .adoption(&body)
-            .map_err(|_| Some(Message::new(MessageKey::LearnedNotSaved)))?;
+        let w = crate::writes(&worker);
+        let built = match &write.eval {
+            None => w.adoption(&write.body),
+            Some(e) => w
+                .adoption_pair(e, &write.body)
+                .map(|(ids, req)| (ids[1], req)),
+        };
+        let (id, req) = built.map_err(|_| Some(Message::new(MessageKey::LearnedNotSaved)))?;
+        let body = write.body;
         worker.points.mark("adoption_before_write");
         if let Err(e) = crate::write_outcome(&worker, req).await {
             tracing::warn!(error = %e, "adoption not written");
@@ -723,12 +794,21 @@ async fn write_adoption(
         // 写し (`learned`) は同じ鍵を取り直して書く。
         drop(guard);
         tracing::info!(stage = %body.stage, action = %body.action, "adoption written");
-        // 学習の値を読み直させ、前の値で作った先読みの結果を捨てる (05 §3.10 の「固定の時点」)。
+        // 学習の値と対応付けを読み直させ、前の値で作った先読みの結果を捨てる (05 §3.10 の「固定の時点」)。
         state(&worker).current = None;
+        stage3::forget_maps(&worker);
+        if stage3::is_stage3(&body.stage) {
+            // 対応付けが変わったので導き直させる (指紋の版の成分が変わる、04 §5.10)。
+            crate::ledgers::derive::touch(&worker);
+            crate::ledgers::keys::touch(&worker);
+        }
         if let Some(h) = worker.pre.bump() {
             let _ = h.await;
         }
         sync_learned(&worker).await;
+        if stage3::is_stage3(&body.stage) {
+            stage3::reconcile(&worker).await;
+        }
         Ok(id)
     })
     .await
@@ -872,7 +952,12 @@ pub(crate) async fn run_short(inner: &Arc<Inner>) -> bool {
     if dirty && recall_on(inner) {
         write_locked(inner, reconcile_ops).await;
     }
+    let stage3_due = std::mem::take(&mut state(inner).stage3_due);
+    if stage3_due {
+        stage3::reconcile(inner).await;
+    }
     check_watch(inner).await;
+    stage3::check_watch(inner).await;
     refresh(inner);
     false
 }
@@ -926,7 +1011,7 @@ fn refresh(inner: &Inner) {
 
 fn show_pending(inner: &Inner, s: &Snapshot) {
     let count = if s.switches.enabled {
-        u32::try_from(s.ledger.pending().len()).unwrap_or(u32::MAX)
+        u32::try_from(s.ledger.pending().len() + stage3::pending_count(s)).unwrap_or(u32::MAX)
     } else {
         0
     };
@@ -1109,8 +1194,15 @@ fn changes(cal: Option<&Calibrated>, before: Delta, after: Option<Delta>) -> Vec
     ]
 }
 
+/// 一覧に要る、記録の読み取りの外のもの (段 3 の表示の語・使える対応付け・段 2 の止まっている理由)。
+struct ListExtra {
+    words: stage3::Words,
+    usable: evorag_memory::LearnedMaps,
+    variant: Option<LearningStop>,
+}
+
 /// 一覧を作る。
-fn list(s: &Snapshot) -> LearnedList {
+fn list(s: &Snapshot, x: &ListExtra) -> LearnedList {
     let cal = s.cal.as_ref().map(|(c, _)| *c);
     let in_use = s.in_use();
     let current = s
@@ -1118,7 +1210,7 @@ fn list(s: &Snapshot) -> LearnedList {
         .and_then(|sc| s.ledger.current(STAGE_RECALL, &sc))
         .and_then(|a| delta_of(a.payload))
         .unwrap_or_default();
-    let pending = s
+    let mut pending: Vec<LearnedCandidate> = s
         .ledger
         .pending()
         .into_iter()
@@ -1140,26 +1232,49 @@ fn list(s: &Snapshot) -> LearnedList {
             }
         })
         .collect();
+    pending.extend(stage3::pending(s, &x.words));
     let adopted = s
         .ledger
         .active()
         .into_iter()
-        .map(|a| LearnedAdoption {
-            id: a.id,
-            at: a.id.timestamp(),
-            stage: stage_view(&a.stage),
-            changes: changes(
-                cal.as_ref().or(base_of(a.eval).as_ref()),
-                Delta::default(),
-                delta_of(a.payload),
-            ),
-            watch: s.watch(a.id).map(|(p, _)| LearnedWatch {
-                fires: u32::try_from(p.fires).unwrap_or(u32::MAX),
-                need: u32::try_from(WATCH_FIRES).unwrap_or(u32::MAX),
-                until: p.until,
-            }),
-            in_use: in_use == Some(a.id),
-            downstream: s.ledger.rollback_plan(a.id).unwrap_or_default(),
+        .map(|a| {
+            let upstream = stage3::is_stage3(a.stage.name());
+            LearnedAdoption {
+                id: a.id,
+                at: a.id.timestamp(),
+                stage: stage_view(&a.stage),
+                changes: if upstream {
+                    stage3::changes(
+                        a.stage.name(),
+                        a.payload
+                            .cloned()
+                            .as_ref()
+                            .unwrap_or(&LearnedPayload::default()),
+                        &x.words,
+                    )
+                } else {
+                    changes(
+                        cal.as_ref().or(base_of(a.eval).as_ref()),
+                        Delta::default(),
+                        delta_of(a.payload),
+                    )
+                },
+                watch: if upstream {
+                    s.watch3(a.id).map(|(p, _)| stage3::learned_watch(&p))
+                } else {
+                    s.watch(a.id).map(|(p, _)| LearnedWatch {
+                        fires: u32::try_from(p.fires).unwrap_or(u32::MAX),
+                        need: u32::try_from(WATCH_FIRES).unwrap_or(u32::MAX),
+                        until: p.until,
+                    })
+                },
+                in_use: if upstream {
+                    stage3::in_use(s, a.stage.name(), a.payload, &x.usable)
+                } else {
+                    in_use == Some(a.id)
+                },
+                downstream: s.ledger.rollback_plan(a.id).unwrap_or_default(),
+            }
         })
         .collect();
     let rolled_back = s
@@ -1177,18 +1292,35 @@ fn list(s: &Snapshot) -> LearnedList {
             also: u32::try_from(r.also.len()).unwrap_or(u32::MAX),
         })
         .collect();
+    let mut stops = plan(s).err().unwrap_or_default();
+    if s.switches.enabled {
+        stops.extend(x.variant.clone());
+        if !s.switches.stage_on(&Stage::Dictionary) {
+            stops.push(LearningStop::StageOff(LearnedStage::Dictionary));
+        }
+    }
     LearnedList {
         enabled: s.switches.enabled,
-        stops: plan(s).err().unwrap_or_default(),
+        stops,
         pending,
         adopted,
         rolled_back,
+        merges: stage3::merges(s, &x.words, &x.usable),
     }
 }
 
 fn read_list(inner: &Inner) -> Option<LearnedList> {
     let r = inner.store.read().ok()?;
-    snapshot(inner, &r).map(|s| list(&s))
+    let s = snapshot(inner, &r)?;
+    let usable = crate::ledgers::directive_set(&r, inner.language)
+        .map(|set| stage3::maps_of(&s.ledger, s.switches.stage_on(&Stage::Dictionary)).usable(&set))
+        .unwrap_or_default();
+    let x = ListExtra {
+        words: stage3::words(inner, &r),
+        usable,
+        variant: enabled(inner).then(|| stage3::variant_stop(inner)),
+    };
+    Some(list(&s, &x))
 }
 
 /// `ShowLearned`。
@@ -1206,11 +1338,13 @@ pub(crate) fn show(inner: &Arc<Inner>) {
 }
 
 /// 操作の命令。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum Op {
-    Approve(Id),
+    Approve(Id, Option<u8>),
     Reject(Id),
     Rollback(Option<Id>),
+    Merge(Box<(evorag_types::api::UnitRef, evorag_types::api::UnitRef)>),
+    Unmerge(Id),
 }
 
 fn reject_msg(key: MessageKey) -> Option<Message> {
@@ -1244,7 +1378,7 @@ fn approve_body(s: &Snapshot, id: Id) -> Result<AdoptionBody, Option<Message>> {
     if !fresh {
         return Err(reject_msg(MessageKey::LearnedStale));
     }
-    if let Some((_, p)) = s.watching() {
+    if let Some(p) = s.watching_any() {
         return Err(Some(
             Message::new(MessageKey::LearnedWatching)
                 .arg("until", crate::localtime::datetime(p.until.as_millis())),
@@ -1330,26 +1464,28 @@ pub(crate) fn run(inner: &Arc<Inner>, op: Op) {
             );
             return;
         }
-        let result = write_adoption(&worker, move |s| match op {
-            Op::Approve(id) => approve_body(s, id),
-            Op::Reject(id) => reject_body(s, id),
-            Op::Rollback(id) => rollback_body(s, id),
+        let done = match &op {
+            Op::Approve(..) => LearnedOp::Approved,
+            Op::Reject(_) => LearnedOp::Rejected,
+            Op::Rollback(_) => LearnedOp::RolledBack,
+            Op::Merge(_) => LearnedOp::Merged,
+            Op::Unmerge(_) => LearnedOp::Unmerged,
+        };
+        let decider = worker.clone();
+        let result = write_records(&worker, move |s| match op {
+            Op::Approve(id, _) if s.ledger.get(id).is_some() => approve_body(s, id).map(Write::one),
+            Op::Approve(id, canonical) => stage3::approve(&decider, s, id, canonical),
+            Op::Reject(id) if stage3::is_candidate(s, id) => stage3::reject(s, id),
+            Op::Reject(id) => reject_body(s, id).map(Write::one),
+            Op::Rollback(id) => rollback_body(s, id).map(Write::one),
+            Op::Merge(pair) => stage3::merge(&decider, s, &pair.0, &pair.1),
+            Op::Unmerge(id) => stage3::unmerge(s, id),
         })
         .await;
         refresh(&worker);
         let list = read_list(&worker);
         match (result, list) {
-            (Ok(_), Some(list)) => emit(
-                &worker,
-                Event::LearnedUpdated {
-                    op: match op {
-                        Op::Approve(_) => LearnedOp::Approved,
-                        Op::Reject(_) => LearnedOp::Rejected,
-                        Op::Rollback(_) => LearnedOp::RolledBack,
-                    },
-                    list,
-                },
-            ),
+            (Ok(_), Some(list)) => emit(&worker, Event::LearnedUpdated { op: done, list }),
             (Ok(_), None) => {}
             (Err(e), list) => emit(
                 &worker,

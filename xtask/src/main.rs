@@ -6,7 +6,9 @@ mod deps;
 mod dist;
 mod facts_compare;
 mod i18n;
+mod learn_table;
 mod lme;
+mod longitudinal;
 mod metadata;
 mod trace;
 mod verify_tag;
@@ -46,7 +48,16 @@ commands:
                            paired comparison of EVAL-facts results: answers, stored facts and the
                            wrong-fact rate (McNemar exact test, 09 §5.3)
   verify-release DIR       check SHA256SUMS, release.json and the minisign signatures (AC-FR-801-1)
-      [--pubkey FILE] [--require-signatures]";
+      [--pubkey FILE] [--require-signatures]
+  learn-table check        the bundled learning tables: variant names, default rows, duplicates (13 §10)
+  learn-table measure      rows from the bundled calibration cases at a real reranker (13 §10.2);
+      [--url URL]          (default EVORAG_LIVE_RERANK_URL, then EVORAG_LIVE_LLM_URL)
+      [--lang ja|en] [--out DIR]  results to docs/perf/<X.Y.Z> (default)
+  longitudinal gen --seed N [--days 60] [--lang ja|en] [--scenario FILE] --out DIR
+                           generate N days of conversation, signals and questions (09 §5.4)
+  longitudinal run --input FILE|DIR --out DIR [--live URL] [--configs learning,off,degraded]
+                           run them through the core with an injected clock; EVAL-longitudinal.json
+                           (toy chat, B2 and reranker by default; B2 at --live / EVORAG_LIVE_LLM_URL)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -68,6 +79,8 @@ fn main() -> ExitCode {
         Some("dist") => done("dist", dist::dist(&root, &args[1..])),
         Some("verify-tag") => done("verify-tag", verify_tag::verify_tag(&root, &args[1..])),
         Some("verify-release") => done("verify-release", dist::verify_release(&root, &args[1..])),
+        Some("learn-table") => done("learn-table", learn_table::run(&root, &args[1..])),
+        Some("longitudinal") => done("longitudinal", longitudinal::main(&root, &args[1..])),
         Some(other) => {
             eprintln!("unknown command: {other}\n\n{USAGE}");
             return ExitCode::from(2);
