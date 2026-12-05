@@ -40,7 +40,7 @@ pub(crate) const DIRECTIVE_LOOKUPS: &[&str] = &[
     LOOKUP_DIRECTIVE_TURN,
 ];
 
-/// 指示の `op` (04 §7.5)。v0.6 から `pin`、v0.8 から `note_confirmed` を足す。
+/// 指示の `op` (04 §7.5)。v0.6 から `pin`、v0.7 から `note_confirmed` を足す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DirectiveOp {
     Forget,
@@ -190,7 +190,7 @@ pub struct DirectiveBody {
     pub op: String,
     /// 正規化した entity (`self` か呼び名)。解く指示 (`private_off`・`unblock`) では null。
     pub entity: Option<String>,
-    /// entity のその時点の別名の並び (v0.5 は空。v0.7 から entity の別名の辞書)。
+    /// entity のその時点の別名の並び (v0.5 は空。v0.6 から entity の別名の辞書)。
     #[serde(default)]
     pub aliases: Vec<String>,
     /// 辞書の属性の名前 (自由記述の属性なら null)。

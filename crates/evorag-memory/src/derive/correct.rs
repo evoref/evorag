@@ -23,7 +23,7 @@ pub enum CorrectionReason {
     UnknownId,
     /// 関門 1: `verdict` が `accept` でない。
     NotCorrection,
-    /// 古い値の穴の無い型 (`I meant {new}` など)。単位を変えない訂正 (学習 (v0.7) にだけ使う)。
+    /// 古い値の穴の無い型 (`I meant {new}` など)。単位を変えない訂正 (学習 (v0.6) にだけ使う)。
     Unanchored,
     /// 関門 2: 新しい値の単位の候補が、`{new}` の穴の固定の部分に接する端に無い。
     NewNotInUtterance,
