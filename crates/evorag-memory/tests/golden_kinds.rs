@@ -193,6 +193,7 @@ fn model_probe_v1() {
             // v0.6 の任意の項目。見本には無い。
             thinking: None,
             b2_reasoning: None,
+            rerank_enum_ms: None,
         },
     );
 }

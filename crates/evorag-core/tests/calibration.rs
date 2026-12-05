@@ -8,7 +8,7 @@ use evorag_core::rebind::DataRootModels;
 use evorag_core::{Core, CoreConfig, PromptLanguage};
 use evorag_llm::replay::ReplayClient;
 use evorag_llm::{Generation, LlmClient};
-use evorag_memory::{ModelOrigin, TARGET_CONVERSATION};
+use evorag_memory::{ModelOrigin, TARGET_CONVERSATION, TARGET_UNIT};
 use evorag_store::testutil::TempDir;
 use evorag_types::api::{Event, RecallState};
 use evorag_types::{ManualClock, Timestamp, UuidV7Gen};
@@ -129,8 +129,13 @@ async fn a_new_reranker_is_calibrated_in_the_background_once() {
     );
     assert!(t.threshold.is_some() && t.band_low.is_some());
     assert_eq!(t.stats["rank_n"], 36);
-    // 60 問いのリランクと、点検の 1 回。
-    assert_eq!(rr.aux_calls().1, 61);
+    // 60 問いのリランクと、続けて求める列挙用のしきい値の 30 事例 (v0.6 の根)、点検の 2 回 (往復 6 件と、列挙の時間)。
+    assert_eq!(rr.aux_calls().1, 92);
+    let e = core.enum_threshold().expect("the enumeration threshold");
+    assert_eq!(
+        (e.target.as_str(), e.cases.as_str()),
+        (TARGET_UNIT, "enum-ja-1")
+    );
     let expected = if t.passed {
         RecallState::Standard
     } else {
@@ -180,7 +185,7 @@ async fn switching_rerankers_keeps_each_threshold() {
     let (core, _, _) = start(dir.path(), 4, other.clone()).await;
     let second = core.threshold().unwrap();
     assert_eq!(second.reranker_key, key(9));
-    assert_eq!(other.aux_calls().1, 61);
+    assert_eq!(other.aux_calls().1, 92);
     core.shutdown().await;
 
     // 前のリランカーの記録は残っていて、戻すとそれを使う (求め直さない)。

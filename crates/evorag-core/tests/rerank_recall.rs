@@ -10,8 +10,8 @@ use evorag_core::{Core, CoreConfig, PromptLanguage};
 use evorag_llm::replay::{ReplayClient, toy_rerank};
 use evorag_llm::{Generation, LlmClient};
 use evorag_memory::{
-    KIND_TURN, METHOD_BUNDLED, ModelProbeBody, RecallDecision, TARGET_CONVERSATION, ThresholdBody,
-    TurnBody,
+    KIND_TURN, METHOD_BUNDLED, ModelProbeBody, RecallDecision, TARGET_CONVERSATION, TARGET_UNIT,
+    ThresholdBody, TurnBody,
 };
 use evorag_retrieval::calibrate::exchange_text;
 use evorag_store::Read;
@@ -113,6 +113,19 @@ fn prepare(root: &Path, threshold: Option<(bool, f64, f64)>, rerank6_ms: Option<
             passed,
             threshold: Some(thr),
             band_low: Some(band),
+            stats: Default::default(),
+        })
+        .unwrap();
+        // 列挙用のしきい値も済ませておく (v0.6 の根で裏の較正を走らせない。この試験はリランクの点検だけを見る)。
+        m.save_threshold(&ThresholdBody {
+            reranker_key: rr_key(),
+            target: TARGET_UNIT.into(),
+            version: 1,
+            method: METHOD_BUNDLED.into(),
+            cases: evorag_retrieval::enum_calibrate::enum_cases_id("ja"),
+            passed: false,
+            threshold: None,
+            band_low: None,
             stats: Default::default(),
         })
         .unwrap();
@@ -428,7 +441,8 @@ async fn a_slow_reranker_is_measured_again_at_startup_and_used_once_fast() {
     .unwrap();
     core.settle().await;
     core.settle_probe().await;
-    assert_eq!(rr.aux_calls().1, 1, "measured again once");
+    // 点検は 2 回呼ぶ (往復 6 件と、列挙の時間の 40 件)。
+    assert_eq!(rr.aux_calls().1, 2, "measured again once");
     let p = core.probe_result("rerank").expect("the new result");
     assert!(p.rerank6_ms.is_some_and(|ms| ms < 400), "{p:?}");
     // 同じプロセスの次の要求から使う。
@@ -463,7 +477,8 @@ async fn a_slow_result_is_measured_once_per_startup_and_a_fast_one_is_kept() {
             .unwrap();
         core.settle().await;
         core.settle_probe().await;
-        assert_eq!(rr.aux_calls().1, 1, "round {round}: measured again once");
+        // 点検は 2 回呼ぶ (往復 6 件と、列挙の時間の 40 件)。
+        assert_eq!(rr.aux_calls().1, 2, "round {round}: measured again once");
         let p = core.probe_result("rerank").expect("a result");
         assert!(
             p.rerank6_ms.is_some_and(|ms| ms >= 1_000),
@@ -475,7 +490,7 @@ async fn a_slow_result_is_measured_once_per_startup_and_a_fast_one_is_kept() {
         core.settle_probe().await;
         assert_eq!(
             rr.aux_calls().1,
-            1,
+            2,
             "round {round}: not again in the process"
         );
         core.shutdown().await;
