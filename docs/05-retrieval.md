@@ -236,7 +236,7 @@ index/
     - `recall_params`: 使った往復のしきい値・2 件目の下限・予算 2 段の値、それぞれの出どころ (`adopted` (学習の結果の値)・`bundled` (開発側の表)・`calibrated` (較正の値)・`default` (本書の既定))、出どころの版 (§3.10)。使っている採用の ID は `versions` に入れる (13 §3)。
     - `timing`: 問いの準備・問いの埋め込み・候補の収集・リランク・詰めるのそれぞれの時間 (ms。`prepare`・`embed`・`collect`・`rerank`・`pack`)。候補の収集の p95 (§6) と、裏の埋め込みとの取り合い (§3.4) を実際の使い方で測るため。
     - `reasoning_first_ms`・`thinking_ms`: 思考するモデル (06 §6.1) で、最初の思考の断片までの時間と、思考に使った時間 (ms)。TTFT (`ttft_ms`) は最初の本文の断片までで数える。思考の本文は書かない。
-    - `auto_labels`: 自動のラベル (13 §3.2)。添えた窓ごとの、応答の本文との語の重なりの比 (`used`。問いと履歴の語を除いて数える) と、応答が示した引用の番号 (`cited`)。**記録するだけ** で、優先度・別名の鍵・学習の採否に使わない (使い方は S-18 の判定の後に 13 で決める)。応答を書き終えた後に書く。
+    - `auto_labels`: 自動のラベル (13 §3.2)。添えた窓ごとの、応答の本文との語の重なりの比 (`used`。問いと履歴の語を除いて数える) と、応答が示した引用の番号 (`cited`)。**記録するだけ** で、優先度・別名の鍵・学習の採否に使わない (S-18 の判定で、v0.6 は段 1 にも使わないと決めた、2026-12-06。13 §3.2)。応答を書き終えた後に書く。
     - `versions` に、単位の索引の作り方の版 (`unit_index`)・使っている学習の採用の ID (`adoption`)・世代の導出の指紋の頭 16 桁、問いの分析の語の版、別名の鍵の版、列挙の版を足す。
     - 縮退の理由 (`degraded`) に、`no_unit_index`・`no_enum_threshold`・`enum_slow` を足す (§3.5)。
     - 項目の中の名前 (M6.3 で決めた、2026-12-05。型は `evorag-memory` の `TurnObs` の v0.6 の項目): `units` の各項目は `{id, lex, vec}` (順位は 1 から。その並びに無ければ書かない)。`query` の `date_range` は `{from, to}` (`YYYY-MM-DD`・`YYYY-MM`・`YYYY`)。`enumerate` の `from` は 5 つの数を必ず書く。`recall_params` は `threshold`・`floor`・`budget_small`・`budget_large` のそれぞれを `{value, source, version}` で書く (使わなかった値は書かない)。`timing` は測った段だけを書く (リランクしない縮退では `rerank` が無い)。`timing.collect` は、語彙の候補・ベクトルの走査・単位の索引の候補をターンに直して並べるまでの時間の和で、問いの埋め込みとリランクの待ちを含めない。`auto_labels` は `{used: [比], cited: [番号]}` (`used` は `packed` の窓の順)。`versions` の単位の索引の作り方の版の名前は `unit_index` (単位の索引を持つ根だけ書く)。

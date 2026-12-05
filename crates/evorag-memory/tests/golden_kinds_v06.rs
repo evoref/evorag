@@ -233,7 +233,8 @@ fn sample_topic() -> (Id, TopicBody) {
             from: Some("2026-01-01".into()),
             to: Some("2026-03-31".into()),
             embed_model: format!("{:032x}", 0xfeed_u128),
-            rules: TOPIC_VERSION,
+            // 見本の値 (規則の版を上げても、保存の形の見本は変えない)。
+            rules: 1,
         },
     )
 }

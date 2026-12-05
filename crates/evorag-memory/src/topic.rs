@@ -18,8 +18,8 @@ use crate::derived::{Record, RecordError, delete_ops, lookup};
 pub const KIND_TOPIC: &str = "topic";
 /// `topic` の本体の版。
 pub const TOPIC_V: u32 = 1;
-/// 群の規則の版 (`TOPIC_VERSION`、04 §5.7)。本体の `rules` と指紋に入れる。
-pub const TOPIC_VERSION: u32 = 1;
+/// 群の規則の版 (`TOPIC_VERSION`、04 §5.7)。本体の `rules` と指紋に入れる。2 で群のしきい値を 0.90 に上げた (S-18)。
+pub const TOPIC_VERSION: u32 = 2;
 /// 副索引: 群に入る単位 (単位ごと)。
 pub const LOOKUP_TOPIC_UNIT: &str = "unit";
 /// 副索引: 群に入る区切り (区切りごと)。
@@ -154,8 +154,9 @@ pub const TOPIC_MAX_POINTS: usize = 64;
 pub const TOPIC_CORE_MAX: usize = 8;
 /// 相互の近傍の数 (04 §5.7 の「辺」)。
 pub const TOPIC_NEIGHBORS: usize = 5;
-/// 群のしきい値の暫定の値 (開発側の表に無いモデル、04 §5.7 の「辺」)。1/10000 に丸めた余弦で比べる。
-pub const TOPIC_THRESHOLD_DEFAULT: i32 = 8_000;
+/// 群のしきい値 (開発側の表に無いモデル、04 §5.7 の「辺」。S-18 で 0.80 から 0.90 に上げた)。1/10000 に丸めた
+/// 余弦で比べる。値を変えたら [`TOPIC_VERSION`] を上げる (指紋に入れて群を作り直させる)。
+pub const TOPIC_THRESHOLD_DEFAULT: i32 = 9_000;
 
 /// 群の点 (区切り 1 つ、04 §5.7 の「点」)。
 #[derive(Debug, Clone, PartialEq)]
