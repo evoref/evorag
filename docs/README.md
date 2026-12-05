@@ -30,7 +30,7 @@ evorag は、手元の llama-server (llama.cpp) だけで動く、Rust 製のチ
 | [10-decisions](10-decisions.md) | **PO が決める事項**、ADR、OQ | PO (回答する場所) |
 | [11-dev-workflow](11-dev-workflow.md) | タスクと PR、`spec:` / `verifies:`、**ブランチ・コミット・リリースの規約**、`CLAUDE.md` / `.claude/` | 実装者、AI エージェント |
 | [12-licensing-distribution](12-licensing-distribution.md) | ライセンス、寄稿、配布物と署名、公開前チェック、**本体の更新** | PO、全担当 |
-| [13-learning](13-learning.md) | 自己学習 (v0.6 の M6.0 で、ADR-0021 の学習の輪に書き直す) | 学習の実装者 (v0.6) |
+| [13-learning](13-learning.md) | 自己学習 (v0.6 の学習の輪。M6.0 で ADR-0021 に合わせて書き直した) | 学習の実装者 (v0.6) |
 | [14-cartridge](14-cartridge.md) | カートリッジ (v0.8) | カートリッジの実装者 |
 | [proposals/memory-engine-v2](proposals/memory-engine-v2.md) | メモリの新エンジンの提案 (ADR-0021)。v0.4〜v0.7 の設計の細目は、各版の M*n*.0 で正本へ反映するまで本書を正とする | PO、メモリ・検索の実装者 |
 | [15-coding](15-coding.md) | コーディングモード (v1.0 より後の構想): ProjectMap、道具と編集、実行の隔離、利用者のファイルの保護、自己改善の第 5 段 | PO、v1.0 より後の実装者 |
