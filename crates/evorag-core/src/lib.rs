@@ -1307,6 +1307,17 @@ impl Core {
         Some(g.units().into_iter().collect())
     }
 
+    /// 試験のため: 単位の索引の今の世代でベクトルの行を持つ単位と、埋め込みの model_key (世代が無ければ `None`、
+    /// 05 §2.5)。
+    #[doc(hidden)]
+    pub fn unit_index_vectors(&self) -> Option<(std::collections::BTreeSet<Id>, Option<String>)> {
+        let g = self.inner.unit_index.as_ref()?.current()?;
+        Some((
+            g.vector_units().into_iter().collect(),
+            g.embed_key().map(str::to_owned),
+        ))
+    }
+
     /// 試験のため: 語彙の索引に入れた単位の鍵の単位の ID (ID の順、04 §5.5)。
     #[doc(hidden)]
     pub fn indexed_unit_keys(&self) -> Vec<Id> {

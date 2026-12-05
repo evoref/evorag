@@ -14,6 +14,9 @@
 //! - 区切りの鍵 (04 §5.5、v0.5 の根) は、区切りの ID の項目ごとに、索引に入れた鍵 ([`crate::ledgers::keys`]) を
 //!   1 行ずつ埋め込み、記録は (台帳の ID, 鍵の値の鍵) で指す。同じ記録 (同じモデル) があれば、要求を出さずに
 //!   そのベクトルを使い直す。区切りの行はまとめて入れる (鍵が 1 つでも断られたら、その区切りを飛ばす)。
+//! - 単位の索引 (05 §2.5、v0.6 の根) は、チャンクと鍵の後に、今の世代にあってベクトルの行の無い単位を、1 回の要求で
+//!   [`UNIT_INDEX_BATCH`] 件ずつ埋め込んで記録だけを書く ([`run_unit_index`])。行は単位の索引の作り直し
+//!   ([`crate::ledgers::unit_index`]) が記録から写す。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -24,7 +27,7 @@ use evorag_index::vec::{Unit, VecIndex, VecInput};
 use evorag_llm::LlmClient;
 use evorag_memory::{
     ChunkBody, EmbeddingBody, KIND_CHUNK, KIND_PROPOSAL, KIND_TURN, KIND_UNIT, TurnBody,
-    UNIT_CHUNK, UNIT_KEY, UNIT_SEGMENT_KEY, UNIT_UNIT_KEY, ValueKey,
+    UNIT_CHUNK, UNIT_KEY, UNIT_SEGMENT_KEY, UNIT_UNIT_INDEX, UNIT_UNIT_KEY, UnitBody, ValueKey,
 };
 use evorag_store::Read;
 use evorag_types::Id;
@@ -39,6 +42,9 @@ const ROUNDS_PER_STEP: usize = 8;
 fn limit(n: usize) -> Duration {
     Duration::from_secs((2 * n as u64).max(20))
 }
+/// 単位の索引の埋め込みの 1 回の要求の件数 (04 §4 の「裏の埋め込みの要求の大きさ」の、速さを測っていないときの
+/// 件数。05 §2.5 の「ベクトルの細目」)。
+const UNIT_INDEX_BATCH: usize = 8;
 /// これより多く足りないときは、状態の行に「作り直し中」と出す (ターンごとの数件では出さない)。
 const REBUILD_SHOWN_AT: usize = BATCH;
 
@@ -144,8 +150,30 @@ pub(crate) fn needed(inner: &Inner) -> bool {
             .unwrap_or_else(|e| e.into_inner())
             .as_deref()
             == Some(key.as_str())
-            && !missing(inner, &key).0.is_empty()
+            && (!missing(inner, &key).0.is_empty() || !unit_index_missing(inner, &key).is_empty())
     })
+}
+
+/// 単位の索引の今の世代にあって、モデル `key` のベクトルの行の無い単位 (飛ばしたもの・作り直しを待つものを除く。
+/// ID の順)。
+fn unit_index_missing(inner: &Inner, key: &str) -> Vec<Id> {
+    let Some(g) = inner.unit_index.as_ref().and_then(|ix| ix.current()) else {
+        return Vec::new();
+    };
+    let have = if g.embed_key() == Some(key) {
+        g.vector_units()
+    } else {
+        HashSet::new()
+    };
+    let pending = crate::ledgers::unit_index::vec_pending(inner);
+    let skip = inner.embed_skip.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<Id> = g
+        .units()
+        .into_iter()
+        .filter(|id| !have.contains(id) && !pending.contains(id) && !skip.contains(id))
+        .collect();
+    out.sort();
+    out
 }
 
 /// 埋め込みの残りの件数 (前景の実行の進み具合、07 §5)。埋め込みのモデルが無ければ `None`。
@@ -305,6 +333,16 @@ fn plan_open(inner: &Inner, key: &str, previous: Option<&str>) -> Option<OpenPla
                 None => {
                     keys_seen.insert(unit, id);
                 }
+            }
+            continue;
+        }
+        // 単位の索引の埋め込みは単位を指す (05 §2.5)。行は単位の索引の世代が持つので、ここでは索引に足さず、
+        // 単位の無いもの・今と前のモデルでないものだけを消す。
+        if b.unit == UNIT_UNIT_INDEX {
+            let usable = (b.model_key == key || previous == Some(b.model_key.as_str()))
+                && matches!(r.get(KIND_UNIT, b.target), Ok(Some(_)));
+            if !usable {
+                stale.push(id);
             }
             continue;
         }
@@ -777,7 +815,178 @@ pub(crate) async fn run(inner: &Arc<Inner>) -> bool {
         progressed = true;
         crate::emit_recall_state(inner);
     }
+    if missing(inner, &key).0.is_empty() {
+        progressed |= run_unit_index(inner, &*client, &key).await;
+    }
     progressed
+}
+
+/// 単位の索引の単位 1 つの、埋め込む本文と値の鍵 (読み直して、private でなく本文があるときだけ)。
+fn unit_index_text(
+    r: &evorag_store::ReadTxn<'_>,
+    gate: &crate::recall::UnitGate,
+    fkey: &evorag_memory::ForgetKey,
+    id: Id,
+) -> Option<(String, ValueKey)> {
+    let Ok(Some(Read::Ok(e))) = r.get(KIND_UNIT, id) else {
+        return None;
+    };
+    let b = e.body_as::<UnitBody>().ok()?;
+    if gate.private(id, &b) {
+        return None;
+    }
+    let text = evorag_memory::unit_index::entry_text(&b)?;
+    let vk = evorag_memory::value_key(fkey, &text);
+    Some((text, vk))
+}
+
+/// 単位の索引の埋め込みの記録のうち、モデル `key` のもの (新しい順)。`vk` を渡せば、その本文のものだけ。
+fn unit_index_embeddings(
+    r: &evorag_store::ReadTxn<'_>,
+    unit: Id,
+    key: &str,
+    vk: Option<&ValueKey>,
+) -> Vec<Id> {
+    let hex = vk.map(ValueKey::to_hex);
+    let mut out: Vec<Id> = evorag_memory::embeddings_of(r, unit)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(id, b)| {
+            let b = b?;
+            (b.unit == UNIT_UNIT_INDEX
+                && b.model_key == key
+                && hex.as_deref().is_none_or(|h| b.vk.as_deref() == Some(h)))
+            .then_some(id)
+        })
+        .collect();
+    out.sort_by(|a, b| b.cmp(a));
+    out
+}
+
+/// 単位の索引の単位を埋め込み、記録を書く (05 §2.5 の「ベクトルの細目」)。行は単位の索引の作り直しが記録から写す。
+/// 1 件でも扱えたら `true`。
+async fn run_unit_index(inner: &Arc<Inner>, client: &dyn LlmClient, key: &str) -> bool {
+    let mut progressed = false;
+    for _ in 0..ROUNDS_PER_STEP {
+        let batch: Vec<Id> = unit_index_missing(inner, key)
+            .into_iter()
+            .take(UNIT_INDEX_BATCH)
+            .collect();
+        if batch.is_empty() {
+            break;
+        }
+        let Some(fkey) = inner.facts_key.key().cloned() else {
+            break;
+        };
+        // 本文と、同じモデル・同じ本文の記録 (あれば要求を出さずに作り直しで写す)。
+        let mut todo: Vec<(Id, String, ValueKey)> = Vec::new();
+        let mut known = false;
+        {
+            let Ok(r) = inner.store.read() else {
+                break;
+            };
+            let gate = crate::recall::UnitGate::load(&r, inner.language);
+            for id in &batch {
+                let Some((text, vk)) = unit_index_text(&r, &gate, &fkey, *id) else {
+                    // private・無い・本文が空: 埋め込まない (次の作り直しで世代から外れる)。
+                    continue;
+                };
+                if unit_index_embeddings(&r, *id, key, Some(&vk)).is_empty() {
+                    todo.push((*id, text, vk));
+                } else {
+                    known = true;
+                }
+            }
+        }
+        let texts: Vec<String> = todo.iter().map(|t| t.1.clone()).collect();
+        let vectors = if texts.is_empty() {
+            Vec::new()
+        } else {
+            embed_each(client, &texts).await
+        };
+        let refused: Vec<Id> = todo
+            .iter()
+            .zip(&vectors)
+            .filter(|(_, v)| v.is_none())
+            .map(|(t, _)| t.0)
+            .collect();
+        if !refused.is_empty() {
+            tracing::warn!(
+                n = refused.len(),
+                "some units were refused by the embedding server; skipping them"
+            );
+            inner
+                .embed_skip
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(refused.iter().copied());
+        }
+        let done: Vec<(Id, ValueKey, Vec<f32>)> = todo
+            .into_iter()
+            .zip(vectors)
+            .filter_map(|((id, _, vk), v)| Some((id, vk, v?)))
+            .collect();
+        // 記録は鍵の下の落とされない task で書く (削除・忘れるの除き方と入れ違わないため)。
+        let lock = inner.index_lock.clone().lock_owned().await;
+        let worker = inner.clone();
+        let key2 = key.to_owned();
+        let wrote = tokio::spawn(async move {
+            let _lock = lock;
+            save_unit_index(&worker, &key2, &fkey, done).await
+        })
+        .await
+        .unwrap_or(None);
+        let Some(wrote) = wrote else {
+            break;
+        };
+        crate::ledgers::unit_index::vectors_added(inner, batch, wrote || known);
+        progressed = true;
+    }
+    progressed
+}
+
+/// 単位の索引の埋め込みの記録を書く (呼び手は `index_lock` を持つ)。書いたら `Some(true)`、書くものが無ければ
+/// `Some(false)`、書けなければ `None`。単位を読み直し、private になった・本文が変わった単位は書かない。
+async fn save_unit_index(
+    inner: &Arc<Inner>,
+    key: &str,
+    fkey: &evorag_memory::ForgetKey,
+    done: Vec<(Id, ValueKey, Vec<f32>)>,
+) -> Option<bool> {
+    let w = writes(inner);
+    let mut ops = Vec::new();
+    {
+        let r = inner.store.read().ok()?;
+        let gate = crate::recall::UnitGate::load(&r, inner.language);
+        for (id, vk, v) in done {
+            let same = unit_index_text(&r, &gate, fkey, id).is_some_and(|(_, now)| now == vk);
+            if !same {
+                continue;
+            }
+            // 書き手のトランザクションの中でも、単位が残っていることを確かめる (04 §7.7 の 4)。
+            ops.push(evorag_memory::expect_record(KIND_UNIT, id));
+            // 同じモデルの前の記録 (前の本文を含む) は同じ依頼で消す (冪等)。
+            for old in unit_index_embeddings(&r, id, key, None) {
+                ops.extend(w.delete_embedding(old));
+            }
+            let body = EmbeddingBody {
+                target: id,
+                unit: UNIT_UNIT_INDEX.to_owned(),
+                session: Id::from_bytes([0; 16]),
+                model_key: key.to_owned(),
+                dim: v.len() as u32,
+                key: None,
+                src_rev: None,
+                vk: Some(vk.to_hex()),
+            };
+            ops.extend(w.embedding(&body, &v).ok()?.1);
+        }
+    }
+    if ops.is_empty() {
+        return Some(false);
+    }
+    write_derived(inner, ops).await.ok()?;
+    Some(true)
 }
 
 /// 行をまとめて入れてよい区切り: 埋め込んだ鍵が、今索引に入れている鍵 (台帳と値の鍵の集合) と同じもの (埋め込んで

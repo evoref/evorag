@@ -889,6 +889,35 @@ pub(crate) fn recorded_file(root: &Path) -> (BTreeMap<Id, String>, Option<Mark>)
     (m, mark.map(|(m, _)| m))
 }
 
+/// `doctor --deep` のため: 指紋のファイルの中身と、合わせ終えた組と選択 (03 §10.1)。
+pub(super) fn recorded_with_choice(root: &Path) -> Recorded {
+    load_recorded(root)
+}
+
+/// `doctor --deep` のため: 記録の全件から求めた、索引に入れる区切りの鍵の指紋 (区切りの ID → 指紋。生きている
+/// 突き合わせの (c) と同じ関数、03 §10.1)。求められない (導出が今の入力で済んでいない・読めない指示か単位がある・
+/// 読めない) ときは `None`。
+pub(super) fn full_fingerprints(
+    store: &Store,
+    lang: PromptLanguage,
+    key: &ForgetKey,
+    choice: &Choice,
+) -> Option<BTreeMap<Id, String>> {
+    let base = Base {
+        recorded: BTreeMap::new(),
+        mark: None,
+        saved: false,
+        applied: 0,
+        all: true,
+        private: None,
+        in_lex: HashSet::new(),
+    };
+    match plan(store, lang, key, choice, HashMap::new(), &base) {
+        Planned::Ready(p) => Some(p.desired.into_iter().map(|(id, x)| (id, x.hash)).collect()),
+        Planned::Closed | Planned::UnitsUnreadable | Planned::Failed => None,
+    }
+}
+
 /// 指紋と組を書く (一時名に書いて書き切ってから入れ替える)。
 fn save_recorded(
     root: &Path,

@@ -237,7 +237,7 @@ fn current_segments(store: &Store, current: Id) -> HashSet<Id> {
 /// うち、今のセッション `current` に無いもの (新しい順、04 §5.5、05 §3.2)。
 /// 単位の鍵の当たりで、単位が private かを決める材料 (04 §5.5・§7.5)。記録の印だけでなく、今の指示の集合でも
 /// 確かめる (指示を足してから導き直すまでの間に、private にした単位の鍵を使わないため)。
-enum UnitGate {
+pub(crate) enum UnitGate {
     /// 指示を読めない (単位の鍵の当たりを使わない)。
     Unreadable,
     /// 解かれていない private の指示が無い (記録の印で決める)。
@@ -246,7 +246,7 @@ enum UnitGate {
 }
 
 impl UnitGate {
-    fn load(rtx: &evorag_store::ReadTxn<'_>, lang: PromptLanguage) -> Self {
+    pub(crate) fn load(rtx: &evorag_store::ReadTxn<'_>, lang: PromptLanguage) -> Self {
         match crate::masking::UnitPrivacy::load(rtx, lang) {
             Ok(Some(p)) => Self::Directives(Box::new(p)),
             Ok(None) => Self::Plain,
@@ -254,7 +254,7 @@ impl UnitGate {
         }
     }
 
-    fn private(&self, id: Id, body: &UnitBody) -> bool {
+    pub(crate) fn private(&self, id: Id, body: &UnitBody) -> bool {
         match self {
             Self::Unreadable => true,
             Self::Plain => body.private,
@@ -449,6 +449,8 @@ struct Lists {
     vec: Option<Vec<(Id, u32)>>,
     /// 単位の索引の語彙 (v0.6、05 §3.2)。1 つの単位が指すターンは、その単位の順位を持つ。
     unit_lex: Option<Vec<(Id, u32)>>,
+    /// 単位の索引のベクトル (v0.6、05 §3.2)。
+    unit_vec: Option<Vec<(Id, u32)>>,
 }
 
 /// 位置の順を順位にする (1 から)。
@@ -464,6 +466,7 @@ impl Lists {
         let mut out: Vec<&[(Id, u32)]> = vec![&self.lex];
         out.extend(self.vec.as_deref());
         out.extend(self.unit_lex.as_deref());
+        out.extend(self.unit_vec.as_deref());
         out
     }
 }
@@ -504,7 +507,7 @@ fn candidate_obs(
             lex: rank(Some(&lists.lex), *id),
             vec: rank(lists.vec.as_deref(), *id),
             unit_lex: rank(lists.unit_lex.as_deref(), *id),
-            unit_vec: None,
+            unit_vec: rank(lists.unit_vec.as_deref(), *id),
             alias: None,
         });
     }
@@ -513,17 +516,23 @@ fn candidate_obs(
 
 /// 単位の索引の当たり ([`unit_candidates`])。
 struct UnitFound {
-    /// 当たった単位の根拠のターンと、その単位の順位 (1 から)。
+    /// 語彙で当たった単位の根拠のターンと、その単位の順位 (1 から)。
     turns: Vec<(Id, u32)>,
+    /// ベクトルで当たった単位の根拠のターンと、その単位の順位 (ベクトルを引かなかったら `None`)。
+    vec_turns: Option<Vec<(Id, u32)>>,
     /// 観測値の `units` (上位 30 件)。
     hits: Vec<evorag_memory::UnitHit>,
     /// 当たった単位の本体 (順位の順)。
     bodies: Vec<(Id, UnitBody)>,
 }
 
-/// 単位の索引の当たり (05 §3.2、v0.6): 語彙で引いた単位を読み直し、無い・private・索引に入れない単位を除いて、
-/// 根拠のターン (読めて今のセッション `current` に無いもの、新しい順に 3 つまで) を、単位の順位で並べる。使え
-/// ないとき (世代が無い・導出の指紋が合わない、05 §2.5) は `None`。
+/// 並び 1 つで残った単位 (ID、並びの順位、本体)。
+type RankedUnit = (Id, u32, UnitBody);
+
+/// 単位の索引の当たり (05 §3.2、v0.6): 語彙とベクトル (問いの埋め込み `qv` のモデルが世代のものと同じとき) で引いた
+/// 単位を読み直し、無い・private・索引に入れない単位を除いて、根拠のターン (読めて今のセッション `current` に無い
+/// もの、新しい順に 3 つまで) を、並びごとに単位の順位で並べる。使えないとき (世代が無い・導出の指紋が合わない、
+/// 05 §2.5) は `None`。
 fn unit_candidates(
     store: &Store,
     check: &crate::ledgers::derive::UnitsCheck,
@@ -531,6 +540,7 @@ fn unit_candidates(
     previous: Option<&str>,
     current: Id,
     lang: PromptLanguage,
+    qv: Option<(&str, &[f32])>,
 ) -> Option<UnitFound> {
     let g = check.unit_index()?;
     let found = recall(
@@ -540,52 +550,104 @@ fn unit_candidates(
         &|_| false,
         &RecallConfig::default(),
     );
+    let lex_units: Vec<Id> = found.candidates.iter().map(|h| h.id).collect();
+    let vec_units: Option<Vec<Id>> = qv.and_then(|(key, v)| {
+        let rows = g.vectors().filter(|_| g.embed_key() == Some(key))?;
+        Some(
+            rows.search(v, CANDIDATES, &|_| false)
+                .into_iter()
+                .map(|(r, _)| r.id)
+                .collect(),
+        )
+    });
     let rtx = store.read().ok()?;
     if !check.unit_index_usable(&rtx, g) {
         return None;
     }
     let gate = UnitGate::load(&rtx, lang);
-    let mut turns: Vec<(Id, u32)> = Vec::new();
-    let mut seen: HashSet<Id> = HashSet::new();
+    // 単位を読み直して、使える単位の根拠のターンを求める (語彙とベクトルで同じ単位は 1 度だけ読む)。
+    let mut usable: HashMap<Id, Option<(UnitBody, Vec<Id>)>> = HashMap::new();
+    let mut read = |id: Id| -> Option<(UnitBody, Vec<Id>)> {
+        usable
+            .entry(id)
+            .or_insert_with(|| {
+                let Ok(Some(Read::Ok(e))) = rtx.get(KIND_UNIT, id) else {
+                    return None;
+                };
+                let b = e.body_as::<UnitBody>().ok()?;
+                if gate.private(id, &b) || evorag_memory::unit_index::entry_text(&b).is_none() {
+                    return None;
+                }
+                let turns = evorag_memory::unit_index::anchor_turns(&b)
+                    .into_iter()
+                    .filter(|t| match rtx.get(KIND_TURN, *t) {
+                        Ok(Some(Read::Ok(te))) => te
+                            .body_as::<TurnBody>()
+                            .is_ok_and(|tb| tb.session != current),
+                        _ => false,
+                    })
+                    .take(evorag_memory::unit_index::ANCHOR_TURNS)
+                    .collect();
+                Some((b, turns))
+            })
+            .clone()
+    };
+    // 並び 1 つ: 残った単位の順 (1 から) と、根拠のターンの順位。
+    let mut ranks = |units: &[Id]| -> (Vec<(Id, u32)>, Vec<RankedUnit>) {
+        let mut turns: Vec<(Id, u32)> = Vec::new();
+        let mut seen: HashSet<Id> = HashSet::new();
+        let mut kept: Vec<(Id, u32, UnitBody)> = Vec::new();
+        let mut rank: u32 = 0;
+        for id in units {
+            let Some((b, pointed)) = read(*id) else {
+                continue;
+            };
+            rank += 1;
+            for t in pointed {
+                if seen.insert(t) {
+                    turns.push((t, rank));
+                }
+            }
+            kept.push((*id, rank, b));
+        }
+        (turns, kept)
+    };
+    let (turns, lex_kept) = ranks(&lex_units);
+    let vec_found = vec_units.as_deref().map(&mut ranks);
     let mut hits: Vec<evorag_memory::UnitHit> = Vec::new();
     let mut bodies: Vec<(Id, UnitBody)> = Vec::new();
-    let mut rank: u32 = 0;
-    for h in &found.candidates {
-        let Ok(Some(Read::Ok(e))) = rtx.get(KIND_UNIT, h.id) else {
-            continue;
-        };
-        let Ok(b) = e.body_as::<UnitBody>() else {
-            continue;
-        };
-        if gate.private(h.id, &b) || evorag_memory::unit_index::entry_text(&b).is_none() {
-            continue;
-        }
-        rank += 1;
+    for (id, rank, b) in &lex_kept {
         if hits.len() < CANDIDATES_OBS {
             hits.push(evorag_memory::UnitHit {
-                id: h.id,
-                lex: u16::try_from(rank).ok(),
+                id: *id,
+                lex: u16::try_from(*rank).ok(),
                 vec: None,
             });
         }
-        let pointed = evorag_memory::unit_index::anchor_turns(&b)
-            .into_iter()
-            .filter(|t| match rtx.get(KIND_TURN, *t) {
-                Ok(Some(Read::Ok(te))) => te
-                    .body_as::<TurnBody>()
-                    .is_ok_and(|tb| tb.session != current),
-                _ => false,
-            })
-            .take(evorag_memory::unit_index::ANCHOR_TURNS);
-        for t in pointed {
-            if seen.insert(t) {
-                turns.push((t, rank));
+        bodies.push((*id, b.clone()));
+    }
+    if let Some((_, vec_kept)) = &vec_found {
+        for (id, rank, b) in vec_kept {
+            match hits.iter_mut().find(|h| h.id == *id) {
+                Some(h) => h.vec = u16::try_from(*rank).ok(),
+                None => {
+                    if hits.len() < CANDIDATES_OBS {
+                        hits.push(evorag_memory::UnitHit {
+                            id: *id,
+                            lex: None,
+                            vec: u16::try_from(*rank).ok(),
+                        });
+                    }
+                }
+            }
+            if !bodies.iter().any(|(u, _)| u == id) {
+                bodies.push((*id, b.clone()));
             }
         }
-        bodies.push((h.id, b));
     }
     Some(UnitFound {
         turns,
+        vec_turns: vec_found.map(|(t, _)| t),
         hits,
         bodies,
     })
@@ -1046,6 +1108,7 @@ pub(crate) async fn eval_exchanges(
         ),
         ..Lists::default()
     };
+    let mut qv_kept: Option<(String, Vec<f32>)> = None;
     if let Some(v) = vectors
         && let Some(qv) = embed_query(v, query, std::time::Duration::from_secs(30)).await
     {
@@ -1059,10 +1122,21 @@ pub(crate) async fn eval_exchanges(
             session,
             PromptLanguage::Ja,
         )));
+        qv_kept = Some((v.key.clone(), qv));
     }
-    if let Some(c) = check {
-        lists.unit_lex =
-            unit_candidates(store, c, query, None, session, PromptLanguage::Ja).map(|f| f.turns);
+    if let Some(c) = check
+        && let Some(f) = unit_candidates(
+            store,
+            c,
+            query,
+            None,
+            session,
+            PromptLanguage::Ja,
+            qv_kept.as_ref().map(|(k, v)| (k.as_str(), v.as_slice())),
+        )
+    {
+        lists.unit_lex = Some(f.turns);
+        lists.unit_vec = f.vec_turns;
     }
     // ID だけを返すので、置き換えの言語はどちらでもよい。
     exchanges(store, &rrf(&lists.all()), limit, PromptLanguage::Ja, check)
@@ -1298,6 +1372,7 @@ async fn select_for(
         None => query.clone(),
     };
     // 語彙とベクトルと単位の索引の候補を RRF で 1 つの順位にする (05 §3.2・§3.3)。
+    let mut qv_kept: Option<(String, Vec<f32>)> = None;
     if let Some(v) = vectors {
         let embed_started = std::time::Instant::now();
         let qv = embed_query(v, &q, deadlines.embed).await;
@@ -1311,6 +1386,7 @@ async fn select_for(
                     .search(&qv, CANDIDATES, &|row| current_only.skips_row(row));
                 lists.vec = Some(positions(&vector_turns(store, &rows, session, lang)));
                 collect += search_started.elapsed();
+                qv_kept = Some((v.key.clone(), qv));
             }
             // 問いの埋め込みが締切に間に合わない: その要求だけ語彙の候補で (05 §3.5)。
             None => obs
@@ -1321,9 +1397,18 @@ async fn select_for(
     let units_started = std::time::Instant::now();
     let mut unit_bodies: Vec<(Id, UnitBody)> = Vec::new();
     if let Some(c) = check.filter(|c| c.has_unit_index()) {
-        match unit_candidates(store, c, &query, previous.as_deref(), session, lang) {
+        match unit_candidates(
+            store,
+            c,
+            &query,
+            previous.as_deref(),
+            session,
+            lang,
+            qv_kept.as_ref().map(|(k, v)| (k.as_str(), v.as_slice())),
+        ) {
             Some(found) => {
                 lists.unit_lex = Some(found.turns);
+                lists.unit_vec = found.vec_turns;
                 obs.units = found.hits;
                 unit_bodies = found.bodies;
             }

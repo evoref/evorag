@@ -274,6 +274,35 @@ fn plan(inner: &Inner, store: &Store, base: &Base) -> Planned {
     }
 }
 
+/// `doctor --deep` のため: 記録した単位の全件から求めた、索引に入れる単位の鍵の指紋 (単位の ID → 指紋。生きている
+/// 突き合わせの (c) と同じ関数、03 §10.1)。読めない単位があれば `None`。導出が今の入力で済んでいるかは呼び手が
+/// 確かめる。
+pub(crate) fn full_fingerprints(store: &Store) -> Option<BTreeMap<Id, String>> {
+    let r = store.read().ok()?;
+    let mut units: Vec<(Id, UnitBody)> = Vec::new();
+    let mut unreadable = 0usize;
+    r.for_each(KIND_UNIT, |x| {
+        match x {
+            Read::Ok(e) => match e.body_as::<UnitBody>() {
+                Ok(b) => units.push((e.id, b)),
+                Err(_) => unreadable += 1,
+            },
+            _ => unreadable += 1,
+        }
+        true
+    })
+    .ok()?;
+    if unreadable > 0 {
+        return None;
+    }
+    Some(
+        unit_keys(units.iter().map(|(id, b)| (*id, b)), Dictionary::bundled())
+            .iter()
+            .map(|k| (k.unit, fingerprint(k)))
+            .collect(),
+    )
+}
+
 /// 指紋のファイルの中身。
 #[derive(Debug, Serialize, Deserialize)]
 struct StateFile {

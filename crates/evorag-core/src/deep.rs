@@ -7,6 +7,7 @@
 //! 調べることごとに 1 つの関数にする (03 §10.1 の表の行)。
 //! - 記録の整合 ([`integrity_check`])。ジャーナルは、データ根のものを読むだけで DB の写しと比べる。
 //! - 導出のし直しの照合 ([`derive_check`])。
+//! - 変わった分だけ読む突き合わせの照合 ([`keys_check`]。v0.6 の根)。
 //! - 忘れた値の残りの走査 ([`forget_scan`])。ジャーナルと索引と退避は、データ根のものを読むだけで調べる (ジャーナルは
 //!   読むだけ、語彙の索引と退避の DB は一時のフォルダに写してから開く)。
 //!
@@ -125,6 +126,74 @@ pub fn derive_check(
     memory_role_configured: bool,
 ) -> Result<DeriveCheck, DeriveCheckError> {
     crate::ledgers::derive::deep_check(store, lang, memory_role_configured)
+}
+
+/// 変わった分だけ読む突き合わせの照合の、側 1 つ (区切りの鍵か単位の鍵) の結果 (03 §10.1、04 §5.5 の「守り」)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeysSide {
+    /// v0.5 の形式の根 (`index.changed` が無い。調べない)。
+    NotApplicable,
+    /// 次の突き合わせは全件を読む ((c)。比べない)。
+    Full,
+    /// 鍵を求められない (導出が今の入力で済んでいない・鍵が使えない・読めない指示か単位がある)。
+    Unavailable,
+    /// (a)・(b): 並び (`pending` 件) に無い `compared` 件を比べた結果。
+    Compared {
+        pending: usize,
+        compared: usize,
+        /// 全件にだけある。
+        missing: usize,
+        /// ファイルにだけある。
+        extra: usize,
+        /// 指紋が違う。
+        differ: usize,
+    },
+}
+
+impl KeysSide {
+    /// 食い違いがあるか。
+    #[must_use]
+    pub fn mismatched(&self) -> bool {
+        matches!(self, Self::Compared { missing, extra, differ, .. } if missing + extra + differ > 0)
+    }
+}
+
+/// 変わった分だけ読む突き合わせの照合の結果 (区切りの鍵と単位の鍵)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeysCheck {
+    pub segments: KeysSide,
+    pub units: KeysSide,
+}
+
+impl KeysCheck {
+    pub(crate) fn unavailable() -> Self {
+        Self {
+            segments: KeysSide::Unavailable,
+            units: KeysSide::Unavailable,
+        }
+    }
+
+    /// 食い違いがあるか。
+    #[must_use]
+    pub fn mismatched(&self) -> bool {
+        self.segments.mismatched() || self.units.mismatched()
+    }
+}
+
+/// 変わった分だけ読む突き合わせの照合 (03 §10.1 の「変わった分だけ読む突き合わせの照合」)。索引の指紋のファイルは
+/// データ根のものを読むだけ。llama-server に繋がず、何も書かない。
+#[must_use]
+pub fn keys_check(
+    copy: &RootCopy,
+    lang: PromptLanguage,
+    memory_role_configured: bool,
+) -> KeysCheck {
+    crate::ledgers::derive::deep_keys_check(
+        copy.store(),
+        &copy.source,
+        lang,
+        memory_role_configured,
+    )
 }
 
 /// 写しを作れない・開けない理由。

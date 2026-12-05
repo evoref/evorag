@@ -487,6 +487,102 @@ fn offline_choice(
     (choice, basis, rec)
 }
 
+/// 変わった分だけ読む突き合わせの照合 (`doctor --deep`、03 §10.1。04 §5.5 の「守り」)。`store` はデータ根の外の写し、
+/// `root` はデータ根 (索引の指紋のファイルを読むだけ)。
+pub(crate) fn deep_keys_check(
+    store: &Store,
+    root: &std::path::Path,
+    lang: PromptLanguage,
+    memory_configured: bool,
+) -> crate::deep::KeysCheck {
+    use crate::deep::{KeysCheck, KeysSide};
+    use evorag_store::meta_values::IndexChanged;
+    let Ok(r) = store.read() else {
+        return KeysCheck::unavailable();
+    };
+    if r.meta(meta::FORMAT_VERSION).ok().flatten().as_deref() != Some(evorag_store::FORMAT_V06) {
+        return KeysCheck {
+            segments: KeysSide::NotApplicable,
+            units: KeysSide::NotApplicable,
+        };
+    }
+    let changed = IndexChanged::read(r.meta(meta::INDEX_CHANGED).ok().flatten().as_deref());
+    let key = r
+        .meta(meta::FORGET_KEY)
+        .ok()
+        .flatten()
+        .and_then(|h| ForgetKey::from_hex(&h));
+    let (choice, _, _) = offline_choice(&r, memory_configured);
+    let current = recorded_matches(&r, &choice);
+    drop(r);
+    // 区切りの鍵: ファイルに記録した選択が今の比べ方の選択と違えば (c)。
+    let (seg_recorded, seg_mark) = super::keys::recorded_with_choice(root);
+    let seg_mark = seg_mark
+        .filter(|(_, c)| *c == choice.recorded())
+        .map(|(m, _)| m);
+    let segments = compare_side(
+        super::changed::scope(super::changed::Side::Segments, &changed, seg_mark),
+        &seg_recorded,
+        || {
+            let key = key.as_ref()?;
+            current
+                .then(|| super::keys::full_fingerprints(store, lang, key, &choice))
+                .flatten()
+        },
+    );
+    let (unit_recorded, unit_mark) = super::unit_keys::recorded_file(root);
+    let units = compare_side(
+        super::changed::scope(super::changed::Side::Units, &changed, unit_mark),
+        &unit_recorded,
+        || {
+            key.as_ref()?;
+            current
+                .then(|| super::unit_keys::full_fingerprints(store))
+                .flatten()
+        },
+    );
+    KeysCheck { segments, units }
+}
+
+/// 側 1 つの照合: (c) なら比べない。(a)・(b) なら、並びに無い ID について、ファイルの指紋と全件の指紋を比べる。
+fn compare_side(
+    scope: super::changed::Scope,
+    recorded: &BTreeMap<Id, String>,
+    full: impl FnOnce() -> Option<BTreeMap<Id, String>>,
+) -> crate::deep::KeysSide {
+    use super::changed::Scope;
+    use crate::deep::KeysSide;
+    let pending: BTreeSet<Id> = match scope {
+        Scope::All => return KeysSide::Full,
+        Scope::Nothing => BTreeSet::new(),
+        Scope::Only(ids) => ids,
+    };
+    let Some(full) = full() else {
+        return KeysSide::Unavailable;
+    };
+    let (mut missing, mut extra, mut differ, mut compared) = (0, 0, 0, 0);
+    let ids: BTreeSet<&Id> = recorded.keys().chain(full.keys()).collect();
+    for id in ids {
+        if pending.contains(id) {
+            continue;
+        }
+        compared += 1;
+        match (recorded.get(id), full.get(id)) {
+            (None, Some(_)) => missing += 1,
+            (Some(_), None) => extra += 1,
+            (Some(a), Some(b)) if a != b => differ += 1,
+            _ => {}
+        }
+    }
+    KeysSide::Compared {
+        pending: pending.len(),
+        compared,
+        missing,
+        extra,
+        differ,
+    }
+}
+
 /// `doctor` (読むだけの点検、03 §10) の導出の記録の照合: 導き直さずに、今の台帳と指示の成分から指紋を求めて記録と
 /// 比べる (`doctor --deep` と同じ選択と比べ方)。比べた選択も持つ (台帳の段と残りの区切りを数えるため)。
 pub(super) struct OfflineCheck {
@@ -1479,5 +1575,55 @@ mod tests {
         assert!(rec.selection.is_none());
         let again = serde_json::to_string(&rec).expect("json");
         assert!(!again.contains("selection"), "{again}");
+    }
+
+    /// 照合は、並びの ID (次の突き合わせが読み直す) を除いて、ファイルと全件の指紋を比べる。(c) なら比べない。
+    ///
+    /// verifies: 03 §10.1 (変わった分だけ読む突き合わせの照合)
+    #[test]
+    fn the_keys_check_skips_the_listed_ids_and_the_full_reads() {
+        use super::super::changed::Scope;
+        use crate::deep::KeysSide;
+        let id = |n: u8| Id::from_bytes([n; 16]);
+        let file: BTreeMap<Id, String> = [
+            (id(1), "a".into()),
+            (id(2), "b".into()),
+            (id(3), "c".into()),
+        ]
+        .into();
+        let full: BTreeMap<Id, String> = [
+            (id(1), "a".into()),
+            (id(2), "x".into()),
+            (id(4), "d".into()),
+        ]
+        .into();
+        assert_eq!(
+            compare_side(Scope::Nothing, &file, || Some(full.clone())),
+            KeysSide::Compared {
+                pending: 0,
+                compared: 4,
+                missing: 1,
+                extra: 1,
+                differ: 1
+            }
+        );
+        // 並びにある 2・3・4 は比べない。
+        assert_eq!(
+            compare_side(Scope::Only([id(2), id(3), id(4)].into()), &file, || {
+                Some(full.clone())
+            }),
+            KeysSide::Compared {
+                pending: 3,
+                compared: 1,
+                missing: 0,
+                extra: 0,
+                differ: 0
+            }
+        );
+        assert_eq!(compare_side(Scope::All, &file, || None), KeysSide::Full);
+        assert_eq!(
+            compare_side(Scope::Nothing, &file, || None),
+            KeysSide::Unavailable
+        );
     }
 }

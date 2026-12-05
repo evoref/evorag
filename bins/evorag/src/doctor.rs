@@ -387,8 +387,9 @@ pub fn run_deep(c: &Catalog, cfg: &crate::config::Config, data_root: &Path) -> E
     let found = evorag_store::root_probe::without_panic(|| {
         let broken = integrity_lines(c, &copy);
         let mismatched = derive_lines(c, &copy, lang, cfg.memory_role().is_some());
+        let keys = keys_lines(c, &copy, lang, cfg.memory_role().is_some());
         let left = forget_lines(c, &copy, cfg.storage.backup_dir.as_deref(), lang);
-        broken || mismatched || left
+        broken || mismatched || keys || left
     });
     let Some(found) = found else {
         say(c, MessageKey::CliDbCrashed, &[]);
@@ -618,6 +619,134 @@ fn derive_lines(
         &[],
     );
     true
+}
+
+/// 変わった分だけ読む突き合わせの照合 (03 §10.1、v0.6 の根) を、側ごとの件数の行にして示す。食い違いがあれば真。
+/// v0.5 の形式の根では何も示さない。
+fn keys_lines(
+    c: &Catalog,
+    copy: &evorag_core::deep::RootCopy,
+    lang: evorag_types::PromptLanguage,
+    memory_role_configured: bool,
+) -> bool {
+    use evorag_core::deep::{KeysSide, keys_check};
+    let check = keys_check(copy, lang, memory_role_configured);
+    if check.segments == KeysSide::NotApplicable && check.units == KeysSide::NotApplicable {
+        return false;
+    }
+    say(c, MessageKey::DoctorDeepKeysStart, &[]);
+    for (label, side) in [
+        (MessageKey::DoctorKeysSegments, check.segments),
+        (MessageKey::DoctorKeysUnits, check.units),
+    ] {
+        let name = c.key(label);
+        match side {
+            KeysSide::NotApplicable => {}
+            KeysSide::Full => say(c, MessageKey::DoctorDeepKeysFull, &[("side", &name)]),
+            KeysSide::Unavailable => {
+                say(c, MessageKey::DoctorDeepKeysUnavailable, &[("side", &name)]);
+            }
+            KeysSide::Compared {
+                pending,
+                compared,
+                missing,
+                extra,
+                differ,
+            } => say(
+                c,
+                MessageKey::DoctorDeepKeysCompared,
+                &[
+                    ("side", &name),
+                    ("pending", &pending.to_string()),
+                    ("compared", &compared.to_string()),
+                    ("missing", &missing.to_string()),
+                    ("extra", &extra.to_string()),
+                    ("differ", &differ.to_string()),
+                ],
+            ),
+        }
+    }
+    if check.mismatched() {
+        say(c, MessageKey::DoctorDeepKeysMismatch, &[]);
+        true
+    } else {
+        say(c, MessageKey::DoctorDeepKeysOk, &[]);
+        false
+    }
+}
+
+/// `index.changed` と単位の索引の行 (v0.6、03 §10)。件数と状態だけで、値を出さない。
+fn index_lines(c: &Catalog, r: &evorag_core::root_report::IndexReport) -> Vec<String> {
+    use evorag_core::root_report::{NextRead, UnitIndexState};
+    let mut out = Vec::new();
+    let segments = c.key(MessageKey::DoctorKeysSegments);
+    let units = c.key(MessageKey::DoctorKeysUnits);
+    let mut all: Vec<&str> = Vec::new();
+    if r.all_segments {
+        all.push(&segments);
+    }
+    if r.all_units {
+        all.push(&units);
+    }
+    let all = if all.is_empty() {
+        c.key(MessageKey::DoctorIndexChangedAllNone)
+    } else {
+        all.join(", ")
+    };
+    out.push(c.with(
+        MessageKey::DoctorIndexChanged,
+        &[
+            ("segments", &r.segments.to_string()),
+            ("units", &r.units.to_string()),
+            ("all", &all),
+        ],
+    ));
+    for (side, next) in [(&segments, r.segment_keys), (&units, r.unit_keys)] {
+        out.push(match next {
+            NextRead::Nothing => c.with(MessageKey::DoctorIndexNextNothing, &[("side", side)]),
+            NextRead::Changed(n) => c.with(
+                MessageKey::DoctorIndexNextChanged,
+                &[("side", side), ("count", &n.to_string())],
+            ),
+            NextRead::All => c.with(MessageKey::DoctorIndexNextAll, &[("side", side)]),
+        });
+    }
+    match &r.unit_index {
+        UnitIndexState::Missing => out.push(c.with(MessageKey::DoctorUnitIndexMissing, &[])),
+        UnitIndexState::Unreadable => {
+            out.push(c.with(MessageKey::DoctorUnitIndexUnreadable, &[]));
+        }
+        UnitIndexState::Ready {
+            name,
+            units,
+            vectors,
+            embed_key,
+            derive_matches,
+        } => {
+            let model = embed_key.as_deref().map_or_else(
+                || c.key(MessageKey::DoctorUnitIndexNoModel),
+                |k| k.get(..12).unwrap_or(k).to_owned(),
+            );
+            out.push(c.with(
+                MessageKey::DoctorUnitIndex,
+                &[
+                    ("name", name),
+                    ("units", &units.to_string()),
+                    ("vectors", &vectors.to_string()),
+                    ("model", &model),
+                ],
+            ));
+            out.push(c.with(
+                if *derive_matches {
+                    MessageKey::DoctorUnitIndexDeriveOk
+                } else {
+                    MessageKey::DoctorUnitIndexDeriveDiffers
+                },
+                &[],
+            ));
+        }
+    }
+    out
 }
 
 /// 忘れた値の残りの走査 (03 §10.1) を、進み具合と置き場所ごとの件数の行にして示す。残りか確かめられないものが
@@ -1211,6 +1340,14 @@ fn show_v05(
             Some(ImportedPrivates::DirectivesUnreadable) | None => {
                 say(c, MessageKey::DoctorImportedPrivatesUnreadable, &[]);
             }
+        }
+    }
+    // `index.changed` と単位の索引 (v0.6、03 §10)。
+    if let Ok(Some(Some(ix))) = evorag_store::inspect::with_read(data_root, |r| {
+        evorag_core::root_report::index_report(data_root, r)
+    }) {
+        for line in index_lines(c, &ix) {
+            println!("{line}");
         }
     }
     // 当てずに数えた指示 (v0.6、03 §10・04 §7.5)。

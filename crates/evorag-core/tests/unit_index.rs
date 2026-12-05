@@ -270,6 +270,11 @@ impl Drop for Seed {
 }
 
 fn config(root: &Path, at: i64, rerank: bool) -> CoreConfig {
+    config_with(root, at, rerank, None)
+}
+
+/// 埋め込みのモデル `embed` を繋ぐ構成。
+fn config_with(root: &Path, at: i64, rerank: bool, embed: Option<Arc<ReplayClient>>) -> CoreConfig {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
     let mut aux = evorag_llm::RequestExtra::new();
     aux.insert(
@@ -290,7 +295,7 @@ fn config(root: &Path, at: i64, rerank: bool) -> CoreConfig {
         probe: evorag_core::Probe::system(),
         model_name: "test".into(),
         ignored_config: Vec::new(),
-        embed: None,
+        embed: embed.map(|e| e as Arc<dyn LlmClient>),
         rerank: rerank.then(|| reranker() as Arc<dyn LlmClient>),
         memory: MemoryConfig::default(),
         aux_request_extra: aux,
@@ -327,6 +332,58 @@ async fn start(
         .expect("start");
     core.hold(true);
     (core, rx)
+}
+
+/// 埋め込みのモデルを繋いで、裏の処理を止めて起動する。
+async fn start_embedded(
+    root: &Path,
+    at: i64,
+    llm: &ReplayClient,
+    embed: Arc<ReplayClient>,
+) -> (Core, UnboundedReceiver<Event>) {
+    let (core, rx, _) = Core::start(
+        config_with(root, at, true, Some(embed)),
+        Arc::new(llm.clone()),
+    )
+    .await
+    .expect("start");
+    core.hold(true);
+    (core, rx)
+}
+
+/// 埋め込みのモデル (本文から決定的に作る 8 次元のベクトル)。
+fn embedder() -> Arc<ReplayClient> {
+    Arc::new(
+        ReplayClient::from_json(
+            r#"{
+              "props": {"build_info": "b1-test", "model_path": "/m/emb.gguf", "total_slots": 4,
+                        "default_generation_settings": {"n_ctx": 8192}},
+              "models": {"data": [{"id": "emb", "meta": {"n_params": 5, "size": 3, "n_vocab": 7}}]},
+              "embed": {"dim": 8}
+            }"#,
+        )
+        .expect("a cassette"),
+    )
+}
+
+/// 単位の索引の埋め込みの記録が指す単位。
+fn unit_index_embedding_targets(core: &Core) -> BTreeSet<Id> {
+    core.records(evorag_memory::KIND_EMBEDDING)
+        .into_iter()
+        .filter_map(|e| e.body_as::<evorag_memory::EmbeddingBody>().ok())
+        .filter(|b| b.unit == evorag_memory::UNIT_UNIT_INDEX)
+        .map(|b| b.target)
+        .collect()
+}
+
+/// 単位の表から、属性 `aspect` の値の行を引く。
+async fn row_of(core: &Core, rx: &mut UnboundedReceiver<Event>, aspect: &str) -> UnitRef {
+    core.command(Command::ShowUnits);
+    let Event::UnitsInfo { list } = until(rx, |e| matches!(e, Event::UnitsInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    value_row(&list, aspect)
 }
 
 /// 止めを解き、台帳・導出・鍵・索引の手順が終わるまで待ってから、また止める。
@@ -402,7 +459,10 @@ fn not_on_disk(root: &Path, text: &str) -> bool {
 fn value_row(list: &evorag_types::api::UnitList, aspect: &str) -> UnitRef {
     list.groups
         .iter()
-        .filter(|g| g.aspect == UnitAspect::Dict(aspect.into()))
+        .filter(|g| {
+            g.aspect == UnitAspect::Dict(aspect.into())
+                || g.aspect == UnitAspect::Free(aspect.into())
+        })
         .flat_map(|g| &g.rows)
         .find_map(|r| match r {
             UnitRow::Value { key, .. } => Some(key.clone()),
@@ -792,4 +852,234 @@ async fn the_query_analysis_records_the_entity_and_the_date_range() {
     assert_eq!(q.date_range, None);
     let q = user.query.expect("query");
     assert_eq!(q.entity.as_deref(), Some("self"), "{q:?}");
+}
+
+/// 単位の索引のベクトル: 裏の埋め込みの手順が private でない単位だけを埋め込み、作り直しが世代に写す。問いの埋め込み
+/// で引いた単位の並び (`unit_vec`) が候補に入る。private にした単位と忘れた単位は、世代のベクトルの行からも、
+/// 埋め込みの記録からも消える。起動し直しても、記録から写すので埋め込み直さない。
+///
+/// verifies: 05 §2.5 (ベクトル・ベクトルの細目), 05 §3.2 (単位の索引のベクトルの並び), 05 §3.6 (`units` の
+/// `vec`・`candidates` の `unit_vec`)
+#[tokio::test(flavor = "multi_thread")]
+async fn unit_vectors_are_made_used_and_follow_private_and_forget() {
+    let dir = TempDir::new("unit-index-vectors");
+    let root = dir.path().to_path_buf();
+    {
+        let seed = Seed::open(&root, NOW - 90 * MIN, 1);
+        seed.ready();
+        seed.private("residence", "京都");
+        let a = seed.session("住まい");
+        seed.pair(a, "私は京都に住んでいます。", "いい街ですね。");
+        seed.clock.advance(20 * MIN);
+        let b = seed.session("趣味");
+        seed.pair(b, "週末は将棋を指します。", "奥が深いですね。");
+        seed.clock.advance(20 * MIN);
+        let c = seed.session("店");
+        seed.pair(c, SHOP, "落ち着く店ですね。");
+        seed.clock.advance(20 * MIN);
+        let d = seed.session("犬");
+        seed.pair(d, "柴犬を飼っています。", "かわいいですね。");
+    }
+    let llm = chat(&[
+        units_only(&[unit(1, "residence", "京都")]),
+        units_only(&[unit(1, "hobby", "将棋")]),
+        units_only(&[unit(1, "よく行く店", "喫茶ミモザ")]),
+        units_only(&[unit(1, "pet", "柴犬")]),
+        out("はい"),
+    ]);
+    let emb = embedder();
+    let (core, mut rx) = start_embedded(&root, NOW, &llm, emb.clone()).await;
+    run_background(&core).await;
+    let kyoto = unit_id(&core, "京都");
+    let shogi = unit_id(&core, "将棋");
+    let shop = unit_id(&core, "喫茶ミモザ");
+    let dog = unit_id(&core, "柴犬");
+    let (with_vectors, model) = core.unit_index_vectors().expect("a generation");
+    assert_eq!(with_vectors, BTreeSet::from([shogi, shop, dog]));
+    assert!(model.is_some());
+    assert_eq!(
+        unit_index_embedding_targets(&core),
+        BTreeSet::from([shogi, shop, dog]),
+        "a private unit is never embedded"
+    );
+    assert!(!unit_index_embedding_targets(&core).contains(&kyoto));
+
+    new_session(&core, &mut rx).await;
+    let obs = ask(&core, &mut rx, "喫茶ミモザの話を覚えてる？").await;
+    assert!(
+        obs.units.iter().any(|u| u.id == shop && u.vec.is_some()),
+        "{:?}",
+        obs.units
+    );
+    assert!(
+        obs.candidates.iter().any(|c| c.unit_vec.is_some()),
+        "{:?}",
+        obs.candidates
+    );
+    assert!(obs.units.iter().all(|u| u.id != kyoto));
+
+    // private: 操作の中で作り直し、ベクトルの行と記録を消す。
+    let target = row_of(&core, &mut rx, "pet").await;
+    core.command(Command::SetUnitPrivate {
+        target,
+        scope: PrivateScope::Successors,
+    });
+    let ev = until(&mut rx, |e| {
+        matches!(e, Event::UnitsUpdated { .. } | Event::UnitOpRejected { .. })
+    })
+    .await;
+    assert!(matches!(ev, Event::UnitsUpdated { .. }), "{ev:?}");
+    core.settle().await;
+    let (with_vectors, _) = core.unit_index_vectors().expect("a generation");
+    assert!(!with_vectors.contains(&dog));
+    assert!(!unit_index_embedding_targets(&core).contains(&dog));
+
+    // 忘れる: 知らせる前に行を除き、記録も消える。
+    let target = row_of(&core, &mut rx, "hobby").await;
+    let options = evorag_types::api::ForgetOptions {
+        redact: true,
+        history: false,
+        echo: true,
+        others: false,
+    };
+    core.command(Command::PreviewUnitForget {
+        target: target.clone(),
+        options,
+    });
+    let Event::UnitForgetPreviewInfo { preview } = until(&mut rx, |e| {
+        matches!(e, Event::UnitForgetPreviewInfo { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    core.command(Command::ForgetUnit {
+        target,
+        options,
+        plan: preview.plan.expect("a plan"),
+    });
+    let ev = until(&mut rx, |e| {
+        matches!(
+            e,
+            Event::UnitForgotten { .. } | Event::UnitForgetRejected { .. }
+        )
+    })
+    .await;
+    assert!(matches!(ev, Event::UnitForgotten { .. }), "{ev:?}");
+    assert!(
+        core.unit_index_vectors()
+            .is_none_or(|(v, _)| !v.contains(&shogi)),
+        "the forgotten unit has no vector row before the notice"
+    );
+    run_background(&core).await;
+    let left = unit_index_embedding_targets(&core);
+    core.shutdown().await;
+    assert!(!left.contains(&shogi), "{left:?}");
+    assert!(!left.contains(&dog), "{left:?}");
+    assert!(left.contains(&shop), "{left:?}");
+}
+
+/// 起動し直しても、単位の索引の埋め込みの記録は消さず (ベクトルの索引の突き合わせ・起動の片付け)、世代は作り直さない。
+///
+/// verifies: 05 §2.5 (ベクトルの細目の「記録の片付け」), 03 §4.2 (規則 12)
+#[tokio::test(flavor = "multi_thread")]
+async fn unit_vectors_survive_a_restart_without_re_embedding() {
+    let dir = TempDir::new("unit-index-vectors-restart");
+    let root = dir.path().to_path_buf();
+    {
+        let seed = Seed::open(&root, NOW - 30 * MIN, 1);
+        seed.ready();
+        let s = seed.session("店");
+        seed.pair(s, SHOP, "落ち着く店ですね。");
+    }
+    let llm = chat(&[units_only(&[unit(1, "よく行く店", "喫茶ミモザ")])]);
+    let (core, _rx) = start_embedded(&root, NOW, &llm, embedder()).await;
+    run_background(&core).await;
+    let shop = unit_id(&core, "喫茶ミモザ");
+    let first = core.unit_index_vectors();
+    core.shutdown().await;
+    assert_eq!(
+        first.as_ref().map(|v| v.0.clone()),
+        Some(BTreeSet::from([shop]))
+    );
+
+    let again = embedder();
+    let (core, _rx) = start_embedded(&root, NOW + MIN, &chat(&[]), again.clone()).await;
+    run_background(&core).await;
+    let after = (
+        core.unit_index_vectors(),
+        unit_index_embedding_targets(&core),
+        core.ledger_stats().unit_index_built,
+    );
+    core.shutdown().await;
+    assert_eq!(after.0, first);
+    assert_eq!(after.1, BTreeSet::from([shop]));
+    assert_eq!(after.2, 0, "not built again");
+    assert_eq!(again.aux_calls().0, 0, "nothing is embedded again");
+}
+
+/// 区切りの鍵と単位の鍵の指紋のファイルを書き換える (`f` に中身の JSON を渡す)。
+fn edit_key_file(root: &Path, name: &str, f: impl FnOnce(&mut serde_json::Value)) {
+    let path = root.join("index").join("memory").join(name);
+    let mut v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("the file")).expect("json");
+    f(&mut v);
+    std::fs::write(&path, serde_json::to_vec(&v).expect("json")).expect("written");
+}
+
+/// `doctor --deep` の変わった分だけ読む突き合わせの照合: 合わせ終えた根では、ファイルの指紋と全件から求めた指紋が
+/// 同じ。ファイルの指紋を書き換えると食い違いに数え、ファイルが無ければ次の起動で全件を読むので比べない。
+///
+/// verifies: 03 §10.1 (変わった分だけ読む突き合わせの照合), 04 §5.5 (守り)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_deep_check_compares_the_partial_reads_with_a_full_read() {
+    use evorag_core::deep::{KeysSide, RootCopy, keys_check};
+    let dir = TempDir::new("unit-index-deep-keys");
+    let root = dir.path().to_path_buf();
+    {
+        let seed = Seed::open(&root, NOW - 30 * MIN, 1);
+        seed.ready();
+        let s = seed.session("趣味");
+        seed.pair(s, "週末は将棋を指します。", "奥が深いですね。");
+    }
+    let llm = chat(&[units_only(&[unit(1, "hobby", "将棋")])]);
+    let (core, _rx) = start(&root, NOW, &llm, true).await;
+    run_background(&core).await;
+    let shogi = unit_id(&core, "将棋");
+    core.shutdown().await;
+    let check = |root: &Path| {
+        let copy = RootCopy::open(root).expect("a copy");
+        keys_check(&copy, PromptLanguage::Ja, false)
+    };
+    let clean = check(&root);
+    assert!(!clean.mismatched(), "{clean:?}");
+    assert!(
+        matches!(clean.units, KeysSide::Compared { compared: 1, .. }),
+        "{clean:?}"
+    );
+    assert!(
+        matches!(clean.segments, KeysSide::Compared { .. }),
+        "{clean:?}"
+    );
+
+    // ファイルの指紋を書き換える: 変わった分だけ読む経路では直らないので、食い違いに数える。
+    edit_key_file(&root, "unit-keys.json", |v| {
+        v["units"][shogi.to_string()] = serde_json::Value::String("0".repeat(64));
+    });
+    let broken = check(&root);
+    assert!(broken.mismatched(), "{broken:?}");
+    assert!(
+        matches!(broken.units, KeysSide::Compared { differ: 1, .. }),
+        "{broken:?}"
+    );
+
+    // 組の無いファイル: 次の突き合わせは全件を読むので比べない。
+    edit_key_file(&root, "unit-keys.json", |v| {
+        if let Some(o) = v.as_object_mut() {
+            o.remove("synced");
+        }
+    });
+    let full = check(&root);
+    assert_eq!(full.units, KeysSide::Full);
+    assert!(!full.mismatched());
 }

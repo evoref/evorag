@@ -563,7 +563,7 @@ fn assert_no_values(t: &str) {
 /// 1 件書き換えると、導出の食い違いの件数を示して 1 で終わる。値は出力に出さない。
 ///
 /// verifies: AC-FR-207-2 (きれいな根で 0、単位を 1 件書き換えた根で導出の食い違いを示して 1、書き込みをしない、値を
-/// 出さない), 03 §10.1
+/// 出さない), 03 §10.1 (変わった分だけ読む突き合わせの照合を含む)
 #[tokio::test(flavor = "multi_thread")]
 async fn doctor_deep_exits_with_0_on_a_clean_root_and_1_on_a_rewritten_unit() {
     let tmp = TempDir::new("cli-doctor-deep-clean");
@@ -586,6 +586,12 @@ async fn doctor_deep_exits_with_0_on_a_clean_root_and_1_on_a_rewritten_unit() {
         t.contains("導出のし直しの照合: 食い違いはありません"),
         "{t}"
     );
+    // 変わった分だけ読む突き合わせの照合 (v0.6 の根、03 §10.1)。
+    assert!(
+        t.contains("変わった分だけ読む突き合わせの照合: 食い違いはありません"),
+        "{t}"
+    );
+    assert!(t.contains("  単位の鍵: 並びの 0 件を除いた"), "{t}");
     assert!(t.contains("忘れるの指示が無いので"), "{t}");
     assert_no_values(&t);
     assert_eq!(files(&data), before, "doctor --deep must not write");
