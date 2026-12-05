@@ -68,7 +68,7 @@ pub struct Segment {
 }
 
 impl Segment {
-    fn build(name: String, docs: &[DocInput]) -> Self {
+    pub(crate) fn build(name: String, docs: &[DocInput]) -> Self {
         let mut postings: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
         let mut rows = Vec::with_capacity(docs.len());
         for (row, d) in docs.iter().enumerate() {
@@ -99,7 +99,7 @@ impl Segment {
     }
 
     /// いくつかのセグメントから、`keep` を満たす行だけを集めて 1 つにする (テキストを読み直さない)。
-    fn merge(name: String, parts: &[Arc<Segment>], keep: &dyn Fn(Id) -> bool) -> Self {
+    pub(crate) fn merge(name: String, parts: &[Arc<Segment>], keep: &dyn Fn(Id) -> bool) -> Self {
         let mut docs = Vec::new();
         let mut postings: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
         for seg in parts {
@@ -133,7 +133,7 @@ impl Segment {
         &self.docs
     }
 
-    fn ids_bytes(&self) -> Vec<u8> {
+    pub(crate) fn ids_bytes(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(8 + self.docs.len() * 36);
         b.extend_from_slice(IDS_MAGIC);
         b.extend_from_slice(&(self.docs.len() as u32).to_le_bytes());
@@ -146,7 +146,7 @@ impl Segment {
     }
 
     /// 単位の表 (単位の順) と、CSR の posting (各単位の中は頻度の大きい順)。
-    fn lex_bytes(&self) -> Vec<u8> {
+    pub(crate) fn lex_bytes(&self) -> Vec<u8> {
         let mut terms: Vec<&String> = self.postings.keys().collect();
         terms.sort();
         let mut b = Vec::new();
@@ -165,7 +165,7 @@ impl Segment {
         b
     }
 
-    fn parse(name: String, ids: &[u8], lex: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(name: String, ids: &[u8], lex: &[u8]) -> Option<Self> {
         let mut r = Reader(ids);
         if r.take(4)? != IDS_MAGIC {
             return None;
@@ -257,7 +257,7 @@ impl Snapshot {
         Self::new(vec![Arc::new(Segment::build("memory".into(), docs))])
     }
 
-    fn new(segments: Vec<Arc<Segment>>) -> Self {
+    pub(crate) fn new(segments: Vec<Arc<Segment>>) -> Self {
         let docs = segments.iter().map(|s| s.docs.len() as u64).sum();
         let total_len = segments
             .iter()
@@ -269,6 +269,10 @@ impl Snapshot {
             docs,
             total_len,
         }
+    }
+
+    pub(crate) fn segments(&self) -> &[Arc<Segment>] {
+        &self.segments
     }
 
     /// 文書の数。

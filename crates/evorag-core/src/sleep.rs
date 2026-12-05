@@ -132,6 +132,8 @@ pub(crate) enum Step {
     /// 記録した単位から単位の鍵を作り、語彙の索引に合わせる (04 §5.5、04 §4 の手順 5、v0.5 の根)。区切りの鍵の後に
     /// 置く。
     UnitKeys,
+    /// 単位の索引を今の単位に合わせる (05 §2.5、v0.6 の根)。単位の鍵の後に置く。
+    UnitIndex,
     /// 導き終えた後にプロファイルを作り直し、変わっていて差し替えの時機が来ていれば次のターンの分を先に処理させる
     /// (04 §4 の手順 6・§5.4、v0.5 の根)。区切りの鍵の後に置く。LLM の要求は `/tokenize` だけ。
     Profile,
@@ -214,6 +216,9 @@ fn next_sleep(inner: &Inner, skip: &HashMap<Step, Instant>) -> Option<Step> {
     }
     if !waiting(Step::UnitKeys) && crate::ledgers::unit_keys::needed(inner) {
         return Some(Step::UnitKeys);
+    }
+    if !waiting(Step::UnitIndex) && crate::ledgers::unit_index::needed(inner) {
+        return Some(Step::UnitIndex);
     }
     if !waiting(Step::Profile) && crate::profile::needed(inner) {
         return Some(Step::Profile);
@@ -331,6 +336,7 @@ fn needed_steps(inner: &Inner) -> Vec<Step> {
         (Step::Derive, crate::ledgers::derive::needed(inner)),
         (Step::SegmentKeys, crate::ledgers::keys::needed(inner)),
         (Step::UnitKeys, crate::ledgers::unit_keys::needed(inner)),
+        (Step::UnitIndex, crate::ledgers::unit_index::needed(inner)),
         (Step::Profile, crate::profile::needed(inner)),
     ]
     .into_iter()
@@ -537,7 +543,7 @@ fn step_name(step: Step) -> SleepStep {
         Step::Embed => SleepStep::Embed,
         Step::Ledgers => SleepStep::Ledgers,
         Step::Derive => SleepStep::Derive,
-        Step::SegmentKeys | Step::UnitKeys => SleepStep::Index,
+        Step::SegmentKeys | Step::UnitKeys | Step::UnitIndex => SleepStep::Index,
         Step::Profile => SleepStep::Profile,
         Step::Cleanup => SleepStep::Cleanup,
         Step::Backup => SleepStep::Backup,
@@ -802,6 +808,7 @@ async fn run_step(inner: &Arc<Inner>, step: Step, generation: u64) -> Option<Ran
             Step::Ledgers | Step::Derive => false,
             Step::SegmentKeys => crate::ledgers::keys::sync(inner).await,
             Step::UnitKeys => crate::ledgers::unit_keys::sync(inner).await,
+            Step::UnitIndex => crate::ledgers::unit_index::sync(inner).await,
             Step::Profile => crate::profile::run(inner).await,
             Step::Backup => {
                 // ファイルの写しは落とせないので、待つ (LLM の要求は出さない)。

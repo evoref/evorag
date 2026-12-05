@@ -1085,6 +1085,7 @@ degraded_rerank_deadline = "Degraded: reranking did not finish in time, so the l
 degraded_rerank_error = "Degraded: the reranker did not answer, so the lexical rules chose."
 degraded_no_threshold = "Degraded: there is no reranker threshold, so nothing was attached automatically and only candidates are shown. → Wait for calibration to finish, or use evorag setup."
 degraded_no_index = "Degraded: the index of earlier conversations could not be used. → Rebuild it with evorag rebuild --index."
+degraded_no_unit_index = "Degraded: the unit index could not be used (units are not derived yet, or it is being rebuilt). → It is used again once the background work has derived the units."
 degraded_other = "Degraded: {reason}"
 
 # Display names of attributes (the fact list of `/memory`, 07 §3). Not message keys; the names match

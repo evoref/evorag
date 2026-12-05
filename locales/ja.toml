@@ -1085,6 +1085,7 @@ degraded_rerank_deadline = "縮退: リランクが間に合わず、語彙の�
 degraded_rerank_error = "縮退: リランカーが答えなかったので、語彙の規則で選びました。"
 degraded_no_threshold = "縮退: リランカーのしきい値が無いので、自動では添えず候補だけを出しました。→ 較正が終わるのを待つか、evorag setup を使います。"
 degraded_no_index = "縮退: 以前の会話の索引を使えませんでした。→ evorag rebuild --index で作り直せます。"
+degraded_no_unit_index = "縮退: 単位の索引を使えませんでした (単位を導き終えていない・作り直しの途中)。→ 裏の処理が単位を導き終えると、また使います。"
 degraded_other = "縮退: {reason}"
 
 # 属性の表示名 (`/memory` の事実の一覧、07 §3)。文言キーではなく、属性の一覧

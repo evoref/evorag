@@ -1112,6 +1112,7 @@ impl App {
                     "rerank_error" => Some(MessageKey::UiMemoryDegradedRerankError),
                     "no_threshold" => Some(MessageKey::UiMemoryDegradedNoThreshold),
                     "no_index" => Some(MessageKey::UiMemoryDegradedNoIndex),
+                    "no_unit_index" => Some(MessageKey::UiMemoryDegradedNoUnitIndex),
                     _ => None,
                 };
                 lines.push(match k {
@@ -5277,6 +5278,7 @@ mod tests {
                 "rerank_error",
                 "no_threshold",
                 "no_index",
+                "no_unit_index",
                 "mystery",
             ]
             .map(String::from)

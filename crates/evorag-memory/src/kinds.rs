@@ -74,6 +74,9 @@ pub const UNIT_SEGMENT_KEY: &str = "segment_key";
 /// 見分ける)、`session` は単位の鍵の項目のセッション (どのセッションにも属さない値)。退避と書き出しには写さない
 /// (03 §7.1。`evorag-store` の `backup` が本体の `unit` で見分ける)。
 pub const UNIT_UNIT_KEY: &str = "unit_key";
+/// 埋め込みの単位: 単位の索引の項目 (05 §2.5、v0.6 の根)。`target` は単位、`vk` は項目の本文の値の鍵。退避と書き出しには
+/// 写さない (単位の鍵と同じ、03 §7.1)。
+pub const UNIT_UNIT_INDEX: &str = "unit_index";
 
 /// `embedding` の本体 (v1)。出典の ID を本体にも持つ (03 §4.2 の規則 12)。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -767,6 +770,25 @@ pub struct TurnObs {
     /// 05 §3.6)。思考の断片が届かなければ書かない。TTFT (`prefetch` の `ttft_ms`) は最初の本文の断片までで数える。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_ms: Option<u32>,
+    /// 候補の段階で当たった単位と、単位の索引の語彙・ベクトルの順位 (上位 30 件まで。値の文字列は書かない。応答の
+    /// ターン、v0.6、05 §3.6)。private で除いた単位は書かない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<UnitHit>,
+    /// 候補に使った別名の鍵の ID (応答のターン、v0.6、05 §3.6)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alias_hits: Vec<Id>,
+    /// 列挙をしたときの記録 (応答のターン、v0.6、05 §3.6・§3.9)。列挙をしなければ書かない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enumerate: Option<EnumerateObs>,
+    /// 使った想起の数値と、その出どころ (応答のターン、v0.6、05 §3.6・§3.10)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recall_params: Option<RecallParams>,
+    /// 応答の前の処理の時間 (ms。応答のターン、v0.6、05 §3.6)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<TimingObs>,
+    /// 自動のラベル (応答のターン、v0.6、05 §3.6・13 §3.2)。記録するだけで、ほかに使わない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_labels: Option<AutoLabels>,
 }
 
 impl TurnObs {
@@ -813,6 +835,156 @@ pub struct RecallCandidate {
     pub lex: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vec: Option<u16>,
+    /// 単位の索引の語彙の並びでの順位 (v0.6、05 §3.3)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_lex: Option<u16>,
+    /// 単位の索引のベクトルの並びでの順位 (v0.6)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_vec: Option<u16>,
+    /// 別名の鍵の並びでの順位 (v0.6)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<u16>,
+}
+
+/// 候補の段階で当たった単位 1 つ (05 §3.6 の `units`、v0.6)。順位は 1 から。その並びに無ければ無い。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitHit {
+    pub id: Id,
+    /// 単位の索引の語彙の順位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lex: Option<u16>,
+    /// 単位の索引のベクトルの順位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vec: Option<u16>,
+}
+
+/// 窓の中心の決め方 (05 §3.6 の `packed` の `center`、v0.6): 単位の根拠の文。
+pub const CENTER_UNIT: &str = "unit";
+/// 窓の中心の決め方: 文の点数 (05 §3.8 の 2)。
+pub const CENTER_LEX: &str = "lex";
+/// 窓の中心の決め方: 当たった文が無い (頭から)。
+pub const CENTER_HEAD: &str = "head";
+
+/// 問いの日付の範囲 (05 §3.1 の 6、v0.6)。`YYYY-MM-DD`・`YYYY-MM`・`YYYY` の形。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DateRange {
+    pub from: String,
+    pub to: String,
+}
+
+/// 問いの entity が決まったか (05 §3.6 の `query` の `entity`、v0.6): `self`。
+pub const QUERY_ENTITY_SELF: &str = "self";
+/// 問いの entity が決まったか: 名前の entity。
+pub const QUERY_ENTITY_NAMED: &str = "named";
+
+/// 列挙の記録 (05 §3.6 の `enumerate`、v0.6)。private で除いた単位は、ID も数も書かない。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EnumerateObs {
+    /// 集めた単位の数。
+    #[serde(default)]
+    pub pool: u32,
+    /// 由来ごとの数。
+    #[serde(default)]
+    pub from: EnumerateFrom,
+    /// リランクした単位の ID と生の値 (値の高い順)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reranked: Vec<Reranked>,
+    /// 使った列挙用のしきい値の版。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold_version: Option<u32>,
+    /// しきい値以上で数えた単位の ID (日付の順)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listed: Vec<Id>,
+    /// 窓を添えた数。
+    #[serde(default)]
+    pub packed: u32,
+    /// 件数だけを示した数。
+    #[serde(default)]
+    pub omitted: u32,
+}
+
+/// 列挙で集めた単位の由来ごとの数 (05 §3.9)。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumerateFrom {
+    #[serde(default)]
+    pub index: u32,
+    #[serde(default)]
+    pub date: u32,
+    #[serde(default)]
+    pub entity: u32,
+    #[serde(default)]
+    pub link: u32,
+    #[serde(default)]
+    pub topic: u32,
+}
+
+/// 想起の数値の出どころ (05 §3.6 の `recall_params`、§3.10): 学習の結果の値。
+pub const PARAM_ADOPTED: &str = "adopted";
+/// 想起の数値の出どころ: 開発側の表。
+pub const PARAM_BUNDLED: &str = "bundled";
+/// 想起の数値の出どころ: 較正の値。
+pub const PARAM_CALIBRATED: &str = "calibrated";
+/// 想起の数値の出どころ: 本書の既定。
+pub const PARAM_DEFAULT: &str = "default";
+
+/// 使った想起の数値 1 つと、その出どころ (05 §3.6 の `recall_params`、v0.6)。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ParamUse {
+    pub value: f64,
+    /// `adopted`・`bundled`・`calibrated`・`default` (足すだけで、知らない値はそのまま読む)。
+    pub source: String,
+    /// 出どころの版 (較正の値の版・表の版など)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// 使った想起の数値 (05 §3.6 の `recall_params`、v0.6)。使わなかった値は書かない。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RecallParams {
+    /// 往復のしきい値。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<ParamUse>,
+    /// 2 件目の下限。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor: Option<ParamUse>,
+    /// 小さな予算 (トークン)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_small: Option<ParamUse>,
+    /// 大きな予算 (トークン)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_large: Option<ParamUse>,
+}
+
+/// 応答の前の処理の時間 (ms、05 §3.6 の `timing`、v0.6)。測らなかった段は書かない。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimingObs {
+    /// 問いの準備 (問いの分析を含む)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare: Option<u32>,
+    /// 問いの埋め込み。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed: Option<u32>,
+    /// 候補の収集 (語彙・ベクトル・単位の索引の候補をターンに直して並べるまで。問いの埋め込みとリランクを除く。
+    /// NFR-109)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collect: Option<u32>,
+    /// リランク。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank: Option<u32>,
+    /// 詰める (窓を作って予算に入れる)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack: Option<u32>,
+}
+
+/// 自動のラベル (05 §3.6 の `auto_labels`、13 §3.2、v0.6)。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AutoLabels {
+    /// 添えた窓ごとの、応答の本文との語の重なりの比 (`packed` の窓の順)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub used: Vec<f32>,
+    /// 応答が示した引用の番号。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cited: Vec<u32>,
 }
 
 /// 引用に詰めた窓 (05 §3.8、v0.4)。本文は持たない。
@@ -825,20 +997,35 @@ pub struct Packed {
     pub tokens: u32,
     /// 使った予算 (トークン)。
     pub budget: u32,
+    /// 優先度で詰める順を変えたとき、前へ動かした往復の ID の並び (v0.6、05 §3.8 の 4)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reordered: Vec<Id>,
+    /// 優先度の版 (v0.6)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_version: Option<u32>,
 }
 
 /// 窓 1 つ。`start..end` はターンの本文 (改訂の番号 `rev` のとき) のバイト位置。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowRef {
     pub turn: Id,
     #[serde(default)]
     pub rev: u32,
     pub start: u32,
     pub end: u32,
+    /// 窓の中心の決め方 (`unit`・`lex`・`head`、v0.6、05 §3.6)。足すだけで、知らない値はそのまま読む。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center: Option<String>,
+    /// 中心にした単位 (`center` が `unit` のとき、v0.6)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<Id>,
+    /// 見出しに日付を付けたか (v0.6、05 §3.8 の 7)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<bool>,
 }
 
 /// 問いの分析の結果 (05 §3.1 の 5、v0.4)。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryObs {
     #[serde(default)]
     pub count: bool,
@@ -849,6 +1036,15 @@ pub struct QueryObs {
     /// 件数の意図で候補と予算を広げた。
     #[serde(default)]
     pub widened: bool,
+    /// 解けた日付の範囲 (v0.6、05 §3.1 の 6)。解けなければ書かない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_range: Option<DateRange>,
+    /// entity が決まったか (`self`・`named`。v0.6)。決まらなければ書かない。entity の名前は書かない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
+    /// 列挙を試したか (v0.6、05 §3.9)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enumerate: Option<bool>,
 }
 
 /// 先読みの当たり (05 §4.5、v0.4)。`kind` は `a`・`b`・`c`・`none` (値は足すだけ。知らない値はそのまま読む)。
@@ -882,6 +1078,12 @@ pub const DEGRADED_RERANK_DEADLINE: &str = "rerank_deadline";
 pub const DEGRADED_RERANK_ERROR: &str = "rerank_error";
 pub const DEGRADED_NO_THRESHOLD: &str = "no_threshold";
 pub const DEGRADED_NO_INDEX: &str = "no_index";
+/// 単位の索引を使えない (v0.6、05 §2.5・§3.5)。
+pub const DEGRADED_NO_UNIT_INDEX: &str = "no_unit_index";
+/// 列挙用のしきい値が無い・較正に落ちた (v0.6、05 §3.5)。
+pub const DEGRADED_NO_ENUM_THRESHOLD: &str = "no_enum_threshold";
+/// 往復と単位のリランクが締切に収まらない (v0.6、05 §3.5)。
+pub const DEGRADED_ENUM_SLOW: &str = "enum_slow";
 
 /// 想起の引用を、今の発話の直前 (同じメッセージの中) に添えた (05 §4.1、v0.2・v0.3)。
 pub const RECALL_BEFORE_UTTERANCE: &str = "before_utterance";

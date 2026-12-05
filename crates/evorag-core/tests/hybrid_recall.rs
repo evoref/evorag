@@ -335,7 +335,8 @@ async fn memory_shows_what_the_last_answer_used() {
     let c = report.items.iter().find(|i| i.target == car).unwrap();
     assert_eq!(c.place, MemoryPlace::Band);
     assert!(c.delta_milli.unwrap() < 0, "{c:?}");
-    assert_eq!(report.degraded, ["no_embed"]);
+    // 単位を導いていない根なので、単位の索引も使えない (05 §2.5・§3.5)。
+    assert_eq!(report.degraded, ["no_embed", "no_unit_index"]);
     assert_eq!(report.sources.len(), 1);
     assert_eq!(report.sources[0].n, 1);
 }

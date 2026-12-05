@@ -428,26 +428,61 @@ pub struct RecallObs {
     pub query: Option<evorag_memory::QueryObs>,
     /// 引用に詰めた窓 (05 §3.8、v0.4)。
     pub packed: Option<evorag_memory::Packed>,
+    /// 候補の段階で当たった単位 (05 §3.6、v0.6)。
+    pub units: Vec<evorag_memory::UnitHit>,
+    /// 応答の前の処理の時間 (05 §3.6、v0.6)。
+    pub timing: Option<evorag_memory::TimingObs>,
 }
 
 /// 観測値に残す候補の数 (05 §3.6)。
 const CANDIDATES_OBS: usize = 30;
 
-/// 融合の順 `ranked` の上位を、往復の代表のターンにまとめ、語彙 (`lists[0]`) とベクトル (`lists[1]`) の
-/// それぞれの順位を添える (05 §3.6、v0.4)。
+/// 観測値の時間 (ms)。
+fn millis(d: std::time::Duration) -> u32 {
+    u32::try_from(d.as_millis()).unwrap_or(u32::MAX)
+}
+
+/// 候補の並び (05 §3.3)。並びごとに、ターンと順位 (1 から) の列。
+#[derive(Default)]
+struct Lists {
+    lex: Vec<(Id, u32)>,
+    vec: Option<Vec<(Id, u32)>>,
+    /// 単位の索引の語彙 (v0.6、05 §3.2)。1 つの単位が指すターンは、その単位の順位を持つ。
+    unit_lex: Option<Vec<(Id, u32)>>,
+}
+
+/// 位置の順を順位にする (1 から)。
+fn positions(ids: &[Id]) -> Vec<(Id, u32)> {
+    ids.iter()
+        .enumerate()
+        .map(|(i, id)| (*id, u32::try_from(i + 1).unwrap_or(u32::MAX)))
+        .collect()
+}
+
+impl Lists {
+    fn all(&self) -> Vec<&[(Id, u32)]> {
+        let mut out: Vec<&[(Id, u32)]> = vec![&self.lex];
+        out.extend(self.vec.as_deref());
+        out.extend(self.unit_lex.as_deref());
+        out
+    }
+}
+
+/// 融合の順 `ranked` の上位を、往復の代表のターンにまとめ、並びごとの順位を添える (05 §3.6、v0.4。v0.6 から単位の
+/// 索引の並び)。
 fn candidate_obs(
     store: &Store,
-    lists: &[Vec<Id>],
+    lists: &Lists,
     ranked: &[Id],
 ) -> Vec<evorag_memory::RecallCandidate> {
     let Ok(rtx) = store.read() else {
         return Vec::new();
     };
-    let rank = |list: Option<&Vec<Id>>, id: Id| -> Option<u16> {
+    let rank = |list: Option<&[(Id, u32)]>, id: Id| -> Option<u16> {
         list?
             .iter()
-            .position(|x| *x == id)
-            .and_then(|p| u16::try_from(p + 1).ok())
+            .find(|x| x.0 == id)
+            .and_then(|x| u16::try_from(x.1).ok())
     };
     let mut out: Vec<evorag_memory::RecallCandidate> = Vec::new();
     for id in ranked {
@@ -466,11 +501,94 @@ fn candidate_obs(
         }
         out.push(evorag_memory::RecallCandidate {
             id: rep,
-            lex: rank(lists.first(), *id),
-            vec: rank(lists.get(1), *id),
+            lex: rank(Some(&lists.lex), *id),
+            vec: rank(lists.vec.as_deref(), *id),
+            unit_lex: rank(lists.unit_lex.as_deref(), *id),
+            unit_vec: None,
+            alias: None,
         });
     }
     out
+}
+
+/// 単位の索引の当たり ([`unit_candidates`])。
+struct UnitFound {
+    /// 当たった単位の根拠のターンと、その単位の順位 (1 から)。
+    turns: Vec<(Id, u32)>,
+    /// 観測値の `units` (上位 30 件)。
+    hits: Vec<evorag_memory::UnitHit>,
+    /// 当たった単位の本体 (順位の順)。
+    bodies: Vec<(Id, UnitBody)>,
+}
+
+/// 単位の索引の当たり (05 §3.2、v0.6): 語彙で引いた単位を読み直し、無い・private・索引に入れない単位を除いて、
+/// 根拠のターン (読めて今のセッション `current` に無いもの、新しい順に 3 つまで) を、単位の順位で並べる。使え
+/// ないとき (世代が無い・導出の指紋が合わない、05 §2.5) は `None`。
+fn unit_candidates(
+    store: &Store,
+    check: &crate::ledgers::derive::UnitsCheck,
+    query: &str,
+    previous: Option<&str>,
+    current: Id,
+    lang: PromptLanguage,
+) -> Option<UnitFound> {
+    let g = check.unit_index()?;
+    let found = recall(
+        g.snapshot(),
+        query,
+        previous,
+        &|_| false,
+        &RecallConfig::default(),
+    );
+    let rtx = store.read().ok()?;
+    if !check.unit_index_usable(&rtx, g) {
+        return None;
+    }
+    let gate = UnitGate::load(&rtx, lang);
+    let mut turns: Vec<(Id, u32)> = Vec::new();
+    let mut seen: HashSet<Id> = HashSet::new();
+    let mut hits: Vec<evorag_memory::UnitHit> = Vec::new();
+    let mut bodies: Vec<(Id, UnitBody)> = Vec::new();
+    let mut rank: u32 = 0;
+    for h in &found.candidates {
+        let Ok(Some(Read::Ok(e))) = rtx.get(KIND_UNIT, h.id) else {
+            continue;
+        };
+        let Ok(b) = e.body_as::<UnitBody>() else {
+            continue;
+        };
+        if gate.private(h.id, &b) || evorag_memory::unit_index::entry_text(&b).is_none() {
+            continue;
+        }
+        rank += 1;
+        if hits.len() < CANDIDATES_OBS {
+            hits.push(evorag_memory::UnitHit {
+                id: h.id,
+                lex: u16::try_from(rank).ok(),
+                vec: None,
+            });
+        }
+        let pointed = evorag_memory::unit_index::anchor_turns(&b)
+            .into_iter()
+            .filter(|t| match rtx.get(KIND_TURN, *t) {
+                Ok(Some(Read::Ok(te))) => te
+                    .body_as::<TurnBody>()
+                    .is_ok_and(|tb| tb.session != current),
+                _ => false,
+            })
+            .take(evorag_memory::unit_index::ANCHOR_TURNS);
+        for t in pointed {
+            if seen.insert(t) {
+                turns.push((t, rank));
+            }
+        }
+        bodies.push((h.id, b));
+    }
+    Some(UnitFound {
+        turns,
+        hits,
+        bodies,
+    })
 }
 
 /// 応答の経路のリランクの使い方 (05 §3.4・§3.5)。
@@ -883,12 +1001,12 @@ fn vector_turns(
     out
 }
 
-/// 順位の列を RRF (k = 60) で 1 つにする (05 §3.3。値は混ぜない)。同点は新しいターンを先にする。
-fn rrf(lists: &[Vec<Id>]) -> Vec<Id> {
+/// 順位の列を RRF (k = 60) で 1 つにする (05 §3.3。値は混ぜない)。同点は新しいターンを先にする。順位は 1 から。
+fn rrf(lists: &[&[(Id, u32)]]) -> Vec<Id> {
     let mut score: HashMap<Id, f64> = HashMap::new();
     for list in lists {
-        for (rank, id) in list.iter().enumerate() {
-            *score.entry(*id).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+        for (id, rank) in *list {
+            *score.entry(*id).or_default() += 1.0 / (RRF_K + f64::from(*rank));
         }
     }
     let mut out: Vec<(Id, f64)> = score.into_iter().collect();
@@ -919,12 +1037,15 @@ pub(crate) async fn eval_exchanges(
         &|d| current_only.skips(d),
         &RecallConfig::default(),
     );
-    let mut lists: Vec<Vec<Id>> = vec![
-        turn_hits(store, &r.candidates, session, PromptLanguage::Ja)
-            .iter()
-            .map(|h| h.id)
-            .collect(),
-    ];
+    let mut lists = Lists {
+        lex: positions(
+            &turn_hits(store, &r.candidates, session, PromptLanguage::Ja)
+                .iter()
+                .map(|h| h.id)
+                .collect::<Vec<_>>(),
+        ),
+        ..Lists::default()
+    };
     if let Some(v) = vectors
         && let Some(qv) = embed_query(v, query, std::time::Duration::from_secs(30)).await
     {
@@ -932,10 +1053,19 @@ pub(crate) async fn eval_exchanges(
             .index
             .snapshot()
             .search(&qv, CANDIDATES, &|row| current_only.skips_row(row));
-        lists.push(vector_turns(store, &rows, session, PromptLanguage::Ja));
+        lists.vec = Some(positions(&vector_turns(
+            store,
+            &rows,
+            session,
+            PromptLanguage::Ja,
+        )));
+    }
+    if let Some(c) = check {
+        lists.unit_lex =
+            unit_candidates(store, c, query, None, session, PromptLanguage::Ja).map(|f| f.turns);
     }
     // ID だけを返すので、置き換えの言語はどちらでもよい。
-    exchanges(store, &rrf(&lists), limit, PromptLanguage::Ja, check)
+    exchanges(store, &rrf(&lists.all()), limit, PromptLanguage::Ja, check)
         .into_iter()
         .map(|x| x.turns.iter().map(|t| t.envelope.id).collect())
         .collect()
@@ -949,24 +1079,71 @@ struct Selection {
     /// 引いた問い (追い質問なら直前の発話を足したもの)。窓の文の点数に使う。
     query: String,
     intent: evorag_retrieval::window::QueryIntent,
+    /// 候補の段階で単位の索引で当たった単位 (単位の順位の順。private と索引に入れない単位を除いたもの)。当たった文の
+    /// 決め方 (05 §3.8 の 2) と窓の日付 (§3.8 の 7) に使う。
+    units: Vec<(Id, UnitBody)>,
 }
 
 /// セッションの `upto` までの発話の本文 (新しい順)。
 fn user_texts(store: &Store, session: Id, upto: Id, lang: PromptLanguage) -> Vec<String> {
+    user_texts_spoken(store, session, upto, lang).0
+}
+
+/// [`user_texts`] と、いちばん新しい発話の時点 (時刻と UTC からのずれ。問いの日付の範囲を解く、05 §3.1 の 6)。
+fn user_texts_spoken(
+    store: &Store,
+    session: Id,
+    upto: Id,
+    lang: PromptLanguage,
+) -> (Vec<String>, Option<evorag_memory::derive::dates::Spoken>) {
     let Ok(r) = store.read() else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let turns = evorag_memory::session_turns(&r, session).unwrap_or_default();
     // 忘れるの指示と合わない発話は、問いの本文 (語彙・埋め込み・リランクの問い) に使わない (04 §7.2)。確かめ
     // られなければ使わない。
     let hide = crate::masking::Hide::load(&r, lang);
-    turns
+    let users: Vec<&evorag_memory::Turn> = turns
         .iter()
         .rev()
         .filter(|t| t.body.role == TurnRole::User && t.envelope.id <= upto)
         .filter(|t| hide.as_ref().is_some_and(|h| !h.excluded(&t.envelope)))
-        .map(|t| t.body.text.clone())
-        .collect()
+        .collect();
+    let spoken = users.first().map(|t| evorag_memory::derive::dates::Spoken {
+        at: t.envelope.created_at,
+        offset_minutes: t.body.obs.as_ref().and_then(|o| o.tz_offset),
+    });
+    (users.iter().map(|t| t.body.text.clone()).collect(), spoken)
+}
+
+/// 問いの分析の足し (05 §3.1 の 6、v0.6 の根だけ): 解けた日付の範囲と、entity が決まったか (`self`・`named`。名前は
+/// 書かない) を観測値に残す。v0.6 では候補と判定には使わない (列挙の副索引、§3.9 が使う)。
+fn add_query_analysis(
+    store: &Store,
+    check: &crate::ledgers::derive::UnitsCheck,
+    query: &str,
+    spoken: Option<evorag_memory::derive::dates::Spoken>,
+    obs: &mut RecallObs,
+) {
+    let Some(q) = obs.query.as_mut() else {
+        return;
+    };
+    q.date_range = spoken
+        .and_then(|s| evorag_memory::unit_index::query_date_range(query, s))
+        .map(|(from, to)| evorag_memory::DateRange { from, to });
+    if check.unit_index().is_some()
+        && let Ok(r) = store.read()
+    {
+        q.entity = check.query_entity(&r, query).map(|e| {
+            match e {
+                evorag_memory::unit_index::QueryEntity::Named(_) => {
+                    evorag_memory::QUERY_ENTITY_NAMED
+                }
+                evorag_memory::unit_index::QueryEntity::User => evorag_memory::QUERY_ENTITY_SELF,
+            }
+            .to_owned()
+        });
+    }
 }
 
 /// 引いて、添えるターンを自動で選ぶ (05 §3.3〜§3.5)。
@@ -981,7 +1158,8 @@ async fn select(
     vectors: Option<&VectorQuery>,
     check: Option<&crate::ledgers::derive::UnitsCheck>,
 ) -> Selection {
-    let mut users = user_texts(store, session, user_turn, lang).into_iter();
+    let (users, spoken) = user_texts_spoken(store, session, user_turn, lang);
+    let mut users = users.into_iter();
     let query = users.next().unwrap_or_default();
     let previous = users.next();
     select_for(
@@ -995,6 +1173,7 @@ async fn select(
         vectors,
         RESPONSE_DEADLINES,
         check,
+        spoken,
     )
     .await
 }
@@ -1011,8 +1190,10 @@ async fn select_for(
     vectors: Option<&VectorQuery>,
     deadlines: Deadlines,
     check: Option<&crate::ledgers::derive::UnitsCheck>,
+    spoken: Option<evorag_memory::derive::dates::Spoken>,
 ) -> Selection {
     let mut obs = RecallObs::default();
+    let started = std::time::Instant::now();
     let t = tuning();
     let intent = evorag_retrieval::window::analyze(&query);
     let widen = t.windows && t.count_widen && intent.count;
@@ -1021,7 +1202,11 @@ async fn select_for(
         date: intent.date,
         explicit: intent.explicit,
         widened: widen,
+        ..Default::default()
     });
+    if let Some(c) = check.filter(|c| c.has_unit_index()) {
+        add_query_analysis(store, c, &query, spoken, &mut obs);
+    }
     if vectors.is_none() {
         // 埋め込みが無い・記録と違う・作り直しの途中 (05 §3.5 の `no_embed`)。
         obs.degraded
@@ -1034,11 +1219,17 @@ async fn select_for(
         obs,
         query: q_for_window.clone(),
         intent,
+        units: Vec::new(),
     };
     let Some(index) = index else {
         obs.degraded = vec![evorag_memory::DEGRADED_NO_INDEX.to_owned()];
         return none(RecallDecision::Skip, obs);
     };
+    let mut timing = evorag_memory::TimingObs {
+        prepare: Some(millis(started.elapsed())),
+        ..Default::default()
+    };
+    let collect_started = std::time::Instant::now();
     let snap = index.snapshot();
     // 今のセッションのターンは直近の会話に入るので、候補から除く (05 §3.2)。今のセッションだけを出典とする
     // 事実の鍵と、今のセッションの区切りの鍵も除く (04 §5.5)。
@@ -1055,12 +1246,27 @@ async fn select_for(
         return none(RecallDecision::Skip, obs);
     }
     // 索引の単位はチャンク。ターンにまとめる (05 §2.4)。
+    // 単位の鍵で当たった単位 (語彙の順)。当たった文の決め方に使う (05 §3.8 の 2)。
+    let key_units: Vec<Id> = r
+        .candidates
+        .iter()
+        .filter(|h| h.session == UNIT_KEY_SESSION)
+        .map(|h| h.id)
+        .collect();
     r.hits = turn_hits(store, &r.hits, session, lang);
     r.candidates = turn_hits(store, &r.candidates, session, lang);
-    {
-        let lex: Vec<Id> = r.candidates.iter().map(|h| h.id).collect();
-        obs.candidates = candidate_obs(store, std::slice::from_ref(&lex), &lex);
-    }
+    let mut lists = Lists {
+        lex: positions(&r.candidates.iter().map(|h| h.id).collect::<Vec<_>>()),
+        ..Lists::default()
+    };
+    obs.candidates = candidate_obs(
+        store,
+        &lists,
+        &lists.lex.iter().map(|x| x.0).collect::<Vec<_>>(),
+    );
+    let mut collect = collect_started.elapsed();
+    timing.collect = Some(millis(collect));
+    obs.timing = Some(timing);
     let lexical = |obs: RecallObs| {
         // ターンに直して何も残らない当たり (鍵の事実が読み直しで外れたなど) は、添えない。
         if r.decision == Decision::Abstain || r.hits.is_empty() {
@@ -1072,6 +1278,7 @@ async fn select_for(
                 obs,
                 query: q_for_window.clone(),
                 intent,
+                units: Vec::new(),
             }
         }
     };
@@ -1090,16 +1297,20 @@ async fn select_for(
         Some(p) => format!("{p}\n{query}"),
         None => query.clone(),
     };
-    // 語彙とベクトルの候補を RRF で 1 つの順位にする (05 §3.2・§3.3)。
-    let mut lists: Vec<Vec<Id>> = vec![r.candidates.iter().map(|h| h.id).collect()];
+    // 語彙とベクトルと単位の索引の候補を RRF で 1 つの順位にする (05 §3.2・§3.3)。
     if let Some(v) = vectors {
-        match embed_query(v, &q, deadlines.embed).await {
+        let embed_started = std::time::Instant::now();
+        let qv = embed_query(v, &q, deadlines.embed).await;
+        timing.embed = Some(millis(embed_started.elapsed()));
+        match qv {
             Some(qv) => {
+                let search_started = std::time::Instant::now();
                 let rows = v
                     .index
                     .snapshot()
                     .search(&qv, CANDIDATES, &|row| current_only.skips_row(row));
-                lists.push(vector_turns(store, &rows, session, lang));
+                lists.vec = Some(positions(&vector_turns(store, &rows, session, lang)));
+                collect += search_started.elapsed();
             }
             // 問いの埋め込みが締切に間に合わない: その要求だけ語彙の候補で (05 §3.5)。
             None => obs
@@ -1107,7 +1318,25 @@ async fn select_for(
                 .push(evorag_memory::DEGRADED_EMBED_DEADLINE.to_owned()),
         }
     }
-    let ranked = rrf(&lists);
+    let units_started = std::time::Instant::now();
+    let mut unit_bodies: Vec<(Id, UnitBody)> = Vec::new();
+    if let Some(c) = check.filter(|c| c.has_unit_index()) {
+        match unit_candidates(store, c, &query, previous.as_deref(), session, lang) {
+            Some(found) => {
+                lists.unit_lex = Some(found.turns);
+                obs.units = found.hits;
+                unit_bodies = found.bodies;
+            }
+            // 単位の索引を使えない (05 §2.5 のフェイルクローズ・世代が無い): 単位の索引の並びを使わない (§3.5)。
+            None => obs
+                .degraded
+                .push(evorag_memory::DEGRADED_NO_UNIT_INDEX.to_owned()),
+        }
+    }
+    let ranked = rrf(&lists.all());
+    collect += units_started.elapsed();
+    timing.collect = Some(millis(collect));
+    obs.timing = Some(timing);
     obs.candidates = candidate_obs(store, &lists, &ranked);
     let top_n = if widen { t.count_top.max(u.top) } else { u.top };
     let ex = exchanges(store, &ranked, top_n, lang, check);
@@ -1116,10 +1345,13 @@ async fn select_for(
     }
     let docs: Vec<String> = ex.iter().map(|x| exchange_text(lang, x)).collect();
     let key: RerankKey = (u.key.clone(), q.clone(), docs);
+    let rerank_started = std::time::Instant::now();
     let reranked = match u.cache.get(&key) {
         Some(s) => Ok(Ok(s)),
         None => tokio::time::timeout(deadlines.rerank, u.client.rerank(&q, &key.2)).await,
     };
+    timing.rerank = Some(millis(rerank_started.elapsed()));
+    obs.timing = Some(timing);
     let scores = match reranked {
         Ok(Ok(s)) if s.len() == ex.len() => {
             u.cache.put(key, s.clone());
@@ -1187,7 +1419,44 @@ async fn select_for(
         intent,
         decision: RecallDecision::Fire,
         obs,
+        // 根拠の文で窓を作るのは v0.6 の根だけ (v0.5 の根は v0.5 と同じ窓、05 §1)。
+        units: if check.is_some_and(|c| c.has_unit_index()) {
+            with_key_units(store, unit_bodies, &key_units, lang)
+        } else {
+            Vec::new()
+        },
     }
+}
+
+/// 単位の索引で当たった単位 `units` の後に、単位の鍵で当たった単位 `keys` (読み直して private でなく、今も鍵を
+/// 持つもの) を足す (当たった文の決め方、05 §3.8 の 2)。
+fn with_key_units(
+    store: &Store,
+    mut units: Vec<(Id, UnitBody)>,
+    keys: &[Id],
+    lang: PromptLanguage,
+) -> Vec<(Id, UnitBody)> {
+    if keys.is_empty() {
+        return units;
+    }
+    let Ok(rtx) = store.read() else {
+        return units;
+    };
+    let gate = UnitGate::load(&rtx, lang);
+    for id in keys {
+        if units.iter().any(|(u, _)| u == id) {
+            continue;
+        }
+        if let Ok(Some(Read::Ok(e))) = rtx.get(KIND_UNIT, *id)
+            && let Ok(b) = e.body_as::<UnitBody>()
+            && !gate.private(*id, &b)
+            && evorag_memory::unit_keys::unit_key(*id, &b, evorag_memory::b3::Dictionary::bundled())
+                .is_some()
+        {
+            units.push((*id, b));
+        }
+    }
+    units
 }
 
 /// 応答の前に引いて、文脈に添えるものを作る。出典の番号は `base` から振る (05 §5.1)。
@@ -1240,6 +1509,30 @@ pub async fn attach(
 /// いる)。`large` は先読みが当たったときの大きな予算を使うか (05 §3.8 の 5)。
 #[allow(clippy::too_many_arguments)]
 async fn pack(
+    store: &Store,
+    lang: PromptLanguage,
+    llm: &dyn LlmClient,
+    tokens: &TokenCache,
+    model_key: &str,
+    budget: usize,
+    large: bool,
+    session: Id,
+    base: u32,
+    sel: Selection,
+) -> Attached {
+    let started = std::time::Instant::now();
+    let mut out = pack_inner(
+        store, lang, llm, tokens, model_key, budget, large, session, base, sel,
+    )
+    .await;
+    if let Some(t) = out.obs.timing.as_mut() {
+        t.pack = Some(millis(started.elapsed()));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pack_inner(
     store: &Store,
     lang: PromptLanguage,
     llm: &dyn LlmClient,
@@ -1306,6 +1599,7 @@ pub async fn draft_attach(
         vectors,
         PRECOMPUTE_DEADLINES,
         check,
+        None,
     )
     .await;
     drop_unsettled(store, &mut sel.hits, lang, check);
@@ -1394,20 +1688,33 @@ fn window_text(
     text: &str,
     sents: &[evorag_retrieval::window::Sentence],
     scores: &[f64],
+    forced: &[usize],
     role: TurnRole,
     t: &RecallTuning,
 ) -> (String, Vec<(usize, usize)>) {
     if text.chars().count() <= t.short_chars || sents.is_empty() {
         return head_span(text, t.turn_chars);
     }
-    let mut ranked: Vec<usize> = (0..sents.len()).filter(|&i| scores[i] > 0.0).collect();
-    ranked.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
-    ranked.truncate(t.hits_per_turn);
-    // 2 つ目以降の当たった文は、最も高い文の半分以上の点数のものだけ (機能語だけが重なる文を除く)。
-    if let Some(&best) = ranked.first() {
-        let top = scores[best];
-        ranked.retain(|&i| scores[i] * 2.0 >= top);
+    // 単位の根拠の文を先に当たった文にする (05 §3.8 の 2、v0.6)。残りを点数で決める。
+    let mut ranked: Vec<usize> = Vec::new();
+    for &i in forced {
+        if i < sents.len() && !ranked.contains(&i) && ranked.len() < t.hits_per_turn {
+            ranked.push(i);
+        }
     }
+    let mut scored: Vec<usize> = (0..sents.len())
+        .filter(|&i| scores[i] > 0.0 && !ranked.contains(&i))
+        .collect();
+    scored.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    scored.truncate(t.hits_per_turn - ranked.len().min(t.hits_per_turn));
+    // 2 つ目以降の当たった文は、最も高い文の半分以上の点数のものだけ (機能語だけが重なる文を除く)。
+    // 根拠の文があるときも、点数の文どうしの最も高いものの半分で見る。
+    if let Some(&best) = scored.first() {
+        let top = scores[best];
+        scored.retain(|&i| scores[i] * 2.0 >= top);
+    }
+    ranked.extend(scored);
+    ranked.sort_unstable();
     if ranked.is_empty() {
         // 当たった文が無い (言い換え): 発話は短い頭、応答は頭から。
         let n = if role == TurnRole::User {
@@ -1475,6 +1782,76 @@ fn window_text(
         .map(|(lo, hi)| (sents[*lo].start, sents[*hi].end))
         .collect();
     (head_ellipsis(&out, t.turn_chars), spans)
+}
+
+/// 単位の根拠の文を中心にした窓 (05 §3.8 の 2・7)。
+struct Anchored {
+    /// 根拠の文の番号 (単位の順位の良い順)。
+    sentences: Vec<usize>,
+    /// 中心にした単位 (最初の根拠の単位)。
+    unit: Id,
+    /// 見出しの日付と印、日付を付けたか。
+    heading: Option<(String, bool)>,
+}
+
+/// ターン `turn` (添える本文 `text`、文 `sents`) の、当たった単位 `units` の根拠の文。根拠の改訂の番号がターンの今の
+/// 改訂と違うとき・添える本文が保存した本文と違う (伏せ字にした) ときは、位置を写せないので使わない (点数で決める)。
+/// 範囲が文の区切りと合わなければ、範囲に掛かる文のすべてを当たった文にする。
+fn anchored_sentences(
+    turn: &Turn,
+    text: &str,
+    sents: &[evorag_retrieval::window::Sentence],
+    units: &[(Id, UnitBody)],
+    lang: PromptLanguage,
+) -> Option<Anchored> {
+    if units.is_empty() {
+        return None;
+    }
+    let stored = turn.envelope.body_as::<TurnBody>().ok()?;
+    if stored.text != text {
+        return None;
+    }
+    let rev = evorag_memory::turn_rev(&turn.envelope);
+    let mut out: Option<Anchored> = None;
+    for (uid, ub) in units {
+        for a in ub
+            .anchors
+            .iter()
+            .filter(|a| a.turn == turn.envelope.id && a.rev == rev)
+        {
+            let (lo, hi) = (a.s_start as usize, a.s_end as usize);
+            let hit: Vec<usize> = (0..sents.len())
+                .filter(|&i| sents[i].start < hi && sents[i].end > lo)
+                .collect();
+            if hit.is_empty() {
+                continue;
+            }
+            let o = out.get_or_insert_with(|| {
+                let until = ub.state_at.map(|ms| {
+                    crate::localtime::datetime(ms)
+                        .chars()
+                        .take(10)
+                        .collect::<String>()
+                });
+                Anchored {
+                    sentences: Vec::new(),
+                    unit: *uid,
+                    heading: evorag_memory::unit_index::date_heading(
+                        ub,
+                        a.when.as_ref().or(ub.when.as_ref()),
+                        until.as_deref(),
+                        lang == PromptLanguage::Ja,
+                    ),
+                }
+            });
+            for i in hit {
+                if !o.sentences.contains(&i) {
+                    o.sentences.push(i);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 頭から `n` 文字 (と、その範囲)。
@@ -1551,6 +1928,20 @@ async fn finish_windows(
                 .collect(),
         );
     }
+    // 単位の根拠の文 (05 §3.8 の 2・7、v0.6): ターンごとに、根拠の文の番号と、中心にした単位と見出し。
+    let anchored: Vec<Vec<Option<Anchored>>> = srcs
+        .iter()
+        .enumerate()
+        .map(|(si, s)| {
+            s.turns
+                .iter()
+                .enumerate()
+                .map(|(ti, turn)| {
+                    anchored_sentences(turn, &texts[si][ti], &sents[si][ti], &sel.units, lang)
+                })
+                .collect()
+        })
+        .collect();
     // 出典 `si` の引用の本文と窓 (番号 `n`、数値 `tt`)。
     let render = |si: usize, n: usize, tt: &RecallTuning| {
         let s = &srcs[si];
@@ -1568,10 +1959,28 @@ async fn finish_windows(
         for (ti, turn) in s.turns.iter().enumerate() {
             let o = offs[si][ti];
             let scores = &all_scores[o..o + sents[si][ti].len()];
-            let (w, spans) =
-                window_text(&texts[si][ti], &sents[si][ti], scores, turn.body.role, tt);
+            let anc = anchored[si][ti].as_ref();
+            let forced = anc.map_or(&[][..], |a| a.sentences.as_slice());
+            let (w, spans) = window_text(
+                &texts[si][ti],
+                &sents[si][ti],
+                scores,
+                forced,
+                turn.body.role,
+                tt,
+            );
             text.push_str(role_label(lang, turn.body.role));
+            if let Some((h, _)) = anc.and_then(|a| a.heading.as_ref()) {
+                text.push_str(" [");
+                text.push_str(h);
+                text.push(']');
+            }
             text.push_str(": ");
+            let center = match anc {
+                Some(_) => evorag_memory::CENTER_UNIT,
+                None if scores.iter().any(|x| *x > 0.0) => evorag_memory::CENTER_LEX,
+                None => evorag_memory::CENTER_HEAD,
+            };
             text.push_str(&w);
             text.push('\n');
             // 窓の範囲は、添えたときの本文 ([非表示] の置き換えの後) のバイト位置。
@@ -1581,6 +1990,9 @@ async fn finish_windows(
                 rev,
                 start: u32::try_from(a).unwrap_or(u32::MAX),
                 end: u32::try_from(b).unwrap_or(u32::MAX),
+                center: Some(center.to_owned()),
+                unit: anc.map(|x| x.unit),
+                when: anc.map(|x| x.heading.as_ref().is_some_and(|h| h.1)),
             }));
         }
         (text, these)
@@ -1626,6 +2038,7 @@ async fn finish_windows(
         windows,
         tokens: u32::try_from(used).unwrap_or(u32::MAX),
         budget: u32::try_from(budget).unwrap_or(u32::MAX),
+        ..Default::default()
     });
     if counts.is_empty() {
         return Attached {
@@ -1824,15 +2237,33 @@ mod tests {
         let id = |n: u8| Id::from_bytes([n; 16]);
         // 両方に出たもの (3) が先。次に片方の 1 位 (1)。片方の 2 位どうし (2 と 4) は同点で、新しい
         // (ID の大きい) 方が先。
-        let fused = rrf(&[vec![id(1), id(2), id(3)], vec![id(3), id(4)]]);
+        let a = positions(&[id(1), id(2), id(3)]);
+        let b = positions(&[id(3), id(4)]);
+        let fused = rrf(&[&a, &b]);
         assert_eq!(fused, [id(3), id(1), id(4), id(2)]);
+    }
+
+    /// 単位の索引の並びは別の並びとして足し、1 つの単位が指すターンは、その単位の順位を持つ (並びの位置で順位を
+    /// 下げない)。
+    ///
+    /// verifies: 05 §3.3 (v0.6 で足す並び)
+    #[test]
+    fn turns_of_one_unit_share_the_unit_rank_in_the_fusion() {
+        let id = |n: u8| Id::from_bytes([n; 16]);
+        let lex = positions(&[id(1), id(2)]);
+        // 1 位の単位がターン 5 と 6 を、2 位の単位がターン 2 を指す。
+        let units = vec![(id(5), 1), (id(6), 1), (id(2), 2)];
+        let fused = rrf(&[&lex, &units]);
+        // 2 は両方の並び (語彙の 2 位と単位の 2 位)。5 と 6 は単位の 1 位を分け合い、語彙の 1 位の 1 と同点で、新しい
+        // 順に並ぶ。
+        assert_eq!(fused, [id(2), id(6), id(5), id(1)]);
     }
 
     fn windows_of(text: &str, query: &str, t: &RecallTuning) -> String {
         let sents = evorag_retrieval::window::sentences(text);
         let flat: Vec<&str> = sents.iter().map(|s| &text[s.start..s.end]).collect();
         let scores = evorag_retrieval::window::sentence_scores(query, &flat);
-        window_text(text, &sents, &scores, TurnRole::Assistant, t).0
+        window_text(text, &sents, &scores, &[], TurnRole::Assistant, t).0
     }
 
     fn filler(n: usize) -> String {
@@ -1865,6 +2296,52 @@ mod tests {
         assert_eq!(
             w,
             windows_of(&text, "What is the name of my golden retriever?", &t)
+        );
+    }
+
+    /// 単位の根拠の文は、点数より先に当たった文になる。残りの数は点数で決め、根拠の文が無ければ v0.5 と同じ窓。
+    ///
+    /// verifies: 05 §3.8 (2 の単位の根拠の文)
+    #[test]
+    fn an_anchor_sentence_comes_before_the_scored_ones() {
+        let t = RecallTuning {
+            windows: true,
+            window: 0,
+            hits_per_turn: 2,
+            ..RecallTuning::default()
+        };
+        let text = format!(
+            "{} We went to the seaside park for a barbecue. {} Your golden retriever is named Biscuit. {}",
+            filler(6),
+            filler(6).replace("Step", "Part"),
+            filler(3).replace("Step", "Note")
+        );
+        let sents = evorag_retrieval::window::sentences(&text);
+        let flat: Vec<&str> = sents.iter().map(|s| &text[s.start..s.end]).collect();
+        let scores = evorag_retrieval::window::sentence_scores("golden retriever name", &flat);
+        let bbq = flat
+            .iter()
+            .position(|s| s.contains("barbecue"))
+            .expect("the anchor sentence");
+        let plain = window_text(&text, &sents, &scores, &[], TurnRole::User, &t).0;
+        assert!(!plain.contains("barbecue"), "{plain}");
+        let anchored = window_text(&text, &sents, &scores, &[bbq], TurnRole::User, &t).0;
+        assert!(
+            anchored.contains("We went to the seaside park for a barbecue."),
+            "{anchored}"
+        );
+        assert!(
+            anchored.contains("Biscuit"),
+            "the second slot is scored: {anchored}"
+        );
+        let one = RecallTuning {
+            hits_per_turn: 1,
+            ..t
+        };
+        let tight = window_text(&text, &sents, &scores, &[bbq], TurnRole::User, &one).0;
+        assert!(
+            tight.contains("barbecue") && !tight.contains("Biscuit"),
+            "{tight}"
         );
     }
 
