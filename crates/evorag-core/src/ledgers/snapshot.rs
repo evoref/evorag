@@ -198,6 +198,10 @@ pub(super) struct Judge<'a> {
     pub(super) current: Current<'a>,
     /// 今呼ぶ先の llama-server の `build_info`。
     pub(super) build_info: &'a str,
+    /// 今の要求の付け足しのハッシュ (`failed` の台帳の `extra_hash` と比べる。分からなければ `None`、v0.6)。
+    pub(super) extra_hash: Option<&'a str>,
+    /// 思考だけのモデルの今の思考の予算 (思考で上限を使い切った台帳の予算と比べる。ほかは `None`、v0.6)。
+    pub(super) reasoning_budget: Option<u32>,
     /// 直前の選択の model_key。
     pub(super) previous: Option<String>,
     pub(super) unsent: &'a HashMap<Id, usize>,
@@ -213,6 +217,8 @@ impl<'a> Judge<'a> {
         Self {
             current: target.current(),
             build_info: &target.build_info,
+            extra_hash: Some(&target.extra_hash),
+            reasoning_budget: target.reasoning_budget,
             previous,
             unsent,
         }
@@ -393,6 +399,8 @@ fn select_env<'a>(
     SelectEnv {
         current: judge.current,
         build_info: judge.build_info,
+        extra_hash: judge.extra_hash,
+        reasoning_budget: judge.reasoning_budget,
         previous: judge.previous.as_deref().map(|model_key| Selection {
             variant: b2::VARIANT,
             model_key,
@@ -471,6 +479,8 @@ pub(crate) struct Census {
     pub(crate) invalid: usize,
     pub(crate) partial: usize,
     pub(crate) failed: usize,
+    /// `failed` の台帳の、理由の種類ごとの数 (v0.6、07 §5 の「呼ぶのをやめた区切り」。[`failed_kind`])。
+    pub(crate) failed_by_reason: BTreeMap<&'static str, usize>,
     /// 今ある区切りの数 (区切りを決められなかったセッションの記録した区切りを含む)。
     pub(crate) segments: usize,
     /// 使う台帳の段ごとの区切りの数。
@@ -487,6 +497,18 @@ pub(crate) struct Census {
     /// `v` がこの版より新しい台帳と、封筒を読めない新しい形の台帳の数 (あれば区切りの呼び出しを止める、04 §5.2.1 の
     /// 「新しい版の台帳があるとき」)。
     pub(crate) newer: usize,
+}
+
+/// `failed` の台帳の理由の種類 (`unsendable`・`request_rejected`・`thinking_exhausted`・`server_error`、ほかは型が
+/// 合わない `invalid`。07 §5 の「呼ぶのをやめた区切り」)。
+pub(crate) fn failed_kind(l: &LedgerBody) -> &'static str {
+    match l.failure_reason().as_deref() {
+        Some("unsendable") => "unsendable",
+        Some("request_rejected") => "request_rejected",
+        Some("thinking_exhausted") => "thinking_exhausted",
+        Some("server_error") => "server_error",
+        _ => "invalid",
+    }
 }
 
 /// 台帳と区切りを数える (`doctor`、何も書かない)。区切りの決め方と判定は [`read`] と同じ。読めなければ `None`。
@@ -512,6 +534,9 @@ pub(super) fn census(r: &ReadTxn<'_>, now_ms: i64, judge: &Judge<'_>) -> Option<
         let (variant, model_key, fallback, status, valid) = match read_ledger(&e) {
             Some(LedgerRead::Segment(l)) => {
                 let valid = ledger_valid(&l, &env.turn_rev, env.versions).is_valid();
+                if l.status() == LedgerStatus::Failed {
+                    *out.failed_by_reason.entry(failed_kind(&l)).or_default() += 1;
+                }
                 (
                     l.variant.clone(),
                     l.model_key.clone(),

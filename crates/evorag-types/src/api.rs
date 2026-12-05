@@ -169,6 +169,10 @@ pub struct SleepSummary {
     pub remaining_segments: Option<u64>,
     /// 区切りの呼び出しを出す先の状態 (止めている・点検を待っているなら、区切りは呼ばれない、06 §2.1)。
     pub memory: MemoryState,
+    /// この実行で `failed` の台帳を書いた区切りの数 (理由の符号 (`unsendable`・`request_rejected`・
+    /// `thinking_exhausted`・`server_error`・型が合わない `invalid`) と数の組。符号の順。v0.6、07 §5 の「呼ぶのをやめた
+    /// 区切り」)。
+    pub failed: Vec<(String, u64)>,
 }
 
 impl SleepSummary {

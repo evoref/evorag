@@ -31,7 +31,8 @@ enum Script {
     Replay(String),
     /// 本文 (の途中まで) を 1 つの断片で流し、止められるまで待つ答え。
     Hang(String),
-    /// 出力の無い答え (4xx、04 §5.2.1 の「失敗の扱い」)。台帳を書かせずに要求だけを記録する。
+    /// 出力の無い答え (4xx、04 §5.2.1 の「失敗の扱い」)。要求を記録する (v0.6 のコアは `request_rejected` の
+    /// `failed` の台帳を書く)。
     Reject,
 }
 
@@ -61,9 +62,21 @@ pub struct Shared {
     warm_armed: Mutex<bool>,
     /// 止められるまで待つ先読みの要求の様子。
     warm: Arc<Mutex<Hang>>,
+    /// 事例に無い呼び出しに、4xx でなく 5xx (一時の失敗) で答えるか。v0.6 は 4xx の区切りに `request_rejected` の
+    /// `failed` の台帳を書く (04 §5.2.1) ので、その区切りを後の段で呼ぶ事例では、台帳を書かせない 5xx にする
+    /// (5xx はその回の裏の処理を終えるので、後に呼ぶ区切りがある事例では使わない)。
+    transient_extra: bool,
 }
 
 impl Shared {
+    /// 事例に無い呼び出しに 5xx で答える列 ([`Shared::transient_extra`])。
+    pub fn transient_extra() -> Self {
+        Self {
+            transient_extra: true,
+            ..Self::default()
+        }
+    }
+
     /// 答えを積む。`needle` があれば、本文にそれを含む要求 (その区切りの B2 の呼び出し) にだけ答える。
     pub fn push(&self, answer: Answer, needle: Option<String>, script: String) {
         self.queue
@@ -289,8 +302,9 @@ impl LlmClient for Server {
             };
             let Some(script) = script else {
                 // 事例に無い呼び出し: 出力の無い答え (4xx、04 §5.2.1 の `failed`) を返す。走らせる側が数えて知らせる。
+                // 台帳を書かせない事例では 5xx (一時の失敗) にする ([`Shared::transient_extra`])。
                 return Err(LlmError::Http {
-                    status: 400,
+                    status: if shared.transient_extra { 503 } else { 400 },
                     body: "the case has no answer for this request".into(),
                 });
             };

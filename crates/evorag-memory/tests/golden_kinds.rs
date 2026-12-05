@@ -190,6 +190,9 @@ fn model_probe_v1() {
             // v0.5 の任意の項目。見本には無い。
             extra_hash: None,
             b2_ok: None,
+            // v0.6 の任意の項目。見本には無い。
+            thinking: None,
+            b2_reasoning: None,
         },
     );
 }

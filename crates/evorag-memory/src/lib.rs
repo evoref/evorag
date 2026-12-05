@@ -80,9 +80,10 @@ pub use ledger::{
     ByteRange, CALL_SEGMENT, CorrInput, KIND_PROPOSAL, LEDGER_SCHEMA, LOOKUP_LEDGER_SEGMENT,
     LOOKUP_LEDGER_SELECTION, LedgerBody, LedgerCorrection, LedgerCorrectionOut, LedgerError,
     LedgerHead, LedgerInputs, LedgerLayer, LedgerMood, LedgerOutput, LedgerOutputError, LedgerRead,
-    LedgerRef, LedgerShape, LedgerStatus, LedgerTense, LedgerTokens, LedgerUnit, LedgerUnitOut,
-    LedgerVerdict, REL_LEDGER_SEGMENT, REL_LEDGER_TURN, Section, SegmentUpdate, SentenceSpan,
-    Through, UnknownFields, is_newer_ledger, ledger_shape, read_ledger, selection_key,
+    LedgerReasoning, LedgerRef, LedgerShape, LedgerStatus, LedgerTense, LedgerTokens, LedgerUnit,
+    LedgerUnitOut, LedgerVerdict, REL_LEDGER_SEGMENT, REL_LEDGER_TURN, Section, SegmentUpdate,
+    SentenceSpan, Through, UnknownFields, is_newer_ledger, ledger_shape, read_ledger,
+    selection_key,
 };
 pub use ledger_select::{
     CallDecision, CallReason, Current, Invalid, KeepReason, Rule, RuleVersions, SelectEnv,

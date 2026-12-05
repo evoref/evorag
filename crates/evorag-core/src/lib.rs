@@ -274,6 +274,8 @@ struct Inner {
     aux: Mutex<Vec<roles::AuxRole>>,
     /// 設定 `llm.memory.request_extra` (06 §6)。
     memory_request_extra: evorag_llm::RequestExtra,
+    /// 設定 `memory.reasoning_budget` (思考だけのモデルの思考の予算、06 §6.1、v0.6)。
+    pub(crate) reasoning_budget: u32,
     /// 最後に知らせた memory の役割の状態 (変わったときだけ知らせる)。
     memory_shown: Mutex<Option<MemoryState>>,
     /// 繋がらない役割を試し直す task と、点検の task (終了のときに止める)。
@@ -741,6 +743,7 @@ impl Core {
             chat_model: recorded_chat.unwrap_or(connected),
             aux: Mutex::new(aux),
             memory_request_extra: cfg.memory.request_extra,
+            reasoning_budget: cfg.memory.reasoning_budget,
             memory_shown: Mutex::new(None),
             aux_task: Mutex::new(None),
             sleep_task: Mutex::new(None),
@@ -1712,11 +1715,27 @@ pub(crate) async fn probe_unprobed(inner: &Arc<Inner>) {
             .is_some_and(|(_, p)| probe_fresh(inner, p) && slow_unchecked(inner, p));
         let mut body = match role {
             evorag_memory::ROLE_CHAT => {
-                probe::chat(&*client, &key, &build, &inner.aux_request_extra, slot).await
+                probe::chat(
+                    &*client,
+                    &key,
+                    &build,
+                    &inner.aux_request_extra,
+                    slot,
+                    inner.reasoning_budget,
+                )
+                .await
             }
             evorag_memory::ROLE_EMBED => probe::embed(&*client, &key, &build).await,
             evorag_memory::ROLE_MEMORY => {
-                probe::memory(&*client, &key, &build, &inner.memory_request_extra, slot).await
+                probe::memory(
+                    &*client,
+                    &key,
+                    &build,
+                    &inner.memory_request_extra,
+                    slot,
+                    inner.reasoning_budget,
+                )
+                .await
             }
             _ => probe::rerank(&*client, &key, &build).await,
         };
@@ -1728,6 +1747,7 @@ pub(crate) async fn probe_unprobed(inner: &Arc<Inner>) {
                 inner.probe_extra(role),
                 slot,
                 inner.language,
+                inner.reasoning_budget,
             )
             .await;
         }
@@ -1737,6 +1757,8 @@ pub(crate) async fn probe_unprobed(inner: &Arc<Inner>) {
             gen_tps = body.gen_tps,
             structured_ok = body.structured_ok,
             thinking_off = body.thinking_off,
+            thinking = ?body.thinking,
+            b2_reasoning = body.b2_reasoning,
             dims = body.dims,
             embed_ms = body.embed_ms,
             rerank6_ms = body.rerank6_ms,
@@ -1770,10 +1792,12 @@ pub(crate) async fn probe_unprobed(inner: &Arc<Inner>) {
 }
 
 /// 保存した点検の結果を、点検し直さずに使えるか (06 §3.3)。v0.3 までの思考を切れなかった chat の結果と、今と
-/// 違う要求の付け足しで点検した chat・memory の結果は、点検し直す。
+/// 違う要求の付け足し (v0.6 から思考の予算を含む) で点検した chat・memory の結果と、v0.5 までの点検で通らなかった
+/// chat・memory の結果 (思考の分け方が無い、06 §3.3 の「v0.5 の点検の結果」) は、点検し直す。
 pub(crate) fn probe_fresh(inner: &Inner, p: &evorag_memory::ModelProbeBody) -> bool {
     !probe::needs_retry(p, &inner.aux_request_extra)
-        && probe::is_current(p, inner.probe_extra(&p.role))
+        && !probe::unclassified(p)
+        && probe::is_current(p, inner.probe_extra(&p.role), inner.reasoning_budget)
         && !b2_unfinished(inner, p)
 }
 
@@ -2020,27 +2044,6 @@ impl Inner {
 
     /// 応答の経路のリランクの使い方 (05 §3.4・§3.5)。点検で測った往復 6 件の時間が締切を超えるときは
     /// 往復の数を減らし、3 件でも超えるならリランクしない (`rerank_slow`)。
-    /// 補助の呼び出しに足す JSON (設定の指定と、点検が通った思考を切る指定、06 §6、OQ-52)。
-    pub(crate) fn aux_extra(&self) -> evorag_llm::RequestExtra {
-        let server = self.conn().1;
-        let probe = self
-            .store
-            .read()
-            .ok()
-            .and_then(|r| {
-                evorag_memory::load_probe(
-                    &r,
-                    evorag_memory::ROLE_CHAT,
-                    &server.model_key,
-                    &server.build_info,
-                )
-                .ok()
-            })
-            .flatten()
-            .map(|(_, p)| p);
-        probe::aux_extra_with(&self.aux_request_extra, probe.as_ref())
-    }
-
     fn rerank_mode(&self) -> recall::RerankMode {
         let found = {
             let aux = self.aux.lock().unwrap_or_else(|e| e.into_inner());

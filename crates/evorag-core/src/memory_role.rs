@@ -16,13 +16,26 @@ use crate::Inner;
 use crate::roles::RoleState;
 
 /// 設定 `llm.memory` (06 §2.1、07 §4.2)。既定は設定なし (chat と同じサーバとモデル)。
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct MemoryConfig {
     /// memory の役割の llama-server。`None` なら chat のサーバとモデルで呼ぶ。
     pub client: Option<Arc<dyn LlmClient>>,
     /// 設定 `llm.memory.request_extra` (memory の呼び出しに足す JSON)。memory を設定しないときと縮退の間は、
     /// chat の補助の呼び出しの指定 (`llm.chat.aux_request_extra`) が効く。
     pub request_extra: RequestExtra,
+    /// 設定 `memory.reasoning_budget` (v0.6、07 §4.2): 思考だけのモデル (06 §6.1) で、区切りの呼び出しの生成の上限
+    /// に足す思考のトークン数。chat と memory のどちらの役割で呼んでも効く。0 なら思考だけのモデルでは呼ばない。
+    pub reasoning_budget: u32,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            client: None,
+            request_extra: RequestExtra::new(),
+            reasoning_budget: crate::probe::DEFAULT_REASONING_BUDGET,
+        }
+    }
 }
 
 /// 区切りの呼び出しを出す先 (B2 の呼ぶ側が使う)。
@@ -46,6 +59,11 @@ pub struct MemoryCall {
     pub extra: RequestExtra,
     /// 使うスロット (スロットが 2 つ以上なら最後のスロット、06 §4)。
     pub slot: Option<u32>,
+    /// 思考だけのモデル (点検の `thinking` が `kept`・`always`) なら、生成の上限と締切に足す思考の予算 (トークン)。
+    /// 思考しない・思考を切ったモデルは `None` (06 §6.1、v0.6)。
+    pub reasoning_budget: Option<u32>,
+    /// 点検で測った生成の速さ (トークン毎秒。締切に足す秒を求める、06 §6.1)。
+    pub gen_tps: Option<f64>,
 }
 
 impl MemoryCall {
@@ -98,6 +116,7 @@ impl std::fmt::Debug for MemoryCall {
             .field("role_model_key", &self.role_model_key)
             .field("extra", &self.extra)
             .field("slot", &self.slot)
+            .field("reasoning_budget", &self.reasoning_budget)
             .finish_non_exhaustive()
     }
 }
@@ -117,9 +136,9 @@ pub enum MemoryRoute {
 enum Probed {
     /// まだ点検していない。
     Pending,
-    /// 型縛りの出力が型に合い、思考を切れる。
+    /// 型縛りの出力が型に合い、思考を切れる (v0.6 からは思考だけのモデルを含む)。
     Usable(Box<evorag_memory::ModelProbeBody>),
-    /// 点検に通らない (型縛りの出力が空・型に合わない・思考を切れない・点検が失敗した)。
+    /// 点検に通らない (型縛りの出力が空・型に合わない・思考を切れない (v0.5 の点検の結果)・点検が失敗した)。
     Unusable,
 }
 
@@ -138,13 +157,18 @@ fn probed(inner: &Inner, role: &str, model_key: &str, build_info: &str) -> Probe
         Some((_, p)) if !crate::probe_fresh(inner, &p) => Probed::Pending,
         Some((_, p))
             if p.structured_ok == Some(true)
-                && p.thinking_off != Some(false)
+                && (p.thinking_off != Some(false) || crate::probe::thinking_only(&p))
                 && (!v05 || p.b2_ok == Some(true)) =>
         {
             Probed::Usable(Box::new(p))
         }
         Some(_) => Probed::Unusable,
     }
+}
+
+/// 思考だけのモデルの点検の結果なら、思考の予算 (06 §6.1)。
+fn reasoning_of(inner: &Inner, p: &evorag_memory::ModelProbeBody) -> Option<u32> {
+    crate::probe::thinking_only(p).then_some(inner.reasoning_budget)
 }
 
 /// 裏の処理のスロット (スロットが 2 つ以上なら最後のスロット、06 §4)。
@@ -167,14 +191,16 @@ fn via_chat(
     ) {
         Probed::Pending => MemoryRoute::Pending,
         Probed::Unusable => MemoryRoute::Stopped,
-        Probed::Usable(_) => MemoryRoute::Call(MemoryCall {
+        Probed::Usable(p) => MemoryRoute::Call(MemoryCall {
             client,
             model_key: server.model_key.clone(),
             build_info: server.build_info.clone(),
             fallback,
             role_model_key,
-            extra: inner.aux_extra(),
+            extra: crate::probe::aux_extra_with(&inner.aux_request_extra, Some(&p)),
             slot: last_slot(server.total_slots),
+            reasoning_budget: reasoning_of(inner, &p),
+            gen_tps: p.gen_tps,
         }),
     }
 }
@@ -232,6 +258,8 @@ pub(crate) fn resolve(inner: &Inner) -> (MemoryState, MemoryRoute) {
                     role_model_key: Some(o.model_key),
                     extra: crate::probe::aux_extra_with(&inner.memory_request_extra, Some(&p)),
                     slot: last_slot(slots),
+                    reasoning_budget: reasoning_of(inner, &p),
+                    gen_tps: p.gen_tps,
                 }),
             ),
         },

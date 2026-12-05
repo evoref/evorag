@@ -58,19 +58,32 @@ pub type UnknownFields = BTreeMap<String, RawValue>;
 /// 知らない項目 (`extra`) を持つ型の `Serialize`。知っている項目を宣言の順に書き、知らない項目をその後に足す。
 /// 長さの決まった map として書く (derive の `Serialize` と同じバイト列になる。`#[serde(flatten)]` の書き方は長さの
 /// 決まらない map になり、見本 (`tests/fixtures/proposal/`) のバイト列が変わるため)。
+///
+/// `;` の後に並べた項目は、値が `None` のときは書かない (後の版で足した任意の項目。足す前の見本と同じバイト列に
+/// 書くため)。
 macro_rules! serialize_with_extra {
     ($t:ty { $($field:ident),* $(,)? }) => {
+        serialize_with_extra!($t { $($field),* ; });
+    };
+    ($t:ty { $($field:ident),* $(,)? ; $($opt:ident),* $(,)? }) => {
         impl Serialize for $t {
             fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
                 use serde::ser::SerializeMap;
-                const KNOWN: &[&str] = &[$(stringify!($field)),*];
+                const KNOWN: &[&str] = &[$(stringify!($field),)* $(stringify!($opt),)*];
                 let extra: Vec<(&String, &RawValue)> = self
                     .extra
                     .iter()
                     .filter(|(k, _)| !KNOWN.contains(&k.as_str()))
                     .collect();
-                let mut m = s.serialize_map(Some(KNOWN.len() + extra.len()))?;
+                let present = 0usize $(+ usize::from(self.$opt.is_some()))*;
+                let fixed = [$(stringify!($field)),*].len();
+                let mut m = s.serialize_map(Some(fixed + present + extra.len()))?;
                 $(m.serialize_entry(stringify!($field), &self.$field)?;)*
+                $(
+                    if let Some(v) = &self.$opt {
+                        m.serialize_entry(stringify!($opt), v)?;
+                    }
+                )*
                 for (k, v) in extra {
                     m.serialize_entry(k, v)?;
                 }
@@ -317,6 +330,13 @@ pub struct LedgerBody {
     /// `complete` の台帳は、`failed` と同じく model_key か `build_info` が変わったら呼び直す (04 §5.2.1 の
     /// `needs_call`)。
     pub failed_parts: u32,
+    /// 思考の予算・届いた思考の断片の数・思考の時間 (v0.6、06 §6.1)。思考しなかった呼び出しと、この項目を足す前の
+    /// 台帳は null (書かない)。思考の本文は持たない。
+    pub reasoning: Option<LedgerReasoning>,
+    /// 呼んだ要求の付け足し (設定の指定と点検が足した思考を切る指定。思考だけのモデルは思考の予算も) のハッシュ
+    /// (v0.6、06 §3.3 の `extra_hash` の作り方)。`failed` の台帳を呼び直すかの判定に使う (04 §5.2.1 の `needs_call`)。
+    /// この項目を足す前の台帳は null (書かない。比べない)。
+    pub extra_hash: Option<String>,
     /// 知らない項目 (後の版が最上位に足した項目、04 §5.2.1 の「項目の足し方」)。
     #[serde(flatten)]
     pub extra: UnknownFields,
@@ -336,8 +356,20 @@ serialize_with_extra!(LedgerBody {
     attempts,
     tokens,
     scrubbed,
-    failed_parts,
+    failed_parts;
+    reasoning,
+    extra_hash,
 });
+
+/// 台帳の `reasoning` (v0.6、06 §6.1): 思考の予算 (トークン)・届いた思考の断片の数・最初の思考の断片から最初の本文の
+/// 断片 (本文が無ければ終わり) までの時間 (ミリ秒)。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LedgerReasoning {
+    pub budget: u32,
+    pub deltas: u32,
+    pub ms: u64,
+}
 
 impl LedgerBody {
     /// 台帳の `status`。知らない値は [`LedgerStatus::Unknown`]。
@@ -350,6 +382,36 @@ impl LedgerBody {
     #[must_use]
     pub fn is_segment_call(&self) -> bool {
         self.call == CALL_SEGMENT
+    }
+
+    /// `failed` の台帳の、呼ぶのをやめた理由の符号 (`output` の `invalid` の理由。節ごとに違えば、名前の順に最初の
+    /// もの)。理由が無ければ `None`。
+    #[must_use]
+    pub fn failure_reason(&self) -> Option<String> {
+        let invalid = self.output.invalid();
+        // 呼び出しの全体の理由 (どの節にも同じ符号を書く) を先に見る。
+        for whole in [
+            "thinking_exhausted",
+            "unsendable",
+            "request_rejected",
+            "server_error",
+        ] {
+            if invalid.values().any(|r| r == whole) {
+                return Some(whole.to_owned());
+            }
+        }
+        invalid.into_values().next()
+    }
+
+    /// 思考で生成の上限を使い切った `failed` の台帳か (`invalid` の符号 `thinking_exhausted`、v0.6、06 §6.1)。
+    #[must_use]
+    pub fn thinking_exhausted(&self) -> bool {
+        self.status() == LedgerStatus::Failed
+            && self
+                .output
+                .invalid()
+                .values()
+                .any(|r| r == "thinking_exhausted")
     }
 
     /// 出典のターンと改訂の番号 (`sentences` と `inputs` の `refs`。有効性と書く前の確かめと掃除の対象、§5.2.1)。

@@ -1520,6 +1520,40 @@ message_keys! {
     CliConfigMemoryExtraUnused => "cli.config_memory_extra_unused",
     /// 起動時に、OS の一時のフォルダに残ったデータ根の写しを消せなかった (03 §2.3)。引数: `count`。
     CliTempCopiesLeft => "cli.temp_copies_left",
+    /// `doctor` の思考の行 (v0.6、06 §6.1 の「`doctor` の表示」): 思考しないモデル。
+    DoctorProbeThinkingNone => "doctor.probe_thinking_none",
+    /// 思考を切っている (設定の指定で)。
+    DoctorProbeThinkingOffConfig => "doctor.probe_thinking_off_config",
+    /// 思考を切っている (点検が自動で足した指定で)。
+    DoctorProbeThinkingOffAuto => "doctor.probe_thinking_off_auto",
+    /// 思考を切れない (思考だけのモデル)。引数: `budget` (思考の予算)・`b2` (点検の B2 の思考の断片の数)。
+    DoctorProbeThinkingOnly => "doctor.probe_thinking_only",
+    /// 思考が出たが、設定に `chat_template_kwargs` があるので、切る指定を試していない。
+    DoctorProbeThinkingKept => "doctor.probe_thinking_kept",
+    /// 思考だけのモデルへの案内 (思考の量を下げる指定・`--reasoning-budget N`・思考しないモデルを置くと速い)。
+    DoctorProbeThinkingGuide => "doctor.probe_thinking_guide",
+    /// 点検の B2 の思考が、思考の予算の 3/4 を超えた (予算を増やす)。
+    DoctorProbeThinkingBudgetLow => "doctor.probe_thinking_budget_low",
+    /// 思考の予算が 0 なので、思考だけのモデルでは区切りの呼び出しを止めている。
+    DoctorProbeThinkingBudgetZero => "doctor.probe_thinking_budget_zero",
+    /// サーバが思考を本文に混ぜて返す (`thinking_inline`。`--reasoning-format deepseek` で起動し直す、06 §3.3)。
+    DoctorProbeThinkingInline => "doctor.probe_thinking_inline",
+    /// 呼ぶのをやめた区切り (v0.6、07 §5): 理由ごとの `failed` の区切りの数。引数: `items`。
+    DoctorLedgersFailed => "doctor.ledgers_failed",
+    /// 思考で上限を使い切った区切りがあるときの案内 (06 §6.1)。
+    DoctorLedgersFailedThinking => "doctor.ledgers_failed_thinking",
+    /// 呼ぶのをやめた理由: 予算に入らず 1 文も送れなかった (`unsendable`)。
+    FailedReasonUnsendable => "failed_reason.unsendable",
+    /// 呼ぶのをやめた理由: 要求を断られた (4xx、`request_rejected`)。
+    FailedReasonRequestRejected => "failed_reason.request_rejected",
+    /// 呼ぶのをやめた理由: 思考で生成の上限を使い切った (`thinking_exhausted`)。
+    FailedReasonThinkingExhausted => "failed_reason.thinking_exhausted",
+    /// 呼ぶのをやめた理由: 締切切れ・サーバの失敗が続いた (`server_error`)。
+    FailedReasonServerError => "failed_reason.server_error",
+    /// 呼ぶのをやめた理由: 出力の型が合わない (ほかの符号)。
+    FailedReasonInvalid => "failed_reason.invalid",
+    /// `evorag sleep` のまとめ (v0.6、07 §5): この実行で `failed` になった区切りの数。引数: `items`。
+    CliSleepFailedSegments => "cli.sleep.failed_segments",
 }
 
 /// 漢字・仮名・全角の文字を含むか。`ja` 以外の文言カタログの検査 (`cargo xtask i18n`) と、英語の UI の試験で

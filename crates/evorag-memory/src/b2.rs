@@ -14,11 +14,11 @@ mod output;
 mod prompt;
 mod request;
 
-pub use assemble::{AssembleError, LedgerMeta, Outcome, ledger_body};
+pub use assemble::{AssembleError, LedgerMeta, Outcome, failed_ledger, ledger_body};
 pub use output::{InvalidReason, Parsed, Reading, SectionTally, StreamEnd, Tally, read_output};
 pub use request::{
     BUDGET_MARGIN, Call, CallerInputs, Candidate, CountMismatch, Counting, Input, InputError,
-    Layout, Pair, Plan, Request, Text, fits, user_budget,
+    Layout, Pair, Plan, Request, Text, fits, fits_with, user_budget,
 };
 
 /// プロンプトの変種 (台帳の `variant`、04 §5.2.1)。指示・辞書の説明・「プロンプトに必ず書くこと」・出力の型・

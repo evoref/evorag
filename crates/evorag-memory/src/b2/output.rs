@@ -45,6 +45,11 @@ pub enum InvalidReason {
     RequestRejected,
     /// 締切切れか 5xx が、同じ区切りで 3 回続いた。
     ServerError,
+    /// 思考で生成の上限を使い切った (本文が空で `length`、思考の断片あり。v0.6、06 §6.1)。
+    ThinkingExhausted,
+    /// 番号を振った文はあるのに、予算に入らず 1 文も送れなかった閉じた区切り (v0.6、04 §5.2.1 の「呼ぶのをやめた
+    /// 区切りの記録」)。
+    Unsendable,
 }
 
 impl InvalidReason {
@@ -59,6 +64,8 @@ impl InvalidReason {
             Self::Truncated => "truncated",
             Self::RequestRejected => "request_rejected",
             Self::ServerError => "server_error",
+            Self::ThinkingExhausted => "thinking_exhausted",
+            Self::Unsendable => "unsendable",
         }
     }
 }

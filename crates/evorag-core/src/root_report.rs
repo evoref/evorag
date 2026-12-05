@@ -73,6 +73,9 @@ pub struct LedgerCensus {
     pub invalid: usize,
     pub partial: usize,
     pub failed: usize,
+    /// `failed` の台帳の、理由の種類 (`unsendable`・`request_rejected`・`thinking_exhausted`・`server_error`・
+    /// `invalid`) ごとの数 (理由の順。v0.6、07 §5 の「呼ぶのをやめた区切り」)。
+    pub failed_by_reason: Vec<(String, usize)>,
     /// 今ある区切りの数。
     pub segments: usize,
     /// 使う台帳の選び方の段ごとの区切りの数。

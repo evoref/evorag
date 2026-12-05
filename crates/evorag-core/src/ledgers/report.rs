@@ -34,6 +34,9 @@ pub(crate) fn report(
         let judge = snapshot::Judge {
             current: c.choice.current(),
             build_info: &build_info,
+            // 呼ぶ先に繋がないので、要求の付け足しと思考の予算は比べない。
+            extra_hash: None,
+            reasoning_budget: None,
             previous: c.choice.previous.clone(),
             unsent: &unsent,
         };
@@ -89,6 +92,11 @@ fn census(r: &ReadTxn<'_>, n: snapshot::Census) -> LedgerCensus {
         invalid: n.invalid,
         partial: n.partial,
         failed: n.failed,
+        failed_by_reason: n
+            .failed_by_reason
+            .iter()
+            .map(|(r, c)| ((*r).to_owned(), *c))
+            .collect(),
         segments: n.segments,
         stages: StageCounts {
             current: stage(Stage::Current),

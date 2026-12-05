@@ -53,6 +53,7 @@ fn memory_config(client: Option<Arc<dyn LlmClient>>) -> MemoryConfig {
     MemoryConfig {
         client,
         request_extra,
+        reasoning_budget: evorag_core::probe::DEFAULT_REASONING_BUDGET,
     }
 }
 
@@ -313,7 +314,8 @@ async fn a_memory_server_that_is_down_falls_back_and_comes_back() {
 }
 
 /// memory も chat も点検に通らないときは、区切りの呼び出しを止める (会話は続く)。memory の点検で思考を
-/// 切れないと分かったら、知らせて chat で代行する。
+/// 切れず、思考の後の本文も型に合わないと分かったら、知らせて chat で代行する。思考を切れないことは問題として
+/// 知らせない (思考だけのモデルとして扱う、06 §3.3)。
 /// verifies: AC-FR-515-1 (点検に通らないときは chat に出る)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_memory_model_that_fails_the_probe_falls_back_and_stops_when_chat_fails_too() {
@@ -331,6 +333,8 @@ async fn a_memory_model_that_fails_the_probe_falls_back_and_stops_when_chat_fail
     // 設定に指定が無いので、思考を切る指定を足して確かめ直し、それでも切れなかった。
     assert_eq!(p.thinking_off, Some(false));
     assert_eq!(p.aux_thinking_off, Some(false));
+    assert_eq!(p.thinking.as_deref(), Some("always"));
+    assert_eq!(p.structured_ok, Some(false));
     assert_eq!(memory.requests().len(), 3);
     let mut issues = None;
     let mut states = Vec::new();
@@ -345,7 +349,7 @@ async fn a_memory_model_that_fails_the_probe_falls_back_and_stops_when_chat_fail
             _ => {}
         }
     }
-    assert_eq!(issues, Some(true));
+    assert_eq!(issues, Some(false));
     // 点検の知らせを出したので、画面は縮退の知らせを重ねない。
     assert_eq!(
         states,

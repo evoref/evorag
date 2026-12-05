@@ -1000,6 +1000,8 @@ impl Run {
         let env = SelectEnv {
             current: Current::Ready(current),
             build_info: "",
+            extra_hash: None,
+            reasoning_budget: None,
             previous,
             versions: SelectVersions::current(CORRECTION_V1),
             turn_rev: |id: Id| turns.get(&id).map(|t| t.rev),

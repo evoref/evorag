@@ -519,6 +519,8 @@ fn plan(
     let env = SelectEnv {
         current: choice.current(),
         build_info: &choice.build_info,
+        extra_hash: None,
+        reasoning_budget: None,
         previous: choice.previous.as_deref().map(|model_key| Selection {
             variant: b2::VARIANT,
             model_key,

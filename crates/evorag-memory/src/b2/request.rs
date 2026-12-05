@@ -55,7 +55,13 @@ pub fn user_budget(system_tokens: usize, counting: Counting) -> usize {
 /// 構成では呼ばない。
 #[must_use]
 pub fn fits(n_ctx: usize) -> bool {
-    REQUEST_TOKENS + MAX_TOKENS as usize <= n_ctx
+    fits_with(n_ctx, 0)
+}
+
+/// [`fits`] に、生成の上限に足す思考の予算 `reasoning` (思考だけのモデル、v0.6、06 §2.1・§6.1) を加えた形。
+#[must_use]
+pub fn fits_with(n_ctx: usize, reasoning: u32) -> bool {
+    REQUEST_TOKENS + MAX_TOKENS as usize + reasoning as usize <= n_ctx
 }
 
 /// ターンの本文 1 つ (保存した本文と改訂の番号と、忘れるの `[非表示]` の範囲 (保存した本文のバイト位置))。

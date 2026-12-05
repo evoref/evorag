@@ -880,9 +880,10 @@ async fn server_errors_write_nothing_until_three_in_a_row() {
     core.shutdown().await;
 }
 
-/// 番号を振った文はあるのに予算に入らず 1 文も送れなかった区切りは、台帳を書かずに数え、往復が変わるまで呼ばない。
+/// 番号を振った文はあるのに予算に入らず 1 文も送れなかった閉じた区切りは、理由 `unsendable` の `failed` の台帳を書き
+/// (v0.6。v0.5 は台帳を書かずに数えた)、要求を出さず、続けての失敗に数えない。
 ///
-/// verifies: 04 §5.2.1 (全部を送れなかった区切り)
+/// verifies: 04 §5.2.1 (全部を送れなかった区切り・呼ぶのをやめた区切りの記録 (#341))
 #[tokio::test(flavor = "multi_thread")]
 async fn a_segment_with_nothing_sendable_is_counted_without_a_ledger() {
     let dir = TempDir::new("b2-unsent");
@@ -909,8 +910,20 @@ async fn a_segment_with_nothing_sendable_is_counted_without_a_ledger() {
     core.settle().await;
     core.settle_background().await;
     assert!(llm.requests().is_empty());
-    assert!(core.ledger_bodies().is_empty());
-    assert_eq!(core.ledger_stats().nothing_sent, 1);
+    let ledgers = core.ledger_bodies();
+    assert_eq!(ledgers.len(), 1, "{ledgers:?}");
+    let l = &ledgers[0].1;
+    assert_eq!(l.status, "failed");
+    assert_eq!(
+        l.output.invalid().get("units").map(String::as_str),
+        Some("unsendable")
+    );
+    assert_eq!((l.tokens.input, l.tokens.output), (0, 0));
+    assert!(l.extra_hash.is_some());
+    assert_eq!(core.ledger_stats().nothing_sent, 0);
+    assert_eq!(core.ledger_stats().halted, None, "not counted as a failure");
+    // 呼ぶのをやめた区切りは残りに数えない (07 §5)。
+    assert!(core.segments_to_call().is_empty());
     core.shutdown().await;
 }
 
@@ -1040,6 +1053,7 @@ async fn fallback_after(swap_to: ReplayClient, label: &str) {
             MemoryConfig {
                 client: Some(memory.clone() as Arc<dyn LlmClient>),
                 request_extra: Default::default(),
+                reasoning_budget: evorag_core::probe::DEFAULT_REASONING_BUDGET,
             },
             sleep,
         ),
@@ -1267,9 +1281,10 @@ fn seed_sessions(root: &Path, n: usize) {
     }
 }
 
-/// 4xx は台帳を書かずに続けての失敗に数え、3 区切りで呼び出しを止める (4 つ目の区切りは呼ばない)。
+/// 4xx は続けての失敗に数え、3 区切りで呼び出しを止める (4 つ目の区切りは呼ばない)。v0.6 から、4xx の区切りには理由
+/// `request_rejected` の `failed` の台帳を書く (v0.5 は書かなかった)。
 ///
-/// verifies: 04 §5.2.1 (失敗の扱い・続けて失敗したとき)
+/// verifies: 04 §5.2.1 (失敗の扱い・続けて失敗したとき・呼ぶのをやめた区切りの記録 (#341))
 #[tokio::test(flavor = "multi_thread")]
 async fn rejected_calls_write_nothing_and_halt_after_three_segments() {
     let dir = TempDir::new("b2-4xx");
@@ -1291,10 +1306,16 @@ async fn rejected_calls_write_nothing_and_halt_after_three_segments() {
     core.settle().await;
     core.settle_background().await;
     assert_eq!(llm.requests().len(), 3, "the fourth segment is not called");
-    assert!(
-        core.ledger_bodies().is_empty(),
-        "no failed ledger for a 4xx"
-    );
+    let ledgers = core.ledger_bodies();
+    assert_eq!(ledgers.len(), 3, "a failed ledger for each 4xx");
+    for (_, l) in &ledgers {
+        assert_eq!(l.status, "failed");
+        assert_eq!(
+            l.output.invalid().get("keys").map(String::as_str),
+            Some("request_rejected")
+        );
+        assert_eq!((l.tokens.input, l.tokens.output), (0, 0));
+    }
     assert_eq!(
         core.ledger_stats().halted,
         Some(evorag_core::HaltReason::Failures)
@@ -1402,7 +1423,8 @@ async fn the_status_line_drops_the_segment_count_while_calls_are_halted() {
         core.ledger_stats().halted,
         Some(evorag_core::HaltReason::Failures)
     );
-    assert_eq!(core.segments_to_call().len(), 4, "the segments are left");
+    // 断られた 3 つは `request_rejected` の `failed` の台帳で呼ぶのをやめ、残りは 1 つ。
+    assert_eq!(core.segments_to_call().len(), 1, "the segments are left");
     for shown in drain_shown_segments(&mut rx) {
         assert_eq!(shown, None, "halted calls are not counted");
     }
@@ -1479,6 +1501,7 @@ async fn a_too_small_context_stops_before_the_call() {
             MemoryConfig {
                 client: Some(memory.clone() as Arc<dyn LlmClient>),
                 request_extra: Default::default(),
+                reasoning_budget: evorag_core::probe::DEFAULT_REASONING_BUDGET,
             },
             evorag_core::SleepConfig {
                 idle: Duration::from_secs(2),

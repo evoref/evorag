@@ -76,7 +76,15 @@ async fn the_chat_probe_checks_structured_output_thinking_and_speed() {
     let llm = server(GOOD, "");
     let mut aux = evorag_llm::RequestExtra::new();
     aux.insert("x_aux".into(), serde_json::json!(1));
-    let p = probe::chat(&llm, "k", "b", &aux, Some(1)).await;
+    let p = probe::chat(
+        &llm,
+        "k",
+        "b",
+        &aux,
+        Some(1),
+        probe::DEFAULT_REASONING_BUDGET,
+    )
+    .await;
     assert_eq!(p.structured_ok, Some(true));
     assert_eq!(p.thinking_off, Some(true));
     assert!(p.prompt_tps.is_some_and(|v| v > 0.0), "{p:?}");
@@ -91,13 +99,21 @@ async fn the_chat_probe_checks_structured_output_thinking_and_speed() {
     assert!(reqs[0].extra.contains_key("response_format"));
     assert!(!reqs[1].extra.contains_key("response_format"));
 
-    let p = probe::chat(&server(BROKEN, ""), "k", "b", &aux, None).await;
+    let p = probe::chat(
+        &server(BROKEN, ""),
+        "k",
+        "b",
+        &aux,
+        None,
+        probe::DEFAULT_REASONING_BUDGET,
+    )
+    .await;
     assert_eq!(p.structured_ok, Some(false));
     assert_eq!(p.thinking_off, Some(false));
-    assert_eq!(
-        probe::issues(&p),
-        [ProbeIssue::ThinkingNotOff, ProbeIssue::StructuredBroken]
-    );
+    // v0.6: 思考を切る指定を足しても思考が出るので思考だけのモデル (`always`)。思考を切れないことは問題に数えず、
+    // 思考の後の型縛りの出力が空なことだけを数える (06 §3.3)。
+    assert_eq!(p.thinking.as_deref(), Some("always"));
+    assert_eq!(probe::issues(&p), [ProbeIssue::StructuredBroken]);
 }
 
 /// 設定の指定では思考が出て型縛りの出力が空になり、思考を切る指定を足すと型どおりに答える chat のサーバ。
@@ -113,7 +129,15 @@ async fn the_chat_probe_adds_the_thinking_off_setting_when_it_helps() {
     let kwargs = "chat_template_kwargs";
     // 設定に思考を切る指定が無い: 足して確かめ直し、通ったことを記録する。
     let llm = server(THINKS_UNLESS_TOLD, "");
-    let p = probe::chat(&llm, "k", "b", &evorag_llm::RequestExtra::new(), None).await;
+    let p = probe::chat(
+        &llm,
+        "k",
+        "b",
+        &evorag_llm::RequestExtra::new(),
+        None,
+        probe::DEFAULT_REASONING_BUDGET,
+    )
+    .await;
     assert_eq!(p.thinking_off, Some(true));
     assert_eq!(p.structured_ok, Some(true));
     assert_eq!(p.aux_thinking_off, Some(true));
@@ -145,7 +169,7 @@ async fn the_chat_probe_adds_the_thinking_off_setting_when_it_helps() {
     let llm = server(BROKEN, "");
     let mut aux = evorag_llm::RequestExtra::new();
     aux.insert(kwargs.into(), serde_json::json!({"enable_thinking": false}));
-    let p = probe::chat(&llm, "k", "b", &aux, None).await;
+    let p = probe::chat(&llm, "k", "b", &aux, None, probe::DEFAULT_REASONING_BUDGET).await;
     assert_eq!(p.aux_thinking_off, None);
     assert_eq!(p.thinking_off, Some(false));
     assert_eq!(llm.requests().len(), 2);
@@ -189,7 +213,8 @@ async fn the_core_probes_once_per_model_and_reports_issues() {
             issues = Some((role, thinking_not_off, structured_broken));
         }
     }
-    assert_eq!(issues, Some(("chat".to_owned(), true, true)));
+    // 思考を切れないことは問題にしない (思考だけのモデル、06 §3.3)。型縛りが壊れていることだけを知らせる。
+    assert_eq!(issues, Some(("chat".to_owned(), false, true)));
     core.shutdown().await;
 
     // 同じモデル・同じ build_info では、次の起動で点検しない (NFR-101)。

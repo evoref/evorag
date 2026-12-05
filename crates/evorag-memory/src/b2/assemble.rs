@@ -146,6 +146,37 @@ pub fn ledger_body(
     Ok(body)
 }
 
+/// 呼ぶのをやめた区切りの `failed` の台帳 (v0.6、04 §5.2.1 の「呼ぶのをやめた区切りの記録」・「思考で上限を使い
+/// 切ったとき」): 出力は無く、3 つの節のすべてに理由 `reason` を書く。入力 (`sentences`・`inputs`) は、送った呼び出し
+/// (前から `sent` 個) のもの (1 つも送っていなければ、規則の版と `through` と呼び手の値だけ)。トークン数と時間は
+/// `meta.tokens` (送れなかった・4xx は 0)。
+///
+/// # Errors
+/// 出力を CBOR にできないとき。
+pub fn failed_ledger(
+    call: &Call,
+    sent: usize,
+    reason: super::InvalidReason,
+    meta: &LedgerMeta<'_>,
+) -> Result<LedgerBody, AssembleError> {
+    let used: Vec<usize> = (0..sent.min(call.requests.len())).collect();
+    Ok(LedgerBody {
+        call: CALL_SEGMENT.to_owned(),
+        segment: Some(meta.segment),
+        schema: LEDGER_SCHEMA,
+        variant: VARIANT.to_owned(),
+        model_key: meta.model_key.to_owned(),
+        build_info: meta.build_info.map(str::to_owned),
+        attempts: meta.attempts,
+        sentences: call.sentences_for(&used),
+        inputs: call.inputs_for(&used, meta.caller),
+        output: Parsed::failed(reason).to_output()?,
+        status: status_name(LedgerStatus::Failed),
+        tokens: meta.tokens,
+        ..LedgerBody::default()
+    })
+}
+
 fn status_name(s: LedgerStatus) -> String {
     s.name().unwrap_or_default().to_owned()
 }

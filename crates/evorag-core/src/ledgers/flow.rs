@@ -19,6 +19,8 @@ pub(super) enum Ended {
     Transient { count: u32 },
     /// 4xx (408・429 を除く)。
     Rejected,
+    /// 思考で生成の上限を使い切った (本文が空で `length`、思考の断片あり。v0.6、06 §6.1)。
+    ThinkingExhausted,
     /// 繋がらない。
     Unreachable,
     /// 構成の誤り (接続先の形・ループバック以外・ルーターのモデルの名前が無い)。
@@ -49,8 +51,11 @@ pub(super) enum Finish {
     Stopped,
     /// 締切切れ・5xx で、書かずに次の機会に送り直す。
     Retry,
-    /// 4xx で、書かずに続けての失敗に数える。
+    /// 4xx で、続けての失敗に数え、理由 `request_rejected` の `failed` の台帳を書く (v0.6。v0.5 は書かなかった)。
     Rejected,
+    /// 思考で生成の上限を使い切った。区切りを分けず、やり直さず、続けての失敗に数え、理由 `thinking_exhausted` の
+    /// `failed` の台帳を書く (v0.6、06 §6.1)。
+    ThinkingExhausted,
     Unreachable,
     Misconfigured,
 }
@@ -135,6 +140,7 @@ impl Flow {
                 )
             }
             Ended::Rejected => Next::Finish(Finish::Rejected),
+            Ended::ThinkingExhausted => Next::Finish(Finish::ThinkingExhausted),
             Ended::Unreachable => Next::Finish(Finish::Unreachable),
             Ended::Misconfigured => Next::Finish(Finish::Misconfigured),
         }
@@ -337,6 +343,26 @@ mod tests {
         assert_eq!(
             f.on(Ended::Unreachable, 1),
             Next::Finish(Finish::Unreachable)
+        );
+    }
+
+    /// 思考で上限を使い切った呼び出しは、分けずにやり直さずに区切りを終える (06 §6.1)。分けた呼び出しの途中でも
+    /// 同じ。
+    ///
+    /// verifies: AC-FR-516-3 (分けて送り直さない)
+    #[test]
+    fn thinking_exhaustion_ends_the_segment_without_halving_or_retrying() {
+        let mut f = Flow::default();
+        assert_eq!(f.start(1), Next::Send(0));
+        assert_eq!(
+            f.on(Ended::ThinkingExhausted, 1),
+            Next::Finish(Finish::ThinkingExhausted)
+        );
+        let mut f = Flow::default();
+        assert_eq!(f.on(read(ok()), 2), Next::Send(1));
+        assert_eq!(
+            f.on(Ended::ThinkingExhausted, 2),
+            Next::Finish(Finish::ThinkingExhausted)
         );
     }
 
