@@ -512,8 +512,9 @@ pub struct Prepared {
     found: Option<Found>,
     leftovers: Vec<Leftover>,
     backup_dir: Option<PathBuf>,
-    /// `storage.backup_dir` が対象の中にある (その退避は (3) で対象と一緒に消えるので、(2) では見ない)。
-    backup_dir_inside: bool,
+    /// (2) で見る外の置き場所 (`storage.backup_dir` と、対象と消しかけの `backups.dirs` のうち対象の外のもの、
+    /// 03 §7.1 の「前の置き場所」)。
+    places: Vec<PathBuf>,
     /// 外の退避を消さない場所 (今の根・設定・状態のフォルダ)。
     protect: Vec<PathBuf>,
     /// 確かめたときの、対象の根の外の退避 (これだけを消す)。
@@ -695,8 +696,7 @@ impl Prepared {
             target,
             found,
             leftovers,
-            backup_dir,
-            backup_dir_inside,
+            places,
             protect,
             outside,
             now_ms,
@@ -746,8 +746,8 @@ impl Prepared {
             // 印を書けなければ、DB と退避に触れない (次の `reset` が根の ID を DB で読めるように)。
             return Ok(out);
         }
-        if let Some(dir) = backup_dir.as_deref().filter(|_| !backup_dir_inside) {
-            let scan = scan_backups(dir, &ids, &protect);
+        if !places.is_empty() {
+            let scan = scan_places(&places, &ids, &protect);
             out.left.extend(scan.blocked);
             out.unreadable = scan.unreadable;
             // 確かめた後に足された・変わった退避は示していないので、1 つも消さずに確かめ直させる。
@@ -983,10 +983,30 @@ pub fn prepare(opts: &ResetOptions<'_>) -> Result<Prepared, ResetError> {
     let backup_dir_inside = opts
         .backup_dir
         .is_some_and(|d| real(d).starts_with(&real_target));
-    let scan = match opts.backup_dir {
-        Some(dir) if !backup_dir_inside => scan_backups(dir, &ids, &protect),
-        _ => BackupScan::default(),
+    // (2) で見る置き場所: `storage.backup_dir` と、対象と消しかけが退避を書いたことのある外の置き場所 (`backups.dirs`、
+    // DB の値とジャーナルの行の和。03 §7.1 の「前の置き場所」)。対象の中の置き場所は (3) で消える。
+    let mut places: Vec<PathBuf> = Vec::new();
+    let mut add_place = |dir: &Path| {
+        let r = real(dir);
+        if !r.starts_with(&real_target) && !places.iter().any(|p| real(p) == r) {
+            places.push(dir.to_path_buf());
+        }
     };
+    if let Some(dir) = opts.backup_dir.filter(|_| !backup_dir_inside) {
+        add_place(dir);
+    }
+    let recorded_of = |root: &Path| crate::restore::recorded_backup_dirs(root);
+    if found.is_some() {
+        for d in recorded_of(&target) {
+            add_place(&d);
+        }
+    }
+    for l in &leftovers {
+        for d in recorded_of(&l.path) {
+            add_place(&d);
+        }
+    }
+    let scan = scan_places(&places, &ids, &protect);
     let outside: Vec<OwnBackup> = scan
         .own
         .into_iter()
@@ -1059,7 +1079,7 @@ pub fn prepare(opts: &ResetOptions<'_>) -> Result<Prepared, ResetError> {
         found,
         leftovers,
         backup_dir: opts.backup_dir.map(Path::to_path_buf),
-        backup_dir_inside,
+        places,
         protect,
         outside,
         inside,
@@ -2256,6 +2276,25 @@ fn scan_backups(dir: &Path, ids: &BTreeSet<String>, protect: &[PathBuf]) -> Back
     out.own.sort();
     out.empty.sort();
     out.unreadable.sort();
+    out
+}
+
+/// 置き場所ごとに [`scan_backups`] で調べて合わせる (退避は置き場所をまたいで重ならない)。
+fn scan_places(places: &[PathBuf], ids: &BTreeSet<String>, protect: &[PathBuf]) -> BackupScan {
+    let mut out = BackupScan::default();
+    for dir in places {
+        let one = scan_backups(dir, ids, protect);
+        out.own.extend(one.own);
+        out.empty.extend(one.empty);
+        out.unreadable.extend(one.unreadable);
+        out.blocked.extend(one.blocked);
+    }
+    out.own.sort();
+    out.own.dedup();
+    out.empty.sort();
+    out.empty.dedup();
+    out.unreadable.sort();
+    out.unreadable.dedup();
     out
 }
 

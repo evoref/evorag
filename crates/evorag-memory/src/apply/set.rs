@@ -782,7 +782,12 @@ impl DirectiveSet {
             let op = b.op();
             if matches!(
                 op,
-                DirectiveOp::Unknown | DirectiveOp::Unblock | DirectiveOp::PrivateOff
+                DirectiveOp::Unknown
+                    | DirectiveOp::Unblock
+                    | DirectiveOp::PrivateOff
+                    // 優先度の印は忘れる・private に効かない。当て方は M6.6 (04 §5.8・§7.5)。
+                    | DirectiveOp::Pin
+                    | DirectiveOp::PinOff
             ) {
                 continue;
             }

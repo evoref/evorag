@@ -662,6 +662,8 @@ fn finish(directives: &DirectiveSet, u: fold::FoldUnit) -> DerivedUnit {
             .then_some(u.state_at)
             .flatten(),
         private: private_by.is_some(),
+        // `pin` の指示から導く印は M6.6 で当てる (04 §5.8)。それまでは偽。
+        pinned: false,
         anchors,
     };
     DerivedUnit {

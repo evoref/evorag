@@ -155,6 +155,8 @@ fn rebuild(
         ops.push(WriteOp::SetDeriveFingerprint(None));
         submit(ops)?;
     }
+    // v0.6 の根: 索引の変わった分の値を新しい系の「全部」にする (`--index` でも。03 §3.1.1 の `index.changed`)。
+    submit(vec![WriteOp::IndexRebuilt])?;
     // 索引のフォルダを消してから、語彙の索引を作り直す。ベクトルの索引は次の起動で、埋め込みの記録から
     // 作り直す (全体の作り直しでは、裏の処理が埋め込みから作る)。
     let root = store.data_root().to_path_buf();

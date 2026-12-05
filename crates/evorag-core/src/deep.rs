@@ -187,14 +187,24 @@ impl RootCopy {
         let copy = root.join(DB_FILE);
         fsutil::prepare_private_file(&copy)?;
         std::fs::copy(&file, &copy)?;
-        out.journal_seq = evorag_store::inspect::copy_meta(&copy).map(|m| {
+        let copied = evorag_store::inspect::copy_meta(&copy);
+        out.journal_seq = copied.as_ref().map(|m| {
             m.get(meta::JOURNAL_LAST_SEQ)
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0)
         });
         let clock = Arc::new(SystemClock);
-        let (kinds, plan) = evorag_memory::v05_root();
-        let (store, _) = Store::open_with(
+        // 写しは記録した形式の版のまま開く (`0.5` の根は `0.5` の種類で開いて移さず、規則 12 も当てない、03 §10.1)。
+        let v05 = copied
+            .as_ref()
+            .and_then(|m| m.get(meta::FORMAT_VERSION))
+            .is_some_and(|v| v == evorag_store::FORMAT_V05);
+        let (kinds, plan) = if v05 {
+            evorag_memory::v05_root()
+        } else {
+            evorag_memory::v06_root()
+        };
+        let (store, _) = Store::open_as_found(
             OpenOptions {
                 data_root: root,
                 evorag_version: env!("CARGO_PKG_VERSION").into(),

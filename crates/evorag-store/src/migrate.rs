@@ -19,8 +19,8 @@ use crate::envelope::{DecodeError, Envelope};
 use crate::fsutil;
 use crate::meta;
 use crate::store::{
-    BLOBS, DB_FILE, FORMAT_MIN, FORMAT_V05, FORMAT_VERSION, LINKS, LOOKUP, META, RECORDS, Raw,
-    TABLES,
+    BLOBS, DB_FILE, FORMAT_MIN, FORMAT_V05, FORMAT_V06, FORMAT_VERSION, LINKS, LOOKUP, META,
+    RECORDS, Raw, TABLES,
 };
 use crate::version::Version;
 
@@ -101,6 +101,107 @@ impl FormatPlan {
             migrations: Vec::new(),
         }
     }
+}
+
+impl FormatPlan {
+    /// v0.6 の形式 (03 §3.1.1・§12.1): `format.version` を [`FORMAT_V06`] にし、`format.min_read` と `format.min_write`
+    /// は [`FORMAT_V05`] のまま据え置く (v0.5 に戻しても読み書きできる)。`0.5` の根は在り場所で移す ([`in_place_v06`])
+    /// ので、ファイルを写す移行は持たない。v0.4 の根は v0.5 と同じく `import-v04` で取り込む (03 §12.4)。
+    pub fn v06() -> Self {
+        Self {
+            version: FORMAT_V06.to_owned(),
+            min_read: FORMAT_V05.to_owned(),
+            min_write: FORMAT_V05.to_owned(),
+            migrations: Vec::new(),
+        }
+    }
+}
+
+/// `0.5` の根を在り場所で `0.6` にする (03 §12.1 の「v0.5 から v0.6」)。
+///
+/// 1. 書き込みで開く前に §7.2 の退避を作る (`pre-op/<日時>-migrate-v<evorag の版>/`)。作れなければ移さずに、理由を
+///    返す (呼び手は読むだけで開く)。
+/// 2. 1 つの `Immediate` のコミットで、`format.version` を `0.6` にし (`format.min_read`・`format.min_write` は据え置く)、
+///    導出の指紋を消し (単位を `v` 2 で導き直す)、`index.changed` を両側とも「全部」にする。記録は写し直さないので、
+///    `migration.state` は使わない。コミットの前に止まれば `0.5` の根のまま (退避が 1 つ増えるだけ) で、次の起動で
+///    やり直す。
+///
+/// ジャーナルの `data_root.id` の行は、v0.6 の根を書き込みで開くたびに無ければ足す (開くときの処理、03 §3.1.1)。
+pub(crate) fn in_place_v06(
+    db: &Database,
+    root: &Path,
+    now_ms: i64,
+    evorag_version: &str,
+    extra_files: &[&Path],
+) -> Result<PathBuf, String> {
+    // 移行のコミットが失敗し続けるとき、起動のたびに退避を作って古い退避を押し出さない (03 §7.2 の「移行の退避を作り
+    // 直さない」)。同じ移行の退避で、DB の写しが今の DB と同じ連番まで含むものがあれば、それを使う。
+    let backup = match same_migration_backup(db, root, evorag_version) {
+        Some(b) => b,
+        None => backup::pre_op(db, root, now_ms, "migrate", evorag_version, extra_files)
+            .map_err(|e| format!("could not back up before migrating: {e}"))?,
+    };
+    let commit = || -> Result<(), String> {
+        let mut wtx = db.begin_write().map_err(err)?;
+        wtx.set_durability(redb::Durability::Immediate)
+            .map_err(err)?;
+        {
+            let mut m = wtx.open_table(META).map_err(err)?;
+            let stored = m
+                .get(meta::INDEX_CHANGED.as_bytes())
+                .map_err(err)?
+                .map(|v| String::from_utf8_lossy(v.value()).into_owned());
+            let mut changed = crate::meta_values::IndexChanged::read(stored.as_deref());
+            changed.mark_all();
+            m.insert(meta::FORMAT_VERSION.as_bytes(), FORMAT_V06.as_bytes())
+                .map_err(err)?;
+            m.remove(meta::DERIVE_FINGERPRINT.as_bytes()).map_err(err)?;
+            m.insert(
+                meta::INDEX_CHANGED.as_bytes(),
+                changed.to_value().as_bytes(),
+            )
+            .map_err(err)?;
+        }
+        wtx.commit().map_err(err)
+    };
+    commit().map_err(|e| format!("migration 0.5 -> 0.6 failed: {e}"))?;
+    Ok(backup)
+}
+
+/// データ根の `backups/pre-op/` にある、同じ移行 (`-migrate-v<evorag_version>`) の退避で、DB の写しの
+/// `data_root.id` と `journal.last_seq` が今の DB と同じもの (03 §7.2 の「移行の退避を作り直さない」)。
+fn same_migration_backup(db: &Database, root: &Path, evorag_version: &str) -> Option<PathBuf> {
+    let current = crate::store::read_meta_db_any(db).ok()?;
+    let key = |m: &std::collections::BTreeMap<String, String>| {
+        (
+            m.get(meta::DATA_ROOT_ID).cloned(),
+            m.get(meta::JOURNAL_LAST_SEQ).cloned(),
+        )
+    };
+    let want = key(&current);
+    // 根の ID の無い DB は見分けられないので、作り直す。
+    want.0.as_ref()?;
+    let suffix = format!("-migrate-v{evorag_version}");
+    let base = root.join(backup::BACKUPS_DIR).join(backup::PRE_OP_DIR);
+    let mut found: Vec<PathBuf> = std::fs::read_dir(&base)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(&suffix) || n.contains(&format!("{suffix}-")))
+        })
+        .filter(|p| p.join(crate::store::DB_FILE).is_file())
+        .collect();
+    // 新しい退避から見る。
+    found.sort();
+    found.into_iter().rev().find(|p| {
+        redb::ReadOnlyDatabase::open(p.join(crate::store::DB_FILE))
+            .ok()
+            .and_then(|b| crate::store::read_meta_db_any(&b).ok())
+            .is_some_and(|m| key(&m) == want)
+    })
 }
 
 /// 表の名前 (移行の関数から見える形。redb の型を出さない)。

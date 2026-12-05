@@ -22,7 +22,7 @@ use crate::write::Writes;
 pub const KIND_DIRECTIVE: &str = "directive";
 /// `directive` の本体の版。
 pub(crate) const DIRECTIVE_V: u32 = 1;
-/// 関係: 指示 → 解く相手の指示 (`private_off`・`unblock`、03 §3.3)。
+/// 関係: 指示 → 解く相手の指示 (`private_off`・`unblock`、v0.6 から `pin_off`、03 §3.3)。
 pub const REL_DIRECTIVE_CANCELS: &str = "cancels";
 /// 副索引: 値の鍵と照合の鍵 (`vks` の要素ごと)。
 pub const LOOKUP_DIRECTIVE_VK: &str = "vk";
@@ -40,7 +40,7 @@ pub(crate) const DIRECTIVE_LOOKUPS: &[&str] = &[
     LOOKUP_DIRECTIVE_TURN,
 ];
 
-/// 指示の `op` (04 §7.5)。v0.6 から `pin`、v0.7 から `note_confirmed` を足す。
+/// 指示の `op` (04 §7.5)。v0.6 から `pin`・`pin_off`、v0.7 から `note_confirmed` を足す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DirectiveOp {
     Forget,
@@ -50,12 +50,16 @@ pub enum DirectiveOp {
     Accept,
     Revert,
     Unblock,
+    /// 優先度の印 (v0.6、04 §7.5)。共通の項目だけを持つ (効く範囲はいつも「この値だけ」)。
+    Pin,
+    /// `pin` を解く (v0.6)。`target` に解く相手の `pin` の指示を持つ。
+    PinOff,
     /// この版が知らない (新しい版の) `op`。当てずに数えて残す (04 §7.5 の「知らない `op` の読み方」)。
     Unknown,
 }
 
 impl DirectiveOp {
-    const NAMES: [(DirectiveOp, &'static str); 7] = [
+    const NAMES: [(DirectiveOp, &'static str); 9] = [
         (DirectiveOp::Forget, "forget"),
         (DirectiveOp::End, "end"),
         (DirectiveOp::Private, "private"),
@@ -63,6 +67,8 @@ impl DirectiveOp {
         (DirectiveOp::Accept, "accept"),
         (DirectiveOp::Revert, "revert"),
         (DirectiveOp::Unblock, "unblock"),
+        (DirectiveOp::Pin, "pin"),
+        (DirectiveOp::PinOff, "pin_off"),
     ];
 
     /// 保存の名前。[`DirectiveOp::Unknown`] には名前が無い。
@@ -186,7 +192,8 @@ pub fn is_forget_record(e: &Envelope) -> bool {
 /// `directive` の本体 (v1、04 §7.5 の「本体の形」)。使わない項目は null か空の並び。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectiveBody {
-    /// `forget`・`end`・`private`・`private_off`・`accept`・`revert`・`unblock` ([`DirectiveBody::op`])。
+    /// `forget`・`end`・`private`・`private_off`・`accept`・`revert`・`unblock`、v0.6 から `pin`・`pin_off`
+    /// ([`DirectiveBody::op`])。
     pub op: String,
     /// 正規化した entity (`self` か呼び名)。解く指示 (`private_off`・`unblock`) では null。
     pub entity: Option<String>,
@@ -206,7 +213,7 @@ pub struct DirectiveBody {
     pub at: Option<TurnSpan>,
     /// 操作したときの単位の ID (参考の情報。当てるときは使わない、04 §2)。
     pub unit: Option<Id>,
-    /// 解く相手の指示 (`private_off`・`unblock`)。
+    /// 解く相手の指示 (`private_off`・`unblock`・`pin_off`)。
     pub target: Option<Id>,
     /// `user`・`delete`・`import` ([`DirectiveBody::origin`])。
     #[serde(default = "origin_user")]

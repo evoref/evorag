@@ -136,7 +136,8 @@ fn config(root: &Path) -> CoreConfig {
 /// 終了の後に、v0.5 の根を開く。
 fn open_v05(root: &Path) -> Store {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(NOW)));
-    let (kinds, plan) = evorag_memory::v05_root();
+    // 製品と同じく v0.6 の形式で開く (`0.5` の根は在り場所で `0.6` に移る、03 §12.1)。
+    let (kinds, plan) = evorag_memory::v06_root();
     Store::open_with(
         OpenOptions {
             data_root: root.to_path_buf(),
@@ -191,9 +192,10 @@ async fn say(core: &Core, rx: &mut UnboundedReceiver<Event>, text: &str) {
     core.settle().await;
 }
 
-/// 新しいデータ根は v0.5 の形式で作る (`format.version`・`min_read`・`min_write` が `0.5`)。忘れるの鍵も作る。
+/// 新しいデータ根は今の形式で作る (`format.version` が `0.6`、`min_read`・`min_write` は `0.5` のまま、03 §12.1)。
+/// 忘れるの鍵も作る。
 ///
-/// verifies: AC-FR-219-1 (新しい根の形式の版は `0.5`)
+/// verifies: AC-FR-219-1 (新しい根を v0.4 の配布物が開かない形式の版で作る)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_data_root_is_created_in_the_v05_format() {
     let dir = TempDir::new("v05-new-root");
@@ -203,14 +205,14 @@ async fn a_new_data_root_is_created_in_the_v05_format() {
         .expect("start");
     core.settle().await;
     core.shutdown().await;
-    let m = evorag_store::inspect::inspect(&root, evorag_memory::kinds_v05(), None)
+    let m = evorag_store::inspect::inspect(&root, evorag_memory::kinds_v06(), None)
         .expect("inspect")
         .meta;
-    for key in [
-        meta::FORMAT_VERSION,
-        meta::FORMAT_MIN_READ,
-        meta::FORMAT_MIN_WRITE,
-    ] {
+    assert_eq!(
+        m.get(meta::FORMAT_VERSION).map(String::as_str),
+        Some(evorag_store::FORMAT_V06)
+    );
+    for key in [meta::FORMAT_MIN_READ, meta::FORMAT_MIN_WRITE] {
         assert_eq!(m.get(key).map(String::as_str), Some("0.5"), "{key}");
     }
     assert!(m.contains_key(meta::FORGET_KEY), "{m:?}");
@@ -408,7 +410,7 @@ async fn unclean_or_damaged_v04_roots_are_refused_without_writing_anything() {
     }
 }
 
-/// v0.5 の根は、作るときにジャーナルへ v0.5 の根の印 (`format.version` の `meta` の行) を書く。DB を失っても、
+/// v0.5 以降の根は、作るときにジャーナルへ根の印 (`format.version` の `meta` の行。今の形式では `0.6`) を書く。DB を失っても、
 /// ジャーナルから v0.5 の根として作り直せる。
 ///
 /// verifies: 03 §6 (`format.version` の `meta` の行)
@@ -429,7 +431,7 @@ async fn a_v05_root_marks_its_journal_and_rebuilds_a_lost_database() {
         .collect();
     let first = journal.lines().next().expect("a line");
     assert!(
-        first.contains("\"format.version\"") && first.contains("\"0.5\""),
+        first.contains("\"format.version\"") && first.contains("\"0.6\""),
         "the first line marks the root: {first}"
     );
     assert_eq!(journal.matches("\"format.version\"").count(), 1);

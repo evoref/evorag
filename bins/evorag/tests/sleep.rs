@@ -217,7 +217,7 @@ fn evorag_sleep(dir: &Path, url: &str) -> Output {
 }
 
 fn open_store(root: &Path, clock: Arc<dyn Clock>) -> Store {
-    let (kinds, plan) = evorag_memory::v05_root();
+    let (kinds, plan) = evorag_memory::v06_root();
     Store::open_with(
         OpenOptions {
             data_root: root.to_path_buf(),

@@ -18,8 +18,9 @@ use crate::derived::{Record, RecordError, link, lookup};
 
 /// 単位 (04 §5.1、v0.5)。導出で作り直す派生の記録。ジャーナル・退避・書き出しに写さない。
 pub const KIND_UNIT: &str = "unit";
-/// `unit` の本体の版。
-pub const UNIT_V: u32 = 1;
+/// `unit` の本体の版。v0.6 で 2 にし、`pinned` を足した (指示から導く値なので、03 §4.2 の規則 1 の「つながる項目」。
+/// v0.5 は `v` 2 の単位を、規則 6 のとおり導き直して置き換える)。`v` 1 の単位は `pinned` を偽として読む。
+pub const UNIT_V: u32 = 2;
 /// 関係: 単位 → 根拠のターン。
 pub const REL_UNIT_ANCHOR: &str = "unit_anchor";
 /// 副索引: (entity, aspect) を U+0000 でつないだ文字列。
@@ -151,6 +152,9 @@ pub struct UnitBody {
     pub state_at: Option<i64>,
     /// 応答に添えない印 (指示から導出で決まる)。
     pub private: bool,
+    /// `pin` の指示から導く印 (v0.6、04 §5.8)。`v` 1 の単位には無く、偽として読む。
+    #[serde(default)]
+    pub pinned: bool,
     /// 根拠の並び ((ターン, 値の始まり) の順)。
     pub anchors: Vec<Anchor>,
 }

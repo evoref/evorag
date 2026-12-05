@@ -191,6 +191,17 @@ pub fn run(
             if report.compact_pending() {
                 say(c, MessageKey::DoctorCompactPending, &[]);
             }
+            // ジャーナルの `data_root.id` の行が DB の値と違う (開くときと同じ行を比べる、03 §3.1.1)。
+            if let Some(db_id) = report.meta.get(evorag_store::meta::DATA_ROOT_ID)
+                && let Some(line) = evorag_store::journaled_root_id(data_root)
+                && line != *db_id
+            {
+                say(
+                    c,
+                    MessageKey::DoctorDataRootIdMismatch,
+                    &[("db", db_id), ("journal", &line)],
+                );
+            }
             // 忘れるの指示と合わないターンと、当て直しの残り (04 §7.2)。
             let lang = report
                 .meta

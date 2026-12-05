@@ -809,6 +809,7 @@ probe_thinking_inline = "  llama-server mixes the thinking into the reply text. 
 b2_context = "  Segment calls ({role}): they need a context of {needed} tokens (including the reasoning budget for a model that always thinks). The slot context is now {n_ctx} tokens (-c {c} / -np {np}). Start llama-server with -c {c_needed} or more, or with a smaller -np"
 broken = "Broken database files: {count} ({path}, for example). You can delete them if you do not need them"
 compact_pending = "Traces of deleted records remain in the free space of the database file. They are removed at the next start (compact; skipped if there is not enough free space)"
+data_root_id_mismatch = "The data root ID differs between the database ({db}) and the journal ({journal}). The database value is used (check that no journal from another data root was mixed in)"
 forget_mismatched = "Messages that do not match what was forgotten: {count} (not used for recall, background work or export)"
 forget_pending = "Re-applying forgets is not finished. Start evorag once to re-apply them"
 forget_journal_lines = "The journal still has {lines} pre-redaction lines of forgotten messages ({directives} forget directives). Start evorag once to rewrite them"

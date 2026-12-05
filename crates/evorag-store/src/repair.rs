@@ -125,6 +125,9 @@ impl Store {
         // 戻した記録 (ターン・指示) と作り直した関係で、単位の入力が変わりうる。導出の指紋を消して、次の起動の後に
         // 全件を導き直す (v0.5 の根、03 §4.2 の規則 12 の (4)・§10)。
         tx.set_derive_fingerprint(None)?;
+        // v0.6 の根: 索引の変わった分の値を新しい系の「全部」にし、別名の鍵を全件で作り直させる (03 §3.1.1)。
+        tx.index_rebuilt()?;
+        tx.set_derived_meta(&crate::meta_values::DerivedMeta::AliasState(None))?;
         tx.commit()?;
         // 戻した記録の ID を、新しい ID の下限に入れる (03 §3.3)。
         if let Some(max) = max_restored {
@@ -337,6 +340,15 @@ fn restore_metas(
                     Err(StoreError::MetaConflict { .. }) => {}
                     Err(e) => return Err(e),
                 }
+            }
+            continue;
+        }
+        // 足すだけの一覧は、DB の値との和を採る (03 §3.1.1)。
+        if key == crate::meta::BACKUPS_DIRS {
+            let before = meta_in(tx, key)?;
+            tx.merge_backups_dirs(value)?;
+            if meta_in(tx, key)? != before {
+                n += 1;
             }
             continue;
         }

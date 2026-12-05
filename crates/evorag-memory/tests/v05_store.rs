@@ -226,6 +226,7 @@ fn unit_body(private: bool, u1: Id) -> UnitBody {
         by: None,
         state_at: None,
         private,
+        pinned: false,
         anchors: vec![Anchor {
             turn: u1,
             rev: 0,

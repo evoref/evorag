@@ -279,39 +279,201 @@ pub fn lost_database_backups(root: &Path, backups: Option<&Path>) -> Vec<BackupI
         .collect()
 }
 
+/// 退避の置き場所の状態 (03 §7.1 の「前の置き場所」)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaceState {
+    /// 調べられる。
+    Ok,
+    /// 無い (NotFound で、親のフォルダはある)。空とみなす。
+    Missing,
+    /// 調べられない (外したディスク・権限)。理由つき。
+    Unreachable(String),
+}
+
+/// 退避の置き場所 1 つ ([`backup_places`])。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupPlace {
+    /// 置き場所 (中に `daily/`・`weekly/`・`pre-op/`)。
+    pub dir: PathBuf,
+    /// 前の置き場所 (`backups.dirs` にあって、今の `storage.backup_dir` でもデータ根の `backups/` でもないもの)。
+    pub previous: bool,
+    pub state: PlaceState,
+}
+
+/// 2 つのパスが同じフォルダか (実際のパスで比べる。調べられなければ指定のままで比べる)。
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
+}
+
+/// 置き場所 `dir` の状態。置き場所が無いとみなすのは、調べて「無い」(NotFound) と分かり、その親のフォルダがある
+/// ときだけ。中の `daily/`・`weekly/`・`pre-op/` を、無い (NotFound) のほかの理由で調べられなければ、調べられない。
+fn place_state(dir: &Path) -> PlaceState {
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return PlaceState::Unreachable("not a folder".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return match dir.parent().map(std::fs::symlink_metadata) {
+                Some(Ok(_)) => PlaceState::Missing,
+                Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => {
+                    PlaceState::Unreachable(e.to_string())
+                }
+                _ => PlaceState::Unreachable(
+                    "neither the backup folder nor its parent folder is there (is the drive unplugged?)"
+                        .into(),
+                ),
+            };
+        }
+        Err(e) => return PlaceState::Unreachable(e.to_string()),
+    }
+    for sub in [DAILY_DIR, WEEKLY_DIR, PRE_OP_DIR] {
+        match std::fs::read_dir(dir.join(sub)) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return PlaceState::Unreachable(format!("{sub}: {e}")),
+        }
+    }
+    PlaceState::Ok
+}
+
+/// 根 `root` が退避を書いたことのある外の置き場所 (`backups.dirs`、03 §3.1.1)。根を開いていないときの読み方:
+/// DB の値 (読むだけで開く。開けなければ使わない) と、ジャーナルのすべての読める行の和。データ根を書き込みで
+/// 開いているときは [`crate::Store::backups_dirs`] を使う。
+#[must_use]
+pub fn recorded_backup_dirs(root: &Path) -> Vec<PathBuf> {
+    let in_db = match read_meta_probed(root, Repair::No) {
+        MetaRead::Readable { mut meta, .. } => meta.remove(crate::meta::BACKUPS_DIRS),
+        _ => None,
+    };
+    let lines = crate::journal::scan_metas(root).unwrap_or_default();
+    crate::meta_values::BackupsDirs::union(
+        in_db.as_deref().into_iter().chain(
+            lines
+                .iter()
+                .filter(|(k, _)| k == crate::meta::BACKUPS_DIRS)
+                .map(|(_, v)| v.as_str()),
+        ),
+    )
+    .dirs
+    .into_iter()
+    .map(PathBuf::from)
+    .collect()
+}
+
+/// 退避の置き場所: 今の置き場所 (`backups`、省くとデータ根の `backups/`) と、`recorded` (`backups.dirs`) のうち
+/// 今の置き場所でもデータ根の `backups/` でもないもの (前の置き場所。状態を調べる)。今の置き場所の状態は調べない
+/// (今までどおり、読めない種類のフォルダを飛ばす)。
+#[must_use]
+pub fn backup_places(
+    root: &Path,
+    backups: Option<&Path>,
+    recorded: &[PathBuf],
+) -> Vec<BackupPlace> {
+    let base = backups.map_or_else(|| root.join(BACKUPS_DIR), Path::to_path_buf);
+    let inside = root.join(BACKUPS_DIR);
+    let mut out = vec![BackupPlace {
+        dir: base.clone(),
+        previous: false,
+        state: PlaceState::Ok,
+    }];
+    for dir in recorded {
+        if same_dir(dir, &base)
+            || same_dir(dir, &inside)
+            || out.iter().any(|p| same_dir(&p.dir, dir))
+        {
+            continue;
+        }
+        out.push(BackupPlace {
+            dir: dir.clone(),
+            previous: true,
+            state: place_state(dir),
+        });
+    }
+    out
+}
+
+/// 退避を置くフォルダ (種類ごと) と、調べられない前の置き場所 ([`backup_bases`])。
+#[derive(Debug, Default)]
+struct Bases {
+    /// (フォルダ, 種類, 前の置き場所か)。
+    list: Vec<(PathBuf, BackupKind, bool)>,
+    /// 調べられない前の置き場所 (「パス: 理由」)。
+    unreachable: Vec<String>,
+}
+
 /// 退避を置くフォルダ (種類ごと)。日次と週次は `backups` (省くとデータ根の `backups/`) の下。移行と作り直しの
 /// 前の退避は、`storage.backup_dir` に関わらずデータ根の `backups/pre-op/` に作る (03 §7.2) ので、そこも必ず
-/// 含める (`backups` の下の `pre-op/` も、同じフォルダでなければ含める)。
-fn backup_bases(root: &Path, backups: Option<&Path>) -> Vec<(PathBuf, BackupKind)> {
+/// 含める (`backups` の下の `pre-op/` も、同じフォルダでなければ含める)。前の置き場所 (`recorded` のうち今の置き場所
+/// でないもの、03 §7.1 の「前の置き場所」) は、調べられるものの `daily/`・`weekly/`・`pre-op/` を含め、調べられない
+/// ものを `unreachable` に返す (無いものは空とみなす)。
+fn backup_bases(root: &Path, backups: Option<&Path>, recorded: &[PathBuf]) -> Bases {
     let base = backups.map_or_else(|| root.join(BACKUPS_DIR), Path::to_path_buf);
-    let mut out = vec![
-        (base.join(DAILY_DIR), BackupKind::Daily),
-        (base.join(WEEKLY_DIR), BackupKind::Weekly),
-        (root.join(BACKUPS_DIR).join(PRE_OP_DIR), BackupKind::PreOp),
-    ];
-    let other = base.join(PRE_OP_DIR);
-    let same = |a: &Path, b: &Path| {
-        a == b
-            || matches!(
-                (std::fs::canonicalize(a), std::fs::canonicalize(b)),
-                (Ok(x), Ok(y)) if x == y
-            )
+    let mut out = Bases {
+        list: vec![
+            (base.join(DAILY_DIR), BackupKind::Daily, false),
+            (base.join(WEEKLY_DIR), BackupKind::Weekly, false),
+            (
+                root.join(BACKUPS_DIR).join(PRE_OP_DIR),
+                BackupKind::PreOp,
+                false,
+            ),
+        ],
+        unreachable: Vec::new(),
     };
-    if !same(&other, &out[2].0) {
-        out.push((other, BackupKind::PreOp));
+    let other = base.join(PRE_OP_DIR);
+    if !same_dir(&other, &out.list[2].0) {
+        out.list.push((other, BackupKind::PreOp, false));
+    }
+    for place in backup_places(root, backups, recorded)
+        .into_iter()
+        .filter(|p| p.previous)
+    {
+        match place.state {
+            PlaceState::Ok => {}
+            PlaceState::Missing => continue,
+            PlaceState::Unreachable(why) => {
+                out.unreachable
+                    .push(format!("{}: {why}", place.dir.display()));
+                continue;
+            }
+        }
+        for (sub, kind) in [
+            (DAILY_DIR, BackupKind::Daily),
+            (WEEKLY_DIR, BackupKind::Weekly),
+            (PRE_OP_DIR, BackupKind::PreOp),
+        ] {
+            let d = place.dir.join(sub);
+            if !out.list.iter().any(|(x, _, _)| same_dir(x, &d)) {
+                out.list.push((d, kind, true));
+            }
+        }
     }
     out
 }
 
 /// 保持している退避の一覧 (新しい順)。`backups` を省くとデータ根の `backups/`。移行と作り直しの前の退避は、
-/// データ根の `backups/pre-op/` からも読む ([`backup_bases`])。
+/// データ根の `backups/pre-op/` からも読む。前の置き場所 (`backups.dirs`) の退避も含める ([`recorded_backup_dirs`]
+/// で読む)。
 ///
 /// リンク (シンボリックリンク・Windows のリパースポイント) と、データ根に見えるフォルダは退避に数えない
 /// ([`purge_all_backups`] と同じ規則。消せない理由は `purge_all_backups` が返す)。
 pub fn list_backups(root: &Path, backups: Option<&Path>) -> Vec<BackupInfo> {
+    list_backups_in(root, backups, &recorded_backup_dirs(root))
+}
+
+/// [`list_backups`] の、前の置き場所の一覧 `recorded` を渡す形 (データ根を開いているストアから)。
+#[must_use]
+pub fn list_backups_in(
+    root: &Path,
+    backups: Option<&Path>,
+    recorded: &[PathBuf],
+) -> Vec<BackupInfo> {
     let guard = RootGuard::new(root);
     let mut out = Vec::new();
-    for (dir, kind) in backup_bases(root, backups) {
+    for (dir, kind, _) in backup_bases(root, backups, recorded).list {
         let Ok(rd) = std::fs::read_dir(dir) else {
             continue;
         };
@@ -341,13 +503,24 @@ pub fn list_backups(root: &Path, backups: Option<&Path>) -> Vec<BackupInfo> {
     out
 }
 
+/// 調べられない前の置き場所 (「パス: 理由」、03 §7.1 の「前の置き場所」)。写し直しと削除の整理は job を残し、
+/// `doctor` と `backups list` は置き場所を示す。
+#[must_use]
+pub fn unreachable_backup_places(
+    root: &Path,
+    backups: Option<&Path>,
+    recorded: &[PathBuf],
+) -> Vec<String> {
+    backup_bases(root, backups, recorded).unreachable
+}
+
 /// 保持している退避のフォルダ (中に `evorag.redb` があるもの) を、[`list_backups`] と同じ規則で、退避の DB を開かずに
 /// 挙げる (パスの順)。`doctor --deep` が、退避のファイルを書き換えずに (DB を開くと閉じるときに書くことがあるため)
 /// データ根の外へ写してから読むために使う (03 §10.1 の (7))。
 pub fn backup_dirs(root: &Path, backups: Option<&Path>) -> Vec<(PathBuf, BackupKind)> {
     let guard = RootGuard::new(root);
     let mut out = Vec::new();
-    for (dir, kind) in backup_bases(root, backups) {
+    for (dir, kind, _) in backup_bases(root, backups, &recorded_backup_dirs(root)).list {
         let Ok(rd) = std::fs::read_dir(dir) else {
             continue;
         };
@@ -459,9 +632,23 @@ pub(crate) fn is_leftover(name: &str) -> bool {
 /// と、作りかけで止まった退避のフォルダ (DB の写しが無く、作りかけのファイルだけを持つもの) は、世代の数え方にも
 /// 整理にも入らないまま、消した記録の本文を持ち続けうるため。利用者が置いたほかのファイルとフォルダには触れない
 /// (中へ再帰しない)。移行と作り直しの前の退避は、データ根の `backups/pre-op/` だけを見る (そこにしか作らない)。
-/// 退避を作る処理と同じ順序で通すこと (`Store` の退避の鍵の下で呼ぶ)。消せなかったものを返す。
-pub fn sweep_leftovers(root: &Path, backups: Option<&Path>) -> Vec<String> {
+/// 退避を作る処理と同じ順序で通すこと (`Store` の退避の鍵の下で呼ぶ)。前の置き場所 (`recorded` の調べられるもの、
+/// 03 §7.1 の「前の置き場所」) の `daily/`・`weekly/`・`pre-op/` も見る。消せなかったものを返す。
+pub fn sweep_leftovers(root: &Path, backups: Option<&Path>, recorded: &[PathBuf]) -> Vec<String> {
     let base = backups.map_or_else(|| root.join(BACKUPS_DIR), Path::to_path_buf);
+    let mut parents = vec![
+        base.join(DAILY_DIR),
+        base.join(WEEKLY_DIR),
+        root.join(BACKUPS_DIR).join(PRE_OP_DIR),
+    ];
+    for place in backup_places(root, backups, recorded)
+        .into_iter()
+        .filter(|p| p.previous && p.state == PlaceState::Ok)
+    {
+        for sub in [DAILY_DIR, WEEKLY_DIR, PRE_OP_DIR] {
+            parents.push(place.dir.join(sub));
+        }
+    }
     let mut failed = Vec::new();
     let mut remove = |path: &Path, r: std::io::Result<()>| {
         if let Err(e) = r
@@ -470,11 +657,7 @@ pub fn sweep_leftovers(root: &Path, backups: Option<&Path>) -> Vec<String> {
             failed.push(format!("{}: {e}", path.display()));
         }
     };
-    for parent in [
-        base.join(DAILY_DIR),
-        base.join(WEEKLY_DIR),
-        root.join(BACKUPS_DIR).join(PRE_OP_DIR),
-    ] {
+    for parent in parents {
         let Ok(rd) = std::fs::read_dir(&parent) else {
             continue;
         };
@@ -532,29 +715,76 @@ pub struct PurgedAll {
 /// データ根に見えるフォルダ (ジャーナルのフォルダかロックのファイルを持つ・データ根そのものかその上・データ根の中の
 /// `backups/` の外) も残して、`failed` に理由を返す。消す退避が 0 個でも、作りかけの退避は消す。1 つの退避を
 /// 消せなくても、残りを消してから、消せなかったものを返す。
+///
+/// 前の置き場所 (`backups.dirs` のうち今の置き場所でないもの、03 §7.1 の「前の置き場所」) では、この根の ID の退避
+/// だけを消し、ほかの根の退避と ID の分からない退避は理由を付けて残す。調べられない前の置き場所も理由を付けて返す。
 pub fn purge_all_backups(root: &Path, backups: Option<&Path>) -> PurgedAll {
+    let recorded = recorded_backup_dirs(root);
+    let bases = backup_bases(root, backups, &recorded);
     let mut out = PurgedAll {
-        failed: sweep_leftovers(root, backups),
+        failed: sweep_leftovers(root, backups, &recorded),
         ..PurgedAll::default()
     };
+    out.failed.extend(
+        bases
+            .unreachable
+            .iter()
+            .map(|p| format!("{p} (the backups there were not deleted)")),
+    );
     let guard = RootGuard::new(root);
-    for (dir, _) in backup_bases(root, backups) {
+    // 前の置き場所の退避を消すときだけ、根の ID で見分ける。
+    let owner = bases
+        .list
+        .iter()
+        .any(|(_, _, previous)| *previous)
+        .then(|| BackupOwner::of(root, None));
+    for (dir, kind, previous) in bases.list {
         let Ok(rd) = std::fs::read_dir(dir) else {
             continue;
         };
         for e in rd.filter_map(Result::ok) {
             let path = e.path();
             match guard.classify(&path) {
-                Candidate::Backup => match std::fs::remove_dir_all(&path) {
-                    Ok(()) => out.removed += 1,
-                    Err(e) => out.failed.push(format!("{}: {e}", path.display())),
-                },
+                Candidate::Backup => {
+                    if previous
+                        && let Some(owner) = &owner
+                        && owner.judge(&backup_info(&path, kind)) != BackupOf::ThisRoot
+                    {
+                        out.failed.push(format!(
+                            "{}: a backup of another data root (or of an unknown one) in a previous backup folder, not deleted",
+                            path.display()
+                        ));
+                        continue;
+                    }
+                    match std::fs::remove_dir_all(&path) {
+                        Ok(()) => out.removed += 1,
+                        Err(e) => out.failed.push(format!("{}: {e}", path.display())),
+                    }
+                }
                 Candidate::Refused(why) => out.failed.push(why),
                 Candidate::Other => {}
             }
         }
     }
     out
+}
+
+/// 退避のフォルダ `path` の [`BackupInfo`] (DB の写しの `meta` を読むだけで開いて読む)。
+fn backup_info(path: &Path, kind: BackupKind) -> BackupInfo {
+    let file = path.join(DB_FILE);
+    let mut m = backup_meta_of(&file);
+    BackupInfo {
+        dir: path.to_path_buf(),
+        kind,
+        modified: std::fs::metadata(&file)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH),
+        journal_seq: m
+            .get(crate::meta::JOURNAL_LAST_SEQ)
+            .and_then(|s| s.parse().ok()),
+        data_root_id: m.remove(crate::meta::DATA_ROOT_ID),
+        import_source: m.remove(crate::meta::IMPORT_SOURCE),
+    }
 }
 
 /// 置き換える DB から、戻した DB へ引き継ぐもの (03 §10)。
@@ -610,6 +840,15 @@ fn write_carried(file: &Path, carried: &Carried) -> Result<(), StoreError> {
         m.insert(
             crate::meta::FORGET_RECHECK.as_bytes(),
             crate::meta::FORGET_RECHECK_SET.as_bytes(),
+        )
+        .map_err(crate::store::db)?;
+        // 戻した DB の索引の変わった分は、今の索引と系が違う (v0.6、03 §3.1.1 の `index.changed`)。v0.5 の形式の退避に
+        // 書いても、移行で「全部」にするので変わらない。
+        m.insert(
+            crate::meta::INDEX_CHANGED.as_bytes(),
+            crate::meta_values::IndexChanged::rebuilt()
+                .to_value()
+                .as_bytes(),
         )
         .map_err(crate::store::db)?;
         // 戻した DB は、ジャーナルの末尾の組をコミットしたか分からない (切り詰めずに読める行を当てる、03 §6)。
@@ -714,16 +953,19 @@ pub(crate) fn mentions(key: &[u8], ids: &BTreeSet<[u8; 16]>) -> bool {
 /// # Errors
 /// 写し直せなかった退避があるとき。
 pub fn purge_backups(root: &Path, backups: Option<&Path>, ids: &[Id]) -> Result<usize, StoreError> {
-    purge_backups_until(root, backups, ids, &|| false)
+    purge_backups_until(root, backups, &recorded_backup_dirs(root), ids, &|| false)
 }
 
-/// [`purge_backups`] を、`stop` が真を返したら次の退避に移る前に止めて行う (止めたら失敗を返す)。
+/// [`purge_backups`] を、`stop` が真を返したら次の退避に移る前に止めて行う (止めたら失敗を返す)。前の置き場所の一覧
+/// `recorded` (`backups.dirs`) の退避も写し直す。調べられない前の置き場所があれば、ほかを写し直してから失敗を返す
+/// (呼び手は job を残して再試行する、03 §7.1 の「前の置き場所」)。
 ///
 /// # Errors
-/// 写し直せなかった退避があるとき、または止めたとき。
+/// 写し直せなかった退避か調べられない置き場所があるとき、または止めたとき。
 pub fn purge_backups_until(
     root: &Path,
     backups: Option<&Path>,
+    recorded: &[PathBuf],
     ids: &[Id],
     stop: &dyn Fn() -> bool,
 ) -> Result<usize, StoreError> {
@@ -732,8 +974,8 @@ pub fn purge_backups_until(
     }
     let set: BTreeSet<[u8; 16]> = ids.iter().map(|i| *i.as_bytes()).collect();
     let mut n = 0;
-    let mut failed = Vec::new();
-    for b in list_backups(root, backups) {
+    let mut failed = unreachable_backup_places(root, backups, recorded);
+    for b in list_backups_in(root, backups, recorded) {
         if stop() {
             return Err(StoreError::Io(
                 "the purge was stopped before it finished".into(),

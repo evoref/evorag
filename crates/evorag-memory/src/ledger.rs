@@ -31,6 +31,11 @@ pub(crate) const PROPOSAL_V: u32 = 1;
 pub const LEDGER_SCHEMA: u32 = 1;
 /// 呼び出しの種類: 区切りの呼び出し (B2)。v0.6 の `topic_title`・v0.7 の `insight` を足す。
 pub const CALL_SEGMENT: &str = "segment";
+/// 呼び出しの種類: 話題の見出し (v0.6、04 §5.7 の「見出しの台帳」)。区切りへの関係と `segment` の副索引を持たず、
+/// 話題の群の ID の副索引 (`topic`) を持つ。
+pub const CALL_TOPIC_TITLE: &str = "topic_title";
+/// 見出しの台帳の行の描き方の版 (`inputs` の `render`、04 §5.7)。
+pub const TITLE_RENDER_V1: u32 = 1;
 /// 関係: 台帳 → 区切り。
 pub const REL_LEDGER_SEGMENT: &str = "ledger_segment";
 /// 関係: 台帳 → `sentences` と `inputs` の `refs` のターン。
@@ -39,11 +44,17 @@ pub const REL_LEDGER_TURN: &str = "ledger_turn";
 pub const LOOKUP_LEDGER_SEGMENT: &str = "segment";
 /// 副索引: 選択 (値は `model_key` ‖ U+0000 ‖ `variant`)。
 pub const LOOKUP_LEDGER_SELECTION: &str = "mv";
+/// 副索引: 見出しの台帳の話題の群 (値は群の ID、v0.6)。群は派生で消えうるので、関係にしない (03 §3.3)。
+pub const LOOKUP_LEDGER_TOPIC: &str = "topic";
 
 /// [`derive_ledger`] が作りうる関係の名前。
 pub(crate) const LEDGER_RELS: &[&str] = &[REL_LEDGER_SEGMENT, REL_LEDGER_TURN];
 /// [`derive_ledger`] が作りうる副索引の項目。
-pub(crate) const LEDGER_LOOKUPS: &[&str] = &[LOOKUP_LEDGER_SEGMENT, LOOKUP_LEDGER_SELECTION];
+pub(crate) const LEDGER_LOOKUPS: &[&str] = &[
+    LOOKUP_LEDGER_SEGMENT,
+    LOOKUP_LEDGER_SELECTION,
+    LOOKUP_LEDGER_TOPIC,
+];
 
 /// 副索引 `mv` の値 (`model_key` ‖ U+0000 ‖ `variant`)。
 #[must_use]
@@ -869,9 +880,29 @@ struct InputsField {
     inputs: RefsOnly,
 }
 
+#[derive(Deserialize)]
+struct TopicCallFields {
+    call: String,
+    #[serde(default)]
+    topic: Option<Id>,
+}
+
 /// `proposal` の関係と副索引 (repair で本体から作り直すときにも使う)。
 pub(crate) fn derive_ledger(e: &Envelope) -> Vec<WriteOp> {
     let mut ops = Vec::new();
+    if let Ok(TopicCallFields {
+        call,
+        topic: Some(t),
+    }) = e.body_as::<TopicCallFields>()
+        && call == CALL_TOPIC_TITLE
+    {
+        ops.push(lookup(
+            KIND_PROPOSAL,
+            LOOKUP_LEDGER_TOPIC,
+            OwnedPart::Id(t),
+            e.id,
+        ));
+    }
     if let Ok(SegmentField { segment: Some(s) }) = e.body_as::<SegmentField>() {
         ops.push(link(e.id, REL_LEDGER_SEGMENT, s));
         ops.push(lookup(
@@ -898,6 +929,143 @@ pub(crate) fn derive_ledger(e: &Envelope) -> Vec<WriteOp> {
     }
     ops.extend(turns.into_iter().map(|t| link(e.id, REL_LEDGER_TURN, t)));
     ops
+}
+
+/// 見出しの台帳の、送った行 1 つ (`inputs` の `lines`、04 §5.7)。行の文字列は持たない。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TitleLine {
+    /// 単位の ID。
+    pub unit: Id,
+    /// その値の値の鍵と照合の鍵 (16 進)。
+    #[serde(default)]
+    pub vks: Vec<String>,
+}
+
+/// 見出しの台帳の入力 (`inputs`、04 §5.7)。
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct TitleInputs {
+    pub lines: Vec<TitleLine>,
+    /// 行の描き方の版 ([`TITLE_RENDER_V1`])。
+    pub render: u32,
+    /// 入力を読んだときに見えていた最新の忘れるの指示の ID (無ければ null)。
+    pub forgets_seen: Option<Id>,
+    /// 送ったメッセージのバイト列の SHA-256 の 16 進。
+    pub input_hash: Option<String>,
+    /// 知らない項目。
+    #[serde(flatten)]
+    pub extra: UnknownFields,
+}
+
+serialize_with_extra!(TitleInputs {
+    lines,
+    render,
+    forgets_seen,
+    input_hash,
+});
+
+/// 見出しの台帳の出力 (`output`、04 §5.7)。関門に通らなかった見出しは `title` を持たず、理由を `invalid` に書く。
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct TitleOutput {
+    /// 見出し (30 文字まで)。
+    pub title: Option<String>,
+    /// 選んだ単位の ID (番号から写す)。
+    pub picks: Vec<Id>,
+    /// 型や関門に合わなかった節の名前 → 理由の符号 (区切りの台帳の `output.invalid` と同じ形。符号は 04 §5.7 の
+    /// 一覧。呼び出しの全体の理由は `title` の節に書く)。無ければ書かない。
+    pub invalid: Option<BTreeMap<String, String>>,
+    /// 知らない項目。
+    #[serde(flatten)]
+    pub extra: UnknownFields,
+}
+
+serialize_with_extra!(TitleOutput { title, picks; invalid });
+
+impl TitleOutput {
+    /// 節 `name` の理由の符号を書く。
+    pub fn set_invalid(&mut self, name: &str, code: &str) {
+        self.invalid
+            .get_or_insert_with(BTreeMap::new)
+            .insert(name.to_owned(), code.to_owned());
+    }
+
+    /// 節 `name` の理由の符号 (無ければ `None`)。
+    #[must_use]
+    pub fn invalid_of(&self, name: &str) -> Option<&str> {
+        self.invalid.as_ref()?.get(name).map(String::as_str)
+    }
+}
+
+/// 見出しの台帳の本体 (v1、04 §5.7 の「見出しの台帳」)。`proposal` の種類に入れ、`call` は [`CALL_TOPIC_TITLE`]。
+/// 区切りの台帳と同じ意味の項目 (`schema`・`variant`・`model_key`・`build_info`・`status`・`attempts`・`tokens`・
+/// `scrubbed`・`reasoning`・`extra_hash`) を持ち、`segment`・`sentences`・`inputs` の `refs`・`corr` は持たない。
+/// 見出しを持たない台帳の理由は、区切りの台帳と同じく `output.invalid` に節ごとの符号で書く (04 §5.7)。送ったときの
+/// スロットの文脈の長さ `n_ctx` も持つ。項目は足すだけ (区切りの台帳と同じ、03 §3.3 の「台帳の本体の互換」)。
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct TopicTitleBody {
+    pub call: String,
+    /// 話題の群の ID。
+    pub topic: Option<Id>,
+    pub schema: u32,
+    pub variant: String,
+    pub model_key: String,
+    pub build_info: Option<String>,
+    pub inputs: TitleInputs,
+    pub output: TitleOutput,
+    pub status: String,
+    pub attempts: u32,
+    pub tokens: LedgerTokens,
+    pub scrubbed: u32,
+    pub reasoning: Option<LedgerReasoning>,
+    pub extra_hash: Option<String>,
+    /// 送ったときのスロットの文脈の長さ (`request_rejected` の台帳を呼び直すかに使う、04 §5.2.1)。無ければ書かない。
+    pub n_ctx: Option<u32>,
+    /// 知らない項目。
+    #[serde(flatten)]
+    pub extra: UnknownFields,
+}
+
+serialize_with_extra!(TopicTitleBody {
+    call,
+    topic,
+    schema,
+    variant,
+    model_key,
+    build_info,
+    inputs,
+    output,
+    status,
+    attempts,
+    tokens,
+    scrubbed;
+    reasoning,
+    extra_hash,
+    n_ctx,
+});
+
+impl TopicTitleBody {
+    /// 群 `topic` の見出しの台帳の、どの項目も空のもの。
+    #[must_use]
+    pub fn new(topic: Id) -> Self {
+        Self {
+            call: CALL_TOPIC_TITLE.to_owned(),
+            topic: Some(topic),
+            schema: LEDGER_SCHEMA,
+            inputs: TitleInputs {
+                render: TITLE_RENDER_V1,
+                ..TitleInputs::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    /// 台帳の `status`。知らない値は [`LedgerStatus::Unknown`]。
+    #[must_use]
+    pub fn status(&self) -> LedgerStatus {
+        LedgerStatus::of(&self.status)
+    }
 }
 
 /// 台帳を書けない理由。
@@ -950,6 +1118,39 @@ impl Writes<'_> {
                 return Err(LedgerError::NotALedger(old.id));
             }
             // 置き換える前の台帳が残っていること (同じ依頼を送り直して、台帳が 2 つ残らないため)。
+            ops.push(expect_record(KIND_PROPOSAL, old.id));
+            ops.extend(delete_ops(old, derive_ledger));
+        }
+        let id = self.ids.next_id();
+        ops.extend(
+            Record {
+                kind: KIND_PROPOSAL,
+                v: PROPOSAL_V,
+                id,
+                now: self.clock.now(),
+                body: ledger,
+                derive: derive_ledger,
+            }
+            .new_ops()?,
+        );
+        Ok((id, WriteRequest::background_durable(ops)))
+    }
+
+    /// 見出しの台帳を書く依頼 (呼び出しごとに `Immediate`、台帳と同じ、03 §3.3・§3.4)。`replaces` は置き換える前の同じ
+    /// 群の見出しの台帳 (同じ依頼で消す)。
+    ///
+    /// # Errors
+    /// `replaces` に台帳でない記録があるとき、本体を CBOR にできないとき。
+    pub fn topic_title(
+        &self,
+        ledger: &TopicTitleBody,
+        replaces: &[Envelope],
+    ) -> Result<(Id, WriteRequest), LedgerError> {
+        let mut ops = Vec::new();
+        for old in replaces {
+            if old.kind != KIND_PROPOSAL {
+                return Err(LedgerError::NotALedger(old.id));
+            }
             ops.push(expect_record(KIND_PROPOSAL, old.id));
             ops.extend(delete_ops(old, derive_ledger));
         }

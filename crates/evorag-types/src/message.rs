@@ -894,6 +894,8 @@ message_keys! {
     DoctorBroken => "doctor.broken",
     /// 次の起動で compact する (`compact.pending`、03 §8)。
     DoctorCompactPending => "doctor.compact_pending",
+    /// ジャーナルの `data_root.id` の行の値が DB の値と違う (03 §3.1.1)。引数: `db`, `journal`。
+    DoctorDataRootIdMismatch => "doctor.data_root_id_mismatch",
     /// 忘れるの指示と合わないターンの数 (04 §7.2)。引数: `count`。
     DoctorForgetMismatched => "doctor.forget_mismatched",
     /// 当て直しの済んでいない忘れるがある (次の起動で当て直す、04 §7.2)。

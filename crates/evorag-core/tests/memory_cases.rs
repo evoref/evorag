@@ -3875,7 +3875,7 @@ impl Run {
         }
     }
 
-    /// `new_root`: `"swapped"` は、`.v05-import` が無く、元の名前の根が照合を終えた新しい根 (形式の版 `0.5` で
+    /// `new_root`: `"swapped"` は、`.v05-import` が無く、元の名前の根が照合を終えた新しい根 (形式の版 `0.5` か `0.6` で
     /// `import.report` がある)。`"swapped_or_absent"` は、それか、`.v05-import` が無く、元の名前の根が v0.4 の根のまま
     /// (作りかけが消えた)。
     async fn compare_new_root(&mut self, want: &str) {
@@ -3897,7 +3897,11 @@ impl Run {
                 )
             }
         };
-        let v05 = format.as_deref() == Some(evorag_store::FORMAT_V05);
+        // 取り込みは `0.5` の根を作り、開くと在り場所で `0.6` に移す (03 §12.1・§12.4)。
+        let v05 = matches!(
+            format.as_deref(),
+            Some(evorag_store::FORMAT_V05 | evorag_store::FORMAT_V06)
+        );
         let have = match (pending, v05, report.is_some(), format.is_some()) {
             (true, ..) => "pending",
             (false, true, true, _) => "swapped",

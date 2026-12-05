@@ -269,6 +269,7 @@ fn sample_unit() -> UnitBody {
         by: Some(t(31)),
         state_at: Some(1_764_115_200_000),
         private: true,
+        pinned: false,
         anchors: vec![Anchor {
             turn: t(2),
             rev: 0,
@@ -292,10 +293,11 @@ fn sample_segment() -> SegmentBody {
     }
 }
 
-/// verifies: AC-NFR-304-1 (単位の今の形式の見本)
+/// verifies: AC-NFR-304-1 (v0.5 の単位の見本。v0.6 で `v` 2 にしたので、v1 の見本は作り直さずに、`pinned` の無い
+/// 単位を偽として読めることを確かめる。今の形式の見本は `golden_kinds_v06.rs` の `unit/v2`)
 #[test]
 fn unit_v1() {
-    check(KIND_UNIT, "v1", t(30), &sample_unit(), false);
+    check(KIND_UNIT, "v1", t(30), &sample_unit(), true);
 }
 
 /// verifies: AC-NFR-304-1 (区切りの今の形式の見本)
@@ -533,7 +535,7 @@ fn elements_with_unknown_values_are_counted_and_the_ledger_stays_readable() {
 #[test]
 fn a_directive_with_unknown_values_is_read_and_keeps_unknown_fields() {
     let mut d = DirectiveBody::new(DirectiveOp::Private);
-    d.op = "pin".into();
+    d.op = "note_confirmed".into();
     d.origin = "learned".into();
     d.scope = Some("forever".into());
     let mut e = envelope(KIND_DIRECTIVE, t(43), &d);
@@ -616,6 +618,7 @@ fn a_unit_body_round_trips() {
         by: Some(t(31)),
         state_at: Some(1_764_115_200_000),
         private: false,
+        pinned: false,
         anchors: vec![Anchor {
             turn: t(2),
             rev: 0,

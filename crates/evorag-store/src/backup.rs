@@ -19,7 +19,10 @@ use crate::store::{StoreError, TABLES, db};
 
 /// 退避と書き出しに写さない種類 (03 §7.1・§11)。v0.5 の単位 (`unit`) は台帳と指示から導き直せる派生で、忘れた値の
 /// 単位を退避に残さないため。restore の後は導出の指紋が無いので、全件を導き直して作る。
-pub const UNCOPIED_KINDS: &[&str] = &["unit"];
+///
+/// v0.6 の派生の種類 (`topic`・`alias`・`case`・`learned`、03 §3.3 の「v0.6 の種類の耐久性とジャーナル」) も写さない
+/// (忘れるの写し直しでも種類の名前で除く。v0.5 の版が v0.6 の根に作った退避にはありうるため、03 §7.3)。
+pub const UNCOPIED_KINDS: &[&str] = &["unit", "topic", "alias", "case", "learned"];
 
 /// 退避と書き出しに写さない埋め込みの単位 (`embedding` の本体の `unit`、03 §7.1)。単位の鍵の埋め込みは単位を指す
 /// 派生で、単位と一緒に restore の後に作り直す。記録の関係と `blobs` (ベクトル) も写さない。
@@ -35,7 +38,14 @@ pub(crate) fn uncopied_embedding(kind: &str, k: &[u8], v: &[u8]) -> bool {
 }
 
 /// 退避に写さない `meta` のキー (03 §7.1。単位と組の導出の指紋)。
-pub const UNCOPIED_META: &[&str] = &[meta::DERIVE_FINGERPRINT];
+///
+/// v0.6 から、話題の群の指紋・別名の鍵の版・索引の変わった分も写さない (03 §7.1)。
+pub const UNCOPIED_META: &[&str] = &[
+    meta::DERIVE_FINGERPRINT,
+    meta::ORGANIZE_FINGERPRINT,
+    meta::ALIAS_STATE,
+    meta::INDEX_CHANGED,
+];
 
 /// 写さない種類の記録と、その記録の関係・副索引・`blobs`・隔離の記録を見分ける ([`UNCOPIED_KINDS`])。表は
 /// [`TABLES`] の順 (`records` が `links`・`lookup`・`blobs` より前) に写すので、`records` で見つけた ID を後の表で
@@ -338,7 +348,12 @@ pub fn pre_op(
         let _ = std::fs::remove_dir_all(&dir);
         return Err(e);
     }
-    prune(&base, PRE_OP_KEEP, &dir, root_id_of_db(src).as_deref());
+    prune(
+        std::slice::from_ref(&base),
+        PRE_OP_KEEP,
+        &dir,
+        root_id_of_db(src).as_deref(),
+    );
     Ok(dir)
 }
 
@@ -425,7 +440,15 @@ pub fn daily_due(backups: &Path, now_ms: i64, root_id: Option<&str>) -> bool {
     own_backup(&backups.join(DAILY_DIR), &day, root_id).is_none()
 }
 
-pub fn daily(src: &Database, backups: &Path, now_ms: i64) -> Result<Option<PathBuf>, StoreError> {
+///
+/// 世代の整理は、前の置き場所 `previous` (`backups.dirs` のうち今の置き場所でない、調べられるもの) の、この根の ID
+/// の退避もまたいで数える (03 §7.1 の「前の置き場所」。根の ID が分からなければ、今の置き場所だけを数える)。
+pub fn daily(
+    src: &Database,
+    backups: &Path,
+    now_ms: i64,
+    previous: &[PathBuf],
+) -> Result<Option<PathBuf>, StoreError> {
     let io = |e: std::io::Error| StoreError::Io(e.to_string());
     let id = root_id_of_db(src);
     let id = id.as_deref();
@@ -441,7 +464,14 @@ pub fn daily(src: &Database, backups: &Path, now_ms: i64) -> Result<Option<PathB
         return Err(e);
     }
     fsutil::sync_dir(&daily_base).map_err(io)?;
-    prune(&daily_base, DAILY_KEEP, &dir, id);
+    let across = |sub: &str, current: &Path| -> Vec<PathBuf> {
+        let mut bases = vec![current.to_path_buf()];
+        if id.is_some() {
+            bases.extend(previous.iter().map(|p| p.join(sub)));
+        }
+        bases
+    };
+    prune(&across(DAILY_DIR, &daily_base), DAILY_KEEP, &dir, id);
 
     // 週は月曜から (1970-01-01 は木曜)。名前は週の番号と、その週の最初の退避の日付。
     let week = (now_ms.div_euclid(86_400_000) + 3).div_euclid(7);
@@ -468,26 +498,25 @@ pub fn daily(src: &Database, backups: &Path, now_ms: i64) -> Result<Option<PathB
             let _ = std::fs::remove_dir_all(&wdir);
             return Err(io(e));
         }
-        prune(&weekly_base, WEEKLY_KEEP, &wdir, id);
+        prune(&across(WEEKLY_DIR, &weekly_base), WEEKLY_KEEP, &wdir, id);
     }
     Ok(Some(dir))
 }
 
-/// `base` の下の、根 `owner` の退避 (DB の写しを持つフォルダ) を、名前の新しい順に `keep` 個だけ残す。
-/// 今作った `keep_always` は、時計が戻されて名前が古く並んでも消さない。消せないものは残す
-/// (次の機会に消す)。DB の写しを持たないフォルダと、ほかの根の退避・ID の分からない退避は、世代に数えず、消さない
-/// (03 §7.1 の「退避と根の ID」)。`owner` が `None` なら、根を見分けずにすべてを数える。
-fn prune(base: &Path, keep: usize, keep_always: &Path, owner: Option<&str>) {
-    let Ok(entries) = std::fs::read_dir(base) else {
-        return;
-    };
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
+/// `bases` の下の、根 `owner` の退避 (DB の写しを持つフォルダ) を、名前の新しい順に `keep` 個だけ残す (置き場所を
+/// またいで数える。名前は日付から作るので、置き場所が違っても名前で並べる)。今作った `keep_always` は、時計が戻されて
+/// 名前が古く並んでも消さない。消せないものは残す (次の機会に消す)。DB の写しを持たないフォルダと、ほかの根の
+/// 退避・ID の分からない退避は、世代に数えず、消さない (03 §7.1 の「退避と根の ID」)。`owner` が `None` なら、根を
+/// 見分けずにすべてを数える (呼び手は今の置き場所だけを渡す)。
+fn prune(bases: &[PathBuf], keep: usize, keep_always: &Path, owner: Option<&str>) {
+    let mut dirs: Vec<PathBuf> = bases
+        .iter()
+        .filter_map(|b| std::fs::read_dir(b).ok())
+        .flat_map(|entries| entries.filter_map(Result::ok).map(|e| e.path()))
         .filter(|p| p.is_dir() && p.join(crate::store::DB_FILE).is_file() && p != keep_always)
         .filter(|p| owned_by(p, owner))
         .collect();
-    dirs.sort();
+    dirs.sort_by(|a, b| a.file_name().cmp(&b.file_name()).then(a.cmp(b)));
     let excess = dirs.len().saturating_sub(keep.saturating_sub(1));
     for d in dirs.into_iter().take(excess) {
         let _ = std::fs::remove_dir_all(d);
@@ -516,7 +545,7 @@ mod tests {
         // 写しを持たないフォルダは数えない。
         std::fs::create_dir(dir.path().join("z-empty")).unwrap();
         // 今作った退避 (時計が戻って名前が最も古い) は残す。
-        prune(dir.path(), 3, &dir.path().join("a"), None);
+        prune(&[dir.path().to_path_buf()], 3, &dir.path().join("a"), None);
         let mut left: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
