@@ -35,6 +35,7 @@ pub mod segment_keys;
 mod segment_plan;
 mod segment_restore;
 mod sentences;
+pub mod title_call;
 mod topic;
 mod unit;
 pub mod unit_index;
@@ -143,8 +144,10 @@ pub use segment_plan::{
 pub use segment_restore::{RestoreError, restore_segment};
 pub use sentences::{SPLITTER_V1, split_v1};
 pub use topic::{
-    KIND_TOPIC, LOOKUP_TOPIC_SEG, LOOKUP_TOPIC_UNIT, TOPIC_V, TOPIC_VERSION, TopicBody,
-    topic_delete_ops, topic_id, topic_ops,
+    KIND_TOPIC, LOOKUP_TOPIC_SEG, LOOKUP_TOPIC_UNIT, TOPIC_CORE_MAX, TOPIC_MAX_POINTS,
+    TOPIC_NEIGHBORS, TOPIC_THRESHOLD_DEFAULT, TOPIC_V, TOPIC_VERSION, TopicBody, TopicPoint,
+    TopicUnitInfo, build_topics, order_date, point_vector, rounded_cos, title_ledger_deletes_for,
+    topic_delete_ops, topic_deletes_for, topic_deletes_for_titles, topic_id, topic_ops,
 };
 pub use unit::{
     Anchor, AnchorKind, KIND_UNIT, LOOKUP_UNIT_DATE, LOOKUP_UNIT_EA, LOOKUP_UNIT_SRC,

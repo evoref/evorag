@@ -5,7 +5,8 @@
 //!
 //! - private の単位は集めない (副索引の `date` に持たない。集めた後にも読み直しと今の指示の当て方で除く)。除いた
 //!   単位は、件数にも観測値にも残さない (§3.6 の `enumerate`)。
-//! - 決定論のつながりと話題の群 (2. の 4・5) は M6.5 で足す。
+//! - 決定論のつながりと話題の群 (2. の 4・5、M6.5) は、1. の上位 10 件から求め (`organize.rs`)、整理を切っている
+//!   (`memory.organize = false`) ときは足さない。往復の候補とリランクの往復の枠には足さない。
 
 use std::collections::{HashMap, HashSet};
 
@@ -24,9 +25,11 @@ use crate::recall::UnitGate;
 /// 集める単位の上限 (05 §3.9 の 2)。
 pub(crate) const POOL_MAX: usize = 200;
 /// 列挙の作りの版 (観測値の `versions` の `enumerate`、05 §3.9 の 13)。集め方・前順位・詰め方・表示を変えたら上げる。
-pub(crate) const ENUMERATE_VERSION: u32 = 1;
+pub(crate) const ENUMERATE_VERSION: u32 = 2;
 /// `self` だけが決まったときに、1. の単位から属性を取る数 (05 §3.9 の 2 の 3)。
 const SELF_ASPECTS_FROM: usize = 10;
+/// 決定論のつながりと話題の群を求める、1. の上位の件数 (05 §3.9 の 2 の 4・5)。
+const ORGANIZE_SEEDS: usize = 10;
 
 /// 集めた単位の由来 (観測値の `from`)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +37,8 @@ pub(crate) enum Source {
     Index,
     Date,
     Entity,
+    Link,
+    Topic,
 }
 
 /// 集めた単位 1 つ。
@@ -61,6 +66,8 @@ impl Pool {
                 Source::Index => f.index += 1,
                 Source::Date => f.date += 1,
                 Source::Entity => f.entity += 1,
+                Source::Link => f.link += 1,
+                Source::Topic => f.topic += 1,
             }
         }
         f
@@ -74,6 +81,8 @@ pub(crate) struct Ask<'a> {
     pub(crate) entity: Option<&'a QueryEntity>,
     /// 候補の段階で単位の索引に当たった単位 (単位の索引の 2 つの並びの RRF の順)。
     pub(crate) index_hits: &'a [Id],
+    /// 決定論のつながりと話題の群を足すか (`memory.organize`)。
+    pub(crate) organize: bool,
 }
 
 /// 日付の文字列の期間の始まりと終わり (`YYYY` はその年、`YYYY-MM` はその月)。文字列の順で比べられる形。
@@ -202,6 +211,24 @@ pub(crate) fn collect(rtx: &ReadTxn<'_>, gate: &UnitGate, ask: &Ask<'_>) -> Pool
             .collect();
         for id in by_entity(rtx, e, &index_units) {
             if !add(&mut pool, id, Source::Entity) {
+                return pool;
+            }
+        }
+    }
+    if ask.organize {
+        let seeds: Vec<Id> = ask
+            .index_hits
+            .iter()
+            .take(ORGANIZE_SEEDS)
+            .copied()
+            .collect();
+        for id in crate::organize::links(rtx, &seeds) {
+            if !add(&mut pool, id, Source::Link) {
+                return pool;
+            }
+        }
+        for id in crate::organize::topic_units(rtx, &seeds) {
+            if !add(&mut pool, id, Source::Topic) {
                 return pool;
             }
         }

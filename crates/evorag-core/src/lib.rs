@@ -34,6 +34,7 @@ pub use ledgers::{HaltReason, LedgerStats};
 mod masking;
 mod memory_role;
 pub use memory_role::{MemoryCall, MemoryConfig, MemoryRoute, VerifyError};
+mod organize;
 mod orphans;
 mod points;
 #[doc(hidden)]
@@ -359,6 +360,12 @@ struct Inner {
     /// 単位の索引 (v0.6 の根だけ。開けなければ `None`、05 §2.5)。
     unit_index: Option<Arc<evorag_index::unit::UnitIndex>>,
     unit_index_state: Mutex<ledgers::unit_index::State>,
+    /// 話題の群の手順の状態 (04 §5.7、v0.6)。
+    organize: Mutex<organize::State>,
+    /// 見出しの手順の状態 (04 §5.7、v0.6)。
+    titles: Mutex<ledgers::titles::State>,
+    /// 見出しの鍵の手順の状態 (04 §5.7、v0.6)。
+    title_keys: Mutex<ledgers::title_keys::State>,
     memory_enabled: bool,
     /// 値の鍵と再び覚えない印の鍵 (03 §3.1.1)。使えなければ事実の機能を止める。
     facts_key: forget_key::FactsKey,
@@ -793,6 +800,9 @@ impl Core {
             index,
             unit_index,
             unit_index_state: Mutex::new(ledgers::unit_index::State::default()),
+            organize: Mutex::new(organize::State::default()),
+            titles: Mutex::new(ledgers::titles::State::default()),
+            title_keys: Mutex::new(ledgers::title_keys::State::default()),
             memory_enabled: cfg.memory_enabled,
             facts_key,
             clock: cfg.clock,
@@ -1322,6 +1332,25 @@ impl Core {
             g.vector_units().into_iter().collect(),
             g.embed_key().map(str::to_owned),
         ))
+    }
+
+    /// 試験のため: 語彙の索引に入れた見出しの鍵 (群の ID と見出し。このプロセスで入れていなければ見出しは空、
+    /// 04 §5.7)。
+    #[doc(hidden)]
+    pub fn indexed_title_keys(&self) -> Vec<(Id, String)> {
+        let in_lex = self
+            .inner
+            .index
+            .as_deref()
+            .map(|ix| ix.snapshot().ids_where(recall::is_title_key))
+            .unwrap_or_default();
+        let known = ledgers::title_keys::indexed(&self.inner);
+        let mut out: Vec<(Id, String)> = in_lex
+            .into_iter()
+            .map(|id| (id, known.get(&id).cloned().unwrap_or_default()))
+            .collect();
+        out.sort();
+        out
     }
 
     /// 試験のため: 語彙の索引に入れた単位の鍵の単位の ID (ID の順、04 §5.5)。
@@ -2139,6 +2168,7 @@ impl Inner {
             top,
             cache: self.rerank_cache.clone(),
             enumeration: self.enumeration(probe.as_ref()),
+            organize: organize::enabled(self),
         })
     }
 
@@ -2672,6 +2702,11 @@ async fn handle_command(inner: &Arc<Inner>, cmd: Command) {
             unit_ops::show(inner, unit_ops::Query::History(group))
         }
         Command::ShowForgottenUnits => unit_ops::show(inner, unit_ops::Query::Forgotten),
+        // 記憶の整理の表示 (07 §3 の `/memory topic`・`/memory timeline`、v0.6)。
+        Command::ShowTopic { topic } => unit_ops::show(inner, unit_ops::Query::Topic(topic)),
+        Command::ShowTimeline { scope } => {
+            unit_ops::show(inner, unit_ops::Query::Timeline(scope));
+        }
         // 単位への操作 (04 §7、M5.4)。中身はこの後の段で入れる。それまでは開発中の版として断る (v0.5 の根の
         // 事実への操作と同じ文言)。
         Command::SetUnitPrivate { target, scope } => {
@@ -3495,9 +3530,9 @@ async fn sync_chunks(inner: &Arc<Inner>, rebuild: bool) -> Vec<Id> {
         } else {
             // 区切りの鍵と単位の鍵の項目は、それぞれの入れ替えが指紋で合わせる (ここで除くと、起動のたびにすべての
             // 鍵を入れ替えることになる、04 §5.5)。
-            let have = ix
-                .snapshot()
-                .ids_where(|d| !recall::is_segment_key(d) && !recall::is_unit_key(d));
+            let have = ix.snapshot().ids_where(|d| {
+                !recall::is_segment_key(d) && !recall::is_unit_key(d) && !recall::is_title_key(d)
+            });
             let want: std::collections::HashSet<Id> = docs.iter().map(|d| d.id).collect();
             let extra: std::collections::HashSet<Id> = have.difference(&want).copied().collect();
             if !extra.is_empty() {

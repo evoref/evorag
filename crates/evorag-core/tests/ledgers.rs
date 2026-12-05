@@ -1962,6 +1962,7 @@ async fn the_foreground_sleep_runs_without_idle_time_and_ends_when_nothing_is_le
             enabled: false,
             idle: Duration::from_secs(3_600),
             on_battery: evorag_core::OnBattery::Stop,
+            ..evorag_core::SleepConfig::default()
         },
     );
     cfg.probe.power = || evorag_core::power::Power::Battery;
@@ -2395,6 +2396,7 @@ async fn the_foreground_sleep_runs_the_redo_job_until_nothing_is_left() {
                 enabled: false,
                 idle: Duration::from_secs(3_600),
                 on_battery: evorag_core::OnBattery::Normal,
+                ..evorag_core::SleepConfig::default()
             },
         ),
         Arc::new(llm.clone()),
@@ -2690,6 +2692,7 @@ async fn the_foreground_sleep_waits_for_a_busy_reply_slot() {
             enabled: false,
             idle: Duration::from_secs(3_600),
             on_battery: evorag_core::OnBattery::Normal,
+            ..evorag_core::SleepConfig::default()
         },
     );
     let (core, mut rx, _) = Core::start(cfg, gate.clone() as Arc<dyn LlmClient>)

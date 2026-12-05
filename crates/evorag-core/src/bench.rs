@@ -286,6 +286,7 @@ impl CollectFixture {
                     date,
                     entity: entity.as_ref(),
                     index_hits: &ranked,
+                    organize: self.store.is_v06_root(),
                 };
                 crate::enumerate::collect(&rtx, &gate, &ask)
             }

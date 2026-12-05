@@ -92,25 +92,65 @@ impl Ready {
             .facts_key
             .key()
             .ok_or("the forget key is unavailable")?;
-        let made = evorag_memory::unit_forget_ops(
-            r,
-            &evorag_memory::UnitForgetWrite {
-                writes: &writes,
-                key,
-                forget: (self.id, &self.plan.directive),
-                ends: &self.ends,
-                turns: &self.plan.turns,
-                hidden: &self.hidden,
-                ledgers: &ledgers,
-                index_ids: &index_ids,
-                marker: evorag_memory::redaction_marker(inner.language.as_str()),
-            },
-        )
-        .map_err(|e| e.to_string())?;
+        // 話題の群: 消える単位 (忘れる単位と影響するほかの単位、導き直して無くなる単位) を持つ群を消し、整理の指紋を
+        // 消す (04 §7.2 の「v0.6 の置き場所の当て方」)。見出しの台帳は `unit_forget_ops` の掃除できない台帳の走査が
+        // 消し、その群も消す (04 §5.7 の作りの細目 (M6.5))。消す群の ID は、索引と退避の整理の job に入れるため、
+        // `unit_forget_ops` に渡す ID に先に入れる (見出しの台帳の群は、走査の結果を見て足し、もう一度組み立てる)。
+        let mut gone: std::collections::BTreeSet<Id> =
+            self.plan.forgotten.iter().copied().collect();
+        gone.extend(self.affected.iter().map(|u| u.id));
+        let kept: std::collections::HashSet<Id> = self.after.units.iter().map(|u| u.id).collect();
+        gone.extend(self.old.keys().filter(|id| !kept.contains(id)).copied());
+        let mut topic_ops =
+            evorag_memory::topic_deletes_for(r, &gone, &std::collections::BTreeSet::new())
+                .map_err(|e| e.to_string())?;
+        let topic_ids = |ops: &[evorag_store::WriteOp]| -> Vec<Id> {
+            ops.iter()
+                .filter_map(|op| match op {
+                    evorag_store::WriteOp::Delete { kind, id }
+                        if kind == evorag_memory::KIND_TOPIC =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let build = |ids: &[Id]| {
+            evorag_memory::unit_forget_ops(
+                r,
+                &evorag_memory::UnitForgetWrite {
+                    writes: &writes,
+                    key,
+                    forget: (self.id, &self.plan.directive),
+                    ends: &self.ends,
+                    turns: &self.plan.turns,
+                    hidden: &self.hidden,
+                    ledgers: &ledgers,
+                    index_ids: ids,
+                    marker: evorag_memory::redaction_marker(inner.language.as_str()),
+                },
+            )
+            .map_err(|e| e.to_string())
+        };
+        let mut ids = index_ids.clone();
+        ids.extend(topic_ids(&topic_ops));
+        let mut made = build(&ids)?;
+        let mut probe = made.ops.clone();
+        probe.extend(topic_ops.iter().cloned());
+        let titled =
+            evorag_memory::topic_deletes_for_titles(r, &probe).map_err(|e| e.to_string())?;
+        let more = topic_ids(&titled);
+        if !more.is_empty() {
+            ids.extend(more);
+            made = build(&ids)?;
+            topic_ops.extend(titled);
+        }
         let mut ops = made.ops;
         let (groups, _) = unit_diff(inner, &self.after.units, &self.old)?;
         ops.extend(groups.into_iter().flatten());
         ops.push(evorag_store::WriteOp::SetDeriveFingerprint(None));
+        ops.extend(topic_ops);
         Ok((ops, made.index_ids))
     }
 }

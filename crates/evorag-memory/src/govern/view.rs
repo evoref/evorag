@@ -78,7 +78,9 @@ pub fn find_unit<'a>(units: &'a [DerivedUnit], r: &UnitRef) -> Option<&'a Derive
     units.iter().find(|u| unit_ref(u) == *r)
 }
 
-fn date(b: &crate::unit::UnitBody) -> Option<UnitDate> {
+/// 単位の日付の表示の形 (`/memory` の行と時系列の行、07 §3)。
+#[must_use]
+pub fn unit_date(b: &crate::unit::UnitBody) -> Option<UnitDate> {
     b.when.as_ref().map(|w| UnitDate {
         from: w.from.clone(),
         to: w.to.clone(),
@@ -255,7 +257,7 @@ fn value_row(directives: &DirectiveSet, key: &ForgetKey, u: &DerivedUnit) -> Uni
     UnitRow::Value {
         key: unit_ref(u),
         value: u.body.value.clone(),
-        when: date(&u.body),
+        when: unit_date(&u.body),
         private: private_info(directives, key, u),
     }
 }

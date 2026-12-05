@@ -996,6 +996,7 @@ fn v05_fact_lines_take_dictionary_world_units_in_the_v04_form() {
         pending_segments: 0,
         old_root: OldRootState::NotImported,
         unmatched_imported_privates: 0,
+        outline: None,
     };
     let lines = eval::fact_lines(&list);
     assert_eq!(

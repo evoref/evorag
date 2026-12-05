@@ -4,10 +4,11 @@
 
 use evorag_types::api::{
     BackgroundState, Command, Event, ForgetState, ForgottenAspect, ForgottenUnit, MemoryFallback,
-    MemoryState, ModelRoleInfo, OldRootState, PrivateCause, PrivateScope, RecallState, Role,
-    RoleStatus, SessionView, StyleItem, TurnStatus, TurnView, UnitAspect, UnitDate, UnitDateBasis,
-    UnitGroup, UnitGroupKey, UnitHistory, UnitLayer, UnitList, UnitOp, UnitRef, UnitRow,
-    UnitRowRef, UnitStatus, UnitSubject, UnitTenseKind, UnitsNote,
+    MemoryOutline, MemoryState, ModelRoleInfo, OldRootState, OutlineTopics, PrivateCause,
+    PrivateScope, RecallState, Role, RoleStatus, SessionView, StyleItem, Timeline, TimelineScope,
+    TopicEntry, TopicView, TurnStatus, TurnView, UnitAspect, UnitDate, UnitDateBasis, UnitGroup,
+    UnitGroupKey, UnitHistory, UnitLayer, UnitLine, UnitList, UnitOp, UnitRef, UnitRow, UnitRowRef,
+    UnitStatus, UnitSubject, UnitTenseKind, UnitsNote,
 };
 use evorag_types::{Id, MessageKey};
 
@@ -15,7 +16,7 @@ use crate::catalog::Catalog;
 use crate::forget::ForgetConfirm;
 use crate::input::InputBox;
 use crate::old_root::OldRootAsk;
-use crate::slash::{self, Slash};
+use crate::slash::{self, Slash, TimelineArg};
 
 /// キーの種類 (crossterm に依存しない形)。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,10 +192,51 @@ pub struct UnitRefs {
     pub history: Option<UnitHistory>,
     /// 最後に表示した忘れた単位の一覧 (`X` の番号)。
     pub forgotten: Option<Vec<ForgottenUnit>>,
+    /// 最後に表示した目次 (`T` の番号、07 §3 の「目次」)。v0.6 より前の根の一覧なら `None`。
+    pub topics: Option<OutlineTopics>,
+    /// 照会中の時系列の見出し (`/memory timeline` を打ったときの絞りから作る)。
+    timeline_title: Option<String>,
     /// `/memory` で、単位の一覧と一緒に窓に出す想起の答え (単位の一覧が届くまで待たせる)。
     memory: Option<String>,
     /// `/memory` の単位の一覧を待っている。
     awaiting: bool,
+    /// `/memory` の窓の目次を ↑↓ で選ぶ位置 (07 §3 の「話題の群を開く」)。窓を開いている間だけ。
+    toc: Option<TocCursor>,
+}
+
+/// `/memory` の窓の目次の選び方。
+#[derive(Debug, Clone, Default)]
+struct TocCursor {
+    /// 印を付けていない窓の本文。
+    body: String,
+    /// 目次の行 (`T1` から) の、本文の行の位置。
+    lines: Vec<usize>,
+    /// 選んでいる行 (`T` の番号 − 1)。まだ選んでいなければ `None`。
+    selected: Option<usize>,
+}
+
+impl TocCursor {
+    /// 選んでいる行に印を付けた本文。
+    fn render(&self) -> String {
+        let Some(at) = self.selected.and_then(|i| self.lines.get(i)) else {
+            return self.body.clone();
+        };
+        self.body
+            .lines()
+            .enumerate()
+            .map(|(i, l)| {
+                if i == *at {
+                    format!("▶ {}", l.trim_start())
+                } else {
+                    l.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            )
+    }
 }
 
 /// 一覧の行を番号の順に並べる (`F1` から)。
@@ -503,10 +545,261 @@ impl App {
         marks
     }
 
-    /// 単位の一覧を文にする (07 §3)。`previous` は前に表示した一覧 (変わった行に印を付ける)。
+    /// 群の期間 (最初と最後の日付。無ければ「日付なし」)。
+    fn period_text(&self, from: Option<&String>, to: Option<&String>) -> String {
+        let c = &self.catalog;
+        match (from, to) {
+            (Some(f), Some(t)) if f != t => {
+                c.with(MessageKey::UiUnitsDateRange, &[("from", f), ("to", t)])
+            }
+            (Some(d), _) | (None, Some(d)) => d.clone(),
+            (None, None) => c.key(MessageKey::UiUnitsDateNone),
+        }
+    }
+
+    /// 話題の群の見出し (無ければ「(見出しなし)」と、群の核の単位の entity・属性)。
+    fn topic_title(&self, t: &TopicEntry) -> String {
+        let c = &self.catalog;
+        match (&t.title, &t.core) {
+            (Some(title), _) => title.clone(),
+            (None, Some((subject, aspect))) => {
+                let core = c.fact_label(&self.subject_label(subject), &self.aspect_label(aspect));
+                c.with(MessageKey::UiOutlineUntitledCore, &[("core", &core)])
+            }
+            (None, None) => c.key(MessageKey::UiOutlineUntitled),
+        }
+    }
+
+    /// 予定・最近の話題・目次 (07 §3 の「目次と予定と最近の話題」)。予定の `F` の番号は、同じ単位の一覧の行の
+    /// 番号 (一覧に無い単位は出さない)。
+    fn outline_lines(&self, list: &UnitList, o: &MemoryOutline) -> Vec<String> {
+        let c = &self.catalog;
+        let rows = unit_rows(list);
+        let mut lines = vec![c.key(MessageKey::UiOutlineSchedule)];
+        let mut shown = 0;
+        for key in &o.schedule {
+            let found = rows
+                .iter()
+                .enumerate()
+                .find(|(_, (_, r))| matches!(r, UnitRow::Value { key: k, .. } if k == key));
+            let Some((i, (g, r))) = found else {
+                continue;
+            };
+            let UnitRow::Value { value, when, .. } = r else {
+                continue;
+            };
+            shown += 1;
+            lines.push(c.with(
+                MessageKey::UiTimelineRow,
+                &[
+                    ("n", &format!("F{} ", i + 1)),
+                    ("when", &self.date_text(when.as_ref())),
+                    ("subject", &self.subject_label(&g.entity)),
+                    ("attr", &self.aspect_label(&g.aspect)),
+                    ("value", value),
+                    ("marks", &self.value_marks(g, r, false)),
+                    ("sessions", ""),
+                ],
+            ));
+        }
+        if shown == 0 && o.schedule_more == 0 {
+            lines.push(c.key(MessageKey::UiOutlineScheduleEmpty));
+        }
+        if o.schedule_more > 0 {
+            lines.push(c.with(
+                MessageKey::UiOutlineScheduleMore,
+                &[("n", &o.schedule_more.to_string())],
+            ));
+        }
+        lines.push(String::new());
+        match &o.topics {
+            OutlineTopics::Off => lines.push(c.key(MessageKey::UiOutlineOff)),
+            OutlineTopics::Listed { topics, recent } => {
+                let recent: Vec<(usize, &TopicEntry)> = recent
+                    .iter()
+                    .filter_map(|&i| topics.get(i).map(|t| (i, t)))
+                    .collect();
+                if !recent.is_empty() {
+                    lines.push(c.key(MessageKey::UiOutlineRecent));
+                    for (i, t) in recent {
+                        lines.push(c.with(
+                            MessageKey::UiOutlineRecentRow,
+                            &[
+                                ("n", &(i + 1).to_string()),
+                                ("title", &self.topic_title(t)),
+                                ("period", &self.period_text(t.from.as_ref(), t.to.as_ref())),
+                            ],
+                        ));
+                    }
+                    lines.push(String::new());
+                }
+                lines.push(c.key(MessageKey::UiOutlineToc));
+                if topics.is_empty() {
+                    lines.push(c.key(MessageKey::UiOutlineTocEmpty));
+                }
+                for (i, t) in topics.iter().enumerate() {
+                    lines.push(c.with(
+                        MessageKey::UiOutlineTocRow,
+                        &[
+                            ("n", &(i + 1).to_string()),
+                            ("title", &self.topic_title(t)),
+                            ("period", &self.period_text(t.from.as_ref(), t.to.as_ref())),
+                            ("units", &t.units.to_string()),
+                            ("sessions", &t.sessions.to_string()),
+                        ],
+                    ));
+                }
+            }
+        }
+        lines
+    }
+
+    /// 最後に表示した単位の一覧で、その単位の行の番号 (`F` の番号)。一覧に行が無ければ `None`。
+    fn list_number(&self, key: &UnitRef) -> Option<usize> {
+        let list = self.units.list.as_ref()?;
+        unit_rows(list)
+            .iter()
+            .position(|(_, r)| matches!(r, UnitRow::Value { key: k, .. } if k == key))
+            .map(|i| i + 1)
+    }
+
+    /// 時系列と話題の群の窓の行の印 (矛盾・今の値ではない (終わった日時)・予定・private・固定)。
+    fn line_marks(&self, l: &UnitLine) -> String {
+        let c = &self.catalog;
+        let mut marks = String::new();
+        match l.key.state {
+            Some(UnitStatus::Contested) => {
+                marks.push_str(&c.key(MessageKey::UiFactsMarkContested));
+            }
+            Some(UnitStatus::Superseded) => marks.push_str(&match l.ended_at {
+                Some(at) => c.with(
+                    MessageKey::UiTimelineMarkEnded,
+                    &[("at", &evorag_core::localtime::datetime(at.as_millis()))],
+                ),
+                None => c.key(MessageKey::UiUnitsMarkSuperseded),
+            }),
+            Some(UnitStatus::Live) | None => {}
+        }
+        if l.key.tense == UnitTenseKind::Planned {
+            marks.push_str(&c.key(MessageKey::UiFactsMarkPlanned));
+        }
+        if l.private {
+            marks.push_str(&c.key(MessageKey::UiFactsMarkPrivate));
+        }
+        if l.pinned {
+            marks.push_str(&c.key(MessageKey::UiUnitsMarkPinned));
+        }
+        marks
+    }
+
+    /// 時系列と話題の群の窓の 1 行。`F` の番号は最後に表示した単位の一覧の行のもの (無い行は番号を振らない)。
+    fn line_text(&self, l: &UnitLine) -> String {
+        let c = &self.catalog;
+        let n = self
+            .list_number(&l.key)
+            .map(|n| format!("F{n} "))
+            .unwrap_or_default();
+        let sessions = if l.sessions.is_empty() {
+            String::new()
+        } else {
+            c.with(
+                MessageKey::UiTimelineSessions,
+                &[("sessions", &c.join_comma(&l.sessions))],
+            )
+        };
+        c.with(
+            MessageKey::UiTimelineRow,
+            &[
+                ("n", &n),
+                ("when", &self.date_text(l.when.as_ref())),
+                ("subject", &self.subject_label(&l.key.entity)),
+                ("attr", &self.aspect_label(&l.key.aspect)),
+                ("value", &l.value),
+                ("marks", &self.line_marks(l)),
+                ("sessions", &sessions),
+            ],
+        )
+    }
+
+    /// 目次の `T` の番号 (最後に表示した目次の位置)。
+    fn topic_number(&self, id: Id) -> Option<usize> {
+        match &self.units.topics {
+            Some(OutlineTopics::Listed { topics, .. }) => {
+                topics.iter().position(|t| t.id == id).map(|i| i + 1)
+            }
+            _ => None,
+        }
+    }
+
+    /// 開いた話題の群を文にする (代表の単位を先に、残りを日付の順に)。
+    pub(crate) fn topic_text(&self, v: &TopicView) -> String {
+        let c = &self.catalog;
+        let e = &v.entry;
+        let n = self
+            .topic_number(e.id)
+            .map(|n| format!("T{n} "))
+            .unwrap_or_default();
+        let mut lines = vec![c.with(
+            MessageKey::UiTopicTitle,
+            &[
+                ("n", &n),
+                ("title", &self.topic_title(e)),
+                ("period", &self.period_text(e.from.as_ref(), e.to.as_ref())),
+                ("units", &e.units.to_string()),
+                ("sessions", &e.sessions.to_string()),
+            ],
+        )];
+        if v.picks.is_empty() && v.rest.is_empty() {
+            lines.push(c.key(MessageKey::UiTopicEmpty));
+        }
+        for (key, part) in [
+            (MessageKey::UiTopicPicks, &v.picks),
+            (MessageKey::UiTopicRest, &v.rest),
+        ] {
+            if part.is_empty() {
+                continue;
+            }
+            lines.push(c.key(key));
+            lines.extend(part.iter().map(|l| self.line_text(l)));
+        }
+        lines.push(String::new());
+        lines.push(c.key(MessageKey::UiTimelineHint));
+        lines.join("\n")
+    }
+
+    /// 時系列を文にする (日付の古い順。日付の無い単位と上限を超えた分は件数だけ)。
+    pub(crate) fn timeline_text(
+        &self,
+        title: String,
+        rows: &[UnitLine],
+        undated: usize,
+        more: usize,
+    ) -> String {
+        let c = &self.catalog;
+        let mut lines = vec![title];
+        if rows.is_empty() {
+            lines.push(c.key(MessageKey::UiTimelineEmpty));
+        }
+        lines.extend(rows.iter().map(|l| self.line_text(l)));
+        if more > 0 {
+            lines.push(c.with(MessageKey::UiTimelineMore, &[("n", &more.to_string())]));
+        }
+        if undated > 0 {
+            lines.push(c.with(
+                MessageKey::UiTimelineUndated,
+                &[("n", &undated.to_string())],
+            ));
+        }
+        lines.push(String::new());
+        lines.push(c.key(MessageKey::UiTimelineHint));
+        lines.join("\n")
+    }
+
+    /// 単位の一覧を文にする (07 §3)。`previous` は前に表示した一覧 (変わった行に印を付ける)。v0.6 の根では、頭の
+    /// 知らせ → 予定 → 最近の話題 → 目次 → 単位の一覧の順に並べる。
     pub(crate) fn units_text(&self, list: &UnitList, previous: Option<&UnitList>) -> String {
         let c = &self.catalog;
-        let mut lines = vec![c.key(MessageKey::UiFactsHeader)];
+        let mut lines = Vec::new();
         for n in &list.notes {
             lines.push(c.key(match n {
                 UnitsNote::SleepTimeOff => MessageKey::UiFactsNoteSleepOff,
@@ -530,6 +823,18 @@ impl App {
                 MessageKey::UiUnitsNoteUnmatchedPrivates,
                 &[("n", &list.unmatched_imported_privates.to_string())],
             ));
+        }
+        let header = c.key(MessageKey::UiFactsHeader);
+        match &list.outline {
+            Some(o) => {
+                if !lines.is_empty() {
+                    lines.push(String::new());
+                }
+                lines.extend(self.outline_lines(list, o));
+                lines.push(String::new());
+                lines.push(header);
+            }
+            None => lines.insert(0, header),
         }
         let rows = unit_rows(list);
         if rows.is_empty() {
@@ -690,6 +995,7 @@ impl App {
 
     /// 窓を開く。確認の画面などほかの窓を開いているときは、それを閉じない (番号の対応だけが新しくなる)。
     fn open_panel(&mut self, title: String, body: String) {
+        self.units.toc = None;
         if matches!(self.mode, Mode::Chat | Mode::Panel { .. }) {
             self.mode = Mode::Panel {
                 title,
@@ -710,9 +1016,123 @@ impl App {
         if previous.is_some() {
             self.units.previous = previous;
         }
+        self.units.topics = list.outline.as_ref().map(|o| o.topics.clone());
+        let toc_lines = self.toc_lines(&list, &body);
         self.units.list = Some(list);
         let title = self.catalog.key(MessageKey::UiFactsTitle);
-        self.open_panel(title, body);
+        self.open_panel(title, body.clone());
+        if !toc_lines.is_empty() && matches!(self.mode, Mode::Panel { .. }) {
+            self.units.toc = Some(TocCursor {
+                body,
+                lines: toc_lines,
+                selected: None,
+            });
+        }
+    }
+
+    /// 窓の本文 `body` の中の、目次の行 (`T1` から) の位置。目次が無ければ空。
+    fn toc_lines(&self, list: &UnitList, body: &str) -> Vec<usize> {
+        let Some(MemoryOutline {
+            topics: OutlineTopics::Listed { topics, .. },
+            ..
+        }) = &list.outline
+        else {
+            return Vec::new();
+        };
+        if topics.is_empty() {
+            return Vec::new();
+        }
+        let header = self.catalog.key(MessageKey::UiOutlineToc);
+        let lines: Vec<&str> = body.lines().collect();
+        let Some(at) = lines.iter().position(|l| *l == header) else {
+            return Vec::new();
+        };
+        let rows: Vec<usize> = (at + 1..at + 1 + topics.len()).collect();
+        if rows.last().is_some_and(|l| *l < lines.len()) {
+            rows
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// `/memory` の窓の目次のキー (07 §3: ↑↓ で選び、Enter で開く)。扱ったキーなら `Some`。
+    fn on_toc_key(&mut self, key: &Key) -> Option<Vec<Action>> {
+        let toc = self.units.toc.as_mut()?;
+        let last = toc.lines.len().checked_sub(1)?;
+        match key {
+            Key::Up => {
+                toc.selected = Some(toc.selected.map_or(0, |i| i.saturating_sub(1)));
+            }
+            Key::Down => {
+                toc.selected = Some(toc.selected.map_or(0, |i| (i + 1).min(last)));
+            }
+            Key::Enter { .. } => {
+                let i = toc.selected?;
+                self.units.toc = None;
+                self.mode = Mode::Chat;
+                return Some(match self.topic_ref(i + 1) {
+                    Some((topic, _)) => vec![Action::Command(Command::ShowTopic { topic })],
+                    None => Vec::new(),
+                });
+            }
+            _ => return None,
+        }
+        let body = toc.render();
+        let line = toc
+            .selected
+            .and_then(|i| toc.lines.get(i))
+            .copied()
+            .unwrap_or(0);
+        if let Mode::Panel { title, .. } = &self.mode {
+            self.mode = Mode::Panel {
+                title: title.clone(),
+                body,
+                scroll: line.saturating_sub(5),
+            };
+        }
+        Some(Vec::new())
+    }
+
+    /// 話題の群・時系列の答えに添えた単位の一覧に `F` の番号を結び付け直す (一覧そのものは描かない。目次の
+    /// `T` の番号はそのまま)。番号が変わるので、置き換えの履歴の `H` の番号は使えなくする。
+    fn bind_units(&mut self, list: Option<&UnitList>) {
+        let Some(list) = list else {
+            return;
+        };
+        let previous = self.units.list.replace(list.clone());
+        if previous.is_some() {
+            self.units.previous = previous;
+        }
+        self.units.history = None;
+    }
+
+    /// 最後に表示した目次の `T` の番号 `n` の群と、その見出し (`T3 見出し`)。目次が無い・整理を切っている・
+    /// 番号が無ければ知らせて `None`。
+    fn topic_ref(&mut self, n: usize) -> Option<(Id, String)> {
+        let found = match &self.units.topics {
+            None => {
+                let m = self
+                    .catalog
+                    .with(MessageKey::FactsNoList, &[("list", "/memory")]);
+                self.notice(m);
+                return None;
+            }
+            Some(OutlineTopics::Off) => {
+                let m = self.catalog.key(MessageKey::UiOutlineNoTopics);
+                self.notice(m);
+                return None;
+            }
+            Some(OutlineTopics::Listed { topics, .. }) => topics
+                .get(n - 1)
+                .map(|t| (t.id, format!("T{n} {}", self.topic_title(t)))),
+        };
+        if found.is_none() {
+            let m = self
+                .catalog
+                .with(MessageKey::FactsBadNumber, &[("n", &format!("T{n}"))]);
+            self.notice(m);
+        }
+        found
     }
 
     /// 最後に表示した単位の一覧の行 `n` (`F` の番号)。一覧が無い・番号が無ければ知らせて `None`。
@@ -788,6 +1208,30 @@ impl App {
                 }
             }
             Slash::MemoryForgotten => c(Command::ShowForgottenUnits),
+            Slash::MemoryTopic(n) => match self.topic_ref(n) {
+                Some((topic, _)) => c(Command::ShowTopic { topic }),
+                None => Vec::new(),
+            },
+            Slash::MemoryTimeline(arg) => {
+                let k = &self.catalog;
+                let (scope, title) = match arg {
+                    TimelineArg::All => (TimelineScope::All, k.key(MessageKey::UiTimelineTitle)),
+                    TimelineArg::Entity(name) => {
+                        let title = k.with(MessageKey::UiTimelineTitleEntity, &[("entity", &name)]);
+                        (TimelineScope::Entity(name), title)
+                    }
+                    TimelineArg::Topic(n) => match self.topic_ref(n) {
+                        Some((topic, label)) => (
+                            TimelineScope::Topic(topic),
+                            self.catalog
+                                .with(MessageKey::UiTimelineTitleTopic, &[("topic", &label)]),
+                        ),
+                        None => return Vec::new(),
+                    },
+                };
+                self.units.timeline_title = Some(title);
+                c(Command::ShowTimeline { scope })
+            }
             Slash::Forget(n) => self.open_forget(n),
             Slash::MemoryUnblock(n) => {
                 let Some(items) = &self.units.forgotten else {
@@ -916,8 +1360,12 @@ impl App {
                 body,
                 scroll,
             } => {
+                if let Some(actions) = self.on_toc_key(&key) {
+                    return actions;
+                }
                 let scroll = match key {
                     Key::Esc | Key::Enter { .. } | Key::Char('q') => {
+                        self.units.toc = None;
                         self.mode = Mode::Chat;
                         return Vec::new();
                     }
@@ -1007,6 +1455,62 @@ impl App {
             Event::ForgottenUnitsInfo { items } => {
                 let body = self.forgotten_text(items);
                 self.units.forgotten = Some(items.clone());
+                let title = self.catalog.key(MessageKey::UiFactsTitle);
+                self.open_panel(title, body);
+            }
+            // 窓を開くときだけ、添えた一覧に `F` の番号を結び付け直す (知らせだけのときは、見ている番号を変えない)。
+            Event::TopicInfo { topic, list } => match topic {
+                Some(v) => {
+                    self.bind_units(list.as_ref());
+                    let body = self.topic_text(v);
+                    let title = self.catalog.key(MessageKey::UiFactsTitle);
+                    self.open_panel(title, body);
+                }
+                None => {
+                    let m = self.catalog.key(MessageKey::UiTopicGone);
+                    self.notice(m);
+                }
+            },
+            Event::TimelineInfo { timeline, list } => {
+                let title = self
+                    .units
+                    .timeline_title
+                    .take()
+                    .unwrap_or_else(|| self.catalog.key(MessageKey::UiTimelineTitle));
+                let c = &self.catalog;
+                let body = match timeline {
+                    Timeline::Rows {
+                        rows,
+                        undated,
+                        more,
+                    } => {
+                        self.bind_units(list.as_ref());
+                        self.timeline_text(title, rows, *undated, *more)
+                    }
+                    Timeline::Candidates(names) => {
+                        let mut lines = vec![c.key(MessageKey::UiTimelineCandidates)];
+                        lines.extend(names.iter().map(|s| {
+                            c.with(
+                                MessageKey::UiTimelineCandidateRow,
+                                &[("name", &self.subject_label(s))],
+                            )
+                        }));
+                        lines.join("\n")
+                    }
+                    Timeline::NoEntity
+                    | Timeline::NoTopic
+                    | Timeline::OrganizeOff
+                    | Timeline::Unavailable => {
+                        let m = c.key(match timeline {
+                            Timeline::NoEntity => MessageKey::UiTimelineNoEntity,
+                            Timeline::NoTopic => MessageKey::UiTopicGone,
+                            Timeline::OrganizeOff => MessageKey::UiOutlineNoTopics,
+                            _ => MessageKey::UiTimelineUnavailable,
+                        });
+                        self.notice(m);
+                        return true;
+                    }
+                };
                 let title = self.catalog.key(MessageKey::UiFactsTitle);
                 self.open_panel(title, body);
             }
@@ -2099,6 +2603,8 @@ impl App {
             | Slash::MemoryHistory(_)
             | Slash::MemoryRevert(_)
             | Slash::MemoryForgotten
+            | Slash::MemoryTopic(_)
+            | Slash::MemoryTimeline(_)
             | Slash::MemoryUnblock(_)
             | Slash::Private(_)
             | Slash::PrivateOff(_)
@@ -3058,6 +3564,7 @@ mod tests {
             pending_segments: 0,
             old_root: OldRootState::NotImported,
             unmatched_imported_privates: 0,
+            outline: None,
         };
         // 同じ指示で private の履歴の値。
         list.groups[1].private_history = vec![PrivateHistoryValue {
@@ -3260,6 +3767,444 @@ mod tests {
             list.unmatched_imported_privates = 2;
             let text = a.units_text(&list, None);
             assert!(text.contains(want), "{lang}: {text}");
+        }
+    }
+
+    // v0.6 の予定・最近の話題・目次と、話題の群・時系列の窓 (07 §3)。
+
+    use evorag_types::api::{
+        MemoryOutline, OutlineTopics, Timeline, TimelineScope, TopicEntry, TopicView, UnitLine,
+    };
+
+    /// 予定の単位 (自由記述の属性の `world` の単位で、時制が予定。2026-12-20)。
+    fn plan_key() -> UnitRef {
+        UnitRef {
+            tense: UnitTenseKind::Planned,
+            ..free_key("行く予定", 'p')
+        }
+    }
+
+    fn plan_group() -> UnitGroup {
+        UnitGroup {
+            aspect: UnitAspect::Free("行く予定".into()),
+            ..group(
+                "unused",
+                false,
+                vec![UnitRow::Value {
+                    key: plan_key(),
+                    value: "汐見坂の花火大会".into(),
+                    when: dated(Some("2026-12-20"), None, UnitDateBasis::Stated),
+                    private: None,
+                }],
+                0,
+            )
+        }
+    }
+
+    fn topic(
+        n: u8,
+        title: Option<&str>,
+        core: bool,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> TopicEntry {
+        TopicEntry {
+            id: id(100 + n),
+            title: title.map(String::from),
+            core: core.then(|| (UnitSubject::User, UnitAspect::Dict("residence".into()))),
+            from: from.map(String::from),
+            to: to.map(String::from),
+            units: usize::from(n) + 1,
+            sessions: usize::from(n),
+        }
+    }
+
+    /// `sample_list` に予定の組 (F8) を足し、予定 (一覧に無い単位を 1 つ混ぜる)・最近の話題・目次を付けた一覧。
+    /// 出来事は F9 になる。
+    fn outline_list() -> UnitList {
+        let mut list = sample_list();
+        list.groups.insert(5, plan_group());
+        list.outline = Some(MemoryOutline {
+            schedule: vec![plan_key(), free_key("一覧に無い", 'z')],
+            schedule_more: 2,
+            topics: OutlineTopics::Listed {
+                topics: vec![
+                    topic(
+                        1,
+                        Some("汐見坂の引っ越し"),
+                        true,
+                        Some("2026-11-01"),
+                        Some("2026-11-20"),
+                    ),
+                    topic(2, None, true, Some("2026-10-01"), Some("2026-10-01")),
+                    topic(3, None, false, None, None),
+                ],
+                recent: vec![0],
+            },
+        });
+        list
+    }
+
+    fn line(key: UnitRef, value: &str, when: Option<UnitDate>) -> UnitLine {
+        UnitLine {
+            key,
+            value: value.into(),
+            when,
+            private: false,
+            pinned: false,
+            ended_at: None,
+            sessions: Vec::new(),
+        }
+    }
+
+    /// v0.6 の根の `/memory` の窓は、頭の知らせ → 予定 → 最近の話題 → 目次 → 単位の一覧の順。予定の行は単位の
+    /// 一覧と同じ `F` の番号で、日付と印を付ける (一覧に無い単位は出さない)。示さなかった予定は件数だけ。目次は
+    /// `T` の番号・見出し (無ければ「(見出しなし)」と核の entity・属性)・期間・単位の数・セッションの数。
+    /// v0.6 より前の根 (`outline` が無い) では、どれも出さない。
+    ///
+    /// verifies: 07 §3 (`/memory` の「目次と予定と最近の話題」: 節の順、予定と単位の一覧の `F` の番号の共有、目次)
+    #[test]
+    fn the_memory_window_shows_schedule_recent_topics_and_contents() {
+        let mut a = app();
+        let mut list = outline_list();
+        list.notes = vec![UnitsNote::Deriving];
+        a.on_event(Event::UnitsInfo { list });
+        let body = panel(&a);
+        let at = |want: &str| {
+            body.find(want)
+                .unwrap_or_else(|| panic!("{want} is missing\n{body}"))
+        };
+        let order = [
+            at("導き直している途中です"),
+            at("予定:"),
+            at("最近の話題:"),
+            at("目次 (話題の群。"),
+            at("事実と出来事の一覧"),
+            at("  F1 あなた・住んでいる所: 大阪"),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{body}");
+        for want in [
+            "予定:\n  F8 2026-12-20 あなた・行く予定: 汐見坂の花火大会 [予定]\n  ほかに予定が 2 件あります",
+            "  F8 あなた・行く予定: 汐見坂の花火大会 [予定]\n",
+            "  F9 2026-10-01〜2026-10-03 (相対の日付から) あなた・旅行: 京都",
+            "最近の話題:\n  T1 汐見坂の引っ越し (2026-11-01〜2026-11-20)\n",
+            "  T1 汐見坂の引っ越し (2026-11-01〜2026-11-20、単位 2 件、セッション 1 件)",
+            "  T2 (見出しなし) あなた・住んでいる所 (2026-10-01、単位 3 件、セッション 2 件)",
+            "  T3 (見出しなし) ((日付なし)、単位 4 件、セッション 3 件)",
+        ] {
+            assert!(body.contains(want), "{want}\n{body}");
+        }
+        assert!(!body.contains("一覧に無い"), "{body}");
+        // 予定の節の番号は単位の一覧の番号と同じ単位を指す。
+        run(&mut a, "/private F8");
+        assert!(
+            matches!(&a.mode, Mode::ConfirmPrivate { target, .. } if *target == plan_key()),
+            "{:?}",
+            a.mode
+        );
+        // v0.6 より前の根の一覧には、どの節も出さない。
+        let old = a.units_text(&sample_list(), None);
+        for absent in ["予定:", "最近の話題:", "目次"] {
+            assert!(!old.contains(absent), "{absent}\n{old}");
+        }
+        assert!(old.starts_with("事実と出来事の一覧"), "{old}");
+    }
+
+    /// `memory.organize = false` では予定だけを出し、最近の話題と目次の代わりに 1 行で示す。`T` の番号は使えない
+    /// (`/memory topic`・`/memory timeline <T番号>` は知らせて送らない)。時系列そのものは出せる。予定が無ければ
+    /// 無いと示す。
+    ///
+    /// verifies: 07 §3 (`/memory` の `memory.organize = false`、`/memory timeline` の「絞りの `T` の番号だけ使えない」)
+    #[test]
+    fn organizing_off_shows_one_line_and_rejects_topic_numbers() {
+        let mut a = app();
+        let mut list = sample_list();
+        list.outline = Some(MemoryOutline {
+            schedule: Vec::new(),
+            schedule_more: 0,
+            topics: OutlineTopics::Off,
+        });
+        a.on_event(Event::UnitsInfo { list });
+        let body = panel(&a);
+        assert!(body.contains("予定:\n  予定はありません。"), "{body}");
+        assert!(
+            body.contains("記憶の整理を切っているので、最近の話題と目次は出しません (memory.organize = false)。"),
+            "{body}"
+        );
+        assert!(
+            !body.contains("最近の話題:") && !body.contains("目次 ("),
+            "{body}"
+        );
+        for cmd in ["/memory topic T1", "/memory timeline T1"] {
+            let before = a.notices.len();
+            assert_eq!(run(&mut a, cmd), Vec::new(), "{cmd}");
+            assert_eq!(a.notices.len(), before + 1, "{cmd}");
+            assert!(
+                a.notices.last().unwrap().contains("T の番号は使えません"),
+                "{:?}",
+                a.notices
+            );
+        }
+        assert_eq!(
+            run(&mut a, "/memory timeline"),
+            vec![Action::Command(Command::ShowTimeline {
+                scope: TimelineScope::All
+            })]
+        );
+    }
+
+    /// `T` の番号は最後に表示した目次に結び付く。目次を出す前・目次に無い番号は知らせて送らない。`/memory timeline`
+    /// の引数は、`T` の番号なら話題の群、ほかは entity の名前で絞る。
+    ///
+    /// verifies: 07 §3 (`/memory topic <T番号>`、`/memory timeline [<entity> | <T番号>]`、`T` の番号の結び付き)
+    #[test]
+    fn topic_numbers_follow_the_last_contents() {
+        let mut a = app();
+        assert_eq!(run(&mut a, "/memory topic T1"), Vec::new());
+        assert!(
+            a.notices
+                .last()
+                .unwrap()
+                .contains("先に /memory を打ってください"),
+            "{:?}",
+            a.notices
+        );
+        a.on_event(Event::UnitsInfo {
+            list: outline_list(),
+        });
+        assert_eq!(
+            run(&mut a, "/memory topic t2"),
+            vec![Action::Command(Command::ShowTopic { topic: id(102) })]
+        );
+        assert_eq!(run(&mut a, "/memory topic T4"), Vec::new());
+        assert!(
+            a.notices.last().unwrap().contains("番号「T4」は"),
+            "{:?}",
+            a.notices
+        );
+        assert_eq!(
+            run(&mut a, "/memory timeline T3"),
+            vec![Action::Command(Command::ShowTimeline {
+                scope: TimelineScope::Topic(id(103))
+            })]
+        );
+        assert_eq!(
+            run(&mut a, "/memory timeline 汐見坂"),
+            vec![Action::Command(Command::ShowTimeline {
+                scope: TimelineScope::Entity("汐見坂".into())
+            })]
+        );
+        // `/help` にも出す。
+        let help = a.catalog.key(MessageKey::UiHelpBody);
+        assert!(
+            help.contains("/memory topic") && help.contains("/memory timeline"),
+            "{help}"
+        );
+    }
+
+    /// `/memory` の窓では、目次を ↑↓ で選び (選んだ行に印を付ける)、Enter で話題の群を開く。目次の無い窓の Enter は
+    /// 今までどおり窓を閉じる。
+    ///
+    /// verifies: 07 §3 (話題の群を開く: 目次で ↑↓ と Enter)
+    #[test]
+    fn the_contents_are_picked_with_arrows_and_opened_with_enter() {
+        let mut a = app();
+        a.on_event(Event::UnitsInfo {
+            list: outline_list(),
+        });
+        assert!(!panel(&a).contains('▶'));
+        assert_eq!(a.on_key(Key::Down), Vec::new());
+        assert!(panel(&a).contains("▶ T1"), "{}", panel(&a));
+        assert_eq!(a.on_key(Key::Down), Vec::new());
+        assert_eq!(a.on_key(Key::Down), Vec::new());
+        assert_eq!(a.on_key(Key::Down), Vec::new());
+        assert!(panel(&a).contains("▶ T3"), "{}", panel(&a));
+        assert_eq!(a.on_key(Key::Up), Vec::new());
+        assert!(panel(&a).contains("▶ T2"), "{}", panel(&a));
+        assert_eq!(
+            a.on_key(Key::Enter { newline: false }),
+            vec![Action::Command(Command::ShowTopic { topic: id(102) })]
+        );
+        assert!(matches!(a.mode, Mode::Chat));
+
+        // 目次の無い窓 (v0.6 より前の根) は、↑↓ で送り、Enter で閉じる。
+        a.on_event(Event::UnitsInfo {
+            list: sample_list(),
+        });
+        assert_eq!(a.on_key(Key::Down), Vec::new());
+        assert!(!panel(&a).contains('▶'));
+        assert_eq!(a.on_key(Key::Enter { newline: false }), Vec::new());
+        assert!(matches!(a.mode, Mode::Chat));
+    }
+
+    /// 話題の群を開くと、代表の単位を先に、残りを日付の順に、単位の一覧と同じ `F` の番号で並べる。番号は答えに
+    /// 添えた一覧に結び付け直し、`/private` などに使える。一覧に行の無い単位 (置き換わった辞書の属性の値) には
+    /// 番号を振らない。群が無くなっていれば知らせ、番号は変えない。
+    ///
+    /// verifies: 07 §3 (`/memory` の「話題の群を開く」、`/memory topic <T番号>`)
+    #[test]
+    fn an_opened_topic_lists_picks_then_the_rest_with_list_numbers() {
+        let mut a = app();
+        a.on_event(Event::UnitsInfo {
+            list: outline_list(),
+        });
+        // 群が無くなった: 知らせだけで、番号は前の一覧のまま。
+        a.on_event(Event::TopicInfo {
+            topic: None,
+            list: Some(sample_list()),
+        });
+        assert!(
+            a.notices
+                .last()
+                .unwrap()
+                .contains("その話題の群は、作り直しで無くなりました"),
+            "{:?}",
+            a.notices
+        );
+        assert_eq!(a.units.list, Some(outline_list()));
+        // 新しい一覧では予定の組が先頭 (F1) に来る。
+        let mut fresh = outline_list();
+        let plan = fresh.groups.remove(5);
+        fresh.groups.insert(0, plan);
+        let mut picked = line(
+            plan_key(),
+            "汐見坂の花火大会",
+            dated(Some("2026-12-20"), None, UnitDateBasis::Stated),
+        );
+        picked.sessions = vec!["花火の相談".into(), "週末の予定".into()];
+        picked.pinned = true;
+        let mut old = line(
+            UnitRef {
+                state: Some(UnitStatus::Superseded),
+                ..ukey("residence", 'q', UnitStatus::Live)
+            },
+            "鳴瀬台",
+            None,
+        );
+        old.ended_at = Some(Timestamp::from_millis(1_790_000_000_000));
+        let trip = line(
+            episode_key("旅行", 't'),
+            "京都",
+            dated(
+                Some("2026-10-01"),
+                Some("2026-10-03"),
+                UnitDateBasis::Relative,
+            ),
+        );
+        let entry = match &outline_list().outline.unwrap().topics {
+            OutlineTopics::Listed { topics, .. } => topics[0].clone(),
+            OutlineTopics::Off => unreachable!(),
+        };
+        a.on_event(Event::TopicInfo {
+            topic: Some(TopicView {
+                entry,
+                picks: vec![picked],
+                rest: vec![old, trip],
+            }),
+            list: Some(fresh.clone()),
+        });
+        let body = panel(&a);
+        for want in [
+            "話題 T1 汐見坂の引っ越し (2026-11-01〜2026-11-20、単位 2 件、セッション 1 件):\n代表の単位:\n  F1 2026-12-20 あなた・行く予定: 汐見坂の花火大会 [予定] [固定] 根拠: 花火の相談、週末の予定\nほかの単位 (日付の順):\n  (日付なし) あなた・住んでいる所: 鳴瀬台 [今の値ではない (",
+            "  F9 2026-10-01〜2026-10-03 (相対の日付から) あなた・旅行: 京都\n",
+        ] {
+            assert!(body.contains(want), "{want}\n{body}");
+        }
+        assert_eq!(a.units.list, Some(fresh));
+        run(&mut a, "/private F1");
+        assert!(
+            matches!(&a.mode, Mode::ConfirmPrivate { target, .. } if *target == plan_key()),
+            "{:?}",
+            a.mode
+        );
+    }
+
+    /// 時系列は、見出し (打った絞り)、日付の古い順の行 (`F` の番号・日付と印・entity・属性・値・印・根拠の
+    /// セッション)、上限を超えた数と日付の無い単位の数を示す。合う entity が 2 つ以上なら候補を示す。合う entity が
+    /// 無い・群が無い・整理を切っている・単位を読めないときは知らせだけ。
+    ///
+    /// verifies: 07 §3 (`/memory timeline [<entity> | <T番号>]`)
+    #[test]
+    fn the_timeline_lists_dated_units_and_counts_the_rest() {
+        let mut a = app();
+        a.on_event(Event::UnitsInfo {
+            list: outline_list(),
+        });
+        run(&mut a, "/memory timeline 汐見坂");
+        let mut planned = line(
+            plan_key(),
+            "汐見坂の花火大会",
+            dated(Some("2026-12-20"), None, UnitDateBasis::Stated),
+        );
+        planned.private = true;
+        let trip = line(
+            episode_key("旅行", 't'),
+            "京都",
+            dated(
+                Some("2026-10-01"),
+                Some("2026-10-03"),
+                UnitDateBasis::Relative,
+            ),
+        );
+        a.on_event(Event::TimelineInfo {
+            timeline: Timeline::Rows {
+                rows: vec![trip, planned],
+                undated: 3,
+                more: 1,
+            },
+            list: Some(outline_list()),
+        });
+        let body = panel(&a);
+        let want = "汐見坂 の時系列 (日付の古い順):\n  F9 2026-10-01〜2026-10-03 (相対の日付から) あなた・旅行: 京都\n  F8 2026-12-20 あなた・行く予定: 汐見坂の花火大会 [予定] [private]\n  ほかに 1 件あります (多いので示しません)。\n  日付の無い単位が 3 件あります (時系列には並べません)。\n";
+        assert!(body.contains(want), "{body}");
+        // 話題の群で絞った見出しは、目次の番号と見出し。
+        run(&mut a, "/memory timeline T1");
+        a.on_event(Event::TimelineInfo {
+            timeline: Timeline::Rows {
+                rows: Vec::new(),
+                undated: 0,
+                more: 0,
+            },
+            list: Some(outline_list()),
+        });
+        let body = panel(&a);
+        assert!(
+            body.starts_with(
+                "T1 汐見坂の引っ越し の時系列 (日付の古い順):\n  日付のある単位はありません。"
+            ),
+            "{body}"
+        );
+        // 候補。
+        run(&mut a, "/memory timeline 鳴瀬");
+        a.on_event(Event::TimelineInfo {
+            timeline: Timeline::Candidates(vec![
+                UnitSubject::Named("鳴瀬台".into()),
+                UnitSubject::Named("鳴瀬川".into()),
+            ]),
+            list: None,
+        });
+        let body = panel(&a);
+        assert!(
+            body.contains("/memory timeline <名前> と打ち直してください:\n  鳴瀬台\n  鳴瀬川"),
+            "{body}"
+        );
+        // 知らせだけの答え。
+        for (timeline, want) in [
+            (Timeline::NoEntity, "その名前の entity は"),
+            (
+                Timeline::NoTopic,
+                "その話題の群は、作り直しで無くなりました",
+            ),
+            (Timeline::OrganizeOff, "T の番号は使えません"),
+            (Timeline::Unavailable, "単位を読めないので"),
+        ] {
+            a.mode = Mode::Chat;
+            a.on_event(Event::TimelineInfo {
+                timeline,
+                list: None,
+            });
+            assert_eq!(a.mode, Mode::Chat, "{want}");
+            assert!(a.notices.last().unwrap().contains(want), "{:?}", a.notices);
         }
     }
 
@@ -5368,6 +6313,7 @@ mod tests {
                     pending_segments: 0,
                     old_root: OldRootState::NotImported,
                     unmatched_imported_privates: 0,
+                    outline: None,
                 },
                 Some(&list),
             );

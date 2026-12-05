@@ -97,6 +97,8 @@ pub(crate) fn open(store: &Store) -> Option<Arc<UnitIndex>> {
 /// 単位が変わったかもしれない。
 pub(crate) fn touch(inner: &Inner) {
     state(inner).version += 1;
+    // 話題の群も同じ時機に確かめ直す (04 §5.7 の「作り直し」)。
+    crate::organize::touch(inner);
 }
 
 /// 埋め込みの手順が単位 `units` を扱い終えた (記録を書いたなら `wrote`)。作り直すまで、その単位を埋め込みの手順に
@@ -405,6 +407,7 @@ fn apply(inner: &Inner, ix: &UnitIndex, planned: Planned) -> bool {
 /// 消した ID を単位の索引から除く (忘れる・削除の後、05 §2.5。呼び手は `index_lock` を持つ)。除けたら (除くものが
 /// 無いときも) `true`。
 pub(crate) fn remove(inner: &Inner, gone: &HashSet<Id>) -> bool {
+    crate::organize::touch(inner);
     let Some(ix) = &inner.unit_index else {
         return true;
     };

@@ -276,6 +276,73 @@ message_keys! {
     UiUnitsForgottenNoLabel => "ui.units.forgotten_no_label",
     /// 置き換えた時刻の分からない履歴の行。引数: `n`・`value`・`marks`。
     UiUnitsHistoryRowUndated => "ui.units.history_row_undated",
+    // v0.6 の予定・最近の話題・目次と、話題の群・時系列の窓 (07 §3 の `/memory`・`/memory topic`・
+    // `/memory timeline`)。
+    /// 値の行の印 (`/memory pin` で固定した単位)。
+    UiUnitsMarkPinned => "ui.units.mark_pinned",
+    /// 予定の節の見出し。
+    UiOutlineSchedule => "ui.outline.schedule",
+    /// 予定が無い。
+    UiOutlineScheduleEmpty => "ui.outline.schedule_empty",
+    /// 示さなかった予定の数。引数: `n`。
+    UiOutlineScheduleMore => "ui.outline.schedule_more",
+    /// 最近の話題の節の見出し。
+    UiOutlineRecent => "ui.outline.recent",
+    /// 最近の話題の行。引数: `n`・`title`・`period`。
+    UiOutlineRecentRow => "ui.outline.recent_row",
+    /// 目次の節の見出し。
+    UiOutlineToc => "ui.outline.toc",
+    /// 目次の行。引数: `n`・`title`・`period`・`units`・`sessions`。
+    UiOutlineTocRow => "ui.outline.toc_row",
+    /// 話題の群が無い。
+    UiOutlineTocEmpty => "ui.outline.toc_empty",
+    /// 見出しの無い話題の群 (核の単位も読めない)。
+    UiOutlineUntitled => "ui.outline.untitled",
+    /// 見出しの無い話題の群。引数: `core` (核の単位の entity・属性)。
+    UiOutlineUntitledCore => "ui.outline.untitled_core",
+    /// 整理を切っているので、最近の話題と目次を出さない (`memory.organize = false`)。
+    UiOutlineOff => "ui.outline.off",
+    /// 整理を切っているので、`T` の番号を使えない。
+    UiOutlineNoTopics => "ui.outline.no_topics",
+    /// 時系列・話題の群の窓の単位の行。引数: `n` (`F3 ` の形か空)・`when`・`subject`・`attr`・`value`・
+    /// `marks`・`sessions`。
+    UiTimelineRow => "ui.timeline.row",
+    /// 行の根拠のセッションの題名。引数: `sessions`。
+    UiTimelineSessions => "ui.timeline.sessions",
+    /// 今の値ではない印 (終わった日時つき)。引数: `at`。
+    UiTimelineMarkEnded => "ui.timeline.mark_ended",
+    /// 時系列の見出し (絞りなし)。
+    UiTimelineTitle => "ui.timeline.title",
+    /// 時系列の見出し (entity で絞った)。引数: `entity`。
+    UiTimelineTitleEntity => "ui.timeline.title_entity",
+    /// 時系列の見出し (話題の群で絞った)。引数: `topic`。
+    UiTimelineTitleTopic => "ui.timeline.title_topic",
+    /// 時系列に並べる単位が無い。
+    UiTimelineEmpty => "ui.timeline.empty",
+    /// 日付が無くて並べなかった単位の数。引数: `n`。
+    UiTimelineUndated => "ui.timeline.undated",
+    /// 上限を超えて示さなかった数。引数: `n`。
+    UiTimelineMore => "ui.timeline.more",
+    /// 時系列・話題の群の窓の操作の案内。
+    UiTimelineHint => "ui.timeline.hint",
+    /// 合う entity が 2 つ以上ある (候補を続けて示す)。
+    UiTimelineCandidates => "ui.timeline.candidates",
+    /// 候補の行。引数: `name`。
+    UiTimelineCandidateRow => "ui.timeline.candidate_row",
+    /// 合う entity が無い。
+    UiTimelineNoEntity => "ui.timeline.no_entity",
+    /// 単位を読めないので、時系列・話題の群を出せない。
+    UiTimelineUnavailable => "ui.timeline.unavailable",
+    /// 話題の群が無くなった (目次を出し直す)。
+    UiTopicGone => "ui.topic.gone",
+    /// 開いた話題の群の見出し。引数: `n` (`T3 ` の形か空)・`title`・`period`・`units`・`sessions`。
+    UiTopicTitle => "ui.topic.title",
+    /// 代表の単位の節の見出し。
+    UiTopicPicks => "ui.topic.picks",
+    /// 残りの単位の節の見出し。
+    UiTopicRest => "ui.topic.rest",
+    /// 群に示せる単位が無い。
+    UiTopicEmpty => "ui.topic.empty",
     /// 中止の理由: 根拠の文に値の跡がまったく無い (F11)。
     UiForgetWarnNoTrace => "ui.forget.warn_no_trace",
     /// まとめて忘れる単位の見出し (2 件以上のとき)。引数: `n`。

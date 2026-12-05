@@ -29,6 +29,10 @@ pub enum Slash {
     MemoryForgotten,
     /// `/memory unblock <X の番号>`。
     MemoryUnblock(usize),
+    /// `/memory topic <T の番号>` (07 §3、v0.6)。
+    MemoryTopic(usize),
+    /// `/memory timeline [<entity> | <T の番号>]` (07 §3、v0.6)。
+    MemoryTimeline(TimelineArg),
     /// `/private <F の番号>` (04 §7.5)。
     Private(usize),
     /// `/private off <F の番号>`。
@@ -43,6 +47,15 @@ pub enum Slash {
     NotYet(String),
     /// 知らないコマンド・引数の誤り。
     Invalid(String),
+}
+
+/// `/memory timeline` の絞り。`T3`・`t3` の形は目次の番号で、ほかは entity の名前 (`3` だけの名前も entity と
+/// みなす。名前と番号の取り違えを避けるため、番号には頭の `T` を要る)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimelineArg {
+    All,
+    Topic(usize),
+    Entity(String),
 }
 
 /// 後の版で入るコマンド (07 §3)。
@@ -101,7 +114,10 @@ pub fn parse(input: &str) -> Option<Slash> {
             Some(("history", n)) => numbered(n.trim(), 'F', Slash::MemoryHistory),
             Some(("revert", n)) => numbered(n.trim(), 'H', Slash::MemoryRevert),
             Some(("unblock", n)) => numbered(n.trim(), 'X', Slash::MemoryUnblock),
+            Some(("topic", n)) => numbered(n.trim(), 'T', Slash::MemoryTopic),
+            Some(("timeline", arg)) => Slash::MemoryTimeline(timeline_arg(arg.trim())),
             None if a == "forgotten" => Slash::MemoryForgotten,
+            None if a == "timeline" => Slash::MemoryTimeline(TimelineArg::All),
             _ => Slash::Invalid("/memory".into()),
         },
         ("private", Some("off")) => Slash::Invalid("/private".into()),
@@ -123,6 +139,19 @@ pub fn parse(input: &str) -> Option<Slash> {
         (n, _) if RESERVED.contains(&n) => Slash::NotYet(format!("/{n}")),
         _ => Slash::Invalid(format!("/{name}")),
     })
+}
+
+/// `/memory timeline` の引数 (空でない)。頭に `T`・`t` があって番号として読めれば目次の番号、ほかは entity の名前。
+fn timeline_arg(arg: &str) -> TimelineArg {
+    let topic = arg
+        .chars()
+        .next()
+        .filter(|c| c.eq_ignore_ascii_case(&'T'))
+        .and_then(|_| parse_number(arg, 'T'));
+    match topic {
+        Some(n) => TimelineArg::Topic(n),
+        None => TimelineArg::Entity(arg.to_owned()),
+    }
 }
 
 /// `//…` で始まる発話から、先頭の `/` を 1 つ取る。
@@ -225,6 +254,60 @@ mod tests {
         assert_eq!(
             parse("/memory what"),
             Some(Slash::Invalid("/memory".into()))
+        );
+    }
+
+    /// `/memory topic` は `T` の番号 (頭の文字は省ける) を取る。`/memory timeline` は、引数なしで全体、`T3`・`t3` で
+    /// 話題の群、ほかは entity の名前 (空白を含む名前・数字だけの名前も名前) で絞る。
+    ///
+    /// verifies: 07 §3 (`/memory topic <T番号>`、`/memory timeline [<entity> | <T番号>]` の打ち方)
+    #[test]
+    fn topic_and_timeline_commands() {
+        assert_eq!(parse("/memory topic T3"), Some(Slash::MemoryTopic(3)));
+        assert_eq!(parse("/memory topic t3"), Some(Slash::MemoryTopic(3)));
+        assert_eq!(parse("/memory topic 3"), Some(Slash::MemoryTopic(3)));
+        assert_eq!(
+            parse("/memory topic F3"),
+            Some(Slash::BadNumber("F3".into()))
+        );
+        assert_eq!(
+            parse("/memory topic"),
+            Some(Slash::Invalid("/memory".into()))
+        );
+        assert_eq!(
+            parse("/memory timeline"),
+            Some(Slash::MemoryTimeline(TimelineArg::All))
+        );
+        assert_eq!(
+            parse("/memory timeline  T2 "),
+            Some(Slash::MemoryTimeline(TimelineArg::Topic(2)))
+        );
+        assert_eq!(
+            parse("/memory timeline t12"),
+            Some(Slash::MemoryTimeline(TimelineArg::Topic(12)))
+        );
+        assert_eq!(
+            parse("/memory timeline 汐見坂"),
+            Some(Slash::MemoryTimeline(TimelineArg::Entity("汐見坂".into())))
+        );
+        assert_eq!(
+            parse("/memory timeline 鳴瀬台 の家"),
+            Some(Slash::MemoryTimeline(TimelineArg::Entity(
+                "鳴瀬台 の家".into()
+            )))
+        );
+        // 頭の `T` が無い数字や、番号として読めない `T…` は名前。
+        assert_eq!(
+            parse("/memory timeline 3"),
+            Some(Slash::MemoryTimeline(TimelineArg::Entity("3".into())))
+        );
+        assert_eq!(
+            parse("/memory timeline Taro"),
+            Some(Slash::MemoryTimeline(TimelineArg::Entity("Taro".into())))
+        );
+        assert_eq!(
+            parse("/memory timeline T0"),
+            Some(Slash::MemoryTimeline(TimelineArg::Entity("T0".into())))
         );
     }
 

@@ -31,7 +31,8 @@ pub use forget::{
 pub use ops::{adopt_body, private_body, privates_on, release_body};
 pub use settle::{Settle, Settled, Unsettled, settle_ends};
 pub use view::{
-    find_unit, private_info, released_with, unit_forgotten_by, unit_groups, unit_history, unit_ref,
+    find_unit, private_info, released_with, unit_date, unit_forgotten_by, unit_groups,
+    unit_history, unit_ref,
 };
 
 use std::collections::{BTreeMap, BTreeSet};

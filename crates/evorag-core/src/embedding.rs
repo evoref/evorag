@@ -109,6 +109,8 @@ fn missing(inner: &Inner, key: &str) -> (Vec<Id>, usize) {
     let all = lex.snapshot().ids_where(|d| {
         (!crate::recall::is_segment_key(d) || segments.contains(&d.id))
             && (!crate::recall::is_unit_key(d) || units.contains(&d.id))
+            // 見出しの鍵は語彙の索引だけに入れる (04 §5.7 の作りの細目 (M6.5))。
+            && !crate::recall::is_title_key(d)
     });
     let opened = current(inner).filter(|(k, _)| k == key);
     let have: HashSet<Id> = opened

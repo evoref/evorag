@@ -123,6 +123,8 @@ Enter send / Shift+Enter, Alt+Enter new line / Esc stop generating / Ctrl+E exte
 /memory accept F1    make the conflicting value the current value
 /memory history F1   replacement history of that attribute (H1…); /memory revert H1 makes it current again
 /memory forgotten    list of forgotten facts (X1…); /memory unblock X1 lifts the block on learning it again
+/memory topic T1     open a topic group from the contents (T1…)
+/memory timeline [name|T1]  timeline, oldest first (narrow it to an entity or a topic group)
 /private F1      keep a fact out of replies (asks first); /private off F1 undoes it
 /forget F1       forget a fact (asks first; by default redacts the source message)
 /style [item value]  default answer style (language, length, format); without a value, opens a picker (applies to all sessions)
@@ -225,6 +227,44 @@ free_aspect = "free-text attribute"
 forgotten_row = "  X{n} {label} (forgotten {at}; {how}) Sources: {sessions}"
 forgotten_no_label = "(directive without a name)"
 history_row_undated = "  H{n} {value}{marks}"
+mark_pinned = " [pinned]"
+
+[ui.outline]
+schedule = "Plans:"
+schedule_empty = "  No plans."
+schedule_more = "  {n} more plan(s) (see /memory timeline)."
+recent = "Recent topics:"
+recent_row = "  T{n} {title} ({period})"
+toc = "Contents (topic groups; pick one with ↑↓ and Enter or open it with /memory topic T1, or list it by date with /memory timeline T1):"
+toc_row = "  T{n} {title} ({period}; {units} unit(s), {sessions} session(s))"
+toc_empty = "  No topic groups yet."
+untitled = "(untitled)"
+untitled_core = "(untitled) {core}"
+off = "Memory organizing is turned off, so recent topics and contents are not shown (memory.organize = false)."
+no_topics = "Memory organizing is turned off (memory.organize = false), so T numbers cannot be used."
+
+[ui.timeline]
+row = "  {n}{when} {subject} · {attr}: {value}{marks}{sessions}"
+sessions = " Sources: {sessions}"
+mark_ended = " [no longer current (until {at})]"
+title = "Timeline (oldest first):"
+title_entity = "Timeline of {entity} (oldest first):"
+title_topic = "Timeline of {topic} (oldest first):"
+empty = "  No dated units."
+undated = "  {n} unit(s) have no date (not listed in the timeline)."
+more = "  {n} more (too many to show)."
+hint = "Act on a row with /forget F1 or /private F1. The numbers are in the same sequence as the /memory list (rows without a number are replaced values)."
+candidates = "More than one entity matches. Pick a name and type /memory timeline <name> again:"
+candidate_row = "  {name}"
+no_entity = "No entity with that name is in the unit list."
+unavailable = "Units cannot be read, so the timeline and topic groups cannot be shown (see evorag doctor for details)."
+
+[ui.topic]
+gone = "That topic group no longer exists after it was rebuilt. Open the contents again with /memory."
+title = "Topic {n}{title} ({period}; {units} unit(s), {sessions} session(s)):"
+picks = "Representative units:"
+rest = "Other units (by date):"
+empty = "  No units to show."
 
 [ui.panel]
 hint = "↑↓, PageUp, PageDown to scroll, Esc to close"
