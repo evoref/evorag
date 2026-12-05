@@ -229,7 +229,8 @@ fn unblock_releases_only_later_evidence() {
     ]);
     assert_eq!(s.forgets()[0].unblocked(), None);
     assert_eq!(s.privates().len(), 1);
-    assert_eq!(s.counts().unmatched_cancels, 5);
+    assert_eq!(s.counts().unmatched_cancels, 3);
+    assert_eq!(s.counts().early_cancels, 2);
     // 忘れる自身の根拠 (unblock より前のターン) は解けない。
     assert!(
         s.forgotten_by(&probe("self", dict("name"), "ハッカ", 8))

@@ -169,6 +169,9 @@ pub enum ExportError {
     Io(#[from] io::Error),
     #[error("database: {0}")]
     Db(String),
+    /// 読む途中で redb が panic した (壊れたページ。03 §8 の「読む途中の redb の panic」)。DB には触れていない。
+    #[error("the database is damaged (redb stopped while reading it)")]
+    Crashed,
 }
 
 fn db<E: std::fmt::Display>(e: E) -> ExportError {
@@ -225,8 +228,19 @@ fn data_root_around(root: &Path, out: &Path) -> io::Result<Option<PathBuf>> {
 ///
 /// # Errors
 /// 使っているプロセスがあるとき、`out` がデータ根の中にあるとき、`out` が空でないとき、取り込んでいないジャーナルの行か当て直しの済んでいない
-/// 忘れるがあるとき (どれも出力先に何も作らない)、読み書きに失敗したとき。
+/// 忘れるがあるとき (どれも出力先に何も作らない)、読み書きに失敗したとき、読む途中で redb が panic したとき
+/// ([`ExportError::Crashed`])。
 pub fn export(
+    root: &Path,
+    out: &Path,
+    opts: &ExportOptions<'_>,
+) -> Result<ExportReport, ExportError> {
+    crate::root_probe::without_panic(|| export_unguarded(root, out, opts))
+        .unwrap_or(Err(ExportError::Crashed))
+}
+
+/// [`export`] の本体 (redb の panic を受け止めない)。
+fn export_unguarded(
     root: &Path,
     out: &Path,
     opts: &ExportOptions<'_>,

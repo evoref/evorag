@@ -1562,6 +1562,46 @@ message_keys! {
     FailedReasonInvalid => "failed_reason.invalid",
     /// `evorag sleep` のまとめ (v0.6、07 §5): この実行で `failed` になった区切りの数。引数: `items`。
     CliSleepFailedSegments => "cli.sleep.failed_segments",
+    /// `doctor` の B2 の文脈の長さの行 (v0.6、06 §2.1 の「`doctor` の専用の行」): スロットの文脈の長さが区切りの
+    /// 呼び出しに足りない。引数: `role`・`needed` (要る長さ)・`n_ctx` (今のスロットの長さ)・`c` (`n_ctx` × スロットの
+    /// 数)・`np` (スロットの数)・`c_needed` (要る長さ × スロットの数)。
+    DoctorB2Context => "doctor.b2_context",
+    /// `doctor --deep` の退避の行 (v0.6、07 §5 の #363): 共有の置き場所に残った v0.4 の退避の、忘れた値に当たる事実の
+    /// 数。引数: `left`・`unknown`。
+    DoctorDeepForgetBackupFacts => "doctor.deep_forget_backup_facts",
+    /// 当てずに数えた指示 (v0.6、03 §10・04 §7.5)。引数: `items` (理由と数の並び)。
+    DoctorDirectivesSkipped => "doctor.directives_skipped",
+    /// 当てずに数えた指示が無い。
+    DoctorDirectivesSkippedNone => "doctor.directives_skipped_none",
+    /// 読めない指示があるので、当てずに数えた指示を数えられない。
+    DoctorDirectivesSkippedUnreadable => "doctor.directives_skipped_unreadable",
+    /// 知らない `op` の指示があるときの添え書き (後の版が書いた指示を当てていない)。
+    DoctorDirectivesSkippedNewer => "doctor.directives_skipped_newer",
+    /// 当てずに数えた理由: 知らない `op`。
+    DirectiveSkipUnknownOp => "directive_skip.unknown_op",
+    /// 当てずに数えた理由: 相手の無い解く指示 (相手が無い・種類が違う)。
+    DirectiveSkipUnmatchedCancel => "directive_skip.unmatched_cancel",
+    /// 当てずに数えた理由: 解く相手より ID の小さい解く指示。
+    DirectiveSkipEarlyCancel => "directive_skip.early_cancel",
+    /// 当てずに数えた理由: entity か属性を欠く `end`・採る・戻す。
+    DirectiveSkipIncomplete => "directive_skip.incomplete",
+    /// 当てずに数えた理由 (読めた要素だけで当てた): 読めない `vks` の要素。
+    DirectiveSkipUnreadableKeys => "directive_skip.unreadable_keys",
+    /// 当てずに数えた理由 (v0.5 の版の鍵とは当たらない): `norm` が 1 でない。
+    DirectiveSkipOtherNorm => "directive_skip.other_norm",
+    /// `update rollback` のデータの案内 (v0.6、12 §7.2 の #352): 修復の要る DB を写して修復しても読めず、取り込みで
+    /// 作った根か (古い根の場所) を見分けられなかった。
+    CliUpdateDataUnidentified => "cli.update.data_unidentified",
+    /// DB のファイルが無く、ジャーナルに行があり、この根の退避がある (v0.6、03 §8 の「DB のファイルが無いとき」)。TUI は
+    /// 続けて戻すかを尋ねる。引数: `path` (最新の退避)。
+    CliLostDatabase => "cli.lost_database",
+    /// DB のファイルを失った根で、退避から戻さずに、ジャーナルだけから作り直す。
+    CliLostDatabaseJournal => "cli.lost_database_journal",
+    /// DB のファイルを失った根で、尋ねられない書くコマンドが、退避から戻せることを示して 2 で終わる。引数: `path`。
+    CliLostDatabaseRefuse => "cli.lost_database_refuse",
+    /// 読むだけのコマンド (`doctor`・`export`・`backups list`) で、DB を読む redb が panic した (v0.6、03 §8 の「読む途中の
+    /// redb の panic」)。DB には触れず、次の起動で `broken/` へ移して戻すかを尋ねることを示す。
+    CliDbCrashed => "cli.db_crashed",
 }
 
 /// 漢字・仮名・全角の文字を含むか。`ja` 以外の文言カタログの検査 (`cargo xtask i18n`) と、英語の UI の試験で

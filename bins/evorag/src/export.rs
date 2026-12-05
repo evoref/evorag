@@ -71,6 +71,11 @@ pub fn run(c: &Catalog, data_root: &Path, config_file: &Path, out: &Path, now_ms
             );
             return ExitCode::from(1);
         }
+        // 読む途中で redb が panic した: DB に触れずに示して 1 で終わる (03 §8 の「読む途中の redb の panic」)。
+        Err(ExportError::Crashed) => {
+            eprintln!("{}", c.key(MessageKey::CliDbCrashed));
+            return ExitCode::from(1);
+        }
         Err(ExportError::PendingForget) => {
             eprintln!("{}", c.key(MessageKey::CliExportRefusedForget));
             return ExitCode::from(1);

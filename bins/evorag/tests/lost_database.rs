@@ -397,6 +397,142 @@ fn an_imported_root_is_restored_from_its_backup() {
     assert_eq!(journaled(&open_store(&data).expect("open").0), before);
 }
 
+/// DB のファイルを失った根に、この根の退避があれば、尋ねられない書くコマンド (`repair`・`rebuild`・`sleep`) は作り直さず
+/// に、退避から戻せることと `evorag restore` を示して 2 で終わる (何も変えない)。示したとおりに戻すと、退避の後の会話も
+/// ジャーナルから戻る。退避が無ければ、今までどおり作り直す (上の `an_imported_root_without_its_database_is_rebuilt_by_the_commands`)。
+///
+/// verifies: 03 §8 (DB のファイルが無いとき: TUI のほかの書くコマンドは退避から戻せることを示して 2)
+#[test]
+fn a_root_that_lost_its_database_points_at_its_backup_instead_of_rebuilding() {
+    let tmp = TempDir::new("cli-lost-backup");
+    let data = imported_with_later_work(tmp.path());
+    let (before, backup) = {
+        let (s, _) = open_store(&data).expect("open");
+        let b = s.daily_backup(None).expect("a backup").expect("made");
+        (journaled(&s), b)
+    };
+    lose_database(&data, false);
+    let lost = contents(&data);
+    for args in [
+        &["repair"][..],
+        &["rebuild"],
+        &["rebuild", "--index"],
+        &["sleep", "--yes"],
+    ] {
+        let out = evorag(tmp.path(), args, "y\n");
+        let shown = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {shown}");
+        assert!(
+            shown.contains("データベースのファイルがありません")
+                && shown.contains("evorag restore")
+                && shown.contains(&data.join("backups").display().to_string()),
+            "{args:?}: {shown}"
+        );
+        assert_eq!(contents(&data), lost, "{args:?}: nothing changed");
+    }
+    let out = evorag(
+        tmp.path(),
+        &["restore", &backup.display().to_string()],
+        "y\n",
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(journaled(&open_store(&data).expect("open").0), before);
+}
+
+/// DB のページを 1 つずつ 0 で埋めて壊しても、読むだけのコマンド (`doctor`・`doctor --deep`・`backups list`・`export`) と
+/// 書き込みで開くコマンド (`repair`・`restore`) は redb の panic で落ちない (終了コード 101 と panic の文を出さない)。
+/// 読むだけのコマンドは DB に触れない。panic を受け止めた読むだけのコマンドは、壊れていることと次の起動で戻すかを
+/// 尋ねることを示して 1 で終わる。
+///
+/// verifies: 03 §8 (読む途中の redb の panic)
+#[test]
+fn damaged_database_pages_do_not_crash_the_commands() {
+    let tmp = TempDir::new("cli-damaged-pages");
+    let data = imported_with_later_work(tmp.path());
+    let good = std::fs::read(data.join(DB_FILE)).expect("read");
+    let commands: [(&[&str], bool); 6] = [
+        (&["doctor"], true),
+        (&["doctor", "--deep"], true),
+        (&["backups", "list"], true),
+        (&["export", "OUT"], true),
+        (&["repair"], false),
+        (&["restore", "BACKUP"], false),
+    ];
+    // コマンドごとに別のフォルダで並べて流す (子のプロセスの起動を待つ時間を重ねる)。
+    let crashed: usize = std::thread::scope(|scope| {
+        let handles: Vec<_> = commands
+            .iter()
+            .enumerate()
+            .map(|(n, (args, reads_only))| {
+                let (data, good, base) = (&data, &good, tmp.path());
+                scope.spawn(move || {
+                    let dir = base.join(format!("command-{n}"));
+                    let root = dir.join("data");
+                    let backup = dir.join("backup");
+                    let out_dir = dir.join("out");
+                    let (out_arg, backup_arg) =
+                        (out_dir.display().to_string(), backup.display().to_string());
+                    let args: Vec<&str> = args
+                        .iter()
+                        .map(|a| match *a {
+                            "OUT" => out_arg.as_str(),
+                            "BACKUP" => backup_arg.as_str(),
+                            a => a,
+                        })
+                        .collect();
+                    let mut crashed = 0;
+                    // 既定では頭の 2 ページ (redb の見出し) と、その後は 3 ページおきだけを壊す (CI の時間を抑える)。
+                    // `EVORAG_ALL_PAGES` があれば全ページを壊す (手元で全部を確かめるとき)。
+                    let all = std::env::var_os("EVORAG_ALL_PAGES").is_some();
+                    for page in (0..good.len())
+                        .step_by(4096)
+                        .filter(|p| all || *p / 4096 < 2 || (*p / 4096) % 3 == 0)
+                    {
+                        let end = (page + 4096).min(good.len());
+                        if good[page..end].iter().all(|x| *x == 0) {
+                            continue;
+                        }
+                        let mut b = good.clone();
+                        b[page..end].fill(0);
+                        let _ = std::fs::remove_dir_all(&root);
+                        let _ = std::fs::remove_dir_all(&out_dir);
+                        copy_dir(data, &root);
+                        std::fs::write(root.join(DB_FILE), &b).expect("damage");
+                        std::fs::create_dir_all(&backup).expect("a backup folder");
+                        std::fs::write(backup.join(DB_FILE), good).expect("a backup");
+                        let out = evorag(&dir, &args, "y\n");
+                        let shown = text(&out);
+                        assert_ne!(
+                            out.status.code(),
+                            Some(101),
+                            "page {page} {args:?}: {shown}"
+                        );
+                        assert!(!shown.contains("panicked"), "page {page} {args:?}: {shown}");
+                        if *reads_only {
+                            assert_eq!(
+                                std::fs::read(root.join(DB_FILE)).expect("the database"),
+                                b,
+                                "page {page} {args:?}: the database is not touched"
+                            );
+                        }
+                        if shown.contains("壊れていて読めません") {
+                            assert_eq!(out.status.code(), Some(1), "page {page} {args:?}: {shown}");
+                            crashed += 1;
+                        }
+                    }
+                    crashed
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("a command thread"))
+            .sum()
+    });
+    // 壊れ方によっては redb が panic する (受け止めたことを示した回がある)。
+    assert!(crashed > 0, "no page made redb panic");
+}
+
 /// ジャーナルの、`hit` に当たる行を、`n` 行まで壊す (チェックサムが合わない)。
 fn damage_lines(data: &Path, n: usize, hit: fn(&str) -> bool) {
     for f in std::fs::read_dir(data.join("journal")).expect("the journal") {

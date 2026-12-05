@@ -818,7 +818,10 @@ impl Store {
         }
         migrate::recover(&opts.data_root)?;
         crate::compact::recover(&opts.data_root, opts.clock.now().as_millis())?;
-        let mut database = match open_db(&opts.data_root) {
+        // 壊れた DB で redb が panic したら、開けない DB と同じに扱う (03 §8 の「読む途中の redb の panic」)。
+        let opened = crate::root_probe::without_panic(|| open_db(&opts.data_root))
+            .unwrap_or_else(|| Err(OpenError::Unreadable(crate::inspect::CRASHED.into())));
+        let mut database = match opened {
             // 開けない DB のファイルは broken/ へ移し (消さない)、戻すかを尋ねる (03 §8、FR-205)。移行や compact の
             // 跡が残っているときは移さない (跡の側に元の記録がありうるので、退避から戻させない)。
             Err(OpenError::Unreadable(reason))
@@ -843,8 +846,20 @@ impl Store {
 
         let mut report = OpenReport::default();
         let mut read_only = None;
-        let mut existing =
-            read_meta_db(&database).map_err(|e| OpenError::BadMeta(e.to_string()))?;
+        let mut existing = match crate::root_probe::without_panic(|| read_meta_db(&database)) {
+            Some(m) => m.map_err(|e| OpenError::BadMeta(e.to_string()))?,
+            // `meta` を読む途中で redb が panic した: 開けない DB と同じに broken/ へ移す (03 §8)。
+            None => {
+                drop(database);
+                let reason = crate::inspect::CRASHED.to_owned();
+                if migrate::leftover(&opts.data_root).is_some() {
+                    return Err(OpenError::Unreadable(reason));
+                }
+                let moved_to =
+                    crate::restore::move_broken(&opts.data_root, opts.clock.now().as_millis())?;
+                return Err(OpenError::Broken { moved_to, reason });
+            }
+        };
         if unfinished == Unfinished::Refuse && existing.as_ref().is_some_and(is_unfinished_import) {
             return Err(OpenError::UnfinishedImport);
         }

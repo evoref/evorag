@@ -332,7 +332,13 @@ fn guidance_lines(catalog: &Catalog, g: &DataGuidance) -> Vec<String> {
             MessageKey::CliUpdateDataUnopenable,
             &[("format", format), ("min_read", min_read)],
         )),
-        DataVerdict::Unknown => out.push(catalog.key(MessageKey::CliUpdateDataUnknown)),
+        DataVerdict::Unknown => {
+            out.push(catalog.key(MessageKey::CliUpdateDataUnknown));
+            // 修復の要る DB を写して直しても読めず、取り込みで作った根かを見分けられなかった (12 §7.2 の #352)。
+            if g.unidentified {
+                out.push(catalog.key(MessageKey::CliUpdateDataUnidentified));
+            }
+        }
         // v0.5 の根から v0.4 へ戻すとき: 移行の前の退避の代わりに、取り込みの前の古い根を案内する。
         DataVerdict::Imported {
             format,

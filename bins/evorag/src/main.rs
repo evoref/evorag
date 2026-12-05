@@ -769,6 +769,7 @@ fn open_core(
     url: &str,
     clock: Arc<dyn Clock>,
     make_cfg: &dyn Fn() -> CoreConfig,
+    ask_lost: bool,
 ) -> Result<Opened, ExitCode> {
     // 止まった import-v04 の入れ替えを続け、作りかけを片付ける (03 §12.4)。ストアを開く前に行う (2 つの改名の間で
     // 止まると元の名前のフォルダが無く、開くと空の新しい根を作ってしまうため)。
@@ -776,7 +777,7 @@ fn open_core(
     // 更新の続きと片付け (12 §7.3)。データ根のロックを取って持ったまま、設定の移行とストアを開く前に行う。
     // 動いている evorag が置いてあるものと違えば、設定にもデータにも触れずに止める。片付けに失敗しても起動
     // する。取ったロックは放さずにストアを開くのに渡す。
-    let (update_notices, held_lock) =
+    let (update_notices, mut held_lock) =
         match places.map(|p| update::startup_cleanup(catalog, data_root, &p.state_dir)) {
             Some(update::StartupCleanup::Restart(m)) => {
                 eprintln!("{m}");
@@ -785,7 +786,63 @@ fn open_core(
             Some(update::StartupCleanup::Continue { notices, lock }) => (notices, lock),
             None => (Vec::new(), None),
         };
-    let mut started = rt.block_on(Core::start_locked(make_cfg(), llm.clone(), held_lock));
+    // DB のファイルを失った根に、この根の退避があれば、TUI は戻すかを尋ね、尋ねない経路 (`sleep`) は `restore` を示して
+    // 2 で終わる (03 §8 の「DB のファイルが無いとき」、v0.6)。
+    let restored = match lost_database_backup(data_root, backup_dir) {
+        Some(b) if !ask_lost => {
+            return Err(fail(
+                catalog,
+                2,
+                MessageKey::CliLostDatabaseRefuse,
+                &[("path", &b.display().to_string())],
+            ));
+        }
+        Some(b) => {
+            eprintln!(
+                "{}",
+                catalog.with(
+                    MessageKey::CliLostDatabase,
+                    &[("path", &b.display().to_string())]
+                )
+            );
+            if ask_yes(&catalog.key(MessageKey::CliAskRestore)) {
+                // 戻すのはロックを取り直す操作なので、持っているロックを放す。
+                drop(held_lock.take());
+                if let Err(e) = evorag_store::restore::restore(
+                    data_root,
+                    &b,
+                    clock.now().as_millis(),
+                    Some(config_file),
+                    &evorag_memory::carried_on_restore,
+                ) {
+                    return Err(fail(
+                        catalog,
+                        1,
+                        MessageKey::CliError,
+                        &[("detail", &e.to_string())],
+                    ));
+                }
+                eprintln!(
+                    "{}",
+                    catalog.with(
+                        MessageKey::CliRestored,
+                        &[("from", &b.display().to_string())]
+                    )
+                );
+                true
+            } else {
+                // y 以外は、今までどおりジャーナルだけから作り直す (退避は消えない)。
+                eprintln!("{}", catalog.key(MessageKey::CliLostDatabaseJournal));
+                false
+            }
+        }
+        None => false,
+    };
+    let mut started = if restored {
+        rt.block_on(Core::start(make_cfg(), llm.clone()))
+    } else {
+        rt.block_on(Core::start_locked(make_cfg(), llm.clone(), held_lock))
+    };
     // DB のファイルが壊れていたら、退避とジャーナルから戻すかを尋ねる (03 §8、FR-205)。
     if let Err(StartError::Store(OpenError::Broken { moved_to, reason })) = &started {
         eprintln!(
@@ -947,6 +1004,42 @@ fn open_core(
         events,
         report,
         update_notices,
+    })
+}
+
+/// DB のファイルを失った根の、戻せるこの根の退避のうち最も新しいもの (03 §8 の「DB のファイルが無いとき」、v0.6)。
+/// v0.5 より古い形式の退避 (v0.4 で戻してから取り込むもの) と、照合の結果の無い取り込みの根 (開くときに断る) は
+/// 数えない。ロックを取れなければ (ほかが使っている) `None` にして、開く側の断りに任せる。何も書かない。
+fn lost_database_backup(
+    data_root: &std::path::Path,
+    backup_dir: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    if data_root.join(evorag_store::DB_FILE).exists()
+        || evorag_store::import_v04::unfinished_import_in_journal(data_root)
+    {
+        return None;
+    }
+    let _lock = evorag_store::lock::DataRootLock::acquire_quiet(data_root).ok();
+    evorag_store::restore::lost_database_backups(data_root, backup_dir)
+        .into_iter()
+        .find(|b| !import::backup_older_than_v05(&b.dir))
+        .map(|b| b.dir)
+}
+
+/// DB のファイルを失った根で、尋ねられない書くコマンド (`repair`・`rebuild`) は、この根の退避があれば作り直さずに、
+/// 退避から戻せることと `evorag restore` を示して 2 で終わる (03 §8 の「DB のファイルが無いとき」、v0.6)。
+fn refuse_lost_database(
+    catalog: &Catalog,
+    data_root: &std::path::Path,
+    backup_dir: Option<&std::path::Path>,
+) -> Option<ExitCode> {
+    lost_database_backup(data_root, backup_dir).map(|b| {
+        fail(
+            catalog,
+            2,
+            MessageKey::CliLostDatabaseRefuse,
+            &[("path", &b.display().to_string())],
+        )
     })
 }
 
@@ -1237,6 +1330,11 @@ fn main() -> ExitCode {
         .and_then(|t| serde_json::to_value(t).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
+    if matches!(args.command, Some(Sub::Rebuild { .. } | Sub::Repair))
+        && let Some(code) = refuse_lost_database(&catalog, &data_root, backup_dir.as_deref())
+    {
+        return code;
+    }
     if let Some(Sub::Rebuild {
         ledgers: true, yes, ..
     }) = &args.command
@@ -1420,6 +1518,7 @@ fn main() -> ExitCode {
             &url,
             clock.clone(),
             &make_cfg,
+            !matches!(args.command, Some(Sub::Sleep { .. })),
         )
     };
     if let Some(Sub::Sleep { yes }) = &args.command {

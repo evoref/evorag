@@ -44,3 +44,10 @@ slow-timeout = { period = "60s", terminate-after = 480 }
 [[profile.default.overrides]]
 filter = 'test(the_probe_sorts_how_the_model_thinks_and_segment_calls_write_a_ledger)'
 slow-timeout = { period = "60s", terminate-after = 60 }
+
+# DB のページを 1 つずつ壊して 6 つのコマンドを流す試験 (03 §8 の「読む途中の redb の panic」) は、ページ × コマンドの
+# 数だけ子のプロセスを起動する。既定は一部のページだけ (Windows で約 3 分)、`EVORAG_ALL_PAGES` で全ページ (約 7 分)。
+# この試験だけ上限を 15 分にする。
+[[profile.default.overrides]]
+filter = 'test(=damaged_database_pages_do_not_crash_the_commands)'
+slow-timeout = { period = "60s", terminate-after = 15 }

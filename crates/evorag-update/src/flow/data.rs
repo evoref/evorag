@@ -7,6 +7,7 @@ use evorag_store::inspect::{self, DbState};
 use evorag_store::lock::DataRootLock;
 use evorag_store::reset::ImportSource;
 use evorag_store::restore::{self, BackupKind};
+use evorag_store::root_probe::{self, MetaRead, Repair};
 use evorag_store::version::Version as FormatVersion;
 use evorag_store::{meta, migrate};
 
@@ -83,6 +84,10 @@ pub struct DataGuidance {
     /// `config.toml.bak-v<N>` で、`N` がいちばん大きいもの。DB の案内に関わらず示す。設定の形式の版が
     /// 変わっていない (そういう写しが無い) ときは `None`。
     pub config_backup: Option<PathBuf>,
+    /// データ根の DB が修復の要る状態か壊れていて、データ根の外の写しを修復しても `meta` を読めなかった (v0.6、
+    /// 12 §7.2 の #352)。v0.5 より古い版 (か形式の版の分からない版) へ戻すときだけ立てる: 取り込みで作った根か
+    /// (古い根の場所) を見分けられなかったことを、一般の案内に添える。
+    pub unidentified: bool,
 }
 
 impl DataGuidance {
@@ -98,7 +103,16 @@ impl DataGuidance {
             verdict,
             pre_op_backups,
             config_backup,
+            unidentified: false,
         }
+    }
+
+    /// 試験のための案内に、取り込みで作った根かを見分けられなかった印 ([`DataGuidance::unidentified`]) を付ける。
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn with_unidentified(mut self) -> Self {
+        self.unidentified = true;
+        self
     }
 
     /// 戻した後に、移行の前の退避から戻す必要がある (か、ありうる) か。取り込みで作った根
@@ -128,28 +142,43 @@ pub(crate) fn guidance(
     config: Option<ConfigFile<'_>>,
     prev_format: Option<&str>,
 ) -> DataGuidance {
+    let mut unidentified = false;
     let verdict = lock.map_or(DataVerdict::NoData, |lock| {
         let (state, meta) = inspect::read_meta_locked(lock);
-        match state {
-            // DB が無くても、移行や compact の跡があれば、元の記録が跡の側にありうる (03 §12.1)。
-            DbState::Missing if migrate::leftover(data_root).is_some() => DataVerdict::Unknown,
-            DbState::Missing => DataVerdict::NoData,
-            DbState::Opened => imported(
+        let opened = |meta: &BTreeMap<String, String>| {
+            imported(
                 compare(
                     prev_format,
                     meta.get(meta::FORMAT_MIN_READ).map(String::as_str),
                     meta.get(meta::FORMAT_MIN_WRITE).map(String::as_str),
                 ),
-                &meta,
+                meta,
                 data_root,
-            ),
-            DbState::NeedsRepair(_) | DbState::Unreadable(_) => DataVerdict::Unknown,
+            )
+        };
+        match state {
+            // DB が無くても、移行や compact の跡があれば、元の記録が跡の側にありうる (03 §12.1)。
+            DbState::Missing if migrate::leftover(data_root).is_some() => DataVerdict::Unknown,
+            DbState::Missing => DataVerdict::NoData,
+            DbState::Opened => opened(&meta),
+            // 修復の要る DB (クラッシュの直後) は、データ根の外の一時の場所へ写して修復し、写しの `meta` を読む
+            // (03 §8 の見分け方の (2)。データ根の DB は書き換えない。v0.6、12 §7.2 の #352)。読めなければ一般の案内。
+            DbState::NeedsRepair(_) | DbState::Unreadable(_) | DbState::Crashed => {
+                match root_probe::read_meta_probed(data_root, Repair::Copy) {
+                    MetaRead::Readable { meta, .. } => opened(&meta),
+                    _ => {
+                        unidentified = before_v05(prev_format);
+                        DataVerdict::Unknown
+                    }
+                }
+            }
         }
     });
     let mut out = DataGuidance {
         verdict,
         pre_op_backups: Vec::new(),
         config_backup: config.and_then(|c| config_backup(c.path, c.version)),
+        unidentified,
     };
     if out.needs_restore() {
         out.pre_op_backups = restore::list_backups(data_root, backup_dir)
@@ -187,6 +216,11 @@ fn imported(verdict: DataVerdict, m: &BTreeMap<String, String>, data_root: &Path
         min_read,
         old_root,
     }
+}
+
+/// 戻す版の DB の形式の版 `prev_format` が v0.5 より古いか、分からない (取り込みで作った根なら、戻した版で開けない)。
+fn before_v05(prev_format: Option<&str>) -> bool {
+    prev_format.is_none_or(|f| f.parse::<FormatVersion>().is_err() || root_probe::older_than_v05(f))
 }
 
 /// 形式の版を比べる (03 §4 の規則 6)。どれかが無い・読めなければ [`DataVerdict::Unknown`]。
@@ -362,6 +396,72 @@ mod tests {
             imported(DataVerdict::Usable, &m(&source, "kept"), &root),
             DataVerdict::Usable
         );
+    }
+
+    /// 取り込みで作った根の DB が修復の要る状態 (クラッシュの直後) でも、データ根の外の写しを修復して `meta` を読み、
+    /// 古い根を案内する。データ根の DB は書き換えない。写しを直しても読めなければ一般の案内にし、v0.5 より古い版へ
+    /// 戻すときだけ、見分けられなかったことを添える。
+    ///
+    /// verifies: 12 §7.2 (v0.5 の根から v0.4 へ戻すとき、修復の要る DB) (#352)
+    #[test]
+    fn an_imported_root_that_needs_a_repair_still_points_at_the_old_root() {
+        let dir = evorag_store::testutil::TempDir::new("update-guidance-repair");
+        let root = dir.path().join("data");
+        evorag_store::fsutil::create_private_dir(&root).expect("mkdir");
+        let source = serde_json::json!({
+            "v": 1, "data_root_id": "x", "path": "data-v0.4-20261201T000000Z",
+            "imported_at": 0, "evorag": "0.5.0", "journal_last_seq": 0, "files": 0,
+            "files_sha256": "",
+        })
+        .to_string();
+        for (key, value) in [
+            (meta::FORMAT_VERSION, "0.5"),
+            (meta::FORMAT_MIN_READ, "0.5"),
+            (meta::FORMAT_MIN_WRITE, "0.5"),
+            (meta::IMPORT_SOURCE, source.as_str()),
+            (meta::IMPORT_OLD_ROOT, meta::IMPORT_OLD_ROOT_KEPT),
+        ] {
+            evorag_store::testutil::raw_set_meta(&root, key, value);
+        }
+        let db = root.join(evorag_store::DB_FILE);
+        let mut bytes = std::fs::read(&db).expect("read");
+        // redb の頭の、修復の要る印 (正しく閉じずに終わった DB)。
+        bytes[9] |= 2;
+        std::fs::write(&db, &bytes).expect("write");
+        let lock = DataRootLock::acquire(&root).expect("lock");
+        assert!(matches!(
+            inspect::read_meta_locked(&lock).0,
+            DbState::NeedsRepair(_) | DbState::Unreadable(_)
+        ));
+        let old = std::path::absolute(&root)
+            .expect("absolute")
+            .with_file_name("data-v0.4-20261201T000000Z");
+        let g = guidance(Some(&lock), &root, None, None, Some("0.4"));
+        assert_eq!(
+            g.verdict,
+            DataVerdict::Imported {
+                format: "0.4".into(),
+                min_read: "0.5".into(),
+                old_root: ImportedOldRoot::Kept { path: old },
+            }
+        );
+        assert!(!g.unidentified && !g.needs_restore());
+        assert_eq!(
+            std::fs::read(&db).expect("read"),
+            bytes,
+            "the original is unchanged"
+        );
+
+        // 写しを直しても読めない DB: 一般の案内に、見分けられなかったことを添える (v0.5 より古い版へ戻すときだけ)。
+        let garbage = vec![7u8; 40_000];
+        std::fs::write(&db, &garbage).expect("damage");
+        let g = guidance(Some(&lock), &root, None, None, Some("0.4"));
+        assert_eq!(g.verdict, DataVerdict::Unknown);
+        assert!(g.unidentified && g.needs_restore());
+        let g = guidance(Some(&lock), &root, None, None, Some("0.5"));
+        assert_eq!(g.verdict, DataVerdict::Unknown);
+        assert!(!g.unidentified);
+        assert_eq!(std::fs::read(&db).expect("read"), garbage);
     }
 
     /// DB が無くても、移行の跡があれば「分からない」と案内する (「データが無い」とは言わない)。
