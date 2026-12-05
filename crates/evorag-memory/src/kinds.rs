@@ -364,6 +364,14 @@ pub struct ModelProbeBody {
     /// 長さが B2 に足りなければ、呼ばずに偽。v0.5 の根で点検していない結果は null (点検し直す)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub b2_ok: Option<bool>,
+    /// chat・memory (v0.6): 補助の呼び出しの要求での思考の出方 (`none`・`off`・`kept`・`always`、06 §3.3 の
+    /// 「思考の分け方」)。v0.5 までの点検の結果は null。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    /// chat・memory (v0.6): B2 の型の点検で届いた思考の断片の数 (思考しないモデルは 0。B2 の型の点検をしていなければ
+    /// null)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b2_reasoning: Option<u32>,
 }
 
 /// リランクのしきい値と帯の下限 (05 §3.7、v0.2)。

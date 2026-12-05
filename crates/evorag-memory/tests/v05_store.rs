@@ -198,6 +198,9 @@ fn ledger_for(segment: Id, u1: Id, u2: Id, status: LedgerStatus) -> LedgerBody {
         tokens: LedgerTokens::default(),
         scrubbed: 0,
         failed_parts: 0,
+        // v0.6 の任意の項目。見本には無い。
+        reasoning: None,
+        extra_hash: None,
         extra: Default::default(),
     }
 }

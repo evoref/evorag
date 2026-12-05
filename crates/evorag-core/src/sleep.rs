@@ -694,13 +694,27 @@ async fn foreground(inner: &Arc<Inner>) -> SleepSummary {
         .then(|| u64::try_from(crate::ledgers::segments_to_call(inner).len()).unwrap_or(u64::MAX));
     // 区切りの呼び出しを出せない (memory の役割を止めている・点検に通らない) ときは、呼ぶ区切りが残っているかも
     // 判定できないので、片付け終えたとは言わない (07 §5 の 1。まとめに memory の状態を示す)。
-    let outcome = outcome.unwrap_or(if remaining.is_empty() && remaining_segments == Some(0) {
-        SleepOutcome::Done
-    } else {
-        SleepOutcome::Failed
-    });
+    // 続けての失敗で区切りの呼び出しを止めたときは、残りが無くても 1 で終える (07 §5 の「呼ぶのをやめた区切り」)。
+    // 呼ぶのをやめた区切り (`failed` の台帳を書いた区切り) は残りに数えない。
+    let halted = crate::ledgers::halted(inner);
+    let outcome = outcome.unwrap_or(
+        if remaining.is_empty() && remaining_segments == Some(0) && !halted {
+            SleepOutcome::Done
+        } else {
+            SleepOutcome::Failed
+        },
+    );
     let now = crate::ledgers::counters(inner);
+    let failed = now
+        .failed
+        .iter()
+        .filter_map(|(reason, n)| {
+            let d = n.saturating_sub(base.failed.get(reason).copied().unwrap_or(0));
+            (d > 0).then(|| ((*reason).to_owned(), d))
+        })
+        .collect();
     SleepSummary {
+        failed,
         outcome,
         segments: now.called.saturating_sub(base.called),
         ledgers: now.written.saturating_sub(base.written),

@@ -171,7 +171,7 @@ const SKIPPED_FIELDS: &[(&str, &str, &str)] = &[
         "FI10",
         "extra_call.S2",
         "事例の時機: S2 は L1 の段の前に閉じているので、L1 の段の裏の処理は S1 に続けて S2 も呼ぶ (最初の往復の順)。事例の \
-         S2 の呼び出しは `sleep` の段のもので、L1 の段には出力が無いので、出力の無い答え (4xx) で終え、台帳を書かせない \
+         S2 の呼び出しは `sleep` の段のもので、L1 の段には出力が無いので、出力の無い答え (5xx、TRANSIENT_EXTRA_CALLS) で終え、台帳を書かせない \
          (`sleep` の段はコアを起動し直すので、S2 をまた呼ぶ)",
     ),
     (
@@ -181,6 +181,11 @@ const SKIPPED_FIELDS: &[(&str, &str, &str)] = &[
          ターンを書き直さず、点に着かない。止めずに流して、残りの期待 (伏せ字・台帳・走査) を見る",
     ),
 ];
+
+/// 事例に無い呼び出しに 4xx でなく 5xx で答える事例 (`server::Shared::transient_extra`)。FI10 は L1 の段で S2 を
+/// 呼ぶ (SKIPPED_FIELDS の `extra_call.S2`) が、v0.6 の 4xx は `request_rejected` の `failed` の台帳を書くので、
+/// `sleep` の段で S2 を呼ばなくなる。
+const TRANSIENT_EXTRA_CALLS: &[&str] = &["FI10"];
 
 /// 事例 `case` で項目 `field` を比べないか。
 fn skipped(case: &str, field: &str) -> bool {
@@ -652,7 +657,11 @@ impl Run {
             now: 0,
             last_turn: 0,
             starts: 0,
-            shared: Arc::new(Shared::default()),
+            shared: Arc::new(if TRANSIENT_EXTRA_CALLS.contains(&case) {
+                Shared::transient_extra()
+            } else {
+                Shared::default()
+            }),
             embed,
             memory: None,
             memory_down: false,
@@ -920,6 +929,7 @@ impl Run {
                 )) as Arc<dyn LlmClient>
             }),
             request_extra: Default::default(),
+            reasoning_budget: evorag_core::probe::DEFAULT_REASONING_BUDGET,
         };
         let config = CoreConfig {
             data_root: self.root.clone(),

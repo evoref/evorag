@@ -796,6 +796,7 @@ pub fn run(
     //    表れない。06 §3.3 の「速さの値を測り直す条件」、OQ-57 の 7)。
     let aux_extra = cfg.chat_aux_request_extra();
     let memory_extra = cfg.memory_request_extra();
+    let budget = cfg.reasoning_budget();
     let rerank_use = usable_roles
         .iter()
         .find(|(r, _, _)| *r == "rerank")
@@ -811,6 +812,7 @@ pub fn run(
                         &o.build_info,
                         &aux_extra,
                         None,
+                        budget,
                     )
                     .await
                 }
@@ -822,13 +824,17 @@ pub fn run(
                         &o.build_info,
                         &memory_extra,
                         None,
+                        budget,
                     )
                     .await
                 }
                 _ => evorag_core::probe::rerank(&**client, &o.model_key, &o.build_info).await,
             }
         });
-        for line in crate::doctor::probe_lines(c, role, &body) {
+        for line in crate::doctor::probe_lines(c, role, &body)
+            .into_iter()
+            .chain(crate::doctor::thinking_lines(c, role, &body, budget))
+        {
             eprintln!("{line}");
         }
         // 型縛りの確かめが終わらなかった点検は保存しない (次の機会に点検し直す、06 §3.3 の例外)。

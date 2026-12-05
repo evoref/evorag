@@ -594,8 +594,24 @@ pub fn parse(text: &str) -> Result<Loaded, String> {
                 line_of(text, "on_battery")
             ));
         }
+        let max = i64::from(evorag_core::probe::MAX_REASONING_BUDGET);
+        if m.get(REASONING_BUDGET)
+            .is_some_and(|v| v.as_integer().is_none_or(|n| !(0..=max).contains(&n)))
+        {
+            return Err(format!(
+                "line {}: memory.{REASONING_BUDGET} must be an integer from 0 to {max}",
+                line_of(text, REASONING_BUDGET)
+            ));
+        }
         for k in m.keys().filter(|k| {
-            !["enabled", "sleep_time", "idle_seconds", "on_battery"].contains(&k.as_str())
+            ![
+                "enabled",
+                "sleep_time",
+                "idle_seconds",
+                "on_battery",
+                REASONING_BUDGET,
+            ]
+            .contains(&k.as_str())
         }) {
             ignored.push(format!("memory.{k}"));
         }
@@ -622,6 +638,8 @@ pub fn parse(text: &str) -> Result<Loaded, String> {
 
 /// `update.trusted_keys` のキー (07 §4.2)。
 const TRUSTED_KEYS: &str = "trusted_keys";
+/// `memory.reasoning_budget` のキー (v0.6、07 §4.2)。
+const REASONING_BUDGET: &str = "reasoning_budget";
 /// 役割の表 (`llm.embed`・`llm.rerank`・`llm.memory`) の接続のキー (06 §2)。
 const ROLE_KEYS: [&str; 4] = ["url", "model", "api_key", "api_key_env"];
 /// `llm.memory` の要求に足す JSON のキー (07 §4.2)。
@@ -708,6 +726,17 @@ impl Config {
             .and_then(|r| r.get("precompute"))
             .and_then(toml::Value::as_bool)
             .unwrap_or(!self.llm.allow_remote)
+    }
+
+    /// `memory.reasoning_budget` (v0.6、07 §4.2): 思考だけのモデルの思考の予算 (トークン)。書かなければ 2,048。値は
+    /// 読むときに確かめた。
+    pub fn reasoning_budget(&self) -> u32 {
+        self.memory
+            .as_ref()
+            .and_then(|m| m.get(REASONING_BUDGET))
+            .and_then(toml::Value::as_integer)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(evorag_core::probe::DEFAULT_REASONING_BUDGET)
     }
 
     /// `memory.enabled` (既定は true、07 §4.2)。
@@ -974,6 +1003,32 @@ enabled = true
             "[memory]\nsleep_time = \"yes\"\n",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// `memory.reasoning_budget` (v0.6、07 §4.2): 書かなければ 2,048。0〜16,384 の整数で、範囲外と整数でない値は
+    /// 設定の誤り。知らないキーとして警告しない。
+    ///
+    /// verifies: 07 §4.2 (`memory.reasoning_budget` の既定と範囲)
+    #[test]
+    fn the_reasoning_budget_is_read_and_checked() {
+        assert_eq!(parse("").unwrap().config.reasoning_budget(), 2_048);
+        for (text, want) in [
+            ("[memory]\nreasoning_budget = 0\n", 0),
+            ("[memory]\nreasoning_budget = 4096\n", 4_096),
+            ("[memory]\nreasoning_budget = 16384\n", 16_384),
+        ] {
+            let l = parse(text).unwrap();
+            assert_eq!(l.config.reasoning_budget(), want, "{text}");
+            assert!(l.ignored.is_empty(), "{text}");
+        }
+        for bad in [
+            "[memory]\nreasoning_budget = -1\n",
+            "[memory]\nreasoning_budget = 16385\n",
+            "[memory]\nreasoning_budget = \"big\"\n",
+        ] {
+            let e = parse(bad).unwrap_err();
+            assert!(e.contains("memory.reasoning_budget"), "{e}");
         }
     }
 

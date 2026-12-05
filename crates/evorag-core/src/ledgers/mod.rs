@@ -34,7 +34,7 @@ mod save;
 mod snapshot;
 pub(crate) mod unit_keys;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use evorag_llm::{ChatMessage, ChatRequest, Generation, Role};
@@ -54,8 +54,9 @@ pub(crate) struct State {
     clean: Option<u64>,
     /// 開いている末尾の区切りが閉じる、いちばん早い時刻 (ミリ秒)。
     due_at: Option<i64>,
-    /// 番号を振った文はあるのに 1 文も送れなかった区切り (04 §5.2.1 の「全部を送れなかった区切り」) と、そのときの
-    /// 区切りの往復の数。台帳を書かないので、往復が変わるまで (か、次の起動まで) 飛ばす。
+    /// 番号を振った文はあるのに 1 文も送れなかった開いている末尾の区切り (04 §5.2.1 の「全部を送れなかった区切り」)
+    /// と、そのときの区切りの往復の数。台帳を書かないので、往復が変わるまで (か、次の起動まで) 飛ばす。閉じた区切りは
+    /// v0.6 から理由 `unsendable` の `failed` の台帳を書く (書けなかったときだけ、ここに覚える)。
     unsent: HashMap<Id, usize>,
     /// 締切切れと 5xx が続いた区切りと、その回数 (台帳の `attempts`)。
     server_errors: HashMap<Id, u32>,
@@ -81,7 +82,7 @@ struct Counted {
 }
 
 /// 区切りの呼び出しの数 (このプロセスの間。前景の実行は、始めた時との差をまとめに出す、07 §5)。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Counters {
     /// B2 の要求を 1 つ以上送った区切りの数。
     pub(crate) called: u64,
@@ -89,11 +90,21 @@ pub(crate) struct Counters {
     pub(crate) written: u64,
     /// 書いた台帳の生成トークン数の合計。
     pub(crate) output_tokens: u64,
+    /// 書いた `failed` の台帳の数 (理由の符号ごと。07 §5 の「呼ぶのをやめた区切り」)。
+    pub(crate) failed: BTreeMap<&'static str, u64>,
 }
 
 /// 今の数。
 pub(crate) fn counters(inner: &Inner) -> Counters {
-    state(inner).counters
+    state(inner).counters.clone()
+}
+
+/// 続けての失敗か構成の誤りで、今の呼ぶ先への区切りの呼び出しを止めているか (`evorag sleep` は 1 で終える、07 §5)。
+pub(crate) fn halted(inner: &Inner) -> bool {
+    let MemoryRoute::Call(c) = crate::memory_role::resolve(inner).1 else {
+        return false;
+    };
+    halted_for(state(inner).halted.as_ref(), &Target::of(&c).halt_key())
 }
 
 fn state(inner: &Inner) -> std::sync::MutexGuard<'_, State> {
@@ -112,6 +123,9 @@ pub(crate) fn touch(inner: &Inner) {
 pub enum HaltReason {
     /// 続けて 3 区切りが 4xx か、締切切れ・5xx で終わった。
     Failures,
+    /// 続けての失敗の最後の区切りが、思考で生成の上限を使い切った (v0.6、06 §6.1。思考の予算を増やす・思考の量を
+    /// 下げる・思考しないモデルを置く案内を出す)。
+    ThinkingExhausted,
     /// 構成の誤り (接続先の形・ループバック以外・ルーターのモデルの名前が無い)。
     Misconfigured,
 }
@@ -268,10 +282,13 @@ pub(crate) fn needed(inner: &Inner) -> bool {
 }
 
 /// B2 の要求 (06 §6: 型縛り・temperature 0・固定の seed・固定のスロット・要求の付け足し)。
+///
+/// `reasoning` は生成の上限に足す思考の予算 (思考だけのモデル、06 §6.1。ほかは 0)。
 pub(crate) fn chat_request(
     request: &Request,
     extra: &evorag_llm::RequestExtra,
     slot: Option<u32>,
+    reasoning: u32,
 ) -> ChatRequest {
     let mut extra = extra.clone();
     extra.insert("response_format".into(), request.response_format());
@@ -283,7 +300,7 @@ pub(crate) fn chat_request(
         generation: Generation {
             temperature: 0.0,
             top_p: 1.0,
-            max_tokens: Some(b2::MAX_TOKENS),
+            max_tokens: Some(b2::MAX_TOKENS.saturating_add(reasoning)),
             seed: Some(1),
         },
         id_slot: slot,
@@ -292,7 +309,8 @@ pub(crate) fn chat_request(
     }
 }
 
-/// 止めを解くかを比べる呼ぶ先 (model_key・`build_info`・要求の付け足しのハッシュ)。
+/// 止めを解くかを比べる呼ぶ先 (model_key・`build_info`・要求の付け足しのハッシュ。思考だけのモデルは思考の予算を
+/// 含む)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HaltKey {
     model_key: String,
@@ -307,7 +325,10 @@ pub(crate) struct Target {
     build_info: String,
     fallback: bool,
     role_model_key: Option<String>,
+    /// 要求の付け足しのハッシュ (台帳の `extra_hash`。思考だけのモデルは思考の予算を含む、06 §3.3)。
     extra_hash: String,
+    /// 思考だけのモデルの思考の予算 (ほかは `None`)。
+    reasoning_budget: Option<u32>,
 }
 
 impl Target {
@@ -317,7 +338,12 @@ impl Target {
             build_info: c.build_info.clone(),
             fallback: c.is_fallback(),
             role_model_key: c.role_model_key.clone(),
-            extra_hash: crate::probe::extra_hash(&c.extra),
+            extra_hash: crate::probe::extra_hash_with(
+                &c.extra,
+                c.reasoning_budget
+                    .unwrap_or(crate::probe::DEFAULT_REASONING_BUDGET),
+            ),
+            reasoning_budget: c.reasoning_budget,
         }
     }
 
@@ -485,7 +511,8 @@ async fn run_inner(inner: &Arc<Inner>, generation: u64, busy: &mut bool) -> Opti
                 return target_lost(inner, &call);
             }
         };
-        if !usize::try_from(info.n_ctx).is_ok_and(b2::fits) {
+        let reasoning = target.reasoning_budget.unwrap_or(0);
+        if !usize::try_from(info.n_ctx).is_ok_and(|n| b2::fits_with(n, reasoning)) {
             tracing::warn!(
                 n_ctx = info.n_ctx,
                 "the slot context is too small for segment calls; they wait"

@@ -263,7 +263,7 @@ pub fn run(
             say(c, MessageKey::DoctorIndexRebuild, &[("detail", &d)]);
         }
     }
-    show_probes(c, &report);
+    show_probes(c, &report, cfg.reasoning_budget());
     show_memory(c, cfg, rt, &report, llm_state.as_ref().ok());
     if v05_opened {
         show_v05(c, cfg, data_root, &report);
@@ -679,14 +679,18 @@ fn forget_lines(
     true
 }
 
-/// モデルの点検の結果 (06 §3.3)。役割ごとに、いちばん新しいもの。
-fn show_probes(c: &Catalog, report: &evorag_store::inspect::Inspection) {
+/// モデルの点検の結果 (06 §3.3)。役割ごとに、いちばん新しいもの。chat と memory は思考の行も出す (v0.6、06 §6.1)。
+/// `budget` は設定の思考の予算 (`memory.reasoning_budget`)。
+fn show_probes(c: &Catalog, report: &evorag_store::inspect::Inspection, budget: u32) {
     let newest = newest_probes(report);
     if newest.is_empty() {
         say(c, MessageKey::DoctorProbeNone, &[]);
     }
     for (role, p) in &newest {
-        for line in probe_lines(c, role, p) {
+        for line in probe_lines(c, role, p)
+            .into_iter()
+            .chain(thinking_lines(c, role, p, budget))
+        {
             println!("{line}");
         }
     }
@@ -733,13 +737,16 @@ fn probe_for(
         .map(|(_, b)| b)
 }
 
-/// 点検の結果が、今の要求の付け足し `extra` で点検したもので、型縛りの補助の呼び出し (区切りの呼び出し) に
-/// 使えないか (06 §3.3。memory_role.rs と同じ判定で、B2 の型の点検に通らないものを含む。点検し直す結果と、v0.5 の根で
-/// B2 の型をまだ点検していない結果は、まだ分からないとして数えない)。
-fn probe_unusable(p: &ModelProbeBody, extra: &evorag_llm::RequestExtra) -> bool {
-    evorag_core::probe::is_current(p, extra)
+/// 点検の結果が、今の要求の付け足し `extra` と思考の予算 `budget` で点検したもので、型縛りの補助の呼び出し (区切りの
+/// 呼び出し) に使えないか (06 §3.3。memory_role.rs と同じ判定で、B2 の型の点検に通らないものを含む。点検し直す結果と、
+/// v0.5 の根で B2 の型をまだ点検していない結果は、まだ分からないとして数えない)。v0.6 の点検で思考だけのモデルと
+/// 分かったものは、思考を切れないだけでは使えないとしない (06 §6.1)。v0.5 までの点検で通らなかった結果は、点検し直す
+/// ので数えない。
+fn probe_unusable(p: &ModelProbeBody, extra: &evorag_llm::RequestExtra, budget: u32) -> bool {
+    evorag_core::probe::is_current(p, extra, budget)
+        && !evorag_core::probe::unclassified(p)
         && !(p.structured_ok == Some(true)
-            && p.thinking_off != Some(false)
+            && (p.thinking_off != Some(false) || evorag_core::probe::thinking_only(p))
             && p.b2_ok != Some(false))
 }
 
@@ -762,7 +769,7 @@ fn show_memory(
                 &s.build_info,
             )
         })
-        .is_some_and(|p| probe_unusable(&p, &chat_extra));
+        .is_some_and(|p| probe_unusable(&p, &chat_extra, cfg.reasoning_budget()));
     let Some(r) = cfg.memory_role() else {
         say(c, MessageKey::DoctorMemoryDefault, &[]);
         if chat_unusable {
@@ -827,7 +834,9 @@ fn show_memory(
                         &now.model_key,
                         &now.build_info,
                     )
-                    .is_some_and(|p| probe_unusable(&p, &cfg.memory_request_extra()));
+                    .is_some_and(|p| {
+                        probe_unusable(&p, &cfg.memory_request_extra(), cfg.reasoning_budget())
+                    });
                     if failed {
                         say(c, MessageKey::DoctorMemoryProbeFailed, &[]);
                     } else {
@@ -1025,6 +1034,10 @@ fn show_v05(
                 if l.newer > 0 {
                     say(c, MessageKey::DoctorLedgersNewer, &[("count", &n(l.newer))]);
                 }
+                // 呼ぶのをやめた区切り (v0.6、07 §5): 理由ごとの `failed` の区切りの数。
+                for line in failed_lines(c, &l.failed_by_reason) {
+                    println!("{line}");
+                }
                 say(
                     c,
                     if d.basis == root_report::SelectionBasis::Recorded {
@@ -1192,6 +1205,85 @@ pub fn probe_lines(c: &Catalog, role: &str, p: &ModelProbeBody) -> Vec<String> {
     out
 }
 
+/// 思考の行 (v0.6、06 §6.1 の「`doctor` の表示」)。chat と memory の点検の結果だけ。`budget` は設定の思考の予算
+/// (`memory.reasoning_budget`)。思考の本文は点検の結果に無いので出さない。
+pub fn thinking_lines(c: &Catalog, role: &str, p: &ModelProbeBody, budget: u32) -> Vec<String> {
+    use evorag_core::probe::{THINKING_INLINE, Thinking, thinking_of};
+    let mut out = Vec::new();
+    if role != evorag_memory::ROLE_CHAT && role != evorag_memory::ROLE_MEMORY {
+        return out;
+    }
+    match thinking_of(p) {
+        Some(Thinking::None) => out.push(c.key(MessageKey::DoctorProbeThinkingNone)),
+        Some(Thinking::Off) => out.push(c.key(if p.aux_thinking_off == Some(true) {
+            MessageKey::DoctorProbeThinkingOffAuto
+        } else {
+            MessageKey::DoctorProbeThinkingOffConfig
+        })),
+        Some(t @ (Thinking::Kept | Thinking::Always)) => {
+            if t == Thinking::Kept {
+                out.push(c.key(MessageKey::DoctorProbeThinkingKept));
+            }
+            let b2 = p
+                .b2_reasoning
+                .map_or_else(|| "-".to_owned(), |n| n.to_string());
+            out.push(c.with(
+                MessageKey::DoctorProbeThinkingOnly,
+                &[("budget", &budget.to_string()), ("b2", &b2)],
+            ));
+            if budget == 0 {
+                out.push(c.key(MessageKey::DoctorProbeThinkingBudgetZero));
+            } else if p
+                .b2_reasoning
+                .is_some_and(|n| u64::from(n) * 4 > u64::from(budget) * 3)
+            {
+                out.push(c.key(MessageKey::DoctorProbeThinkingBudgetLow));
+            }
+            out.push(c.key(MessageKey::DoctorProbeThinkingGuide));
+        }
+        None => {}
+    }
+    if p.error.as_deref() == Some(THINKING_INLINE) {
+        out.push(c.key(MessageKey::DoctorProbeThinkingInline));
+    }
+    out
+}
+
+/// 呼ぶのをやめた区切りの行 (v0.6、07 §5): 理由の種類ごとの `failed` の区切りの数。無ければ出さない。思考で上限を
+/// 使い切った区切りがあれば、思考の予算を増やす案内を添える (06 §6.1)。
+fn failed_lines(c: &Catalog, by_reason: &[(String, usize)]) -> Vec<String> {
+    let mut out = Vec::new();
+    if by_reason.is_empty() {
+        return out;
+    }
+    out.push(c.with(
+        MessageKey::DoctorLedgersFailed,
+        &[("items", &failed_items(c, by_reason))],
+    ));
+    if by_reason.iter().any(|(r, _)| r == "thinking_exhausted") {
+        out.push(c.key(MessageKey::DoctorLedgersFailedThinking));
+    }
+    out
+}
+
+/// 理由の符号と数の並びを、利用者の言語の「理由 数」の並びにする (`doctor` と `evorag sleep` のまとめ)。
+pub fn failed_items<N: std::fmt::Display>(c: &Catalog, by_reason: &[(String, N)]) -> String {
+    by_reason
+        .iter()
+        .map(|(reason, count)| {
+            let key = match reason.as_str() {
+                "unsendable" => MessageKey::FailedReasonUnsendable,
+                "request_rejected" => MessageKey::FailedReasonRequestRejected,
+                "thinking_exhausted" => MessageKey::FailedReasonThinkingExhausted,
+                "server_error" => MessageKey::FailedReasonServerError,
+                _ => MessageKey::FailedReasonInvalid,
+            };
+            format!("{} {count}", c.key(key))
+        })
+        .collect::<Vec<_>>()
+        .join(&c.key(MessageKey::UiSepComma))
+}
+
 pub fn list_backups(c: &Catalog, data_root: &Path, backup_dir: Option<&Path>) -> ExitCode {
     // この根の退避と、ID の分からない退避 (`storage.backup_dir` を共有するほかの根の退避は出さない、03 §7.1)。
     let owner = evorag_store::restore::BackupOwner::of(data_root, None);
@@ -1299,24 +1391,141 @@ mod tests {
     #[test]
     fn a_failed_b2_type_check_makes_the_probe_unusable() {
         let extra = evorag_llm::RequestExtra::default();
+        // v0.6 の点検の結果 (`thinking` がある)。v0.5 の通らなかった結果は点検し直すので数えない。
         let passed = ModelProbeBody {
             role: evorag_memory::ROLE_MEMORY.into(),
             thinking_off: Some(true),
+            thinking: Some("none".into()),
             structured_ok: Some(true),
             b2_ok: Some(true),
             ..ModelProbeBody::default()
         };
-        assert!(!probe_unusable(&passed, &extra));
+        assert!(!probe_unusable(&passed, &extra, 2_048));
         let b2_failed = ModelProbeBody {
             b2_ok: Some(false),
             ..passed.clone()
         };
-        assert!(probe_unusable(&b2_failed, &extra));
+        assert!(probe_unusable(&b2_failed, &extra, 2_048));
         let b2_unknown = ModelProbeBody {
             b2_ok: None,
             ..passed
         };
-        assert!(!probe_unusable(&b2_unknown, &extra));
+        assert!(!probe_unusable(&b2_unknown, &extra, 2_048));
+    }
+
+    /// 思考の行 (v0.6、06 §6.1 の「`doctor` の表示」): 思考の分け方ごとの文言。思考だけのモデルには予算と点検の B2 の
+    /// 思考の数と案内を出し、B2 の思考が予算の 3/4 を超えたら予算を増やすよう示す。`thinking_inline` は起動の引数を
+    /// 案内する。思考だけのモデルは、思考を切れないだけでは使えないとしない。
+    ///
+    /// verifies: AC-FR-516-1 (`doctor` で思考の分け方を示す), 06 §6.1 (`doctor` の表示)
+    #[test]
+    fn thinking_lines_follow_the_probe_classification() {
+        for lang in ["ja", "en"] {
+            let c = Catalog::load(lang);
+            let base = ModelProbeBody {
+                role: evorag_memory::ROLE_MEMORY.into(),
+                structured_ok: Some(true),
+                b2_ok: Some(true),
+                ..ModelProbeBody::default()
+            };
+            let with = |thinking: &str, aux: Option<bool>, b2: Option<u32>| ModelProbeBody {
+                thinking: Some(thinking.into()),
+                thinking_off: Some(thinking == "none" || thinking == "off"),
+                aux_thinking_off: aux,
+                b2_reasoning: b2,
+                ..base.clone()
+            };
+            let lines = |p: &ModelProbeBody, budget: u32| {
+                thinking_lines(&c, evorag_memory::ROLE_MEMORY, p, budget)
+            };
+            assert_eq!(
+                lines(&with("none", None, Some(0)), 2_048),
+                [c.key(MessageKey::DoctorProbeThinkingNone)]
+            );
+            assert_eq!(
+                lines(&with("off", Some(true), Some(0)), 2_048),
+                [c.key(MessageKey::DoctorProbeThinkingOffAuto)]
+            );
+            assert_eq!(
+                lines(&with("off", None, Some(0)), 2_048),
+                [c.key(MessageKey::DoctorProbeThinkingOffConfig)]
+            );
+            let always = with("always", Some(false), Some(400));
+            let text = lines(&always, 2_048).join("\n");
+            assert!(text.contains("2048") && text.contains("400"), "{text}");
+            assert!(text.contains("--reasoning-budget"), "{text}");
+            assert!(
+                !text.contains(&c.key(MessageKey::DoctorProbeThinkingBudgetLow)),
+                "{text}"
+            );
+            // 予算の 3/4 を超えた。
+            let text = lines(&with("always", Some(false), Some(1_600)), 2_048).join("\n");
+            assert!(
+                text.contains(&c.key(MessageKey::DoctorProbeThinkingBudgetLow)),
+                "{text}"
+            );
+            let text = lines(&always, 0).join("\n");
+            assert!(
+                text.contains(&c.key(MessageKey::DoctorProbeThinkingBudgetZero)),
+                "{text}"
+            );
+            let text = lines(&with("kept", None, Some(10)), 2_048).join("\n");
+            assert!(
+                text.contains(&c.key(MessageKey::DoctorProbeThinkingKept)),
+                "{text}"
+            );
+            let inline = ModelProbeBody {
+                error: Some("thinking_inline".into()),
+                structured_ok: Some(false),
+                ..with("always", Some(false), None)
+            };
+            let text = lines(&inline, 2_048).join("\n");
+            assert!(text.contains("--reasoning-format deepseek"), "{text}");
+            // embed・rerank には出さない。
+            assert!(thinking_lines(&c, evorag_memory::ROLE_EMBED, &always, 2_048).is_empty());
+            // 思考だけのモデルは使える (思考を切れないだけでは止めない)。
+            let extra = evorag_llm::RequestExtra::default();
+            assert!(!probe_unusable(&always, &extra, 2_048));
+            // v0.5 の点検の結果で思考を切れなかったものは、点検し直すので数えない。
+            let v05 = ModelProbeBody {
+                thinking_off: Some(false),
+                ..base.clone()
+            };
+            assert!(!probe_unusable(&v05, &extra, 2_048));
+        }
+    }
+
+    /// 呼ぶのをやめた区切りの行 (v0.6、07 §5): 理由ごとの数を利用者の言語で示し、思考で上限を使い切った区切りが
+    /// あれば予算を増やす案内を添える。無ければ何も出さない。
+    ///
+    /// verifies: AC-FR-516-3 (`doctor` に理由が出る), 07 §5 (`doctor` の「呼ぶのをやめた区切り」)
+    #[test]
+    fn failed_segments_are_shown_by_reason() {
+        for lang in ["ja", "en"] {
+            let c = Catalog::load(lang);
+            assert!(failed_lines(&c, &[]).is_empty());
+            let lines = failed_lines(
+                &c,
+                &[
+                    ("request_rejected".to_owned(), 1),
+                    ("thinking_exhausted".to_owned(), 3),
+                    ("unsendable".to_owned(), 2),
+                    ("invalid".to_owned(), 4),
+                ],
+            );
+            let text = lines.join("\n");
+            for (key, n) in [
+                (MessageKey::FailedReasonRequestRejected, 1),
+                (MessageKey::FailedReasonThinkingExhausted, 3),
+                (MessageKey::FailedReasonUnsendable, 2),
+                (MessageKey::FailedReasonInvalid, 4),
+            ] {
+                assert!(text.contains(&format!("{} {n}", c.key(key))), "{text}");
+            }
+            assert!(text.contains("reasoning_budget"), "{text}");
+            let lines = failed_lines(&c, &[("unsendable".to_owned(), 1)]);
+            assert_eq!(lines.len(), 1);
+        }
     }
 
     /// 数えた理由の行 (04 §5.3、OQ-56 の 3): 組ごとに理由の名前と件数だけを並べ、理由の無い組は「なし」と示す。

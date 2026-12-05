@@ -91,6 +91,8 @@ fn env_with<'a>(
     SelectEnv {
         current,
         build_info: BUILD,
+        extra_hash: None,
+        reasoning_budget: None,
         previous,
         versions: RuleVersions::current(CORR_V),
         turn_rev: move |t: Id| revs.get(&t).copied(),
@@ -588,6 +590,95 @@ fn a_failed_ledger_is_retried_only_after_the_target_changes() {
     assert_eq!(
         decide(&segment(3, true), &[(500, &failed)], &fallback),
         CallDecision::Call(CallReason::FailedRetry)
+    );
+}
+
+/// v0.6: `failed` の台帳は、台帳の `extra_hash` が今の要求の付け足しのハッシュと違えば呼び直す (`extra_hash` の無い
+/// 台帳と、今のハッシュを知らない読み手は比べない)。思考で上限を使い切った台帳は、今の思考の予算が台帳の予算より
+/// 大きければ呼び直す (同じか小さければ呼ばない。ほかの理由の `failed` には予算を当てない)。
+///
+/// verifies: 04 §5.2.1 (`needs_call` の (v0.6) の 2 行), AC-FR-516-3 (思考の予算を増やしたら呼び直す)
+#[test]
+fn a_failed_ledger_is_retried_after_the_request_extra_or_the_budget_changes() {
+    let revs = revs();
+    let env = env_a(&revs);
+    let mut failed = ledger(A, "failed", 3);
+    failed.extra_hash = Some("e1".into());
+    let with = |extra: Option<&'static str>, budget: Option<u32>| SelectEnv {
+        extra_hash: extra,
+        reasoning_budget: budget,
+        ..env_a(&revs)
+    };
+    assert_eq!(
+        decide(
+            &segment(3, true),
+            &[(500, &failed)],
+            &with(Some("e1"), None)
+        ),
+        CallDecision::Keep(KeepReason::FailedUnchanged)
+    );
+    assert_eq!(
+        decide(
+            &segment(3, true),
+            &[(500, &failed)],
+            &with(Some("e2"), None)
+        ),
+        CallDecision::Call(CallReason::FailedExtraChanged)
+    );
+    // 今のハッシュを知らない読み手 (`doctor`) と、`extra_hash` の無い台帳は比べない。
+    assert_eq!(
+        decide(&segment(3, true), &[(500, &failed)], &env),
+        CallDecision::Keep(KeepReason::FailedUnchanged)
+    );
+    let mut old = failed.clone();
+    old.extra_hash = None;
+    assert_eq!(
+        decide(&segment(3, true), &[(500, &old)], &with(Some("e2"), None)),
+        CallDecision::Keep(KeepReason::FailedUnchanged)
+    );
+    // 思考で上限を使い切った台帳 (予算 2,048)。
+    let mut exhausted = failed.clone();
+    exhausted
+        .output
+        .set_invalid("keys", "thinking_exhausted")
+        .expect("a reason");
+    exhausted.reasoning = Some(crate::ledger::LedgerReasoning {
+        budget: 2_048,
+        deltas: 2_048,
+        ms: 1,
+    });
+    for (budget, want) in [
+        (None, CallDecision::Keep(KeepReason::FailedUnchanged)),
+        (Some(1_024), CallDecision::Keep(KeepReason::FailedUnchanged)),
+        (Some(2_048), CallDecision::Keep(KeepReason::FailedUnchanged)),
+        (
+            Some(4_096),
+            CallDecision::Call(CallReason::FailedBudgetGrew),
+        ),
+    ] {
+        assert_eq!(
+            decide(
+                &segment(3, true),
+                &[(500, &exhausted)],
+                &with(Some("e1"), budget)
+            ),
+            want,
+            "{budget:?}"
+        );
+    }
+    // ほかの理由の `failed` には、思考の予算を当てない。
+    let mut not_json = failed.clone();
+    not_json
+        .output
+        .set_invalid("keys", "not_json")
+        .expect("a reason");
+    assert_eq!(
+        decide(
+            &segment(3, true),
+            &[(500, &not_json)],
+            &with(Some("e1"), Some(4_096))
+        ),
+        CallDecision::Keep(KeepReason::FailedUnchanged)
     );
 }
 

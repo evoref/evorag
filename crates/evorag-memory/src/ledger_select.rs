@@ -162,6 +162,12 @@ pub struct SelectEnv<'a, F> {
     /// 今呼ぶ先 (縮退の間は chat のモデル) の llama-server の `build_info`。[`needs_call`] が、`failed` と
     /// `failed_parts` > 0 の台帳の `build_info` と比べる。
     pub build_info: &'a str,
+    /// 今の要求の付け足しのハッシュ (06 §3.3 の `extra_hash` の作り方。v0.6)。[`needs_call`] が、`failed` の台帳の
+    /// `extra_hash` と比べる (違えば呼び直す)。`None` なら比べない (呼ぶ先を知らない読み手)。
+    pub extra_hash: Option<&'a str>,
+    /// 今の思考の予算 (`memory.reasoning_budget`。v0.6)。[`needs_call`] が、思考で上限を使い切った `failed` の台帳の
+    /// 予算と比べる (今の方が大きければ呼び直す)。`None` なら比べない。
+    pub reasoning_budget: Option<u32>,
     /// 直前の選択 (06 §3.1 の履歴の前の model_key と、そのとき使っていた変種)。無ければ `None`。
     pub previous: Option<Selection<'a>>,
     /// 今の規則の版。
@@ -312,6 +318,11 @@ pub enum CallReason {
     /// 使う今の選択の台帳が `failed_parts` > 0 の `complete` で、その後に呼ぶ先の model_key か `build_info` が
     /// 変わった。
     FailedPartsRetry,
+    /// 今の選択の `failed` の台帳の `extra_hash` が、今の要求の付け足しのハッシュと違う (v0.6。設定の付け足しを
+    /// 直した)。
+    FailedExtraChanged,
+    /// 今の選択の、思考で上限を使い切った `failed` の台帳の思考の予算より、今の予算が大きい (v0.6)。
+    FailedBudgetGrew,
 }
 
 /// 区切りを呼ばない理由 ([`CallDecision::Keep`])。
@@ -360,6 +371,27 @@ fn tail_reason(segment: &SegmentBody, l: &LedgerBody) -> Option<CallReason> {
 }
 
 impl<F> SelectEnv<'_, F> {
+    /// `failed` の台帳を呼び直す理由 (呼ぶ先が変わった・要求の付け足しが変わった・思考の予算が増えた。04 §5.2.1 の
+    /// `needs_call`)。当たらなければ `None`。
+    fn failed_retry(&self, l: &LedgerBody) -> Option<CallReason> {
+        if self.target_changed(l) {
+            return Some(CallReason::FailedRetry);
+        }
+        // `extra_hash` の無い台帳 (v0.5 までの台帳) は比べない。
+        if let (Some(now), Some(then)) = (self.extra_hash, l.extra_hash.as_deref())
+            && now != then
+        {
+            return Some(CallReason::FailedExtraChanged);
+        }
+        if let Some(now) = self.reasoning_budget
+            && l.thinking_exhausted()
+            && l.reasoning.map_or(0, |r| r.budget) < now
+        {
+            return Some(CallReason::FailedBudgetGrew);
+        }
+        None
+    }
+
     /// 台帳を呼んだ先から、今呼ぶ先 (model_key と `build_info` の組) が変わったか。`build_info` の無い (null の)
     /// 台帳は、model_key だけで比べる (`build_info` を足す前の台帳を、まとめて呼び直さないため)。
     fn target_changed(&self, l: &LedgerBody) -> bool {
@@ -378,6 +410,9 @@ impl<F> SelectEnv<'_, F> {
 ///
 /// 「呼ぶ先が変わった」は、台帳の `model_key`・`build_info` と、今呼ぶ先 (縮退の間は chat のモデル) の
 /// model_key と [`SelectEnv::build_info`] の組を比べて決める (`build_info` の無い台帳は model_key だけで比べる)。
+/// `failed` の台帳は、v0.6 から、台帳の `extra_hash` が今の要求の付け足しのハッシュと違うときと、思考で上限を使い
+/// 切った台帳の思考の予算より今の予算が大きいときも、呼ぶ先が変わったものとして扱う (`extra_hash` の無い台帳は
+/// 比べない)。
 ///
 /// 次の順に決める。
 /// 1. 使う台帳 ([`select_ledger`]) が無い: 今の選択の、有効な `failed` の台帳 (最も新しいもの) があれば、その後に
@@ -411,21 +446,24 @@ pub fn needs_call<F: Fn(Id) -> Option<u32>>(
     let Some(selected) = select_ledger(id, ledgers, env) else {
         return match failed {
             None => CallDecision::Call(CallReason::NoLedger),
-            Some(l) if env.target_changed(l.body) => CallDecision::Call(CallReason::FailedRetry),
-            Some(l) => tail_reason(segment, l.body).map_or(
-                CallDecision::Keep(KeepReason::FailedUnchanged),
-                CallDecision::Call,
-            ),
+            Some(l) => match env.failed_retry(l.body) {
+                Some(reason) => CallDecision::Call(reason),
+                None => tail_reason(segment, l.body).map_or(
+                    CallDecision::Keep(KeepReason::FailedUnchanged),
+                    CallDecision::Call,
+                ),
+            },
         };
     };
     let l = selected.ledger;
     if l.body.status() == LedgerStatus::Partial {
         return match failed {
-            Some(f) if f.id > l.id && !env.target_changed(f.body) => tail_reason(segment, f.body)
-                .map_or(
+            Some(f) if f.id > l.id && env.failed_retry(f.body).is_none() => {
+                tail_reason(segment, f.body).map_or(
                     CallDecision::Keep(KeepReason::FailedAfterPartial),
                     CallDecision::Call,
-                ),
+                )
+            }
             _ => CallDecision::Call(CallReason::Partial),
         };
     }

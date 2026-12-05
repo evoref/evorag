@@ -121,6 +121,13 @@ pub(crate) fn summary_lines(catalog: &Catalog, s: &SleepSummary) -> Vec<String> 
             &[("steps", &steps.join(&sep))],
         ));
     }
+    // 呼ぶのをやめた区切り (v0.6、07 §5): この実行で `failed` になった区切りの数を理由ごとに示す。
+    if !s.failed.is_empty() {
+        out.push(catalog.with(
+            MessageKey::CliSleepFailedSegments,
+            &[("items", &crate::doctor::failed_items(catalog, &s.failed))],
+        ));
+    }
     if let Some(n) = s.remaining_segments.filter(|n| *n > 0) {
         out.push(catalog.with(
             MessageKey::CliSleepRemainingSegments,
@@ -285,6 +292,7 @@ mod tests {
             remaining: Vec::new(),
             remaining_segments: Some(0),
             memory: MemoryState::SameAsChat,
+            failed: Vec::new(),
         }
     }
 
@@ -311,6 +319,32 @@ mod tests {
             stopped.remaining_segments = Some(2);
             let lines = summary_lines(&c, &stopped);
             assert_eq!(lines.len(), 4, "{lines:?}");
+        }
+    }
+
+    /// 呼ぶのをやめた区切りしか残っていなければ 0 で終え、まとめに理由ごとの数と `evorag doctor` を添える (v0.6、
+    /// 07 §5 の「呼ぶのをやめた区切り」)。
+    ///
+    /// verifies: 07 §5 (`evorag sleep` の「呼ぶのをやめた区切り」)
+    #[test]
+    fn failed_segments_are_summed_up_by_reason() {
+        for lang in Language::ALL {
+            let c = Catalog::new(lang);
+            let mut done = summary(SleepOutcome::Done);
+            done.failed = vec![
+                ("thinking_exhausted".to_owned(), 2),
+                ("unsendable".to_owned(), 1),
+            ];
+            assert_eq!(done.exit_code(), 0);
+            let lines = summary_lines(&c, &done);
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(
+                lines[1].contains(&format!(
+                    "{} 2",
+                    c.key(MessageKey::FailedReasonThinkingExhausted)
+                )) && lines[1].contains("evorag doctor"),
+                "{lines:?}"
+            );
         }
     }
 

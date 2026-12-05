@@ -227,6 +227,9 @@ fn sample_ledger() -> LedgerBody {
         },
         scrubbed: 0,
         failed_parts: 0,
+        // v0.6 の任意の項目。見本には無い。
+        reasoning: None,
+        extra_hash: None,
         extra: Default::default(),
     }
 }

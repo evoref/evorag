@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use evorag_llm::{ChatEvent, ChatRequest, LlmClient, LlmError};
 use evorag_memory::b2::{
-    self, Call, CallerInputs, Candidate, CountMismatch, Counting, Input, Layout, LedgerMeta, Pair,
-    Plan, StreamEnd,
+    self, Call, CallerInputs, Candidate, CountMismatch, Counting, Input, InvalidReason, Layout,
+    LedgerMeta, Pair, Plan, StreamEnd,
 };
 use evorag_memory::corrections::CORRECTION_V1;
-use evorag_memory::{LedgerTokens, Through};
+use evorag_memory::{LedgerBody, LedgerReasoning, LedgerTokens, Through};
 use evorag_types::Id;
 use tokio::sync::futures::Notified;
 
@@ -23,7 +23,8 @@ use super::{HaltReason, Target, state};
 use crate::{Inner, MemoryCall};
 
 /// 1 回の B2 の要求の締切 (04 §5.2.1 の「失敗の扱い」の締切切れ)。生成の上限 (2,048 トークン) を遅いモデル
-/// (12B 級で約 6 tok/s) で出し切る時間 (約 340 秒) に、プロンプトの処理と余裕を足した値 (暫定)。
+/// (12B 級で約 6 tok/s) で出し切る時間 (約 340 秒) に、プロンプトの処理と余裕を足した値 (暫定)。思考だけのモデルは、
+/// 思考の予算を点検で測った生成の速さで割った秒を足す (06 §6.1)。
 const DEADLINE: Duration = Duration::from_secs(600);
 /// 組み立てた利用者のメッセージを数え直して計画を直す回数の上限 (予算は直すたびに小さくなるので、ふつうは数回で
 /// 終わる)。
@@ -68,11 +69,44 @@ enum Streamed {
         text: String,
         length: bool,
         usage: Option<evorag_llm::Usage>,
+        thought: Thought,
     },
     /// 利用者の操作で止めた (ストリームを落として接続を閉じた)。受け取ったところまでの本文。
-    Stopped { text: String },
+    Stopped { text: String, thought: Thought },
     /// 失敗した。
     Failed(Failure),
+}
+
+/// 1 回の要求で届いた思考の数え (06 §6.1。思考の本文は読まずに捨てる: ためない・保存しない・ログに出さない)。
+#[derive(Debug, Clone, Copy, Default)]
+struct Thought {
+    /// 届いた思考の断片の数。
+    deltas: u32,
+    /// 最初の思考の断片が届いた時刻。
+    started: Option<Instant>,
+    /// 最初の思考の断片から最初の本文の断片 (本文が無ければ終わり) までの時間。
+    took: Option<Duration>,
+}
+
+impl Thought {
+    fn reasoning(&mut self) {
+        self.deltas = self.deltas.saturating_add(1);
+        self.started.get_or_insert_with(Instant::now);
+    }
+
+    /// 本文の断片が届いたか、生成が終わった (思考の時間を閉じる)。
+    fn close(&mut self) {
+        if self.took.is_none()
+            && let Some(at) = self.started
+        {
+            self.took = Some(at.elapsed());
+        }
+    }
+
+    fn ms(&self) -> u64 {
+        self.took
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
 }
 
 /// 失敗の種類 (04 §5.2.1 の「失敗の扱い」)。
@@ -104,9 +138,15 @@ impl Failure {
     }
 }
 
-/// 要求を逐次表示で送り、終わるまで受け取る。利用者が操作したら、ストリームを落として止める (06 §4)。
-async fn stream(llm: &dyn LlmClient, req: ChatRequest, stop: &mut Yield<'_>) -> Streamed {
-    let deadline = tokio::time::Instant::now() + DEADLINE;
+/// 要求を逐次表示で送り、終わるまで受け取る (締切は `limit`)。利用者が操作したら、ストリームを落として止める
+/// (06 §4)。思考の断片は数えて捨てる (06 §6.1)。
+async fn stream(
+    llm: &dyn LlmClient,
+    req: ChatRequest,
+    limit: Duration,
+    stop: &mut Yield<'_>,
+) -> Streamed {
+    let deadline = tokio::time::Instant::now() + limit;
     let opened = stop
         .run(tokio::time::timeout_at(deadline, llm.chat(req)))
         .await;
@@ -114,6 +154,7 @@ async fn stream(llm: &dyn LlmClient, req: ChatRequest, stop: &mut Yield<'_>) -> 
         None => {
             return Streamed::Stopped {
                 text: String::new(),
+                thought: Thought::default(),
             };
         }
         Some(Err(_)) => {
@@ -127,13 +168,15 @@ async fn stream(llm: &dyn LlmClient, req: ChatRequest, stop: &mut Yield<'_>) -> 
         Some(Ok(Ok(s))) => s,
     };
     let mut text = String::new();
+    let mut thought = Thought::default();
     loop {
         let ev = stop.run(tokio::time::timeout_at(deadline, s.next())).await;
         match ev {
             // 止める: ストリームを落として接続を閉じる (llama-server は生成を取り消す)。
             None => {
                 drop(s);
-                return Streamed::Stopped { text };
+                thought.close();
+                return Streamed::Stopped { text, thought };
             }
             Some(Err(_)) => {
                 tracing::warn!("a segment call timed out");
@@ -144,16 +187,22 @@ async fn stream(llm: &dyn LlmClient, req: ChatRequest, stop: &mut Yield<'_>) -> 
                 tracing::warn!(error = %e, "a segment call failed while streaming");
                 return Streamed::Failed(Failure::of(&e));
             }
-            Some(Ok(Some(Ok(ChatEvent::Delta(d))))) => text.push_str(&d),
-            Some(Ok(Some(Ok(ChatEvent::Reasoning(_))))) => {}
+            Some(Ok(Some(Ok(ChatEvent::Delta(d))))) => {
+                thought.close();
+                text.push_str(&d);
+            }
+            // 思考の本文は読まずに捨てる (数えるだけ)。
+            Some(Ok(Some(Ok(ChatEvent::Reasoning(_))))) => thought.reasoning(),
             Some(Ok(Some(Ok(ChatEvent::Done {
                 finish_reason,
                 usage,
             })))) => {
+                thought.close();
                 return Streamed::Finished {
                     text,
                     length: finish_reason.as_deref() == Some("length"),
                     usage,
+                    thought,
                 };
             }
         }
@@ -168,9 +217,10 @@ pub(super) enum Done {
     /// 書かなかった (組み立てられない・計画の誤り・書く前の確かめに合わない・前の `partial` の方が多い)。次へ
     /// 進む。
     Skipped,
-    /// 1 文も送れなかった (数えて飛ばす)。
+    /// 1 文も送れなかった開いている末尾の区切り (数えて飛ばす)。閉じた区切りは `unsendable` の `failed` の台帳を
+    /// 書いて [`Done::Written`] (v0.6)。
     Unsent,
-    /// 4xx で書かなかった (続けての失敗に数えた)。次へ進む。
+    /// 4xx が返った (続けての失敗に数えた。v0.6 から `request_rejected` の `failed` の台帳を書く)。次へ進む。
     Rejected,
     /// 応答のスロットが処理中で、要求を出さなかった。失敗ではないので 5 分待たせず、数秒後に確かめ直す (04 §4 の
     /// 「応答のスロットが使用中のとき」)。
@@ -234,18 +284,18 @@ impl Calling<'_> {
     }
 
     /// 計画を予算に収め (組み立てた利用者のメッセージを `/tokenize` で数えられるなら確かめて直し)、呼び出しを作る。
-    /// 1 文も送れなければ `Ok(None)`。
+    /// 1 文も送れなければ、計画の [`Plan::nothing_sent`] が真。
     async fn fit(
         &self,
         layout: &Layout,
         through: Option<Through>,
         stop: &mut Yield<'_>,
-    ) -> Result<Option<(Plan, Call)>, Unfit> {
+    ) -> Result<(Plan, Call), Unfit> {
         if layout.is_empty() {
             let counts = vec![0; layout.pieces().len()];
             let plan = layout.plan(&counts, 0)?;
             let call = render(layout, &plan, through);
-            return Ok(Some((plan, call)));
+            return Ok((plan, call));
         }
         let mut counting = Counting::Exact;
         let system = self
@@ -287,21 +337,87 @@ impl Calling<'_> {
                 }
             }
         }
-        if plan.nothing_sent() {
-            return Ok(None);
-        }
-        Ok(Some((plan, call)))
+        Ok((plan, call))
     }
 
-    /// 続けての失敗を数え、止めるなら止める (止めたら真)。
-    fn count_health(&self, health: Health) -> bool {
+    /// 続けての失敗を数え、止めるなら止める (止めたら真)。`reason` は止めたときの理由。
+    fn count_health(&self, health: Health, reason: HaltReason) -> bool {
         let mut st = state(self.inner);
         if flow::tally(&mut st.consecutive, health) {
             tracing::warn!(
                 failures = st.consecutive,
+                ?reason,
                 "segment calls kept failing; they are stopped until the call target or its settings change"
             );
-            st.halted = Some((self.target.halt_key(), HaltReason::Failures));
+            st.halted = Some((self.target.halt_key(), reason));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 台帳の `inputs` のうち、呼び手が知っているもの。
+    fn caller(&self) -> CallerInputs {
+        CallerInputs {
+            forgets_seen: self.forgets_seen,
+            role_fallback: self.call.is_fallback(),
+            role_model_key: self.call.role_model_key.clone(),
+        }
+    }
+
+    /// 思考の数えを台帳の `reasoning` にする (思考の断片が届かなければ null、06 §6.1)。
+    fn reasoning(&self, deltas: u32, ms: u64) -> Option<LedgerReasoning> {
+        (deltas > 0).then(|| LedgerReasoning {
+            budget: self.call.reasoning_budget.unwrap_or(0),
+            deltas,
+            ms,
+        })
+    }
+
+    /// v0.6 で足した台帳の項目 (`reasoning`・`extra_hash`) を入れる。
+    fn finish_body(&self, mut body: LedgerBody, reasoning: Option<LedgerReasoning>) -> LedgerBody {
+        body.reasoning = reasoning;
+        body.extra_hash = Some(self.target.extra_hash.clone());
+        body
+    }
+
+    /// 呼ぶのをやめた区切りの `failed` の台帳を書く (v0.6、04 §5.2.1 の「呼ぶのをやめた区切りの記録」・「思考で上限を
+    /// 使い切ったとき」)。`sent` は送った呼び出しの数 (入力に入れる)。書いたら真。
+    #[allow(clippy::too_many_arguments)]
+    async fn write_failed(
+        &self,
+        work: &Work,
+        call: &Call,
+        sent: usize,
+        reason: InvalidReason,
+        build_info: &str,
+        tokens: LedgerTokens,
+        reasoning: Option<LedgerReasoning>,
+    ) -> bool {
+        let caller = self.caller();
+        let meta = LedgerMeta {
+            segment: work.id,
+            model_key: &self.target.model_key,
+            build_info: Some(build_info).filter(|b| !b.is_empty()),
+            caller: &caller,
+            attempts: 0,
+            tokens,
+        };
+        let body = match b2::failed_ledger(call, sent, reason, &meta) {
+            Ok(b) => self.finish_body(b, reasoning),
+            Err(e) => {
+                tracing::warn!(error = %e, "a failed ledger could not be assembled");
+                return false;
+            }
+        };
+        let first = work.body.pairs.first().copied();
+        let saved = save(self.inner, body, first, self.target.clone()).await;
+        let mut st = state(self.inner);
+        st.server_errors.remove(&work.id);
+        if saved == Saved::Written {
+            st.counters.written += 1;
+            st.counters.output_tokens += u64::from(tokens.output);
+            *st.counters.failed.entry(reason.as_str()).or_default() += 1;
             true
         } else {
             false
@@ -370,17 +486,43 @@ impl Calling<'_> {
                 tracing::warn!(error = %e, "a segment call could not be planned; it is skipped");
                 return Done::Skipped;
             }
-            Ok(None) => {
-                tracing::warn!(
-                    sentences = layout.sentence_count(),
-                    "no sentence of a segment fits the request budget; no ledger is written"
-                );
-                state(inner).unsent.insert(work.id, work.body.pairs.len());
-                return Done::Unsent;
-            }
-            Ok(Some(x)) => x,
+            Ok(x) => x,
         };
+        if plan.nothing_sent() {
+            // 閉じた区切りは、理由 `unsendable` の `failed` の台帳を書く (続けての失敗に数えない。v0.6、04 §5.2.1 の
+            // 「呼ぶのをやめた区切りの記録」)。開いている末尾は往復が変われば送れうるので、覚えるだけにする。
+            let written = work.body.closed
+                && self
+                    .write_failed(
+                        work,
+                        &call,
+                        0,
+                        InvalidReason::Unsendable,
+                        build_info,
+                        LedgerTokens::default(),
+                        None,
+                    )
+                    .await;
+            tracing::warn!(
+                sentences = layout.sentence_count(),
+                ledger = written,
+                "no sentence of a segment fits the request budget"
+            );
+            if written {
+                state(inner).unsent.remove(&work.id);
+                return Done::Written;
+            }
+            state(inner).unsent.insert(work.id, work.body.pairs.len());
+            return Done::Unsent;
+        }
         state(inner).unsent.remove(&work.id);
+        // 思考だけのモデルは、生成の上限と締切に思考の予算の分を足す (06 §6.1)。
+        let reasoning_budget = self.call.reasoning_budget.unwrap_or(0);
+        let limit = DEADLINE + crate::probe::reasoning_time(reasoning_budget, self.call.gen_tps);
+        let mut deltas = 0u32;
+        let mut thought_ms = 0u64;
+        // 送った呼び出しの数 (台帳の入力に入れる)。
+        let mut sent_requests = 0usize;
 
         let started = Instant::now();
         let mut tokens = LedgerTokens::default();
@@ -409,11 +551,49 @@ impl Calling<'_> {
                 Next::Finish(Finish::Retry) => return Done::Retry,
                 Next::Finish(Finish::Unreachable) => return Done::Unreachable,
                 Next::Finish(Finish::Rejected) => {
-                    // 設定の誤りが多く、設定を直しても呼ぶ先が同じなら呼び直されないので、台帳を書かない。
-                    return if self.count_health(Health::Error) {
+                    // 設定の誤りが多いので続けての失敗に数える。台帳は `request_rejected` の `failed` で書き、
+                    // `extra_hash` で設定を直したら呼び直す (v0.6、04 §5.2.1 の `needs_call`)。
+                    let halted = self.count_health(Health::Error, HaltReason::Failures);
+                    self.write_failed(
+                        work,
+                        &call,
+                        sent_requests,
+                        InvalidReason::RequestRejected,
+                        build_info,
+                        LedgerTokens::default(),
+                        None,
+                    )
+                    .await;
+                    return if halted { Done::Halted } else { Done::Rejected };
+                }
+                Next::Finish(Finish::ThinkingExhausted) => {
+                    // 区切りを分けず、やり直さず、`thinking_exhausted` の `failed` の台帳を書き、続けての失敗に数える
+                    // (06 §6.1)。思考の予算を増やしたら呼び直す (04 §5.2.1 の `needs_call`)。
+                    tracing::warn!(
+                        reasoning_deltas = deltas,
+                        budget = reasoning_budget,
+                        "a segment call used up its output limit while thinking"
+                    );
+                    let halted = self.count_health(Health::Error, HaltReason::ThinkingExhausted);
+                    tokens.ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let reasoning = self.reasoning(deltas, thought_ms);
+                    let written = self
+                        .write_failed(
+                            work,
+                            &call,
+                            sent_requests,
+                            InvalidReason::ThinkingExhausted,
+                            build_info,
+                            tokens,
+                            reasoning,
+                        )
+                        .await;
+                    return if halted {
                         Done::Halted
+                    } else if written {
+                        Done::Written
                     } else {
-                        Done::Rejected
+                        Done::Skipped
                     };
                 }
                 Next::Finish(Finish::Misconfigured) => {
@@ -425,38 +605,52 @@ impl Calling<'_> {
                 }
             };
             let request = &call.requests[i];
-            let req = super::chat_request(request, &self.call.extra, self.call.slot);
+            let req =
+                super::chat_request(request, &self.call.extra, self.call.slot, reasoning_budget);
+            sent_requests = sent_requests.max(i + 1);
             if !sent {
                 sent = true;
                 state(inner).counters.called += 1;
             }
             // 要求が飛んでいる間の印 (忘れるが、止まったことを確かめる、04 §7.2)。
             let in_flight = inner.activity.request();
-            let streamed = stream(&*self.call.client, req, stop).await;
+            let streamed = stream(&*self.call.client, req, limit, stop).await;
             drop(in_flight);
             let ended = match streamed {
-                Streamed::Stopped { text } => Ended::Read {
-                    reading: b2::read_output(request, &text, StreamEnd::Stopped),
-                    stopped: true,
-                },
+                Streamed::Stopped { text, thought } => {
+                    deltas = deltas.saturating_add(thought.deltas);
+                    thought_ms = thought_ms.saturating_add(thought.ms());
+                    Ended::Read {
+                        reading: b2::read_output(request, &text, StreamEnd::Stopped),
+                        stopped: true,
+                    }
+                }
                 Streamed::Finished {
                     text,
                     length,
                     usage,
+                    thought,
                 } => {
+                    deltas = deltas.saturating_add(thought.deltas);
+                    thought_ms = thought_ms.saturating_add(thought.ms());
                     if let Some(u) = usage {
                         let to_u32 = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
                         tokens.input = tokens.input.saturating_add(to_u32(u.prompt_tokens));
                         tokens.output = tokens.output.saturating_add(to_u32(u.completion_tokens));
                     }
-                    let end = if length {
-                        StreamEnd::Length
+                    if length && thought.deltas > 0 && text.trim().is_empty() {
+                        // 思考で上限を使い切った (本文が空、06 §6.1)。
+                        Ended::ThinkingExhausted
                     } else {
-                        StreamEnd::Finished
-                    };
-                    Ended::Read {
-                        reading: b2::read_output(request, &text, end),
-                        stopped: false,
+                        let end = if length {
+                            StreamEnd::Length
+                        } else {
+                            StreamEnd::Finished
+                        };
+                        Ended::Read {
+                            reading: b2::read_output(request, &text, end),
+                            stopped: false,
+                        }
                     }
                 }
                 Streamed::Failed(Failure::Transient) => {
@@ -474,7 +668,7 @@ impl Calling<'_> {
         tokens.ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let results = flow.into_results();
         let health = flow::health(&results, gave_up);
-        if health == Health::Error && self.count_health(health) {
+        if health == Health::Error && self.count_health(health, HaltReason::Failures) {
             // 続けて失敗した区切りには `failed` の台帳を書かずに止める (04 §5.2.1 の「続けて失敗したとき」)。
             return Done::Halted;
         }
@@ -488,11 +682,7 @@ impl Calling<'_> {
             .copied()
             .unwrap_or(0);
         let attempts = failures.saturating_sub(u32::from(gave_up));
-        let caller = CallerInputs {
-            forgets_seen: self.forgets_seen,
-            role_fallback: self.call.is_fallback(),
-            role_model_key: self.call.role_model_key.clone(),
-        };
+        let caller = self.caller();
         let meta = LedgerMeta {
             segment: work.id,
             model_key: &self.target.model_key,
@@ -501,8 +691,9 @@ impl Calling<'_> {
             attempts,
             tokens,
         };
+        let reasoning = self.reasoning(deltas, thought_ms);
         let body = match b2::ledger_body(&call, &results, &meta) {
-            Ok(b) => b,
+            Ok(b) => self.finish_body(b, reasoning),
             Err(b2::AssembleError::NoResult) if stopped => return Done::Stopped,
             Err(e) => {
                 tracing::warn!(error = %e, "a ledger could not be assembled");
@@ -511,6 +702,15 @@ impl Calling<'_> {
         };
         let first = work.body.pairs.first().copied();
         let output_tokens = u64::from(body.tokens.output);
+        // `failed` の台帳の理由の種類 (前景の実行のまとめ、07 §5)。締切切れ・5xx 以外は型が合わないとして数える。
+        let failed_reason: Option<&'static str> =
+            (body.status() == evorag_memory::LedgerStatus::Failed).then(|| {
+                if gave_up {
+                    InvalidReason::ServerError.as_str()
+                } else {
+                    "invalid"
+                }
+            });
         let saved = save(inner, body, first, self.target.clone()).await;
         {
             let mut st = state(inner);
@@ -518,6 +718,9 @@ impl Calling<'_> {
             if saved == Saved::Written {
                 st.counters.written += 1;
                 st.counters.output_tokens += output_tokens;
+                if let Some(reason) = failed_reason {
+                    *st.counters.failed.entry(reason).or_default() += 1;
+                }
             }
         }
         match (saved, stopped) {
