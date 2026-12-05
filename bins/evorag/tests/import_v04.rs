@@ -348,7 +348,8 @@ fn the_tui_imports_a_v04_root_on_y_and_opens_the_new_root() {
         t.contains("chat.gguf"),
         "the recorded model of the new root: {t}"
     );
-    assert_eq!(format_of(&data).as_deref(), Some("0.5"));
+    // 取り込みは `0.5` の根を作り、新しい根を開くときに在り場所で `0.6` に移す (03 §12.1・§12.4)。
+    assert_eq!(format_of(&data).as_deref(), Some(evorag_store::FORMAT_V06));
     let renamed = renamed_roots(tmp.path());
     assert_eq!(renamed.len(), 1, "{renamed:?}");
     assert_eq!(format_of(&renamed[0]).as_deref(), Some("0.3"));

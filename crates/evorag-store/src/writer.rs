@@ -118,6 +118,20 @@ pub enum WriteOp {
     /// 導出の指紋 (`meta` の `memory.derive_fingerprint`、03 §3.1.1・04 §5.3) を書く (`None` なら消す)。上書きして
     /// よい派生の値で、ジャーナルには書かない。単位と同じ依頼に入れる (03 §4.2 の規則 12 の突き合わせでは消す)。
     SetDeriveFingerprint(Option<String>),
+    /// v0.6 の派生の `meta` の値 (`memory.organize_fingerprint`・`memory.alias_state`、03 §3.1.1) を書く (`None` なら
+    /// 消す)。上書きしてよく、ジャーナルには書かない。
+    SetDerivedMeta(crate::meta_values::DerivedMeta),
+    /// `index.changed` を新しい系の「全部」の値にする (`rebuild --index` など、03 §3.1.1、v0.6)。ジャーナルには書かない。
+    IndexRebuilt,
+    /// `index.changed` に、変えた区切りと単位の ID を足す (03 §3.1.1、v0.6)。区切りか台帳・単位を書く・消す依頼に入れる。
+    /// ジャーナルには書かない。
+    NoteIndexChanged {
+        segments: Vec<Id>,
+        units: Vec<Id>,
+    },
+    /// 索引の側が `index.changed` の `epoch` まで合わせ終えた (03 §3.1.1)。合わせた `epoch` が今の値と同じときだけ並びを
+    /// 空にする。
+    IndexSynced(u64),
     /// 種類 `kind` の副索引のうち、記録 `id` を指す項目をすべて消す (種類の `derived_lookups` の項目を走査する)。本体を
     /// 読めない記録を消して作り直すとき (v0.5 の `unit`、03 §4.2 の規則 6) に使う。
     DeleteLookupsOf {
@@ -695,6 +709,10 @@ pub(crate) fn apply_op(
         WriteOp::SetCompactPending => tx.set_compact_pending()?,
         WriteOp::ClearForgetRecheck => tx.clear_forget_recheck()?,
         WriteOp::SetDeriveFingerprint(value) => tx.set_derive_fingerprint(value.as_deref())?,
+        WriteOp::SetDerivedMeta(value) => tx.set_derived_meta(value)?,
+        WriteOp::IndexRebuilt => tx.index_rebuilt()?,
+        WriteOp::NoteIndexChanged { segments, units } => tx.note_index_changed(segments, units)?,
+        WriteOp::IndexSynced(epoch) => tx.index_synced(*epoch)?,
         WriteOp::DeleteLookupsOf { kind, id } => {
             let fields = tx
                 .store

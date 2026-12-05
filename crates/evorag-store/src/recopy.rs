@@ -22,7 +22,7 @@ use crate::envelope::Envelope;
 use crate::forget::{self, Redaction, TurnOutcome};
 use crate::fsutil;
 use crate::key::{self, KeyBuf, OwnedPart};
-use crate::restore::{list_backups, mentions};
+use crate::restore::{list_backups_in, mentions};
 use crate::store::{DB_FILE, KIND_QUARANTINE, LOOKUP, META, RECORDS, Store, StoreError, db};
 
 /// 副索引の 1 つの値 (種類, 項目, 値) の前方一致。[`ForgetRecopy::drop`] が除きうる記録の在りかを示す。
@@ -172,8 +172,9 @@ impl Store {
         stop: &dyn Fn() -> bool,
     ) -> Result<RecopyCount, StoreError> {
         let _order = self.backup_order();
-        let leftovers = crate::restore::sweep_leftovers(self.data_root(), backups);
-        let count = forget_backups_until(self.data_root(), backups, plan, stop)?;
+        let recorded = self.backups_dirs()?;
+        let leftovers = crate::restore::sweep_leftovers(self.data_root(), backups, &recorded);
+        let count = forget_backups_in(self.data_root(), backups, &recorded, plan, stop)?;
         if !leftovers.is_empty() {
             return Err(StoreError::Io(format!(
                 "partial backups could not be removed: {}",
@@ -184,13 +185,27 @@ impl Store {
     }
 }
 
-/// [`Store::forget_backups`] の本体 (順序の鍵を取らない)。データ根を開いていないときの道具と試験で使う。
+/// [`Store::forget_backups`] の本体 (順序の鍵を取らない)。データ根を開いていないときの道具と試験で使う。前の置き場所
+/// (`backups.dirs`) は [`crate::restore::recorded_backup_dirs`] で読む。
 ///
 /// # Errors
-/// 写し直せなかった退避があるとき、または止めたとき。
+/// 写し直せなかった退避か調べられない置き場所があるとき、または止めたとき。
 pub fn forget_backups_until(
     root: &Path,
     backups: Option<&Path>,
+    plan: &ForgetRecopy<'_>,
+    stop: &dyn Fn() -> bool,
+) -> Result<RecopyCount, StoreError> {
+    let recorded = crate::restore::recorded_backup_dirs(root);
+    forget_backups_in(root, backups, &recorded, plan, stop)
+}
+
+/// [`forget_backups_until`] の、前の置き場所の一覧 `recorded` を渡す形。調べられない前の置き場所があれば、ほかを写し
+/// 直してから失敗を返す (呼び手は job を残して再試行する、03 §7.1 の「前の置き場所」)。
+fn forget_backups_in(
+    root: &Path,
+    backups: Option<&Path>,
+    recorded: &[std::path::PathBuf],
     plan: &ForgetRecopy<'_>,
     stop: &dyn Fn() -> bool,
 ) -> Result<RecopyCount, StoreError> {
@@ -203,8 +218,8 @@ pub fn forget_backups_until(
     {
         return Ok(count);
     }
-    let mut failed = Vec::new();
-    for b in list_backups(root, backups) {
+    let mut failed = crate::restore::unreachable_backup_places(root, backups, recorded);
+    for b in list_backups_in(root, backups, recorded) {
         if stop() {
             return Err(StoreError::Io(
                 "the backup rewrite was stopped before it finished".into(),

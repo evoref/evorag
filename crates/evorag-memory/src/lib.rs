@@ -5,6 +5,7 @@
 //! 書き込みは、書き手 (`evorag_store::Writer`) に送る操作の列 (`WriteOp`) として組み立てる。
 //! 記録とその関係・副索引は、1 つの依頼 (= 1 つのトランザクション) にまとめる (03 §3.4)。
 
+mod alias;
 pub mod apply;
 pub mod b2;
 pub mod b3;
@@ -18,6 +19,7 @@ mod forget;
 pub mod govern;
 mod import_v04;
 mod kinds;
+mod learning;
 mod ledger;
 mod ledger_select;
 mod lexical;
@@ -32,11 +34,17 @@ pub mod segment_keys;
 mod segment_plan;
 mod segment_restore;
 mod sentences;
+mod topic;
 mod unit;
 pub mod unit_keys;
 mod value_key;
 mod write;
 
+pub use alias::{
+    ALIAS_TRIGGER_ATTACH, ALIAS_TRIGGER_REPHRASE, ALIAS_V, ALIAS_VERSION, AliasBody, AliasRules,
+    KIND_ALIAS, LOOKUP_ALIAS_SRC, LOOKUP_ALIAS_TERM, LOOKUP_ALIAS_TO, alias_delete_ops, alias_id,
+    alias_ops,
+};
 pub use apply::{
     DirectiveSet, Probe, ProbeAspect, ResolvedEntity, ScrubContext, ScrubError, Scrubbed,
     SubstringKeys, TurnTexts, UnitProbe, ValueKeys, scan_raw_ledger, scrub_ledger,
@@ -74,16 +82,26 @@ pub use kinds::{
     SETTING_IGNORED_CONFIG, SessionBody, SessionState, SettingBody, SignalBody, SignalKind, SrcRev,
     TARGET_CONVERSATION, TURN_REV_FIELD, ThresholdBody, TurnBody, TurnObs, TurnRole, TurnState,
     UNIT_CHUNK, UNIT_KEY, UNIT_SEGMENT_KEY, UNIT_UNIT_KEY, WindowRef, carried_on_restore, kinds,
-    kinds_v05, round_long_inputs, turn_rev, turn_rev_checked, v05_root,
+    kinds_v05, kinds_v06, round_long_inputs, turn_rev, turn_rev_checked, v05_root, v06_root,
+};
+pub use learning::{
+    ACTION_ADOPT, ACTION_EVALUATE, ACTION_MERGE, ACTION_RECHECK, ACTION_REJECT, ACTION_ROLLBACK,
+    ACTION_UNMERGE, AdoptionBody, AdoptionReason, CASE_V, CandidateKey, CaseBody, CaseCandidate,
+    CaseInput, CaseLabel, CaseTarget, EvalSummary, KIND_ADOPTION, KIND_CASE, KIND_LEARNED,
+    LEARNED_CANDIDATE, LEARNED_REJECTED, LEARNED_V, LOOKUP_LEARNING_SCOPE, LOOKUP_LEARNING_SRC,
+    LOOKUP_LEARNING_STAGE, LearnedBody, LearnedPayload, LearnedSupport, NamedNumber,
+    ORIGIN_LEARNING_AUTO, ORIGIN_LEARNING_USER, REL_ADOPTION_CANCELS, TurnRange, UnitKeyRef,
+    case_delete_ops, case_id, case_ops, learned_delete_ops, learned_id, learned_ops, named_numbers,
 };
 pub use ledger::{
-    ByteRange, CALL_SEGMENT, CorrInput, KIND_PROPOSAL, LEDGER_SCHEMA, LOOKUP_LEDGER_SEGMENT,
-    LOOKUP_LEDGER_SELECTION, LedgerBody, LedgerCorrection, LedgerCorrectionOut, LedgerError,
-    LedgerHead, LedgerInputs, LedgerLayer, LedgerMood, LedgerOutput, LedgerOutputError, LedgerRead,
-    LedgerReasoning, LedgerRef, LedgerShape, LedgerStatus, LedgerTense, LedgerTokens, LedgerUnit,
-    LedgerUnitOut, LedgerVerdict, REL_LEDGER_SEGMENT, REL_LEDGER_TURN, Section, SegmentUpdate,
-    SentenceSpan, Through, UnknownFields, is_newer_ledger, ledger_shape, read_ledger,
-    selection_key,
+    ByteRange, CALL_SEGMENT, CALL_TOPIC_TITLE, CorrInput, KIND_PROPOSAL, LEDGER_SCHEMA,
+    LOOKUP_LEDGER_SEGMENT, LOOKUP_LEDGER_SELECTION, LOOKUP_LEDGER_TOPIC, LedgerBody,
+    LedgerCorrection, LedgerCorrectionOut, LedgerError, LedgerHead, LedgerInputs, LedgerLayer,
+    LedgerMood, LedgerOutput, LedgerOutputError, LedgerRead, LedgerReasoning, LedgerRef,
+    LedgerShape, LedgerStatus, LedgerTense, LedgerTokens, LedgerUnit, LedgerUnitOut, LedgerVerdict,
+    REL_LEDGER_SEGMENT, REL_LEDGER_TURN, Section, SegmentUpdate, SentenceSpan, TITLE_RENDER_V1,
+    Through, TitleInputs, TitleLine, TitleOutput, TopicTitleBody, UnknownFields, is_newer_ledger,
+    ledger_shape, read_ledger, selection_key,
 };
 pub use ledger_select::{
     CallDecision, CallReason, Current, Invalid, KeepReason, Rule, RuleVersions, SelectEnv,
@@ -117,14 +135,18 @@ pub use segment_plan::{
 };
 pub use segment_restore::{RestoreError, restore_segment};
 pub use sentences::{SPLITTER_V1, split_v1};
+pub use topic::{
+    KIND_TOPIC, LOOKUP_TOPIC_SEG, LOOKUP_TOPIC_UNIT, TOPIC_V, TOPIC_VERSION, TopicBody,
+    topic_delete_ops, topic_id, topic_ops,
+};
 pub use unit::{
     Anchor, AnchorKind, KIND_UNIT, LOOKUP_UNIT_DATE, LOOKUP_UNIT_EA, LOOKUP_UNIT_SRC,
     LOOKUP_UNIT_VK, REL_UNIT_ANCHOR, UNIT_V, UnitBody, UnitLayer, UnitState, UnitTense, UnitWhen,
     WhenBasis, entity_aspect_key, unit_delete_ops, unit_ops, units_request,
 };
 pub use value_key::{
-    BlockMark, ForgetKey, NORM_V1, ValueKey, aspect_key, block_mark, loose_key, normalize_loose,
-    normalize_v1, value_key,
+    BlockMark, ForgetKey, NORM_V1, ValueKey, alias_term_key, aspect_key, block_mark, loose_key,
+    normalize_loose, normalize_v1, value_key,
 };
 pub use write::{
     AssistantTurn, CleanupJob, Writes, delete_segment_or_ledger, delete_session, deleted_ids,

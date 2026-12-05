@@ -809,6 +809,7 @@ probe_thinking_inline = "  llama-server が思考を本文に混ぜて返して�
 b2_context = "  区切りの呼び出し ({role}): 要る文脈の長さ {needed} トークン (思考だけのモデルは思考の予算を含む)。今のスロットの長さ {n_ctx} トークン (-c {c} ÷ -np {np})。llama-server の -c を {c_needed} 以上にするか、-np を減らしてください"
 broken = "壊れた DB のファイル: {count} 個 ({path} など)。不要なら消してかまいません"
 compact_pending = "データベースのファイルの空きの領域に、消した記録の跡が残っています。次の起動で除きます (compact。空きが足りなければ見送ります)"
+data_root_id_mismatch = "データ根の ID がデータベース ({db}) とジャーナル ({journal}) で違います。データベースの値を使っています (別のデータ根のジャーナルが混ざっていないか確かめてください)"
 forget_mismatched = "忘れた内容と本文が合わない発言: {count} 件 (想起・裏の処理・書き出しには使いません)"
 forget_pending = "忘れるの当て直しが済んでいません。evorag を一度起動すると当て直します"
 forget_journal_lines = "ジャーナルに、忘れた発言の伏せ字にする前の行が {lines} 行残っています (忘れるの指示 {directives} 件)。evorag を一度起動すると書き直します"

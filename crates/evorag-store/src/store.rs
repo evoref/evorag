@@ -43,6 +43,29 @@ pub const FORMAT_MIN: &str = "0.1";
 /// 使うのを防ぐため)。v0.4 の根 (形式の版 `0.3`) は在り場所で移行せず、`import-v04` で新しい根へ取り込む。
 pub const FORMAT_V05: &str = "0.5";
 
+/// v0.6 の形式の版 (03 §3.1.1・§12.1)。`format.min_read`・`format.min_write` は [`FORMAT_V05`] のまま据え置く (v0.5 に
+/// 戻しても読み書きできる。戻した後に v0.6 で開き直したときは、03 §4.2 の規則 12 の「v0.6 の根」を当てる)。`0.5` の根は
+/// 在り場所で移す ([`crate::migrate::FormatPlan::v06`])。
+pub const FORMAT_V06: &str = "0.6";
+
+/// v0.6 の派生の種類 (03 §3.3 の「v0.6 の種類の耐久性とジャーナル」)。中身から ID を作り、ジャーナル・退避・書き出しに
+/// 写さない。`last_writer` が 0.6.0 より古い根を v0.6 が書き込みで開いたときは、すべて消して作り直す (03 §4.2 の規則 12
+/// の「v0.6 の根」)。
+pub const V06_DERIVED_KINDS: [&str; 4] = ["topic", "alias", "case", "learned"];
+
+/// v0.6 の派生の `meta` のキー (上書きしてよく、ジャーナル・退避に写さない)。規則 12 の「v0.6 の根」で消す。
+const V06_DERIVED_META: [&str; 3] = [
+    meta::ORGANIZE_FINGERPRINT,
+    meta::ALIAS_STATE,
+    meta::DERIVE_FINGERPRINT,
+];
+
+/// 規則 12 の「v0.6 の根」で、関係と副索引を本体から作り直す正本の種類 (採用の記録と、`pin`・`pin_off` を含む指示)。
+const V06_REDERIVE_KINDS: [&str; 2] = ["adoption", "directive"];
+
+/// v0.6 の種類を知る版 (03 §4.2 の規則 12 の「v0.6 の根」)。
+const V06_SINCE: &str = "0.6.0";
+
 pub(crate) type Raw = TableDefinition<'static, &'static [u8], &'static [u8]>;
 pub(crate) const META: Raw = TableDefinition::new("meta");
 pub(crate) const RECORDS: Raw = TableDefinition::new("records");
@@ -108,6 +131,9 @@ pub struct KindSpec {
     /// 導出の指紋 (`meta` の `memory.derive_fingerprint`) で作り直す派生の種類か (v0.5 の `unit`、03 §8)。壊れた記録は
     /// quarantine へ移さずに、関係と副索引ごと消し、同じコミットで指紋を消す (次の機会に導き直す)。
     pub fingerprinted: bool,
+    /// 壊れた記録を見つけたときに、同じコミットで消す `meta` のキー (その種類を作り直させる指紋か状態。v0.6 の
+    /// `topic` は `memory.organize_fingerprint`、`alias` は `memory.alias_state`、03 §8・§4.2 の規則 6)。
+    pub rebuild_meta: &'static [&'static str],
 }
 
 /// 記録の ID の作り方 ([`KindSpec::ids`])。
@@ -133,6 +159,7 @@ impl KindSpec {
             monotonic: None,
             ids: RecordIds::Generated,
             fingerprinted: false,
+            rebuild_meta: &[],
         }
     }
 
@@ -217,6 +244,9 @@ pub struct OpenReport {
     pub journal_rewrite_failed: Option<crate::journal::RewriteError>,
     /// 起動時の compact の結果 (03 §8)。[`Store::compact_if_pending`] が書く。
     pub compaction: crate::compact::Compaction,
+    /// ジャーナルの `data_root.id` の行 (UUID として読める最初の行) の値が、DB の値と違う (v0.6、03 §3.1.1)。DB の値を採って
+    /// いる。`doctor` が示す。
+    pub data_root_id_mismatch: Option<String>,
 }
 
 /// 開くときにジャーナルの削除の行から消し、まだ整理の job にしていない記録 ([`Store::pending_deletes`])。
@@ -247,6 +277,23 @@ fn same_ended_values(a: &str, b: &str) -> bool {
             .and_then(|v| v.get("values").cloned())
     };
     matches!((values(a), values(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// ジャーナルの `data_root.id` の行のうち、値が UUID として読める最初の行 (連番の最も小さい行) の値 (03 §3.1.1)。
+/// 読めない値の行は無いものとする。作り直し ([`journaled_root_id`]) と違いの検査が同じ行を採る。
+fn first_root_id(metas: &[(String, String)]) -> Option<&str> {
+    metas
+        .iter()
+        .find(|(k, v)| k == meta::DATA_ROOT_ID && v.parse::<Id>().is_ok())
+        .map(|(_, v)| v.as_str())
+}
+
+/// ジャーナルの `data_root.id` の行の値 ([`first_root_id`])。無ければ `None` (新しい ID を作る)。`doctor` が DB の値と
+/// 比べるのにも使う (開くときの違いの検査と同じ行を採る)。
+#[must_use]
+pub fn journaled_root_id(root: &Path) -> Option<String> {
+    let metas = crate::journal::scan_metas(root).ok()?;
+    first_root_id(&metas).map(str::to_owned)
 }
 
 /// `memory.forget_key` の形 (ちょうど 64 桁の小文字の 16 進、03 §3.1.1)。
@@ -430,6 +477,8 @@ pub struct Store {
     deleted: Mutex<HashSet<Id>>,
     /// 退避を作る処理と退避の整理を、同じ順序で通す (03 §7.3、04 §7.7 の 5)。
     backups: Mutex<()>,
+    /// 記録した形式の版のまま開いた ([`Store::open_as_found`])。規則 12 の「v0.6 の根」を当てない。
+    as_found: bool,
     // ロックは DB の後に外す (フィールドは宣言の順に落ちる)。
     _lock: DataRootLock,
 }
@@ -661,6 +710,24 @@ fn v05() -> Version {
     FORMAT_V05.parse().expect("FORMAT_V05 is a version")
 }
 
+/// v0.6 の形式の版 ([`FORMAT_V06`])。
+fn v06() -> Version {
+    FORMAT_V06.parse().expect("FORMAT_V06 is a version")
+}
+
+/// `last_writer` が 0.6.0 より古い根を、0.6.0 以降の版が書き込みで開いたか (03 §4.2 の規則 12 の「v0.6 の根」)。
+/// `last_writer` が無い・読めないときは当てる (派生を作り直すだけで、正本は失わない側)。
+fn needs_v06_recheck(existing: &BTreeMap<String, String>, ours: &Version) -> bool {
+    let Ok(since) = V06_SINCE.parse::<Version>() else {
+        return false;
+    };
+    *ours >= since
+        && existing
+            .get(meta::LAST_WRITER)
+            .and_then(|w| w.parse::<Version>().ok())
+            .is_none_or(|w| w < since)
+}
+
 /// ストアが自分で持つ種類と、渡された種類。
 pub(crate) fn kind_map(kinds: Vec<KindSpec>) -> BTreeMap<&'static str, KindSpec> {
     let mut m: BTreeMap<&'static str, KindSpec> =
@@ -700,12 +767,22 @@ impl Store {
         plan: FormatPlan,
         lock: DataRootLock,
     ) -> Result<(Self, OpenReport), OpenError> {
-        Self::open_inner(opts, plan, Some(lock), Unfinished::Refuse, None)
+        Self::open_inner(opts, plan, Some(lock), Unfinished::Refuse, None, false)
     }
 
     /// 書く形式と移行を指定して開く (移行の試験のため)。
     pub fn open_with(opts: OpenOptions, plan: FormatPlan) -> Result<(Self, OpenReport), OpenError> {
-        Self::open_inner(opts, plan, None, Unfinished::Refuse, None)
+        Self::open_inner(opts, plan, None, Unfinished::Refuse, None, false)
+    }
+
+    /// 根を、記録した形式の版のまま開く (`doctor --deep` のデータ根の外の写し、03 §10.1)。`0.5` の根を `0.6` へ移す
+    /// 在り場所の移行 (03 §12.1) と、規則 12 の「v0.6 の根」(03 §4.2) を当てない (`0.5` の写しは `0.5` の形式で開く)。
+    /// 調べるのはデータ根の今の状態で、開き方で記録を変えないため。
+    pub fn open_as_found(
+        opts: OpenOptions,
+        plan: FormatPlan,
+    ) -> Result<(Self, OpenReport), OpenError> {
+        Self::open_inner(opts, plan, None, Unfinished::Refuse, None, true)
     }
 
     /// `import-v04` 自身が、作っている新しい根を開く入口 (03 §12.4 の「書き方」・「照合」)。呼ぶ側が取ったロック
@@ -719,7 +796,7 @@ impl Store {
         plan: FormatPlan,
         lock: DataRootLock,
     ) -> Result<(Self, OpenReport), OpenError> {
-        Self::open_inner(opts, plan, Some(lock), Unfinished::Allow, None)
+        Self::open_inner(opts, plan, Some(lock), Unfinished::Allow, None, false)
     }
 
     /// `import-v04` 自身が、新しい根を作る入口 (03 §12.4 の「書き方」)。[`Store::open_for_import`] と同じく開き、DB を
@@ -742,6 +819,7 @@ impl Store {
             Some(lock),
             Unfinished::Allow,
             Some(import_source),
+            false,
         )
     }
 
@@ -756,10 +834,11 @@ impl Store {
 
     fn open_inner(
         opts: OpenOptions,
-        plan: FormatPlan,
+        mut plan: FormatPlan,
         held: Option<DataRootLock>,
         unfinished: Unfinished,
         import_source: Option<&str>,
+        as_found: bool,
     ) -> Result<(Self, OpenReport), OpenError> {
         // 入れ替えの 2 つの改名の間で止まった根 (元の名前のフォルダが無く `.v05-import` がある) は、どの入口も
         // 作らない (03 §12.4 の「止まった後の扱い」)。
@@ -835,7 +914,7 @@ impl Store {
             r => r?,
         };
 
-        let ours: Version = plan
+        let mut ours: Version = plan
             .version
             .parse()
             .map_err(|e| OpenError::BadMeta(format!("format version: {e}")))?;
@@ -883,7 +962,32 @@ impl Store {
                     format: format.to_string(),
                 });
             }
-            if format < ours {
+            if as_found && format < ours && format == v05() && ours >= v06() {
+                // 記録した形式の版のまま開く ([`Store::open_as_found`])。`0.5` の根は `0.5` の形式で開く。
+                plan = FormatPlan::v05();
+                ours = v05();
+            } else if format < ours && format == v05() && ours >= v06() {
+                // 0.5 → 0.6 は在り場所で移す (03 §12.1)。移せなければ、元の DB のまま読むだけで開く。
+                let now = opts.clock.now().as_millis();
+                let extra: Vec<&Path> = opts.config_file.as_deref().into_iter().collect();
+                match migrate::in_place_v06(
+                    &database,
+                    &opts.data_root,
+                    now,
+                    &opts.evorag_version,
+                    &extra,
+                ) {
+                    Ok(backup) => {
+                        report.migrated_from = Some(format.to_string());
+                        report.pre_op_backup = Some(backup);
+                        existing = read_meta_db(&database)
+                            .map_err(|e| OpenError::BadMeta(e.to_string()))?;
+                    }
+                    Err(reason) => {
+                        read_only = Some(ReadOnlyReason::MigrationFailed { reason });
+                    }
+                }
+            } else if format < ours {
                 let now = opts.clock.now().as_millis();
                 let extra: Vec<&Path> = opts.config_file.as_deref().into_iter().collect();
                 match migrate::run(database, &opts.data_root, &format, &plan, now, &extra) {
@@ -923,6 +1027,7 @@ impl Store {
             forget_key_conflict: AtomicBool::new(false),
             deleted: Mutex::default(),
             backups: Mutex::new(()),
+            as_found,
             _lock: lock,
         };
 
@@ -1109,6 +1214,10 @@ impl Store {
             if fresh_db && scan.lines.iter().any(|l| is_forget(&l.op)) {
                 tx.set_forget_recheck().map_err(unreadable)?;
             }
+            // ジャーナルから作り直した DB の索引は、前の DB の値と系が違う (03 §3.1.1 の `index.changed`)。
+            if fresh_db && self.is_v06_root() {
+                tx.index_rebuilt().map_err(unreadable)?;
+            }
             // 行の欠けた組の読める行を当てた: 忘れるの `end` を計画し直す印に、その組の記録の ID を残す (03 §6)。
             if !scan.partial.is_empty() {
                 tx.add_ids_meta(meta::JOURNAL_PARTIAL_GROUPS, &scan.partial)
@@ -1134,6 +1243,19 @@ impl Store {
         if self.is_v05_root() && !marked {
             self.append_meta_line(meta::FORMAT_VERSION, &self.plan.version)
                 .map_err(unreadable)?;
+        }
+        // v0.6 の根は、ジャーナルにも `data_root.id` を一度だけ書く (03 §3.1.1・§6)。行の無い根 (v0.5 までに作った根) には
+        // DB の値で足す。行の値が DB と違えば DB の値を採り、`doctor` が示す。
+        if self.is_v06_root()
+            && let Some(id) = self.meta(meta::DATA_ROOT_ID).map_err(unreadable)?
+        {
+            match first_root_id(&scan.metas) {
+                None => self
+                    .append_meta_line(meta::DATA_ROOT_ID, &id)
+                    .map_err(unreadable)?,
+                Some(line) if line != id => report.data_root_id_mismatch = Some(line.to_owned()),
+                Some(_) => {}
+            }
         }
         // 取り込みの照合の結果が DB にだけある根 (ジャーナルに書かなかった開発中の版で取り込んだ・行が壊れた) には、
         // 行を足す (DB を失っても、照合を終えた根として作り直せるように、03 §3.1.1)。
@@ -1338,6 +1460,10 @@ impl Store {
                     Err(e) => return Err(e),
                 }
             }
+            // 足すだけの一覧は、DB の値との和を採る (03 §3.1.1)。
+            LineOp::Meta { key, value } if key == meta::BACKUPS_DIRS => {
+                tx.merge_backups_dirs(value)?;
+            }
             LineOp::Meta { key, value } => match tx.set_meta_once(key, value) {
                 Ok(()) | Err(StoreError::MetaConflict { .. } | StoreError::MetaNotWritable(_)) => {}
                 Err(e) => return Err(e),
@@ -1408,13 +1534,25 @@ impl Store {
     /// ([`Self::purge_backups`]) とは同じ順序で通す (03 §7.3)。
     pub fn daily_backup(&self, backups: Option<&Path>) -> Result<Option<PathBuf>, StoreError> {
         let _order = self.backup_order();
+        // 外の置き場所は、書く前に一覧に足す (03 §7.1 の「前の置き場所」)。足せなければ退避を作らない。
+        if let Some(dir) = backups {
+            self.note_backup_dir(dir)?;
+        }
+        let recorded = self.backups_dirs()?;
         // 前に強制終了で残った作りかけの退避を先に片付ける (消せなければ、次の整理で失敗として残る)。
-        let _ = crate::restore::sweep_leftovers(&self.root, backups);
+        let _ = crate::restore::sweep_leftovers(&self.root, backups, &recorded);
+        // 世代の整理は、前の置き場所 (調べられるもの) もまたいでこの根の退避を数える (03 §7.1)。
+        let previous: Vec<PathBuf> = crate::restore::backup_places(&self.root, backups, &recorded)
+            .into_iter()
+            .filter(|p| p.previous && p.state == crate::restore::PlaceState::Ok)
+            .map(|p| p.dir)
+            .collect();
         let default = self.root.join(crate::backup::BACKUPS_DIR);
         crate::backup::daily(
             &self.db,
             backups.unwrap_or(&default),
             self.clock.now().as_millis(),
+            &previous,
         )
     }
 
@@ -1435,8 +1573,10 @@ impl Store {
     ) -> Result<usize, StoreError> {
         let _order = self.backup_order();
         // 作りかけの退避 (強制終了で残った写し) は、整理の対象にならないまま本文を持ち続けるので、先に消す。
-        let leftovers = crate::restore::sweep_leftovers(&self.root, backups);
-        let purged = crate::restore::purge_backups_until(&self.root, backups, ids, stop)?;
+        let recorded = self.backups_dirs()?;
+        let leftovers = crate::restore::sweep_leftovers(&self.root, backups, &recorded);
+        let purged =
+            crate::restore::purge_backups_until(&self.root, backups, &recorded, ids, stop)?;
         if !leftovers.is_empty() {
             return Err(StoreError::Io(format!(
                 "partial backups could not be removed: {}",
@@ -1482,6 +1622,102 @@ impl Store {
             "current",
             extra_files,
         )
+    }
+
+    /// この根が退避を書いたことのある外の置き場所 (`backups.dirs`、03 §3.1.1・§7.1)。DB の値と、ジャーナルのすべての
+    /// 読める行の和。
+    ///
+    /// # Errors
+    /// `meta` を読めないとき。
+    pub fn backups_dirs(&self) -> Result<Vec<PathBuf>, StoreError> {
+        let db_value = self.meta(meta::BACKUPS_DIRS)?;
+        let lines = crate::journal::scan_metas(&self.root).unwrap_or_default();
+        let all = crate::meta_values::BackupsDirs::union(
+            db_value.as_deref().into_iter().chain(
+                lines
+                    .iter()
+                    .filter(|(k, _)| k == meta::BACKUPS_DIRS)
+                    .map(|(_, v)| v.as_str()),
+            ),
+        );
+        Ok(all.dirs.into_iter().map(PathBuf::from).collect())
+    }
+
+    /// 外の置き場所 `dir` に退避を作る前に、`backups.dirs` に無ければ足す (DB とジャーナルの `meta` の行に書いてから
+    /// 退避を作る、03 §3.1.1・§7.1)。データ根の `backups/` は一覧に入れない。v0.6 の根でなければ何もしない。
+    ///
+    /// 書き手の依頼と同じ順 (書き込みのトランザクションを開いてから、ジャーナルに書いて書き切り、連番を進めてコミット)
+    /// で書く。redb の書き込みは 1 つずつなので、書き手の依頼と入れ違わない。
+    ///
+    /// # Errors
+    /// ジャーナルか DB に書けないとき (呼び手は退避を作らない)。
+    pub fn note_backup_dir(&self, dir: &Path) -> Result<(), StoreError> {
+        if !self.is_v06_root() || self.read_only.is_some() {
+            return Ok(());
+        }
+        let abs = std::path::absolute(dir).map_err(|e| StoreError::Io(e.to_string()))?;
+        let inside = self.root.join(crate::backup::BACKUPS_DIR);
+        if abs == inside || std::path::absolute(&inside).is_ok_and(|i| i == abs) {
+            return Ok(());
+        }
+        let text = abs.to_string_lossy().into_owned();
+        // 足すかは、ジャーナルの読める行の和に無いかで決める (DB にだけあって行の無い置き場所は、行を書き足す。行が
+        // 壊れても戻るように、03 §3.1.1)。
+        let lines = crate::journal::scan_metas(&self.root).unwrap_or_default();
+        let in_lines = crate::meta_values::BackupsDirs::union(
+            lines
+                .iter()
+                .filter(|(k, _)| k == meta::BACKUPS_DIRS)
+                .map(|(_, v)| v.as_str()),
+        )
+        .dirs
+        .contains(&text);
+        let stored = self.meta(meta::BACKUPS_DIRS)?;
+        // DB の値が無いか読めて、置き場所を持たない (読めない値は書き換えないので、足す要は無いとみなす)。
+        let db_lacks = match stored.as_deref() {
+            None => true,
+            Some(v) => {
+                crate::meta_values::BackupsDirs::parse(v).is_some_and(|d| !d.dirs.contains(&text))
+            }
+        };
+        if in_lines && !db_lacks {
+            return Ok(());
+        }
+        let mut add = crate::meta_values::BackupsDirs::default();
+        add.add(&text);
+        let value = add.to_value();
+        let mut tx = self.write_internal(Durability::Immediate)?;
+        if in_lines {
+            // 行はあるので、DB の値にだけ足す。
+            tx.merge_backups_dirs(&value)?;
+            return tx.commit();
+        }
+        let seq = {
+            let mut guard = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(journal) = guard.as_mut() else {
+                return Ok(());
+            };
+            let line = LineOp::Meta {
+                key: meta::BACKUPS_DIRS.to_owned(),
+                value: value.clone(),
+            };
+            journal
+                .append(self.clock.now(), std::slice::from_ref(&line))
+                .map_err(|e| StoreError::Journal(e.to_string()))?
+        };
+        tx.merge_backups_dirs(&value)?;
+        tx.set_journal_seq(seq)?;
+        tx.commit()
+    }
+
+    /// `index.changed` の今の値 (03 §3.1.1)。無い・読めないときは「全部」の値。
+    ///
+    /// # Errors
+    /// `meta` を読めないとき。
+    pub fn index_changed(&self) -> Result<crate::meta_values::IndexChanged, StoreError> {
+        Ok(crate::meta_values::IndexChanged::read(
+            self.meta(meta::INDEX_CHANGED)?.as_deref(),
+        ))
     }
 
     /// その日の日次の退避がまだ無いか (03 §7.1)。
@@ -1597,6 +1833,15 @@ impl Store {
             .is_ok_and(|v| v >= v05())
     }
 
+    /// v0.6 の形式 ([`FORMAT_V06`] 以上) の根として開いているか (03 §3.1.1 の `data_root.id` の行・`backups.dirs`、
+    /// §4.2 の規則 12 の「v0.6 の根」)。
+    pub fn is_v06_root(&self) -> bool {
+        self.plan
+            .version
+            .parse::<Version>()
+            .is_ok_and(|v| v >= v06())
+    }
+
     pub fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock
     }
@@ -1620,7 +1865,13 @@ impl Store {
         {
             let mut m = tx.open_table(META).map_err(db)?;
             let now = self.clock.now().as_millis().to_string();
-            let root_id = self.ids.next_id().to_string();
+            // v0.6 の根は、DB を失ってジャーナルから作り直すとき、ジャーナルの `data_root.id` の行の値を使う (新しい ID を
+            // 作らない。前の ID の退避を見つけられるように、03 §3.1.1)。行が 2 つ以上あれば連番の最も小さい行。
+            let root_id = self
+                .is_v06_root()
+                .then(|| journaled_root_id(&self.root))
+                .flatten()
+                .unwrap_or_else(|| self.ids.next_id().to_string());
             let writer_key = format!("{}{}", meta::WRITER_PREFIX, self.version);
             let entries: [(&str, &str); 12] = [
                 (meta::FORMAT_VERSION, &self.plan.version),
@@ -1643,6 +1894,17 @@ impl Store {
                 m.insert(meta::IMPORT_SOURCE.as_bytes(), source.as_bytes())
                     .map_err(db)?;
             }
+            // 新しい根だけは、`all_*` の立たない `index.changed` を書く (値の無い根は「全部」として読む、03 §3.1.1)。
+            // ジャーナルから作り直すときは、取り込みのコミットで「全部」に書き直す ([`Store::open_journal`])。
+            if self.is_v06_root() {
+                m.insert(
+                    meta::INDEX_CHANGED.as_bytes(),
+                    crate::meta_values::IndexChanged::new_root()
+                        .to_value()
+                        .as_bytes(),
+                )
+                .map_err(db)?;
+            }
         }
         tx.commit().map_err(db)?;
         Ok(())
@@ -1654,6 +1916,7 @@ impl Store {
         existing: &BTreeMap<String, String>,
         ours: &Version,
     ) -> Result<(), StoreError> {
+        let v06_recheck = !self.as_found && self.is_v06_root() && needs_v06_recheck(existing, ours);
         let mut tx = self.db.begin_write().map_err(db)?;
         tx.set_durability(redb::Durability::Immediate).map_err(db)?;
         {
@@ -1682,13 +1945,53 @@ impl Store {
                 .map_err(db)?;
             }
             let wk = format!("{}{}", meta::WRITER_PREFIX, self.version);
+            if v06_recheck {
+                // 規則 12 の「v0.6 の根」(03 §4.2): v0.5 の間の忘れるを見出しの台帳と v0.6 の置き場所に当て直させ、v0.6 の
+                // 派生と指紋を消し、索引を全部合わせ直させる。正本 (`adoption`・`pin` の指示) は残す。
+                m.insert(
+                    meta::FORGET_RECHECK.as_bytes(),
+                    meta::FORGET_RECHECK_SET.as_bytes(),
+                )
+                .map_err(db)?;
+                for k in V06_DERIVED_META {
+                    m.remove(k.as_bytes()).map_err(db)?;
+                }
+                let mut changed = m
+                    .get(meta::INDEX_CHANGED.as_bytes())
+                    .map_err(db)?
+                    .and_then(|v| {
+                        crate::meta_values::IndexChanged::parse(&String::from_utf8_lossy(v.value()))
+                    })
+                    .unwrap_or_default();
+                changed.mark_all();
+                m.insert(
+                    meta::INDEX_CHANGED.as_bytes(),
+                    changed.to_value().as_bytes(),
+                )
+                .map_err(db)?;
+            }
             if !existing.contains_key(&wk) {
                 let now = self.clock.now().as_millis().to_string();
                 m.insert(wk.as_bytes(), now.as_bytes()).map_err(db)?;
             }
         }
-        tx.commit().map_err(db)?;
-        Ok(())
+        // 同じコミットで v0.6 の派生の記録を消す (消したら次の起動で compact する、03 §3.1.1)。
+        let mut w = WriteTxn { store: self, tx };
+        if v06_recheck {
+            let mut removed = 0;
+            for kind in V06_DERIVED_KINDS {
+                removed += w.delete_kind_all(kind)?;
+            }
+            if removed > 0 {
+                w.set_compact_pending()?;
+            }
+            // v0.5 が DB を作り直す・repair すると付かない、採用の記録と指示 (`pin`・`pin_off`) の関係と副索引を、本体
+            // から作り直す (03 §4.2 の規則 12 の「v0.6 の根」)。
+            for kind in V06_REDERIVE_KINDS {
+                w.rederive_kind_all(kind)?;
+            }
+        }
+        w.commit()
     }
 
     /// `meta` の 1 つの値。
@@ -2099,13 +2402,13 @@ impl WriteTxn<'_> {
             let Read::Corrupt { reason, .. } = classify(&kind, id, k, &raw) else {
                 continue;
             };
+            // その種類を作り直させる `meta` を消す (v0.6 の派生の種類、03 §8)。
+            let spec = self.store.kinds.get(kind.as_str());
+            for key in spec.map_or(&[][..], |s| s.rebuild_meta) {
+                self.remove_meta(key)?;
+            }
             // 導出で作り直す種類 (`unit`) は移さずに、関係と副索引ごと消し、導出の指紋を消す (03 §8)。
-            if let Some(spec) = self
-                .store
-                .kinds
-                .get(kind.as_str())
-                .filter(|s| s.fingerprinted)
-            {
+            if let Some(spec) = spec.filter(|s| s.fingerprinted) {
                 let lookups = spec.derived_lookups;
                 self.delete(&kind, id)?;
                 self.delete_links_of(id)?;
@@ -2135,6 +2438,191 @@ impl WriteTxn<'_> {
             moved += 1;
         }
         Ok(moved)
+    }
+
+    /// 種類 `kind` の読める記録の関係と副索引を、本体から作り直す (足すだけ。03 §4.2 の規則 12 の「v0.6 の根」)。作り
+    /// 直した記録の数を返す。
+    pub(crate) fn rederive_kind_all(&mut self, kind: &str) -> Result<usize, StoreError> {
+        let prefix = kind_prefix(kind);
+        let end = crate::key::prefix_end(&prefix);
+        let ids: Vec<Id> = {
+            let t = self.tx.open_table(RECORDS).map_err(db)?;
+            let range = match &end {
+                Some(end) => t.range::<&[u8]>(prefix.as_slice()..end.as_slice()),
+                None => t.range::<&[u8]>(prefix.as_slice()..),
+            }
+            .map_err(db)?;
+            let mut ids = Vec::new();
+            for item in range {
+                if let Some((_, id)) = split_record_key(item.map_err(db)?.0.value()) {
+                    ids.push(id);
+                }
+            }
+            ids
+        };
+        let mut n = 0;
+        for id in ids {
+            // 読めない記録と新しい版の記録は、関係と副索引に触れない (03 §4.2 の規則 6・11)。
+            if let Some(Read::Ok(env)) = self.get(kind, id)? {
+                self.store.redo_derived(self, &env)?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// 種類 `kind` の記録をすべて消す (その副索引・関係・`blobs` も)。本体は読まない (03 §4.2 の規則 12 の「v0.6 の根」
+    /// で、v0.6 の派生の種類を消すとき)。消した記録の数を返す。
+    pub(crate) fn delete_kind_all(&mut self, kind: &str) -> Result<usize, StoreError> {
+        let prefix = kind_prefix(kind);
+        let end = crate::key::prefix_end(&prefix);
+        let scan = |t: &redb::Table<'_, &'static [u8], &'static [u8]>| -> Result<Vec<Vec<u8>>, StoreError> {
+            let range = match &end {
+                Some(end) => t.range::<&[u8]>(prefix.as_slice()..end.as_slice()),
+                None => t.range::<&[u8]>(prefix.as_slice()..),
+            }
+            .map_err(db)?;
+            let mut keys = Vec::new();
+            for item in range {
+                keys.push(item.map_err(db)?.0.value().to_vec());
+            }
+            Ok(keys)
+        };
+        let records = {
+            let t = self.tx.open_table(RECORDS).map_err(db)?;
+            scan(&t)?
+        };
+        let lookups = {
+            let t = self.tx.open_table(LOOKUP).map_err(db)?;
+            scan(&t)?
+        };
+        {
+            let mut t = self.tx.open_table(RECORDS).map_err(db)?;
+            for k in &records {
+                t.remove(k.as_slice()).map_err(db)?;
+            }
+        }
+        {
+            let mut t = self.tx.open_table(LOOKUP).map_err(db)?;
+            for k in &lookups {
+                t.remove(k.as_slice()).map_err(db)?;
+            }
+        }
+        for k in &records {
+            if let Some((_, id)) = split_record_key(k) {
+                self.delete_links_of(id)?;
+                self.delete_blobs(id)?;
+            }
+        }
+        Ok(records.len())
+    }
+
+    /// `index.changed` に、変えた区切りと単位の ID を足す (`epoch` を 1 つ上げる、03 §3.1.1)。無い・読めない値は
+    /// 「全部」から始め直す (失った分を取りこぼさない側)。
+    pub(crate) fn note_index_changed(
+        &mut self,
+        segments: &[Id],
+        units: &[Id],
+    ) -> Result<(), StoreError> {
+        let mut m = self.tx.open_table(META).map_err(db)?;
+        let stored = m
+            .get(meta::INDEX_CHANGED.as_bytes())
+            .map_err(db)?
+            .map(|v| String::from_utf8_lossy(v.value()).into_owned());
+        // 無い・読めない値は「全部」から始め直す (失った分を取りこぼさない側、03 §3.1.1)。
+        let mut changed = crate::meta_values::IndexChanged::read(stored.as_deref());
+        changed.note(segments, units);
+        m.insert(
+            meta::INDEX_CHANGED.as_bytes(),
+            changed.to_value().as_bytes(),
+        )
+        .map_err(db)?;
+        Ok(())
+    }
+
+    /// 索引の側が `epoch` まで合わせ終えたことを `index.changed` に書く ([`crate::meta_values::IndexChanged::synced`])。
+    pub(crate) fn index_synced(&mut self, epoch: u64) -> Result<(), StoreError> {
+        let mut m = self.tx.open_table(META).map_err(db)?;
+        let stored = m
+            .get(meta::INDEX_CHANGED.as_bytes())
+            .map_err(db)?
+            .and_then(|v| {
+                crate::meta_values::IndexChanged::parse(&String::from_utf8_lossy(v.value()))
+            });
+        if let Some(mut c) = stored
+            && c.synced(epoch)
+        {
+            m.insert(meta::INDEX_CHANGED.as_bytes(), c.to_value().as_bytes())
+                .map_err(db)?;
+        }
+        Ok(())
+    }
+
+    /// v0.6 の派生の `meta` の値 (`memory.organize_fingerprint`・`memory.alias_state`) を書く。値が `None` なら消す。
+    /// 上書きしてよく、ジャーナル・退避・書き出しに写さない (03 §3.1.1)。
+    ///
+    /// # Errors
+    /// DB を書けないとき。
+    pub fn set_derived_meta(
+        &mut self,
+        value: &crate::meta_values::DerivedMeta,
+    ) -> Result<(), StoreError> {
+        let key = value.key();
+        let mut m = self.tx.open_table(META).map_err(db)?;
+        match value.value() {
+            Some(v) => {
+                m.insert(key.as_bytes(), v.as_bytes()).map_err(db)?;
+            }
+            None => {
+                m.remove(key.as_bytes()).map_err(db)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `index.changed` を、新しい系の「全部」の値にする (restore・repair・ジャーナルからの作り直し・`rebuild --index`、
+    /// 03 §3.1.1)。
+    ///
+    /// # Errors
+    /// DB を書けないとき。
+    pub fn index_rebuilt(&mut self) -> Result<(), StoreError> {
+        if !self.store.is_v06_root() {
+            return Ok(());
+        }
+        let mut m = self.tx.open_table(META).map_err(db)?;
+        m.insert(
+            meta::INDEX_CHANGED.as_bytes(),
+            crate::meta_values::IndexChanged::rebuilt()
+                .to_value()
+                .as_bytes(),
+        )
+        .map_err(db)?;
+        Ok(())
+    }
+
+    /// `backups.dirs` に `value` の一覧を足す (和を採る、03 §3.1.1)。読めない値は捨てずに残し、足さない。
+    pub(crate) fn merge_backups_dirs(&mut self, value: &str) -> Result<(), StoreError> {
+        let Some(add) = crate::meta_values::BackupsDirs::parse(value) else {
+            return Ok(());
+        };
+        let mut m = self.tx.open_table(META).map_err(db)?;
+        let stored = m
+            .get(meta::BACKUPS_DIRS.as_bytes())
+            .map_err(db)?
+            .map(|v| String::from_utf8_lossy(v.value()).into_owned());
+        let mut dirs = match stored.as_deref() {
+            Some(s) => match crate::meta_values::BackupsDirs::parse(s) {
+                Some(d) => d,
+                // 読めない値 (新しい版の形) は上書きしない。
+                None => return Ok(()),
+            },
+            None => crate::meta_values::BackupsDirs::default(),
+        };
+        if dirs.merge(&add) || stored.is_none() {
+            m.insert(meta::BACKUPS_DIRS.as_bytes(), dirs.to_value().as_bytes())
+                .map_err(db)?;
+        }
+        Ok(())
     }
 
     /// `meta` の値を一度だけ書く。同じ値ならそのまま、違う値なら `MetaConflict`。
@@ -2256,6 +2744,22 @@ mod tests {
         }
     }
 
+    /// ジャーナルの `data_root.id` の行は、UUID として読める最初の行を採る (03 §3.1.1)。
+    #[test]
+    fn the_first_readable_root_id_line_is_taken() {
+        let id = "019ac1a0-0000-7000-8000-000000000001";
+        let other = "019ac1a0-0000-7000-8000-000000000002";
+        let line = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        let metas = vec![
+            line(meta::BACKUPS_DIRS, id),
+            line(meta::DATA_ROOT_ID, "not an id"),
+            line(meta::DATA_ROOT_ID, id),
+            line(meta::DATA_ROOT_ID, other),
+        ];
+        assert_eq!(first_root_id(&metas), Some(id));
+        assert_eq!(first_root_id(&metas[..2]), None);
+    }
+
     /// 先に取ったデータ根のロックを、放さずにそのまま持って開く (起動の更新の片付けの後、12 §7.3)。
     #[test]
     fn open_locked_keeps_the_lock_it_is_given() {
@@ -2335,7 +2839,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(200));
             assert!(!purge.is_finished(), "the purge waits for the backup");
             // 整理の一覧を作った後に、退避を作り終える。
-            crate::backup::daily(&store.db, &base, clock.now().as_millis())
+            crate::backup::daily(&store.db, &base, clock.now().as_millis(), &[])
                 .unwrap()
                 .unwrap();
             drop(making);

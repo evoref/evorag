@@ -17,7 +17,7 @@ use crate::unit::UnitLayer;
 /// 畳みの規則の版 (`derive`、04 §5.3 の指紋の成分)。畳みの規則 (このモジュールの `fold`・`correct`) か、単位の
 /// 本体の作り方 (日付の選び方・根拠の並び・private の印) か、日付の読み方のコード (`dates`) を変えたら上げる
 /// (日付の規則の語は `rules/<言語>.toml` の `[dates]` で、その版は言語ごとの規則の版)。
-pub const DERIVE_VERSION: u32 = 5;
+pub const DERIVE_VERSION: u32 = 6;
 
 /// 指紋のラベル。
 const FINGERPRINT_LABEL: &str = "evorag.derive.1";

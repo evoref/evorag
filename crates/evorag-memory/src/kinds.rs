@@ -225,6 +225,7 @@ pub(crate) fn conversation_kinds() -> Vec<KindSpec> {
         monotonic: None,
         ids: RecordIds::Generated,
         fingerprinted: false,
+        rebuild_meta: &[],
     };
     vec![
         append(KIND_SESSION, derive_session, &[], &[LOOKUP_UPDATED_AT]),
@@ -311,6 +312,7 @@ pub fn kinds_v05() -> Vec<KindSpec> {
         KindSpec {
             create_when_newer_present: true,
             fingerprinted: true,
+            rebuild_meta: &[evorag_store::meta::DERIVE_FINGERPRINT],
             derive: Some(crate::unit::derive_unit),
             derived_rels: crate::unit::UNIT_RELS,
             derived_lookups: crate::unit::UNIT_LOOKUPS,
@@ -321,10 +323,77 @@ pub fn kinds_v05() -> Vec<KindSpec> {
     out
 }
 
-/// v0.5 の新しいデータ根を開くときの、種類と形式の組 (03 §3.1.1・§12.4)。`Store::open_with` に渡す。
+/// v0.5 の新しいデータ根を開くときの、種類と形式の組 (03 §3.1.1・§12.4)。`Store::open_with` に渡す。`import-v04` は
+/// この形式 (`0.5`) で新しい根を作り、開き直すときに [`v06_root`] で在り場所の移行を当てる (03 §12.1)。
 #[must_use]
 pub fn v05_root() -> (Vec<KindSpec>, evorag_store::migrate::FormatPlan) {
     (kinds_v05(), evorag_store::migrate::FormatPlan::v05())
+}
+
+/// v0.6 の根 (形式の版 `0.6`、03 §3.1.1・§12.1) の種類。v0.5 の根の種類に、話題の群・別名の鍵・事例・学習の候補
+/// (どれも中身から ID を作る派生) と、採用の記録 (正本) を足す。耐久性とジャーナルの正本は 03 §3.3 の「v0.6 の種類の
+/// 耐久性とジャーナル」。
+pub fn kinds_v06() -> Vec<KindSpec> {
+    // 中身から ID を作る派生の種類。新しい版の記録があっても今の版で作り直して置き換える (03 §4.2 の規則 6)。壊れた
+    // 記録は隔離し、同じコミットで `rebuild` の `meta` を消して作り直させる (03 §8)。
+    let derived = |name, v, derive: DeriveFn, lookups, rebuild| KindSpec {
+        create_when_newer_present: true,
+        derive: Some(derive),
+        derived_lookups: lookups,
+        ids: RecordIds::Content,
+        rebuild_meta: rebuild,
+        ..KindSpec::new(name, v)
+    };
+    // 事例と学習の候補は、正本と単位から作る (作り直しの時機は M6.8 で決める。それまでは導出の指紋で作り直させる)。
+    const BY_DERIVE: &[&str] = &[evorag_store::meta::DERIVE_FINGERPRINT];
+    let mut out = kinds_v05();
+    out.extend([
+        derived(
+            crate::topic::KIND_TOPIC,
+            crate::topic::TOPIC_V,
+            crate::topic::derive_topic,
+            crate::topic::TOPIC_LOOKUPS,
+            &[evorag_store::meta::ORGANIZE_FINGERPRINT],
+        ),
+        derived(
+            crate::alias::KIND_ALIAS,
+            crate::alias::ALIAS_V,
+            crate::alias::derive_alias,
+            crate::alias::ALIAS_LOOKUPS,
+            &[evorag_store::meta::ALIAS_STATE],
+        ),
+        derived(
+            crate::learning::KIND_CASE,
+            crate::learning::CASE_V,
+            crate::learning::derive_case,
+            crate::learning::CASE_LOOKUPS,
+            BY_DERIVE,
+        ),
+        derived(
+            crate::learning::KIND_LEARNED,
+            crate::learning::LEARNED_V,
+            crate::learning::derive_learned,
+            crate::learning::LEARNED_LOOKUPS,
+            BY_DERIVE,
+        ),
+        // 採用の記録は利用者の明示の操作と同じ正本 (DB とジャーナルの 2 か所、03 §3.3)。追記だけ。
+        KindSpec {
+            create_when_newer_present: true,
+            journaled: true,
+            derive: Some(crate::learning::derive_adoption),
+            derived_rels: crate::learning::ADOPTION_RELS,
+            derived_lookups: crate::learning::ADOPTION_LOOKUPS,
+            ..KindSpec::new(crate::learning::KIND_ADOPTION, crate::learning::ADOPTION_V)
+        },
+    ]);
+    out
+}
+
+/// v0.6 の根を開くときの、種類と形式の組 (03 §3.1.1・§12.1)。製品の経路はこれを使う。`0.5` の根は在り場所で `0.6` に
+/// 移す。
+#[must_use]
+pub fn v06_root() -> (Vec<KindSpec>, evorag_store::migrate::FormatPlan) {
+    (kinds_v06(), evorag_store::migrate::FormatPlan::v06())
 }
 
 /// モデルの性質の点検の結果 (06 §3.3、v0.2)。
@@ -1080,6 +1149,14 @@ mod derived_names {
                     "sentences": [{"turn": t(1)}], "inputs": {"refs": [{"turn": t(2)}]},
                 }),
             ),
+            // 見出しの台帳 (v0.6 の `topic_title`) も同じ `proposal` の種類に入り、群の副索引を持つ。
+            sample(
+                ids,
+                crate::ledger::KIND_PROPOSAL,
+                &serde_json::json!({
+                    "call": crate::ledger::CALL_TOPIC_TITLE, "topic": t(6), "model_key": "m",
+                }),
+            ),
             unit(false),
             unit(true),
         ]
@@ -1127,10 +1204,17 @@ mod derived_names {
         ] {
             assert_eq!(derived[name], declared(&specs[name]), "{name}");
         }
-        // 退避と書き出しに写さない種類は、ストアの層の一覧と同じ (03 §7.1・§11)。
+        // 退避と書き出しに写さない種類は、ストアの層の一覧と同じ (03 §7.1・§11)。v0.6 の派生の種類も写さない
+        // (03 §3.3 の「v0.6 の種類の耐久性とジャーナル」)。
         assert_eq!(
             evorag_store::backup::UNCOPIED_KINDS,
-            [crate::unit::KIND_UNIT]
+            [
+                crate::unit::KIND_UNIT,
+                crate::topic::KIND_TOPIC,
+                crate::alias::KIND_ALIAS,
+                crate::learning::KIND_CASE,
+                crate::learning::KIND_LEARNED,
+            ]
         );
     }
 

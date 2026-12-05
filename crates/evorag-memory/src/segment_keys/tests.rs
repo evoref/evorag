@@ -81,6 +81,7 @@ fn unit(value: &str, private: bool) -> UnitBody {
         by: None,
         state_at: None,
         private,
+        pinned: false,
         anchors: Vec::new(),
     }
 }

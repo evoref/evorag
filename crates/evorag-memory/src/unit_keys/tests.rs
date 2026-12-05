@@ -38,6 +38,7 @@ fn body(aspect: &str, value: &str, turns: &[u64]) -> UnitBody {
         by: None,
         state_at: None,
         private: false,
+        pinned: false,
         anchors: turns.iter().map(|t| anchor(*t, AnchorKind::Said)).collect(),
     }
 }

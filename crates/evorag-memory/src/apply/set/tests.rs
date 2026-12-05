@@ -436,7 +436,8 @@ fn unreadable_keys_and_other_norms_are_counted() {
     let mut v2 = forget("self", dict("hobby"), "囲碁");
     v2.norm = Some(2);
     let mut unknown = forget("self", dict("hobby"), "碁");
-    unknown.op = "pin".to_owned();
+    // v0.6 で `pin` を知る op にしたので、v0.7 の `note_confirmed` を知らない op にする。
+    unknown.op = "note_confirmed".to_owned();
     let s = set(vec![(10, upper), (11, v2), (12, unknown)]);
     let c = s.counts();
     assert_eq!((c.unreadable_keys, c.other_norm, c.unknown), (1, 1, 1));

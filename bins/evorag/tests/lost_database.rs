@@ -79,7 +79,7 @@ fn text(out: &Output) -> String {
 
 fn open_store(root: &Path) -> Result<(Store, OpenReport), OpenError> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let (kinds, plan) = evorag_memory::v05_root();
+    let (kinds, plan) = evorag_memory::v06_root();
     Store::open_with(
         OpenOptions {
             data_root: root.to_path_buf(),

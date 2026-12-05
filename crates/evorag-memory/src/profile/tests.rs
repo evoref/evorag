@@ -25,6 +25,7 @@ fn unit(n: u64, entity: &str, aspect: &str, value: &str, vk: &str, turn: u64) ->
         by: None,
         state_at: None,
         private: false,
+        pinned: false,
         anchors: vec![Anchor {
             turn: id(turn),
             rev: 0,

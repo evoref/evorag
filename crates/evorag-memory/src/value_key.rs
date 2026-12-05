@@ -530,6 +530,18 @@ pub fn aspect_key(key: &ForgetKey, aspect: &str) -> ValueKey {
     ValueKey(hmac_sha256(&key.0, &msg))
 }
 
+/// 別名の鍵の語の鍵 (v0.6、04 §5.9): HMAC-SHA256(K, "evorag.alias.1" ‖ 0x00 ‖ UTF-8 (語彙の単位))。語彙の単位は検索の
+/// 正規化と単位の分け方 (05 §2.1) の後のものを渡す (ここでは正規化しない)。問いの分析の語の鍵 (04 §5.10) も同じ。
+#[must_use]
+pub fn alias_term_key(key: &ForgetKey, term: &str) -> ValueKey {
+    let tag = crate::alias::ALIAS_TAG;
+    let mut msg = Vec::with_capacity(tag.len() + 1 + term.len());
+    msg.extend_from_slice(tag);
+    msg.push(0);
+    msg.extend_from_slice(term.as_bytes());
+    ValueKey(hmac_sha256(&key.0, &msg))
+}
+
 /// 再び覚えない印: HMAC-SHA256(K, "evorag.mark.1" ‖ 0x00 ‖ u32be(len S) ‖ S ‖ u32be(len A) ‖ A ‖ vk)。
 /// S は正規化 v1 の後の主語、A は属性の名前。
 pub fn block_mark(key: &ForgetKey, subject: &str, attribute: &str, vk: &ValueKey) -> BlockMark {

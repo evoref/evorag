@@ -1584,6 +1584,7 @@ fn covered_turns_are_those_anchored_by_some_unit() {
         by: None,
         state_at: None,
         private: true,
+        pinned: false,
         anchors: anchors
             .iter()
             .map(|n| Anchor {

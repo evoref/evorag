@@ -59,6 +59,7 @@ fn unit(n: u8, entity: &str, aspect: &str, value: &str, tense: UnitTense) -> (Id
         by: None,
         state_at: None,
         private: false,
+        pinned: false,
         anchors: vec![Anchor {
             turn: id(100 + n),
             rev: 0,

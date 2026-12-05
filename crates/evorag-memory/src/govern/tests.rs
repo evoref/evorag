@@ -30,6 +30,7 @@ fn unit(n: u64, aspect: &str, value: &str, state: UnitState, turns: &[u64]) -> D
             by: None,
             state_at: None,
             private: false,
+            pinned: false,
             anchors: turns
                 .iter()
                 .map(|t| Anchor {

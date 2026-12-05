@@ -60,3 +60,15 @@ pub const IMPORT_OLD_ROOT: &str = "import.old_root";
 pub const IMPORT_OLD_ROOT_KEPT: &str = "kept";
 /// [`IMPORT_OLD_ROOT`] の値の頭: 古い根を消し終えた (`disposed:<UTC の時刻>`)。
 pub const IMPORT_OLD_ROOT_DISPOSED: &str = "disposed:";
+/// この根が退避を書いたことのある、データ根の外の置き場所の一覧 (03 §3.1.1、v0.6、OQ-58)。JSON の文字列 (v1:
+/// `{"v":1, "dirs": [<絶対パス>]}`)。足すだけで、消さない。ジャーナルには足すたびに `meta` の行として書き、読むときは
+/// すべての読める行と DB の値の和を採る ([`crate::meta_values::BackupsDirs`])。
+pub const BACKUPS_DIRS: &str = "backups.dirs";
+/// 前に索引に合わせてから変わった区切りと単位の ID (03 §3.1.1、v0.6)。JSON の文字列
+/// ([`crate::meta_values::IndexChanged`])。上書きしてよいキーで、ジャーナルにも退避にも写さない (派生)。
+pub const INDEX_CHANGED: &str = "index.changed";
+/// 話題の群を作った入力の指紋 (03 §3.1.1、04 §5.7、v0.6)。上書きしてよいキーで、ジャーナルにも退避にも写さない (派生)。
+pub const ORGANIZE_FINGERPRINT: &str = "memory.organize_fingerprint";
+/// 別名の鍵を全件で作り直した時点の版 (03 §3.1.1、04 §5.9、v0.6)。上書きしてよいキーで、ジャーナルにも退避にも写さない
+/// (派生)。
+pub const ALIAS_STATE: &str = "memory.alias_state";
