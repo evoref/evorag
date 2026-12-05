@@ -26,6 +26,8 @@ pub struct MemoryConfig {
     /// 設定 `memory.reasoning_budget` (v0.6、07 §4.2): 思考だけのモデル (06 §6.1) で、区切りの呼び出しの生成の上限
     /// に足す思考のトークン数。chat と memory のどちらの役割で呼んでも効く。0 なら思考だけのモデルでは呼ばない。
     pub reasoning_budget: u32,
+    /// 優先度と別名の鍵のスイッチ (v0.6、07 §4.2)。
+    pub switches: PrioritySwitches,
 }
 
 impl Default for MemoryConfig {
@@ -34,6 +36,30 @@ impl Default for MemoryConfig {
             client: None,
             request_extra: RequestExtra::new(),
             reasoning_budget: crate::probe::DEFAULT_REASONING_BUDGET,
+            switches: PrioritySwitches::default(),
+        }
+    }
+}
+
+/// 優先度と別名の鍵の機能ごとのスイッチ (v0.6、07 §4.2 の「機能ごとのスイッチの約束」)。切っても、忘れる・private・
+/// 削除の波及と、利用者の明示の操作 (`/memory pin`) の記録は動く。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrioritySwitches {
+    /// `memory.priority`: 優先度 (言及の数・固定) を詰める順とプロファイルに使う。
+    pub priority: bool,
+    /// `learning.pair_priority`: 優先度の明示の対を詰める順に使う。
+    pub pair_priority: bool,
+    /// `learning.alias_keys`: 別名の鍵を足し、候補に使う。
+    pub alias_keys: bool,
+}
+
+impl Default for PrioritySwitches {
+    /// 仕様の既定 (すべて動かす)。
+    fn default() -> Self {
+        Self {
+            priority: true,
+            pair_priority: true,
+            alias_keys: true,
         }
     }
 }

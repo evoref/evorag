@@ -162,11 +162,17 @@ fn read_rows(inner: &Inner) -> Result<Vec<profile::Row>, Unready> {
         return Err(Unready::Closed);
     }
     let rules = Rules::bundled();
-    Ok(profile::rows(
+    // v0.6 の根で `memory.priority` が真なら、予算を超えるときに同じ属性の多値を優先度の高い順に入れる (04 §5.4・
+    // §5.8)。v0.5 の根と、切ったときは v0.5 の選び方。
+    let long = crate::priority::LongInputs::new(&r);
+    let rank = |id: Id, b: &UnitBody| long.rank(id, b, true);
+    let ranked = inner.switches.priority && inner.unit_index.is_some();
+    Ok(profile::rows_ranked(
         units.iter().map(|(id, b)| (*id, b)),
         Dictionary::bundled(),
         &rules,
         inner.language,
+        ranked.then_some(&rank as &dyn Fn(Id, &UnitBody) -> evorag_memory::priority::UnitPriority),
     ))
 }
 

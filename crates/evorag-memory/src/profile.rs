@@ -30,11 +30,13 @@ use evorag_types::{Id, PromptLanguage};
 use sha2::{Digest, Sha256};
 
 use crate::b3::{self, Dictionary, Rules};
+use crate::priority::UnitPriority;
 use crate::unit::{UnitBody, UnitLayer, UnitState, UnitTense};
 
 /// プロファイルの規則の版 (導出の指紋の成分、04 §5.3 の `version.profile`)。入る単位・並べ方・予算の選び方・書式
 /// (前置きの文言を含む) を変えたら上げる。
-pub const PROFILE_VERSION: u32 = 1;
+/// v2 (v0.6、M6.6): 予算を超えるときに、同じ属性の多値を単位の優先度 (04 §5.8) の高い順に入れる。
+pub const PROFILE_VERSION: u32 = 2;
 
 /// プロファイルの予算 (トークン、05 §4.1 の順 4 の既定)。`n_ctx` が小さいときは呼び手が半分にする (05 §4.1)。
 pub const PROFILE_BUDGET: usize = 600;
@@ -115,6 +117,8 @@ pub struct Row {
     vk: String,
     /// 根拠の最も新しいターン (予算を超えるときの選び方)。
     latest: Option<Id>,
+    /// 単位の優先度 (04 §5.8。v0.6 から、予算を超えるときの選び方。`None` なら v0.5 の選び方)。
+    rank: Option<UnitPriority>,
 }
 
 impl Row {
@@ -138,10 +142,22 @@ impl Row {
 
     /// 予算を超えるときに入れる順: 属性の優先の順 → 主語が `self` のもの → 根拠の最も新しいターンの新しい順 → 単位の
     /// ID の順 (04 §5.4 の「予算」)。
-    fn choice_rank(&self) -> (u32, bool, std::cmp::Reverse<Option<Id>>, Id) {
+    ///
+    /// v0.6 から、単位の優先度 ([`UnitPriority`]) を渡した行は、同じ属性の優先の順と主語の中で、優先度の高い順
+    /// (`pinned` → 言及の数 → 根拠の最も新しいターン → 単位の ID の大きい順) に入れる (04 §5.4・§5.8)。
+    fn choice_rank(
+        &self,
+    ) -> (
+        u32,
+        bool,
+        std::cmp::Reverse<Option<UnitPriority>>,
+        std::cmp::Reverse<Option<Id>>,
+        Id,
+    ) {
         (
             self.priority,
             self.other,
+            std::cmp::Reverse(self.rank),
             std::cmp::Reverse(self.latest),
             self.unit,
         )
@@ -202,6 +218,19 @@ pub fn rows<'a>(
     rules: &Rules<'_>,
     language: PromptLanguage,
 ) -> Vec<Row> {
+    rows_ranked(units, dictionary, rules, language, None)
+}
+
+/// [`rows`] に、予算を超えるときの選び方に使う単位の優先度 (04 §5.4 の「予算」の v0.6、§5.8) を足したもの。
+/// `rank` が `None` なら [`rows`] と同じ (`memory.priority = false` と v0.5 の選び方)。
+#[must_use]
+pub fn rows_ranked<'a>(
+    units: impl IntoIterator<Item = (Id, &'a UnitBody)>,
+    dictionary: &Dictionary,
+    rules: &Rules<'_>,
+    language: PromptLanguage,
+    rank: Option<crate::priority::RankFn<'_>>,
+) -> Vec<Row> {
     let mut out: Vec<Row> = units
         .into_iter()
         .filter_map(|(id, body)| {
@@ -217,6 +246,7 @@ pub fn rows<'a>(
                 entity: body.entity.clone(),
                 vk: body.vk.clone(),
                 latest: body.anchors.iter().map(|a| a.turn).max(),
+                rank: rank.map(|f| f(id, body)),
             })
         })
         .collect();

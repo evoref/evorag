@@ -244,13 +244,15 @@ fn successor_rules(directives: &DirectiveSet, entity: &str, aspect: &str) -> Vec
     out
 }
 
-/// 値の行の並び (今の値 → 予定の値 → `Contested`)。
-fn open_rank(u: &DerivedUnit) -> u8 {
-    match (u.body.state, u.body.tense) {
+/// 値の行の並び (今の値 → 予定の値 → `Contested`。同じ中では固定した値が先、04 §5.8 の「単位の優先度」の
+/// `pinned` だけを使う。言及の数と根拠のターンは使わない (言い直すたびに行の番号が動かないように、作りの細目))。
+fn open_rank(u: &DerivedUnit, pinned_first: bool) -> (u8, bool) {
+    let rank = match (u.body.state, u.body.tense) {
         (Some(UnitState::Live), UnitTense::Current) => 0,
         (Some(UnitState::Live), _) => 1,
         _ => 2,
-    }
+    };
+    (rank, pinned_first && !u.body.pinned)
 }
 
 fn value_row(directives: &DirectiveSet, key: &ForgetKey, u: &DerivedUnit) -> UnitRow {
@@ -259,6 +261,7 @@ fn value_row(directives: &DirectiveSet, key: &ForgetKey, u: &DerivedUnit) -> Uni
         value: u.body.value.clone(),
         when: unit_date(&u.body),
         private: private_info(directives, key, u),
+        pinned: u.body.pinned,
     }
 }
 
@@ -271,6 +274,19 @@ pub fn unit_groups(
     directives: &DirectiveSet,
     dictionary: &Dictionary,
     key: &ForgetKey,
+) -> Vec<UnitGroup> {
+    unit_groups_ranked(units, directives, dictionary, key, true)
+}
+
+/// [`unit_groups`] の、固定した値を同じ並びの中で先にするかを選べる形 (`memory.priority = false` なら偽、07 §4.2 の
+/// 「機能ごとのスイッチの約束」。印 `pinned` は行に残す)。
+#[must_use]
+pub fn unit_groups_ranked(
+    units: &[DerivedUnit],
+    directives: &DirectiveSet,
+    dictionary: &Dictionary,
+    key: &ForgetKey,
+    pinned_first: bool,
 ) -> Vec<UnitGroup> {
     let priority = |aspect: &str| {
         dictionary
@@ -346,7 +362,7 @@ pub fn unit_groups(
             .copied()
             .filter(|u| matches!(u.body.state, Some(UnitState::Live | UnitState::Contested)))
             .collect();
-        open.sort_by_key(|u| (open_rank(u), u.id));
+        open.sort_by_key(|u| (open_rank(u, pinned_first), u.id));
         let mut rows: Vec<UnitRow> = open.iter().map(|u| value_row(directives, key, u)).collect();
         let has_current = open
             .iter()
@@ -404,7 +420,7 @@ pub fn unit_groups(
     let mut free: Vec<((String, String), Vec<&DerivedUnit>)> = free.into_iter().collect();
     free.sort_by(|a, b| ((a.0.0 != SELF), &a.0.0, &a.0.1).cmp(&((b.0.0 != SELF), &b.0.0, &b.0.1)));
     for ((entity, aspect), mut members) in free {
-        members.sort_by_key(|u| (open_rank(u), u.id));
+        members.sort_by_key(|u| (open_rank(u, pinned_first), u.id));
         out.push(UnitGroup {
             layer: ApiLayer::World,
             entity: subject(&entity),

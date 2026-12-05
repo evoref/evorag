@@ -257,6 +257,10 @@ pub(crate) struct UnitsCheck {
     unit_index: Option<std::sync::Arc<evorag_index::unit::Generation>>,
     /// 問いの entity の集合と、それを集めた導出の指紋 (05 §3.1 の 6)。
     entities: Option<(String, std::sync::Arc<std::collections::BTreeSet<String>>)>,
+    /// 優先度と別名の鍵のスイッチ (v0.6、07 §4.2)。
+    pub(crate) switches: crate::PrioritySwitches,
+    /// 別名の鍵を引く鍵 (`memory.forget_key`。使えなければ `None`)。
+    alias_key: Option<evorag_memory::ForgetKey>,
 }
 
 impl UnitsCheck {
@@ -266,7 +270,22 @@ impl UnitsCheck {
             has_unit_index: inner.unit_index.is_some(),
             unit_index: inner.unit_index.as_ref().and_then(|ix| ix.current()),
             entities: super::unit_index::entities(inner),
+            switches: inner.switches,
+            alias_key: inner.facts_key.key().cloned(),
         }
+    }
+
+    /// 問い `query` で別名の鍵を引く (05 §3.2、04 §5.9 の「当たり方」)。鍵が使えない・読めないときは `None`。
+    pub(crate) fn aliases(
+        &self,
+        store: &evorag_store::Store,
+        lang: PromptLanguage,
+        query: &str,
+        session: Id,
+    ) -> Option<crate::aliases::Found> {
+        let key = self.alias_key.as_ref()?;
+        let r = store.read().ok()?;
+        crate::aliases::lookup(&r, key, lang, query, session)
     }
 
     /// 読み取り `r` で、問い `query` の entity が決まるか (05 §3.1 の 6)。単位の索引の世代が使え、entity の集合が

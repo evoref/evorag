@@ -557,12 +557,25 @@ pub fn parse(text: &str) -> Result<Loaded, String> {
             ignored.push(format!("update.{k}"));
         }
     }
-    for (name, t) in [
-        ("learning", &config.learning),
-        ("cartridge", &config.cartridge),
-    ] {
-        if t.is_some() {
-            ignored.push(name.to_owned());
+    if config.cartridge.is_some() {
+        ignored.push("cartridge".to_owned());
+    }
+    if let Some(l) = &config.learning {
+        // v0.6 の M6.6 で読むのは、学習の輪のまとめのスイッチと、優先度の明示の対・別名の鍵のスイッチだけ
+        // (07 §4.2)。ほかの `learning.*` は、入れるステップまで読んで無視し、通知を出す。
+        for k in LEARNING_SWITCHES {
+            if l.get(*k).is_some_and(|v| !v.is_bool()) {
+                return Err(format!(
+                    "line {}: learning.{k} must be true or false",
+                    line_of(text, k)
+                ));
+            }
+        }
+        for k in l
+            .keys()
+            .filter(|k| !LEARNING_SWITCHES.contains(&k.as_str()))
+        {
+            ignored.push(format!("learning.{k}"));
         }
     }
     if let Some(m) = &config.memory {
@@ -570,6 +583,12 @@ pub fn parse(text: &str) -> Result<Loaded, String> {
             return Err(format!(
                 "line {}: memory.enabled must be true or false",
                 line_of(text, "enabled")
+            ));
+        }
+        if m.get(PRIORITY).is_some_and(|v| !v.is_bool()) {
+            return Err(format!(
+                "line {}: memory.{PRIORITY} must be true or false",
+                line_of(text, PRIORITY)
             ));
         }
         if m.get("sleep_time").is_some_and(|v| !v.is_bool()) {
@@ -629,6 +648,7 @@ pub fn parse(text: &str) -> Result<Loaded, String> {
                 ORGANIZE,
                 TOPIC_TITLES,
                 LONG_IDLE_SECONDS,
+                PRIORITY,
             ]
             .contains(&k.as_str())
         }) {
@@ -654,6 +674,12 @@ pub fn parse(text: &str) -> Result<Loaded, String> {
         memory_extra_unused,
     })
 }
+
+/// `memory.priority` のキー (v0.6、07 §4.2)。
+const PRIORITY: &str = "priority";
+
+/// 読む `learning.*` のスイッチ (v0.6 の M6.6、07 §4.2)。
+const LEARNING_SWITCHES: &[&str] = &["enabled", "alias_keys", "pair_priority"];
 
 /// `update.trusted_keys` のキー (07 §4.2)。
 const TRUSTED_KEYS: &str = "trusted_keys";
@@ -770,6 +796,29 @@ impl Config {
             .and_then(toml::Value::as_integer)
             .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(evorag_core::probe::DEFAULT_REASONING_BUDGET)
+    }
+
+    /// 優先度と別名の鍵のスイッチ (v0.6、07 §4.2 の `memory.priority`・`learning.pair_priority`・
+    /// `learning.alias_keys`。`learning.enabled = false` は `learning.*` をまとめて切る)。値は読むときに確かめた。
+    pub fn priority_switches(&self) -> evorag_core::PrioritySwitches {
+        let memory = |k: &str| {
+            self.memory
+                .as_ref()
+                .and_then(|m| m.get(k))
+                .and_then(toml::Value::as_bool)
+        };
+        let learning = |k: &str| {
+            self.learning
+                .as_ref()
+                .and_then(|l| l.get(k))
+                .and_then(toml::Value::as_bool)
+        };
+        let all = learning("enabled").unwrap_or(true);
+        evorag_core::PrioritySwitches {
+            priority: memory(PRIORITY).unwrap_or(true),
+            pair_priority: all && learning("pair_priority").unwrap_or(true),
+            alias_keys: all && learning("alias_keys").unwrap_or(true),
+        }
     }
 
     /// `memory.enabled` (既定は true、07 §4.2)。

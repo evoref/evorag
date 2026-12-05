@@ -563,6 +563,8 @@ pub fn delete_session(
     }
     ops.extend(segment_and_ledger_deletes(tx, session.id, &turns)?);
     ops.extend(organize_deletes(tx, session.id, &turns)?);
+    // `src` か `to` がそのセッションのターンである別名 (04 §5.9 の「忘れる・private・削除」)。
+    ops.extend(crate::alias::alias_deletes_for_turns(tx, &turns)?);
     ops.push(WriteOp::DeleteLookup {
         kind: KIND_SESSION.into(),
         field: LOOKUP_UPDATED_AT.into(),

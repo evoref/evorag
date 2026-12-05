@@ -265,6 +265,7 @@ async fn recheck_locked(inner: &Arc<Inner>) -> Outcome {
         let store = inner.store.clone();
         let ids = inner.ids.clone();
         let now = inner.clock.now();
+        let inner_lang = inner.language;
         let planned = tokio::task::spawn_blocking(move || {
             let r = store.read().map_err(|e| e.to_string())?;
             let env = ForgetEnv {
@@ -297,6 +298,19 @@ async fn recheck_locked(inner: &Arc<Inner>) -> Outcome {
             extra.extend(
                 evorag_memory::topic_deletes_for_titles(&r, &probe).map_err(|e| e.to_string())?,
             );
+            // 別名の鍵: 当て直す忘れるの対象のターンと値に当たる別名を消す (04 §5.9 の「忘れる・private・削除」)。
+            if let Some(k) = key.as_ref()
+                && let Some(set) = crate::ledgers::directive_set(&r, inner_lang)
+            {
+                let turns: std::collections::BTreeSet<evorag_types::Id> = set
+                    .forgets()
+                    .iter()
+                    .flat_map(|f| f.targets().iter().copied())
+                    .collect();
+                let vks: Vec<&std::collections::BTreeSet<evorag_memory::ValueKey>> =
+                    set.forgets().iter().map(|f| f.vks()).collect();
+                extra.extend(crate::aliases::forget_deletes(&r, k, &turns, &vks));
+            }
             if !extra.is_empty() {
                 replay.deleted.extend(evorag_memory::deleted_ids(&extra));
                 replay.ops.extend(extra);

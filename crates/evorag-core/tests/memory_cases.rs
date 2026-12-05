@@ -930,6 +930,7 @@ impl Run {
             }),
             request_extra: Default::default(),
             reasoning_budget: evorag_core::probe::DEFAULT_REASONING_BUDGET,
+            ..Default::default()
         };
         let config = CoreConfig {
             data_root: self.root.clone(),

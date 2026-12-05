@@ -54,6 +54,7 @@ fn memory_config(client: Option<Arc<dyn LlmClient>>) -> MemoryConfig {
         client,
         request_extra,
         reasoning_budget: evorag_core::probe::DEFAULT_REASONING_BUDGET,
+        ..Default::default()
     }
 }
 

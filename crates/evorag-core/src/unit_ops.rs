@@ -12,8 +12,8 @@ use evorag_memory::govern::{ForgetOptions, ForgetWarning};
 
 use evorag_memory::derive::DerivedUnit;
 use evorag_memory::govern::{
-    adopt_body, find_unit, private_body, private_info, privates_on, release_body, unit_groups,
-    unit_history,
+    adopt_body, find_unit, pin_body, pins_on, private_body, private_info, privates_on,
+    release_body, unit_groups_ranked, unit_history,
 };
 use evorag_memory::{
     DirectiveBody, DirectiveOp, KIND_DIRECTIVE, KIND_PROPOSAL, KIND_SEGMENT, KIND_SESSION,
@@ -140,8 +140,22 @@ pub(crate) fn current_list(inner: &Inner, r: &ReadTxn<'_>) -> Option<UnitList> {
         if !crate::ledgers::derive::units_current(inner, r) {
             notes.push(UnitsNote::Deriving);
         }
-        unit_groups(&units, &set, evorag_memory::b3::Dictionary::bundled(), &key)
+        unit_groups_ranked(
+            &units,
+            &set,
+            evorag_memory::b3::Dictionary::bundled(),
+            &key,
+            inner.switches.priority,
+        )
     };
+    // 優先度を切っていて固定した行があれば、固定が効かないことを示す (07 §4.2 の「機能ごとのスイッチの約束」)。
+    let pinned = groups
+        .iter()
+        .flat_map(|g| &g.rows)
+        .any(|r| matches!(r, UnitRow::Value { pinned: true, .. }));
+    if !inner.switches.priority && pinned {
+        notes.push(UnitsNote::PriorityOff);
+    }
     Some(UnitList {
         groups,
         notes,
@@ -316,6 +330,10 @@ pub(crate) enum OpRequest {
     Accept(UnitRef),
     Revert(UnitRef),
     Unblock(ForgottenRef),
+    /// `/memory pin` (v0.6、04 §5.8)。
+    Pin(UnitRef),
+    /// `/memory pin off` (v0.6)。
+    PinOff(UnitRef),
 }
 
 impl OpRequest {
@@ -326,6 +344,8 @@ impl OpRequest {
             Self::Accept(_) => UnitOp::Accept,
             Self::Revert(_) => UnitOp::Revert,
             Self::Unblock(_) => UnitOp::Unblock,
+            Self::Pin(_) => UnitOp::Pin,
+            Self::PinOff(_) => UnitOp::PinOff,
         }
     }
 }
@@ -340,6 +360,8 @@ enum Planned {
     OutdatedForgotten,
     /// 操作の前提が合わない (private でない行への `/private off` など)。
     NotAllowed,
+    /// 何もしない (すでに固定した行への `/memory pin` など、07 §3)。知らせの文言を持つ。
+    Nothing(MessageKey),
 }
 
 fn rejected(inner: &Inner, key: MessageKey, list: Option<UnitList>) {
@@ -420,6 +442,11 @@ async fn execute(inner: &Arc<Inner>, req: OpRequest) {
             rejected(inner, MessageKey::FactsNotAllowed, None);
             return;
         }
+        Ok(Planned::Nothing(key)) => {
+            drop((facts, index));
+            rejected(inner, key, None);
+            return;
+        }
         Err(detail) => {
             drop((facts, index));
             crate::emit(
@@ -444,9 +471,11 @@ async fn execute(inner: &Arc<Inner>, req: OpRequest) {
         );
         return;
     }
-    // 印を解くは、今の単位を変えない (次の導き直しから、その値を覚えられるだけ)。ほかは、次のターンの前に
-    // プロファイルを作り直させ、先読みした枠を捨てる (04 §5.4・05 §4.5)。
-    let slow_next_turn = op != UnitOp::Unblock;
+    // 印を解くは、今の単位を変えない (次の導き直しから、その値を覚えられるだけ)。固定と固定の解除は private の
+    // 印を変えないので、プロファイルを差し替えず、検索の鍵もふるい直さない (固定は差し替えの時機にだけ効く、
+    // 04 §5.4 の「作り直す時機」)。ほかは、次のターンの前にプロファイルを作り直させ、先読みした枠を捨てる
+    // (04 §5.4・05 §4.5)。
+    let slow_next_turn = !matches!(op, UnitOp::Unblock | UnitOp::Pin | UnitOp::PinOff);
     if slow_next_turn {
         crate::profile::invalidate(inner);
     }
@@ -536,8 +565,13 @@ fn plan(inner: &Inner, req: &OpRequest) -> Result<Planned, String> {
                     privates_on(&set, &key, u)
                 }
                 UnitRowRef::RuleOnly(group) => {
-                    let groups =
-                        unit_groups(&units, &set, evorag_memory::b3::Dictionary::bundled(), &key);
+                    let groups = unit_groups_ranked(
+                        &units,
+                        &set,
+                        evorag_memory::b3::Dictionary::bundled(),
+                        &key,
+                        inner.switches.priority,
+                    );
                     let found = groups
                         .iter()
                         .flat_map(|g| &g.rows)
@@ -584,6 +618,35 @@ fn plan(inner: &Inner, req: &OpRequest) -> Result<Planned, String> {
                 return Ok(Planned::NotAllowed);
             }
             vec![adopt_body(&key, u, DirectiveOp::Revert)]
+        }
+        OpRequest::Pin(target) => {
+            let Some(u) = find_unit(&units, target) else {
+                return outdated();
+            };
+            // 当てられるのは値の行 (今の値・`Contested` の値・自由記述の属性・出来事・予定、07 §3)。
+            if !target.forgettable() {
+                return Ok(Planned::NotAllowed);
+            }
+            if u.body.pinned {
+                return Ok(Planned::Nothing(MessageKey::UiFactsPinAlready));
+            }
+            vec![pin_body(&key, u)]
+        }
+        OpRequest::PinOff(target) => {
+            let Some(u) = find_unit(&units, target) else {
+                return outdated();
+            };
+            if !target.forgettable() {
+                return Ok(Planned::NotAllowed);
+            }
+            // その行に効いているすべての `pin` を解く (04 §7.5 の `pin_off`)。
+            let ids = pins_on(&set, &key, u);
+            if !u.body.pinned || ids.is_empty() {
+                return Ok(Planned::Nothing(MessageKey::UiFactsPinNotPinned));
+            }
+            ids.into_iter()
+                .map(|id| release_body(DirectiveOp::PinOff, id))
+                .collect()
         }
         OpRequest::Unblock(_) => unreachable!("handled above"),
     };

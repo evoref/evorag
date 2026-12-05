@@ -620,15 +620,20 @@ pub fn derive(inputs: &Inputs<'_>, cache: &mut GateCache) -> Derived {
 }
 
 /// 畳んだ単位を本体の形にする: 根拠を (ターン, 値の始まり) の順に並べ、`when` を根拠の順で最初の解けた日付にし
-/// (どの根拠でも `from` が無ければ、最初の解いた形)、private の印を付ける (04 §5.1・§7.5)。
+/// (どの根拠でも `from` が無ければ、最初の解いた形)、private の印と固定の印 (`pinned`) を付ける (04 §5.1・§5.8・§7.5)。
 fn finish(directives: &DirectiveSet, u: fold::FoldUnit) -> DerivedUnit {
-    let private_by = {
+    let (private_by, pinned) = {
         let spans = u.spans();
         let probes = u.probes();
-        directives.private_hit(&UnitProbe {
+        let probe = UnitProbe {
             probe: &probes[0],
             anchors: &spans,
-        })
+        };
+        // private の後に `pin` の印を付ける (04 §5.3 の流れの (3)、§5.8)。
+        (
+            directives.private_hit(&probe),
+            directives.pin_hit(&probe).is_some(),
+        )
     };
     let mut anchors: Vec<Anchor> = u.anchors.into_iter().map(|a| a.anchor).collect();
     anchors.sort_by_key(|a| (a.turn, a.start, a.end, a.rev, kind_rank(a.kind)));
@@ -662,8 +667,7 @@ fn finish(directives: &DirectiveSet, u: fold::FoldUnit) -> DerivedUnit {
             .then_some(u.state_at)
             .flatten(),
         private: private_by.is_some(),
-        // `pin` の指示から導く印は M6.6 で当てる (04 §5.8)。それまでは偽。
-        pinned: false,
+        pinned,
         anchors,
     };
     DerivedUnit {

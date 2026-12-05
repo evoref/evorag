@@ -509,6 +509,11 @@ pub struct RecallObs {
     pub timing: Option<evorag_memory::TimingObs>,
     /// 列挙 (05 §3.9、v0.6)。列挙をしたときだけ。
     pub enumerate: Option<evorag_memory::EnumerateObs>,
+    /// 候補に使った別名の鍵 (05 §3.6 の `alias_hits`、v0.6)。
+    pub alias_hits: Vec<Id>,
+    /// 優先度で詰める順を決めたとき、前へ動かした往復と優先度の版 (05 §3.6 の `packed` の `reordered`・
+    /// `priority_version`、v0.6)。詰めた窓 (`packed`) に写す。
+    pub priority: Option<(Vec<Id>, u32)>,
 }
 
 /// 観測値に残す候補の数 (05 §3.6)。
@@ -528,6 +533,8 @@ struct Lists {
     unit_lex: Option<Vec<(Id, u32)>>,
     /// 単位の索引のベクトル (v0.6、05 §3.2)。
     unit_vec: Option<Vec<(Id, u32)>>,
+    /// 別名の鍵 (v0.6、05 §3.2)。目当ての往復の発話のターンと順位。
+    alias: Option<Vec<(Id, u32)>>,
 }
 
 /// 位置の順を順位にする (1 から)。
@@ -544,6 +551,7 @@ impl Lists {
         out.extend(self.vec.as_deref());
         out.extend(self.unit_lex.as_deref());
         out.extend(self.unit_vec.as_deref());
+        out.extend(self.alias.as_deref());
         out
     }
 }
@@ -585,7 +593,7 @@ fn candidate_obs(
             vec: rank(lists.vec.as_deref(), *id),
             unit_lex: rank(lists.unit_lex.as_deref(), *id),
             unit_vec: rank(lists.unit_vec.as_deref(), *id),
-            alias: None,
+            alias: rank(lists.alias.as_deref(), *id),
         });
     }
     out
@@ -1735,6 +1743,14 @@ async fn select_for(
                 .push(evorag_memory::DEGRADED_NO_UNIT_INDEX.to_owned()),
         }
     }
+    // 別名の鍵 (05 §3.2): リランクの値で判定するターン (しきい値がある) だけで引く。
+    if let Some(c) = check.filter(|c| c.has_unit_index() && c.switches.alias_keys)
+        && u.threshold.is_some()
+        && let Some(found) = c.aliases(store, lang, &query, session)
+    {
+        lists.alias = Some(found.turns);
+        obs.alias_hits = found.ids;
+    }
     let ranked = rrf(&lists.all());
     collect += units_started.elapsed();
     timing.collect = Some(millis(collect));
@@ -1791,7 +1807,9 @@ async fn select_for(
             s
         }
         failed => {
-            // その要求だけ、v0.1 の規則に戻す (05 §3.5)。
+            // その要求だけ、v0.1 の規則に戻す (05 §3.5)。v0.1 の規則は語彙の当たりだけで決めるので、別名の鍵だけから
+            // 来た候補は入らない。別名を使ったことも残さない。
+            obs.alias_hits.clear();
             obs.degraded.push(
                 match failed {
                     Err(_) => evorag_memory::DEGRADED_RERANK_DEADLINE,
@@ -1860,6 +1878,22 @@ async fn select_for(
     obs.band = band(&order, &ex, |i, s| {
         (!fire || !chosen.contains(&i)) && f64::from(s) >= band_low && f64::from(s) < thr
     });
+    // 優先度で詰める順 (05 §3.8 の 4。添える・帯の判定の後で、採った往復の並びだけを変える)。
+    if fire
+        && t.windows
+        && let Some(c) = check.filter(|c| c.has_unit_index())
+    {
+        reorder_by_priority(
+            store,
+            c,
+            &query,
+            &mut chosen,
+            scores,
+            &ex,
+            thr - band_low,
+            &mut obs,
+        );
+    }
     if !fire {
         return match enumerated {
             Some(e) => by_enum(obs, Some(e)),
@@ -1883,6 +1917,61 @@ async fn select_for(
             Vec::new()
         },
     }
+}
+
+/// 採った往復 `chosen` (値の高い順) を、優先度で詰める順に並べ直す (05 §3.8 の 4)。`width` はしきい値と帯の下限の
+/// 差 (組の幅 δ = r × `width`)。`memory.priority` と `learning.pair_priority` をどちらも切っていれば何もしない
+/// (値の順のまま詰め、観測値にも書かない、05 §3.8 の 4 の「機能のスイッチ」)。
+#[allow(clippy::too_many_arguments)]
+fn reorder_by_priority(
+    store: &Store,
+    check: &crate::ledgers::derive::UnitsCheck,
+    query: &str,
+    chosen: &mut [usize],
+    scores: &[f32],
+    ex: &[Exchange],
+    width: f64,
+    obs: &mut RecallObs,
+) {
+    let sw = check.switches;
+    if !(sw.priority || sw.pair_priority) {
+        return;
+    }
+    let Ok(r) = store.read() else {
+        return;
+    };
+    let long = crate::priority::LongInputs::new(&r);
+    let reps: std::collections::BTreeSet<Id> = chosen.iter().map(|&i| ex[i].rep).collect();
+    let pairs = if sw.pair_priority {
+        crate::priority::pair_values(&r, query, &reps)
+    } else {
+        HashMap::new()
+    };
+    let items: Vec<crate::priority::PackItem> = chosen
+        .iter()
+        .map(|&i| {
+            let turns: Vec<Id> = ex[i].turns.iter().map(|t| t.envelope.id).collect();
+            crate::priority::PackItem {
+                rep: ex[i].rep,
+                score: scores[i],
+                priority: crate::priority::ExchangePriority {
+                    pair: pairs.get(&ex[i].rep).copied().unwrap_or(0),
+                    unit: if sw.priority {
+                        crate::priority::exchange_unit_priority(&r, &long, &turns, true)
+                    } else {
+                        None
+                    },
+                },
+            }
+        })
+        .collect();
+    let order = crate::priority::pack_order(&items, crate::priority::GROUP_RATIO * width.max(0.0));
+    let moved = crate::priority::moved_forward(&items, &order);
+    let before: Vec<usize> = chosen.to_vec();
+    for (slot, &k) in chosen.iter_mut().zip(&order) {
+        *slot = before[k];
+    }
+    obs.priority = Some((moved, evorag_memory::priority::PRIORITY_VERSION));
 }
 
 /// 単位の索引で当たった単位 `units` の後に、単位の鍵で当たった単位 `keys` (読み直して private でなく、今も鍵を
@@ -2776,11 +2865,16 @@ async fn finish_windows(
         o.packed = e.packed;
         o.omitted = e.omitted;
     }
+    let (reordered, priority_version) = match obs.priority.take() {
+        Some((moved, v)) => (moved, Some(v)),
+        None => (Vec::new(), None),
+    };
     obs.packed = Some(evorag_memory::Packed {
         windows,
         tokens: u32::try_from(used).unwrap_or(u32::MAX),
         budget: u32::try_from(budget).unwrap_or(u32::MAX),
-        ..Default::default()
+        reordered,
+        priority_version,
     });
     if groups.is_empty() && enumerated.is_none() {
         return Attached {

@@ -110,3 +110,34 @@ pub(crate) fn delete_ops(env: &Envelope, derive: DeriveFn) -> Vec<WriteOp> {
     ops.push(WriteOp::DeleteLinksOf(env.id));
     ops
 }
+
+/// 本体を読めない派生の記録 `id` の副索引の項目を、項目 `fields` の全範囲を引いて消す操作 (03 §4.2 の規則 6。本体から
+/// 副索引を求められないので、副索引の側から探す)。封筒の削除は含まない。
+///
+/// # Errors
+/// 読み取りの誤り。
+pub(crate) fn stale_lookup_deletes(
+    tx: &evorag_store::ReadTxn<'_>,
+    kind: &str,
+    fields: &[&str],
+    id: Id,
+) -> Result<Vec<WriteOp>, crate::MemoryError> {
+    let all = evorag_store::LookupRange::Between {
+        from: None,
+        to: None,
+    };
+    let mut ops = Vec::new();
+    for field in fields {
+        for e in tx.lookup(kind, field, &all, false, None)? {
+            if e.id == id {
+                ops.push(WriteOp::DeleteLookup {
+                    kind: kind.into(),
+                    field: (*field).into(),
+                    value: e.value,
+                    id,
+                });
+            }
+        }
+    }
+    Ok(ops)
+}

@@ -397,6 +397,14 @@ fn plan(inner: &Inner) -> Planned {
         if prev.is_some_and(|e| e.body_as::<TopicBody>().is_ok_and(|b| b == *body)) {
             continue;
         }
+        // 本体を読めない前の群は、副索引の項目を探して消してから書く (前の本体から副索引を求められないため、
+        // 03 §4.2 の規則 6)。
+        if prev.is_some_and(|e| e.body_as::<TopicBody>().is_err()) {
+            match evorag_memory::topic_purge_ops(&r, *id) {
+                Ok(o) => ops.extend(o),
+                Err(_) => return Planned::Wait,
+            }
+        }
         match evorag_memory::topic_ops(
             *id,
             now,
@@ -418,10 +426,10 @@ fn plan(inner: &Inner) -> Planned {
             if e.body_as::<TopicBody>().is_ok() {
                 ops.extend(evorag_memory::topic_delete_ops(e));
             } else {
-                ops.push(WriteOp::Delete {
-                    kind: KIND_TOPIC.into(),
-                    id: *id,
-                });
+                match evorag_memory::topic_purge_ops(&r, *id) {
+                    Ok(o) => ops.extend(o),
+                    Err(_) => return Planned::Wait,
+                }
             }
             changed += 1;
         }

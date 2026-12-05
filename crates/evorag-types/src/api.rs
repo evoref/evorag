@@ -81,6 +81,10 @@ pub enum Command {
     RevertUnit { target: UnitRef },
     /// 再び覚えない印を解く (`/memory unblock`、04 §7.5)。
     UnblockUnit { target: ForgottenRef },
+    /// 値の行を固定する (`/memory pin`、04 §7.5 の `pin`、§5.8。v0.6)。確認の画面は出さない (07 §3)。
+    PinUnit { target: UnitRef },
+    /// 値の行に効いているすべての固定の指示を解く (`/memory pin off`、04 §7.5 の `pin_off`。v0.6)。
+    UnpinUnit { target: UnitRef },
     /// 単位の忘れるの見本を求める (`/forget` の確認の画面、04 §7.1)。記録は変えない。答えは
     /// [`Event::UnitForgetPreviewInfo`]。
     PreviewUnitForget {
@@ -452,6 +456,8 @@ pub enum UnitRow {
         value: String,
         when: Option<UnitDate>,
         private: Option<PrivateInfo>,
+        /// `/memory pin` で固定した (導出の印 `pinned`、04 §5.8。v0.6)。画面は `[固定]` の印を付ける (07 §3)。
+        pinned: bool,
     },
     /// 今の値が消えた属性 (04 §7.4)。履歴に届く。
     Vacant { group: UnitGroupKey },
@@ -495,6 +501,8 @@ pub enum UnitsNote {
     KeyUnavailable,
     /// 導出が今の入力で済んでいない (裏の処理で導き直す。行や private の印が変わりうる)。
     Deriving,
+    /// `memory.priority = false` で、固定した行がある (固定は記録しているが効かない、07 §4.2。v0.6)。
+    PriorityOff,
 }
 
 /// 取り込んだ古い根の状態 (04 §7.1 の「古い根の処分を先に求める」、03 §10.2)。
@@ -832,6 +840,10 @@ pub enum UnitOp {
     Accept,
     Revert,
     Unblock,
+    /// `/memory pin` (v0.6)。
+    Pin,
+    /// `/memory pin off` (v0.6)。
+    PinOff,
 }
 
 /// 答え方の既定の項目 (07 §3)。

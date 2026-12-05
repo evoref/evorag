@@ -127,6 +127,23 @@ pub fn topic_delete_ops(env: &Envelope) -> Vec<WriteOp> {
     delete_ops(env, derive_topic)
 }
 
+/// 本体を読めない群 `id` を消す操作: 副索引 (`unit`・`seg`) の全範囲からその ID の項目を探して消し、封筒を消す
+/// (03 §4.2 の規則 6)。
+///
+/// # Errors
+/// 読み取りの誤り。
+pub fn topic_purge_ops(
+    tx: &evorag_store::ReadTxn<'_>,
+    id: Id,
+) -> Result<Vec<WriteOp>, crate::MemoryError> {
+    let mut ops = crate::derived::stale_lookup_deletes(tx, KIND_TOPIC, TOPIC_LOOKUPS, id)?;
+    ops.push(WriteOp::Delete {
+        kind: KIND_TOPIC.into(),
+        id,
+    });
+    Ok(ops)
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // 群の作り方 (04 §5.7 の「話題の群の作り方」。M6.5)。I/O を持たない決定論の関数。
 // ---------------------------------------------------------------------------------------------------------------
@@ -512,10 +529,7 @@ pub fn topic_deletes_for(
     for t in topics {
         match tx.get(KIND_TOPIC, t)? {
             Some(evorag_store::Read::Ok(e)) => ops.extend(topic_delete_ops(&e)),
-            Some(_) => ops.push(WriteOp::Delete {
-                kind: KIND_TOPIC.into(),
-                id: t,
-            }),
+            Some(_) => ops.extend(topic_purge_ops(tx, t)?),
             None => {}
         }
     }

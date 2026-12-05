@@ -32,6 +32,10 @@ struct Plan {
     sourceless_units: usize,
     /// 記録の無い単位を指す副索引の項目 (項目, 値, 単位の ID)。消す。
     unit_lookups: Vec<StaleLookup>,
+    /// 出典の無い別名の鍵を消す操作 (v0.6 の根、04 §5.9・§7.2 の当て直し)。きっかけの問いか目当ての往復の発話の
+    /// ターンが DB に無い別名と、本体を読めない別名、記録の無い別名を指す副索引の項目。別名はジャーナルに書かない
+    /// 派生の記録なので、セッションの削除をジャーナルから当てたとき (DB のコミットの前に止まったとき) に残る。
+    aliases: Vec<WriteOp>,
 }
 
 /// 記録の無い単位を指す副索引の項目 (項目, 値, 単位の ID)。
@@ -103,7 +107,57 @@ fn plan(store: &Store) -> Option<Plan> {
     }
     p.segments = segments;
     p.ledgers = ledgers;
+    if store.is_v06_root() {
+        p.aliases = alias_orphans(&r, &turns)?;
+    }
     Some(p)
+}
+
+/// 出典の無い別名の鍵を消す操作 ([`Plan::aliases`])。読めなければ `None`。
+fn alias_orphans(r: &evorag_store::ReadTxn<'_>, turns: &HashSet<Id>) -> Option<Vec<WriteOp>> {
+    let mut gone: Vec<Id> = Vec::new();
+    let mut alive: HashSet<Id> = HashSet::new();
+    r.for_each(evorag_memory::KIND_ALIAS, |x| {
+        match x {
+            Read::Ok(e) => match e.body_as::<evorag_memory::AliasBody>() {
+                Ok(b) if turns.contains(&b.src.turn) && turns.contains(&b.to) => {
+                    alive.insert(e.id);
+                }
+                _ => gone.push(e.id),
+            },
+            Read::Corrupt { id, .. } | Read::Newer { id, .. } => gone.push(id),
+        }
+        true
+    })
+    .ok()?;
+    let mut ops = Vec::new();
+    for id in &gone {
+        ops.extend(evorag_memory::alias_delete_by_id(r, *id).ok()?);
+    }
+    let all = LookupRange::Between {
+        from: None,
+        to: None,
+    };
+    for field in [
+        evorag_memory::LOOKUP_ALIAS_TERM,
+        evorag_memory::LOOKUP_ALIAS_SRC,
+        evorag_memory::LOOKUP_ALIAS_TO,
+    ] {
+        for e in r
+            .lookup(evorag_memory::KIND_ALIAS, field, &all, false, None)
+            .ok()?
+        {
+            if !alive.contains(&e.id) && !gone.contains(&e.id) {
+                ops.push(WriteOp::DeleteLookup {
+                    kind: evorag_memory::KIND_ALIAS.into(),
+                    field: field.into(),
+                    value: e.value,
+                    id: e.id,
+                });
+            }
+        }
+    }
+    Some(ops)
 }
 
 /// 単位の副索引を見る: DB に無いターンを根拠に持つ、記録のある単位 (1 つ目) と、記録の無い単位を指す項目
@@ -224,6 +278,7 @@ pub(crate) async fn reconcile(inner: &Arc<Inner>, gone_chunks: Vec<Id>) {
         && p.ledgers.is_empty()
         && !p.units
         && p.unit_lookups.is_empty()
+        && p.aliases.is_empty()
     {
         return;
     }
@@ -246,6 +301,8 @@ pub(crate) async fn reconcile(inner: &Arc<Inner>, gone_chunks: Vec<Id>) {
             id: *id,
         });
     }
+    let alias_ops = p.aliases.len();
+    ops.extend(p.aliases);
     for f in &p.feedback {
         // 想起への操作はジャーナルにも書く種類なので、消したこともジャーナルに残る。
         ops.extend(w.delete_feedback(*f));
@@ -278,6 +335,7 @@ pub(crate) async fn reconcile(inner: &Arc<Inner>, gone_chunks: Vec<Id>) {
         ledgers = p.ledgers.len(),
         units_rederived = p.units,
         unit_lookups = p.unit_lookups.len(),
+        alias_ops,
         "orphaned derived records removed"
     );
     if crate::write(inner, ops).await.is_err() {
