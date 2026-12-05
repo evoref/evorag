@@ -160,6 +160,32 @@ pub(super) fn load_ledgers(r: &ReadTxn<'_>) -> Option<HashMap<Id, Vec<(Id, Ledge
     Some(out)
 }
 
+/// 区切り `segment` の台帳 (台帳の ID の順。[`load_ledgers`] のその区切りの分と同じ。副索引で引く)。読めない台帳は
+/// 除く。読み取りに失敗したら `None`。
+pub(super) fn ledgers_of(r: &ReadTxn<'_>, segment: Id) -> Option<Vec<(Id, LedgerBody)>> {
+    let mut out = Vec::new();
+    for l in r
+        .lookup(
+            KIND_PROPOSAL,
+            evorag_memory::LOOKUP_LEDGER_SEGMENT,
+            &LookupRange::Eq(Part::Id(segment)),
+            false,
+            None,
+        )
+        .ok()?
+    {
+        if let Some(Read::Ok(e)) = r.get(KIND_PROPOSAL, l.id).ok()?
+            && let Some(LedgerRead::Segment(body)) = read_ledger(&e)
+            && body.segment == Some(segment)
+        {
+            out.push((e.id, *body));
+        }
+    }
+    out.sort_by_key(|(id, _)| *id);
+    out.dedup_by_key(|(id, _)| *id);
+    Some(out)
+}
+
 /// 記録した区切り (封筒と本体)。台帳から戻した区切りは、封筒が無い (まだ書いていない)。
 type Known = (Option<Envelope>, SegmentBody);
 

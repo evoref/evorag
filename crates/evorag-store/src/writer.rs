@@ -129,9 +129,12 @@ pub enum WriteOp {
         segments: Vec<Id>,
         units: Vec<Id>,
     },
-    /// 索引の側が `index.changed` の `epoch` まで合わせ終えた (03 §3.1.1)。合わせた `epoch` が今の値と同じときだけ並びを
-    /// 空にする。
-    IndexSynced(u64),
+    /// 索引の側が `index.changed` の (`gen`, `epoch`) まで合わせ終えた (03 §3.1.1)。合わせた組が今の値と同じときだけ
+    /// 並びを空にする。
+    IndexSynced {
+        generation: u64,
+        epoch: u64,
+    },
     /// 種類 `kind` の副索引のうち、記録 `id` を指す項目をすべて消す (種類の `derived_lookups` の項目を走査する)。本体を
     /// 読めない記録を消して作り直すとき (v0.5 の `unit`、03 §4.2 の規則 6) に使う。
     DeleteLookupsOf {
@@ -712,7 +715,7 @@ pub(crate) fn apply_op(
         WriteOp::SetDerivedMeta(value) => tx.set_derived_meta(value)?,
         WriteOp::IndexRebuilt => tx.index_rebuilt()?,
         WriteOp::NoteIndexChanged { segments, units } => tx.note_index_changed(segments, units)?,
-        WriteOp::IndexSynced(epoch) => tx.index_synced(*epoch)?,
+        WriteOp::IndexSynced { generation, epoch } => tx.index_synced(*generation, *epoch)?,
         WriteOp::DeleteLookupsOf { kind, id } => {
             let fields = tx
                 .store

@@ -93,12 +93,43 @@ impl From<Durability> for redb::Durability {
     }
 }
 
+/// 読んだ記録を [`Before`] にする。
+fn before(r: Option<&Read>) -> Before<'_> {
+    match r {
+        None => Before::Absent,
+        Some(Read::Ok(e)) => Before::Ok(e),
+        Some(_) => Before::Unreadable,
+    }
+}
+
 /// 種類の名前: quarantine (03 §3.3)。
 pub const KIND_QUARANTINE: &str = "quarantine";
 
 /// 封筒から、その記録の関係と副索引を作る関数。ジャーナルから取り込むときに使う
 /// (関係と副索引は記録から作り直せる、03 §6・§10 の repair)。
 pub type DeriveFn = fn(&Envelope) -> Vec<crate::writer::WriteOp>;
+
+/// 書く前の記録 ([`IndexNoteFn`] に渡す)。
+#[derive(Debug, Clone, Copy)]
+pub enum Before<'a> {
+    /// 無かった。
+    Absent,
+    /// あったが読めない (壊れている・新しい版)。
+    Unreadable,
+    /// 読めた。
+    Ok(&'a Envelope),
+}
+
+/// 記録を書く・消すときに、区切りの鍵と単位の鍵に効く変化を `note` に足す関数 (`index.changed`、03 §3.1.1・04 §5.5
+/// の「書く側」)。`after` は書いた記録 (消したときは `None`)。書き手がどの経路で書いても同じコミットで
+/// `index.changed` に足すので、`index.changed` を書かずに台帳・単位・区切り・指示を変える経路ができない (04 §5.5 の
+/// 「守り」)。
+pub type IndexNoteFn = fn(
+    id: Id,
+    before: Before<'_>,
+    after: Option<&Envelope>,
+    note: &mut crate::meta_values::IndexNote,
+);
 
 /// 種類の定め (03 §3.3)。種類を持つ crate が、開くときに渡す。
 #[derive(Debug, Clone)]
@@ -134,6 +165,8 @@ pub struct KindSpec {
     /// 壊れた記録を見つけたときに、同じコミットで消す `meta` のキー (その種類を作り直させる指紋か状態。v0.6 の
     /// `topic` は `memory.organize_fingerprint`、`alias` は `memory.alias_state`、03 §8・§4.2 の規則 6)。
     pub rebuild_meta: &'static [&'static str],
+    /// 区切りの鍵と単位の鍵に効く変化を求める関数 (v0.6 の根の `index.changed`、03 §3.1.1)。`None` の種類は足さない。
+    pub index_note: Option<IndexNoteFn>,
 }
 
 /// 記録の ID の作り方 ([`KindSpec::ids`])。
@@ -160,6 +193,7 @@ impl KindSpec {
             ids: RecordIds::Generated,
             fingerprinted: false,
             rebuild_meta: &[],
+            index_note: None,
         }
     }
 
@@ -1526,7 +1560,7 @@ impl Store {
     ) -> Result<WriteTxn<'_>, StoreError> {
         let mut tx = self.db.begin_write().map_err(db)?;
         tx.set_durability(durability.into()).map_err(db)?;
-        Ok(WriteTxn { store: self, tx })
+        Ok(WriteTxn::new(self, tx))
     }
 
     /// 1 日 1 回までの自動の退避 (03 §7.1)。`backups` を省くとデータ根の `backups/`。
@@ -1986,7 +2020,7 @@ impl Store {
             }
         }
         // 同じコミットで v0.6 の派生の記録を消す (消したら次の起動で compact する、03 §3.1.1)。
-        let mut w = WriteTxn { store: self, tx };
+        let mut w = WriteTxn::new(self, tx);
         if v06_recheck {
             let mut removed = 0;
             for kind in V06_DERIVED_KINDS {
@@ -2039,7 +2073,7 @@ impl Store {
         }
         let mut tx = self.db.begin_write().map_err(db)?;
         tx.set_durability(durability.into()).map_err(db)?;
-        Ok(WriteTxn { store: self, tx })
+        Ok(WriteTxn::new(self, tx))
     }
 
     /// 全記録を種類ごとに数える (03 §4.2 の規則 6、`doctor`)。
@@ -2245,10 +2279,46 @@ impl ReadTxn<'_> {
 pub struct WriteTxn<'s> {
     pub(crate) store: &'s Store,
     pub(crate) tx: redb::WriteTransaction,
+    /// この依頼で集めた、区切りの鍵と単位の鍵に効く変化 (コミットのときに `index.changed` に足す)。
+    note: crate::meta_values::IndexNote,
+}
+
+impl<'s> WriteTxn<'s> {
+    fn new(store: &'s Store, tx: redb::WriteTransaction) -> Self {
+        Self {
+            store,
+            tx,
+            note: crate::meta_values::IndexNote::default(),
+        }
+    }
 }
 
 impl WriteTxn<'_> {
     record_reads!();
+
+    /// 種類 `kind` の記録 `id` の変化を、`index.changed` に足す分として集める (種類の [`KindSpec::index_note`])。
+    fn note_change(&mut self, kind: &str, id: Id, before: Before<'_>, after: Option<&Envelope>) {
+        if let Some(f) = self.store.kinds.get(kind).and_then(|s| s.index_note) {
+            f(id, before, after, &mut self.note);
+        }
+    }
+
+    /// 種類 `kind` が `index.changed` に足す変化を持つか。
+    fn notes(&self, kind: &str) -> bool {
+        self.store
+            .kinds
+            .get(kind)
+            .is_some_and(|s| s.index_note.is_some())
+    }
+
+    /// 書く前の記録を読む ([`IndexNoteFn`] に渡すため。足す変化の無い種類は読まない)。
+    fn before_of(&self, kind: &str, id: Id) -> Result<Option<Read>, StoreError> {
+        if self.notes(kind) {
+            self.get(kind, id)
+        } else {
+            Ok(None)
+        }
+    }
 
     fn note_read(&self, r: &Read) {
         self.store.note_read(r);
@@ -2268,7 +2338,8 @@ impl WriteTxn<'_> {
                 got: env.v,
             });
         }
-        match self.get(&env.kind, env.id)? {
+        let old = self.get(&env.kind, env.id)?;
+        match &old {
             Some(Read::Ok(old)) if old.v > spec.current_v => {
                 return Err(StoreError::NewerRecord {
                     kind: env.kind.clone(),
@@ -2298,18 +2369,26 @@ impl WriteTxn<'_> {
         env.writer.clone_from(&self.store.version);
         let k = record_key(&env.kind, env.id);
         let bytes = env.encode(&k);
-        let mut table = self.tx.open_table(RECORDS).map_err(db)?;
-        table.insert(k.as_slice(), bytes.as_slice()).map_err(db)?;
+        {
+            let mut table = self.tx.open_table(RECORDS).map_err(db)?;
+            table.insert(k.as_slice(), bytes.as_slice()).map_err(db)?;
+        }
+        let kind = env.kind.clone();
+        self.note_change(&kind, env.id, before(old.as_ref()), Some(env));
         Ok(())
     }
 
     /// 記録を消す。新しい `v` の記録も消せる (本体を解釈しないため、03 §4.2 の規則 6)。
     /// 封筒をそのまま書く (検査も `writer` の書き換えもしない。ジャーナルからの取り込みだけで使う)。
     pub(crate) fn put_raw(&mut self, env: &Envelope) -> Result<(), StoreError> {
+        let old = self.before_of(&env.kind, env.id)?;
         let k = record_key(&env.kind, env.id);
         let bytes = env.encode(&k);
-        let mut table = self.tx.open_table(RECORDS).map_err(db)?;
-        table.insert(k.as_slice(), bytes.as_slice()).map_err(db)?;
+        {
+            let mut table = self.tx.open_table(RECORDS).map_err(db)?;
+            table.insert(k.as_slice(), bytes.as_slice()).map_err(db)?;
+        }
+        self.note_change(&env.kind, env.id, before(old.as_ref()), Some(env));
         Ok(())
     }
 
@@ -2372,9 +2451,15 @@ impl WriteTxn<'_> {
     }
 
     pub fn delete(&mut self, kind: &str, id: Id) -> Result<bool, StoreError> {
+        let old = self.before_of(kind, id)?;
         let k = record_key(kind, id);
-        let mut table = self.tx.open_table(RECORDS).map_err(db)?;
-        let existed = table.remove(k.as_slice()).map_err(db)?.is_some();
+        let existed = {
+            let mut table = self.tx.open_table(RECORDS).map_err(db)?;
+            table.remove(k.as_slice()).map_err(db)?.is_some()
+        };
+        if existed {
+            self.note_change(kind, id, before(old.as_ref()), None);
+        }
         Ok(existed)
     }
 
@@ -2551,7 +2636,7 @@ impl WriteTxn<'_> {
     }
 
     /// 索引の側が `epoch` まで合わせ終えたことを `index.changed` に書く ([`crate::meta_values::IndexChanged::synced`])。
-    pub(crate) fn index_synced(&mut self, epoch: u64) -> Result<(), StoreError> {
+    pub(crate) fn index_synced(&mut self, generation: u64, epoch: u64) -> Result<(), StoreError> {
         let mut m = self.tx.open_table(META).map_err(db)?;
         let stored = m
             .get(meta::INDEX_CHANGED.as_bytes())
@@ -2560,7 +2645,7 @@ impl WriteTxn<'_> {
                 crate::meta_values::IndexChanged::parse(&String::from_utf8_lossy(v.value()))
             });
         if let Some(mut c) = stored
-            && c.synced(epoch)
+            && c.synced(generation, epoch)
         {
             m.insert(meta::INDEX_CHANGED.as_bytes(), c.to_value().as_bytes())
                 .map_err(db)?;
@@ -2722,7 +2807,24 @@ impl WriteTxn<'_> {
         Ok(())
     }
 
-    pub fn commit(self) -> Result<(), StoreError> {
+    pub fn commit(mut self) -> Result<(), StoreError> {
+        // 集めた変化を、同じコミットで `index.changed` に足す (v0.6 の根、03 §3.1.1)。
+        if !self.note.is_empty() && self.store.is_v06_root() {
+            let note = std::mem::take(&mut self.note);
+            let mut m = self.tx.open_table(META).map_err(db)?;
+            let stored = m
+                .get(meta::INDEX_CHANGED.as_bytes())
+                .map_err(db)?
+                .map(|v| String::from_utf8_lossy(v.value()).into_owned());
+            // 無い・読めない値は「全部」から始め直す (失った分を取りこぼさない側)。
+            let mut changed = crate::meta_values::IndexChanged::read(stored.as_deref());
+            changed.apply(&note);
+            m.insert(
+                meta::INDEX_CHANGED.as_bytes(),
+                changed.to_value().as_bytes(),
+            )
+            .map_err(db)?;
+        }
         self.tx.commit().map_err(db)
     }
 

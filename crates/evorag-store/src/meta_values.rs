@@ -68,6 +68,28 @@ impl BackupsDirs {
     }
 }
 
+/// 書き手が 1 つの依頼の中で集める、区切りの鍵と単位の鍵に効く記録の変化 (04 §5.5 の「書く側」)。コミットのときに
+/// `index.changed` に足す ([`IndexChanged::apply`])。ID だけを持ち、値と本文は持たない。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexNote {
+    /// 変わった区切り (区切りの記録・台帳)。
+    pub segments: BTreeSet<Id>,
+    /// 変わった・消えた単位。
+    pub units: BTreeSet<Id>,
+    /// すべての区切りの鍵に効きうる変化 (指示・private の単位・ターンの改訂の番号・読めない台帳)。
+    pub all_segments: bool,
+    /// すべての単位の鍵に効きうる変化。
+    pub all_units: bool,
+}
+
+impl IndexNote {
+    /// 何も変わっていない。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty() && self.units.is_empty() && !self.all_segments && !self.all_units
+    }
+}
+
 /// `index.changed` の値 (v1、03 §3.1.1、04 §5.5)。区切りと単位の ID を、索引に合わせてから変わった分だけ持つ。
 ///
 /// 値が無いときは「全部変わった」として読む ([`IndexChanged::absent`])。新しい根を作るときだけ
@@ -162,6 +184,23 @@ impl IndexChanged {
         }
     }
 
+    /// 書き手が 1 つの依頼で集めた変化 ([`IndexNote`]) を足し、`epoch` を 1 つ上げる。「全部」の印のある側は、
+    /// その側を「全部」にする。
+    pub fn apply(&mut self, n: &IndexNote) {
+        self.note(
+            &n.segments.iter().copied().collect::<Vec<_>>(),
+            &n.units.iter().copied().collect::<Vec<_>>(),
+        );
+        if n.all_segments {
+            self.all_segments = true;
+            self.segments.clear();
+        }
+        if n.all_units {
+            self.all_units = true;
+            self.units.clear();
+        }
+    }
+
     /// 両側を「全部」にし、`epoch` を 1 つ上げる (移行と規則 12 の「v0.6 の根」、03 §4.2・§12.1)。
     pub fn mark_all(&mut self) {
         self.v = INDEX_CHANGED_V;
@@ -172,10 +211,10 @@ impl IndexChanged {
         self.units.clear();
     }
 
-    /// 索引の側が `epoch` まで合わせ終えた (派生の書き込み)。合わせた `epoch` が今の `epoch` と同じときだけ並びを空に
-    /// し、`since` を進める (合わせている間に足された分を落とさないため)。並びを空にしたら `true`。
-    pub fn synced(&mut self, epoch: u64) -> bool {
-        if epoch != self.epoch {
+    /// 索引の側が (`generation`, `epoch`) まで合わせ終えた (派生の書き込み)。合わせた組が今の組と同じときだけ並びを
+    /// 空にし、`since` を進める (合わせている間に足された分と、別の系の値を落とさないため)。並びを空にしたら `true`。
+    pub fn synced(&mut self, generation: u64, epoch: u64) -> bool {
+        if epoch != self.epoch || generation != self.generation {
             return false;
         }
         self.since = epoch;
@@ -352,10 +391,28 @@ mod tests {
         c.note(&[id(1)], &[]);
         let seen = c.epoch;
         c.note(&[id(2)], &[]);
-        assert!(!c.synced(seen));
+        assert!(!c.synced(c.generation, seen));
         assert_eq!(c.segments.len(), 2);
-        assert!(c.synced(c.epoch));
+        // 別の系の値 (DB を作り直した後) の同じ `epoch` では空にしない。
+        assert!(!c.synced(c.generation ^ 1, c.epoch));
+        assert!(c.synced(c.generation, c.epoch));
         assert!(c.segments.is_empty() && c.since == c.epoch);
+    }
+
+    #[test]
+    fn a_note_with_an_all_side_turns_that_side_into_all() {
+        let mut c = IndexChanged::default();
+        let mut n = IndexNote::default();
+        assert!(n.is_empty());
+        n.segments.insert(id(1));
+        n.units.insert(id(2));
+        c.apply(&n);
+        assert_eq!((c.epoch, c.segments.len(), c.units.len()), (1, 1, 1));
+        n.all_segments = true;
+        c.apply(&n);
+        assert!(c.all_segments && c.segments.is_empty());
+        assert!(!c.all_units && c.units.len() == 1);
+        assert_eq!(c.epoch, 2);
     }
 
     #[test]

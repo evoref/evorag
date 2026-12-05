@@ -67,8 +67,8 @@ index/
         ids.bin                ← 行番号 → 記録の ID と単位の種類 (チャンク・検索の鍵)
         vec.i8                 ← N × 次元の int8 と、行ごとの scale (vec-…/ だけ)
         lex.bin                ← bi-gram の語彙表と posting (chunk-lex/ だけ)
-    segment-keys.json          ← v0.5 の根の区切りの鍵の指紋 (区切りの ID → 指紋。04 §5.5 の「入れ替える時機と仕方」)
-    unit-keys.json             ← v0.5 の根の単位の鍵の指紋 (単位の ID → 指紋。04 §5.5 の「単位の鍵の索引への入れ方」)
+    segment-keys.json          ← v0.5 の根の区切りの鍵の指紋 (区切りの ID → 指紋。04 §5.5 の「入れ替える時機と仕方」)。v0.6 から、合わせ終えた `index.changed` の組 (`synced`: `gen`・`epoch`) と、そのときの選択 (`choice`) も持つ (04 §5.5 の「変わった分だけ読む」)
+    unit-keys.json             ← v0.5 の根の単位の鍵の指紋 (単位の ID → 指紋。04 §5.5 の「単位の鍵の索引への入れ方」)。v0.6 から、合わせ終えた組 (`synced`) も持つ
     unit/                      ← v0.6 からの単位の索引 (§2.5)。世代ごとに作り直して入れ替える
       CURRENT                  ← 使っている世代の名前
       gen-<id>/

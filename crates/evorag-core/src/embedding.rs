@@ -104,10 +104,27 @@ fn missing(inner: &Inner, key: &str) -> (Vec<Id>, usize) {
         (!crate::recall::is_segment_key(d) || segments.contains(&d.id))
             && (!crate::recall::is_unit_key(d) || units.contains(&d.id))
     });
-    let have: HashSet<Id> = match current(inner) {
-        Some((k, ix)) if k == key => ix.snapshot().ids(),
-        _ => HashSet::new(),
-    };
+    let opened = current(inner).filter(|(k, _)| k == key);
+    let have: HashSet<Id> = opened
+        .as_ref()
+        .map(|(_, ix)| ix.snapshot().ids())
+        .unwrap_or_default();
+    if opened.is_some() {
+        // 変わった分だけ読んだ回は、読まなかった区切りと単位の鍵を持たない (04 §5.5)。その鍵の項目にベクトルが
+        // 無ければ、鍵の手順に全件を読み直させる (次の回に、鍵を読んでから埋め込む)。
+        if crate::ledgers::keys::unread(inner)
+            .iter()
+            .any(|id| !have.contains(id))
+        {
+            crate::ledgers::keys::want_all(inner);
+        }
+        if crate::ledgers::unit_keys::unread(inner)
+            .iter()
+            .any(|id| !have.contains(id))
+        {
+            crate::ledgers::unit_keys::want_all(inner);
+        }
+    }
     let skip = inner.embed_skip.lock().unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<Id> = all
         .difference(&have)

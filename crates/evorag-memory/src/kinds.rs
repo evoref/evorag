@@ -226,12 +226,14 @@ pub(crate) fn conversation_kinds() -> Vec<KindSpec> {
         ids: RecordIds::Generated,
         fingerprinted: false,
         rebuild_meta: &[],
+        index_note: None,
     };
     vec![
         append(KIND_SESSION, derive_session, &[], &[LOOKUP_UPDATED_AT]),
         // 改訂の番号は伏せ字のたびに上げる。取り込みと repair は、これを下げる行を当てない (03 §6、04 §7.3)。
         KindSpec {
             monotonic: Some(TURN_REV_FIELD),
+            index_note: Some(crate::index_note::note_turn),
             ..append(KIND_TURN, derive_turn, &[REL_IN_SESSION, REL_REPLY_TO], &[])
         },
         append(KIND_SIGNAL, derive_signal, &[REL_TARGET], &[]),
@@ -287,6 +289,7 @@ pub fn kinds_v05() -> Vec<KindSpec> {
             derive: Some(crate::directive::derive_directive),
             derived_rels: crate::directive::DIRECTIVE_RELS,
             derived_lookups: crate::directive::DIRECTIVE_LOOKUPS,
+            index_note: Some(crate::index_note::note_directive),
             ..KindSpec::new(
                 crate::directive::KIND_DIRECTIVE,
                 crate::directive::DIRECTIVE_V,
@@ -297,6 +300,7 @@ pub fn kinds_v05() -> Vec<KindSpec> {
             derive: Some(crate::segment::derive_segment),
             derived_rels: crate::segment::SEGMENT_RELS,
             derived_lookups: crate::segment::SEGMENT_LOOKUPS,
+            index_note: Some(crate::index_note::note_segment),
             ids: RecordIds::Content,
             ..KindSpec::new(crate::segment::KIND_SEGMENT, crate::segment::SEGMENT_V)
         },
@@ -305,6 +309,7 @@ pub fn kinds_v05() -> Vec<KindSpec> {
             derive: Some(crate::ledger::derive_ledger),
             derived_rels: crate::ledger::LEDGER_RELS,
             derived_lookups: crate::ledger::LEDGER_LOOKUPS,
+            index_note: Some(crate::index_note::note_ledger),
             ..KindSpec::new(crate::ledger::KIND_PROPOSAL, crate::ledger::PROPOSAL_V)
         },
         // 単位は導出で作り直す派生 (ジャーナル・退避・書き出しに写さない)。ID は中身から作る (04 §5.1)。新しい版の
@@ -316,6 +321,7 @@ pub fn kinds_v05() -> Vec<KindSpec> {
             derive: Some(crate::unit::derive_unit),
             derived_rels: crate::unit::UNIT_RELS,
             derived_lookups: crate::unit::UNIT_LOOKUPS,
+            index_note: Some(crate::index_note::note_unit),
             ids: RecordIds::Content,
             ..KindSpec::new(crate::unit::KIND_UNIT, crate::unit::UNIT_V)
         },
