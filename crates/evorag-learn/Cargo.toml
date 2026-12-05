@@ -1,0 +1,19 @@
+[package]
+name = "evorag-learn"
+description = "evorag: 学習の輪の LLM と I/O を持たない純粋な部分 (事例の導出・評価・採用の記録の当て方・見張り)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# 開発側の表 (13 §10、toml) は、表を入れるステップ (M6.8 の後半) で足す。
+[dependencies]
+evorag-types = { workspace = true }
+evorag-memory = { workspace = true }
+
+[dev-dependencies]
+
+[lints]
+workspace = true

@@ -642,6 +642,7 @@ name = "evorag-core"
 version = "0.5.0"
 dependencies = [
  "evorag-index",
+ "evorag-learn",
  "evorag-llm",
  "evorag-memory",
  "evorag-retrieval",
@@ -668,6 +669,14 @@ dependencies = [
  "evorag-types",
  "serde_json",
  "xxhash-rust",
+]
+
+[[package]]
+name = "evorag-learn"
+version = "0.5.0"
+dependencies = [
+ "evorag-memory",
+ "evorag-types",
 ]
 
 [[package]]

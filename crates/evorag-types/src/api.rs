@@ -118,6 +118,16 @@ pub enum Command {
     /// 前景の実行を止める (利用者の中止の操作。04 §4 の「譲る」と同じく、飛んでいる裏の要求を 1 秒以内に止め、
     /// 書き終えた台帳と結果を残す)。止めると [`Event::SleepFinished`] の結果は [`SleepOutcome::Stopped`]。
     StopSleep,
+    /// 学習 (13) の候補と採用の一覧を照会する (`/learned`、13 §6.3、v0.6)。答えは [`Event::LearnedInfo`]。
+    ShowLearned,
+    /// 承認待ちの候補 (評価の記録 `id`) を採る (`/learned approve`)。答えは [`Event::LearnedUpdated`] か
+    /// [`Event::LearnedRejected`]。
+    ApproveLearned { id: Id },
+    /// 承認待ちの候補 (評価の記録 `id`) を捨てる (`/learned reject`)。答えは同じ。
+    RejectLearned { id: Id },
+    /// 採用 (採用の記録 `id`。`None` は最後の採用) を、下流の採用と一緒に戻す (`/learned rollback`)。
+    /// `learning.enabled = false` でも戻せる。答えは同じ。
+    RollbackLearned { id: Option<Id> },
 }
 
 /// 前景の実行 (`evorag sleep`) の手順の名前 (進み具合と残りの行に出す、07 §5・04 §4 の手順)。
@@ -144,6 +154,8 @@ pub enum SleepStep {
     Cleanup,
     /// 自動の退避 (03 §7.1)。
     Backup,
+    /// 学習の事例・見張り・評価 (13、v0.6)。
+    Learning,
 }
 
 /// 前景の実行の終わり方 (07 §5 の終了コードの 0 と 1)。
@@ -1314,6 +1326,170 @@ pub enum Event {
     },
     /// 前景の実行を終えた (残りが無くなった・止めた・一部が失敗した)。
     SleepFinished { summary: SleepSummary },
+    /// 学習の一覧 (`ShowLearned` の答え)。
+    LearnedInfo { list: LearnedList },
+    /// 学習の操作をした (`ApproveLearned`・`RejectLearned`・`RollbackLearned`)。`list` は操作の後の一覧 (前の番号は
+    /// 使えなくなる)。
+    LearnedUpdated { op: LearnedOp, list: LearnedList },
+    /// 学習の操作をしなかった (切っている・見張りの間・候補が古い・番号の指す記録が無い)。`list` は今の一覧。
+    LearnedRejected {
+        error: Message,
+        list: Option<LearnedList>,
+    },
+    /// 承認待ちの候補の数 (状態の行の `学習: 確認待ち N`、07 §2.1)。起動の後と、数が変わったときに届く。
+    /// `learning.enabled = false` のときは 0。
+    LearningPending { count: u32 },
+    /// 評価を通った候補ができた (通知の欄に 1 行、07 §2.1)。
+    LearningCandidate { stage: LearnedStage },
+    /// 採用を自動で戻した (見張りの悪化・確かめ直しに落ちた、13 §5.5・§8.3)。`reason` は理由の符号
+    /// ([`LearnedRollback::reason`] と同じ)。本文と値は持たない。
+    LearningRolledBack {
+        stage: LearnedStage,
+        reason: Option<String>,
+    },
+}
+
+// ---- 学習 (13、07 §3 の `/learned`。08 の M6.8) ----
+
+/// 学習の段 (13 §7)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LearnedStage {
+    /// 段 1: 想起の数値。
+    Recall,
+    /// 段 2: 変種。
+    Variant,
+    /// 段 3: 辞書の写し。
+    Dictionary,
+    /// 段 3: entity の別名。
+    EntityAlias,
+    /// 問いの分析の語。
+    QueryWords,
+    /// 知らない段 (後の版の記録。名前のまま示す)。
+    Other(String),
+}
+
+/// 変わるもの 1 つ (前 → 後)。段 1 は数値 (`threshold`・`floor`) を、小数 3 桁の文字列で持つ (`Eq` のため)。値は
+/// 利用者の本文を含まない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LearnedChange {
+    /// 名前 (段 1 は `threshold`・`floor`)。
+    pub name: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// 評価の根拠 (13 §6.3)。件数と検定の結果だけを持つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LearnedEvidence {
+    /// 保留の切片の件数。
+    pub cases: u32,
+    /// 良くなった・悪くなった事例の数。
+    pub improved: Option<u32>,
+    pub worsened: Option<u32>,
+    /// 対の検定の p (小数 3 桁の文字列)。
+    pub p: Option<String>,
+    /// 誤った採用の率の見積もり (小数 3 桁の文字列)。
+    pub false_rate: Option<String>,
+}
+
+/// 承認待ちの候補 1 つ (`L` の番号)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LearnedCandidate {
+    /// 評価の記録の ID (`ApproveLearned`・`RejectLearned` に渡す)。
+    pub id: Id,
+    pub stage: LearnedStage,
+    pub changes: Vec<LearnedChange>,
+    pub evidence: LearnedEvidence,
+    /// 作った日時。
+    pub at: Timestamp,
+}
+
+/// 見張りの進み具合 (13 §5.5)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LearnedWatch {
+    /// 期間に入った Fire した応答の数と、要る数。
+    pub fires: u32,
+    pub need: u32,
+    /// 期間の終わり (日数の上限)。
+    pub until: Timestamp,
+}
+
+/// 採用 1 つ (`A` の番号)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LearnedAdoption {
+    /// 採用の記録の ID (`RollbackLearned` に渡す)。
+    pub id: Id,
+    pub at: Timestamp,
+    pub stage: LearnedStage,
+    pub changes: Vec<LearnedChange>,
+    /// 見張りの間なら、その進み具合 (済んだら `None`)。
+    pub watch: Option<LearnedWatch>,
+    /// 応答の経路で使っている (スイッチを切った・較正の版が変わったときは偽)。
+    pub in_use: bool,
+    /// 戻すと一緒に戻る下流の採用 (13 §5.4)。
+    pub downstream: Vec<Id>,
+}
+
+/// 戻したもの 1 つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LearnedRollback {
+    pub id: Id,
+    pub at: Timestamp,
+    pub stage: LearnedStage,
+    /// 自動で戻した (13 §5.5)。
+    pub auto: bool,
+    /// 自動のときの理由の符号 (`irrelevant`・`bad_retry`・`tokens`・`ttft`・`recheck`)。
+    pub reason: Option<String>,
+    /// 一緒に戻した下流の採用の数。
+    pub also: u32,
+}
+
+/// 学習が止まっている理由 (13 §6.3)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LearningStop {
+    /// `learning.enabled = false`。
+    Off,
+    /// 段のスイッチを切っている。
+    StageOff(LearnedStage),
+    /// リランカーかしきい値が無い (段 1 は較正の値からの差で持つ)。
+    NoCalibration,
+    /// 新しい保留の切片の事例が足りない。
+    Slice { have: u32, need: u32 },
+    /// 材料の事例が足りない。
+    Material {
+        negative: u32,
+        positive: u32,
+        need_negative: u32,
+        need_positive: u32,
+    },
+    /// 1 日の評価の回数の上限に達した。
+    DailyLimit,
+    /// ほかの採用が見張りの間にある (終わりの目安)。
+    Watching { until: Timestamp },
+    /// 承認待ちの候補がある (新しい評価をしない)。
+    Pending,
+}
+
+/// 学習の一覧 (`/learned`、07 §3)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LearnedList {
+    /// `learning.enabled`。
+    pub enabled: bool,
+    pub stops: Vec<LearningStop>,
+    /// 承認待ち (`L1` から)。
+    pub pending: Vec<LearnedCandidate>,
+    /// 使っている採用 (`A1` から、古い順)。
+    pub adopted: Vec<LearnedAdoption>,
+    /// 最近戻したもの (新しい順、10 件まで)。
+    pub rolled_back: Vec<LearnedRollback>,
+}
+
+/// 学習の操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LearnedOp {
+    Approved,
+    Rejected,
+    RolledBack,
 }
 
 #[cfg(test)]

@@ -561,8 +561,9 @@ pub fn parse(text: &str) -> Result<Loaded, String> {
         ignored.push("cartridge".to_owned());
     }
     if let Some(l) = &config.learning {
-        // v0.6 の M6.6 で読むのは、学習の輪のまとめのスイッチと、優先度の明示の対・別名の鍵のスイッチだけ
-        // (07 §4.2)。ほかの `learning.*` は、入れるステップまで読んで無視し、通知を出す。
+        // 読むのは、学習の輪のまとめのスイッチ、優先度の明示の対・別名の鍵のスイッチ (M6.6)、段ごとのスイッチと
+        // `require_approval` (M6.8) (07 §4.2)。ほかの `learning.*` (`proposer_model` など) は読んで無視し、通知を
+        // 出す。
         for k in LEARNING_SWITCHES {
             if l.get(*k).is_some_and(|v| !v.is_bool()) {
                 return Err(format!(
@@ -678,8 +679,17 @@ pub fn parse(text: &str) -> Result<Loaded, String> {
 /// `memory.priority` のキー (v0.6、07 §4.2)。
 const PRIORITY: &str = "priority";
 
-/// 読む `learning.*` のスイッチ (v0.6 の M6.6、07 §4.2)。
-const LEARNING_SWITCHES: &[&str] = &["enabled", "alias_keys", "pair_priority"];
+/// 読む `learning.*` のスイッチ (v0.6 の M6.6・M6.8、07 §4.2)。
+const LEARNING_SWITCHES: &[&str] = &[
+    "enabled",
+    "alias_keys",
+    "pair_priority",
+    "recall",
+    "variant",
+    "dictionary",
+    "query_words",
+    "require_approval",
+];
 
 /// `update.trusted_keys` のキー (07 §4.2)。
 const TRUSTED_KEYS: &str = "trusted_keys";
@@ -819,6 +829,35 @@ impl Config {
             pair_priority: all && learning("pair_priority").unwrap_or(true),
             alias_keys: all && learning("alias_keys").unwrap_or(true),
         }
+    }
+
+    /// 学習の輪のスイッチ (v0.6 の M6.8、07 §4.2 の `learning.*`)。`learning.enabled = false` は段のスイッチを
+    /// まとめて切る。値は読むときに確かめた。
+    pub fn learning_switches(&self) -> evorag_core::LearningSwitches {
+        let learning = |k: &str| {
+            self.learning
+                .as_ref()
+                .and_then(|l| l.get(k))
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(true)
+        };
+        evorag_core::LearningSwitches {
+            enabled: learning("enabled"),
+            recall: learning("recall"),
+            variant: learning("variant"),
+            dictionary: learning("dictionary"),
+            query_words: learning("query_words"),
+        }
+    }
+
+    /// `learning.require_approval = false` と書いてある (v0.6 は承認制だけで動かし、起動と `doctor` で知らせる、
+    /// 07 §4.2・13 §6.1)。
+    pub fn approval_ignored(&self) -> bool {
+        self.learning
+            .as_ref()
+            .and_then(|l| l.get("require_approval"))
+            .and_then(toml::Value::as_bool)
+            == Some(false)
     }
 
     /// `memory.enabled` (既定は true、07 §4.2)。

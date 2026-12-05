@@ -227,7 +227,7 @@ pub struct LearnedSupport {
 }
 
 /// 評価の要約 (`eval`、04 §5.10 の「評価の要約」、13 §6.2)。値と本文は持たない。検定の種類と段ごとの細目の項目は
-/// M6.8 で足す (足すだけ)。
+/// M6.8 で足した (`test`・`improved`・`worsened`・`failed`。足すだけ)。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EvalSummary {
     /// 使った事例の件数。
@@ -253,6 +253,18 @@ pub struct EvalSummary {
     /// その切片を使った回数 (この評価を含む)。
     #[serde(default)]
     pub holdout_uses: u32,
+    /// 検定の種類 (`mcnemar_exact`、M6.8 で足した)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<String>,
+    /// 保留の切片で、今の値で誤り候補の値で正しい事例の数 (M6.8)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub improved: Option<u32>,
+    /// 保留の切片で、今の値で正しく候補の値で誤る事例の数 (M6.8)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worsened: Option<u32>,
+    /// 落ちた条件の符号 (13 §4.3 の条件ごとの名前。通ったときは空、M6.8)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
 }
 
 /// `learned` の本体 (v1、04 §5.10 の「学習の結果と候補」)。

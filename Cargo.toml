@@ -1,5 +1,5 @@
 # evorag の workspace (docs/11-dev-workflow.md §1、crate の構成は docs/02-architecture.md §4)。
-# その版で入る crate だけを置く。evorag-learn (v0.4)・evorag-cartridge (v0.5) は、その版で足す。
+# その版で入る crate だけを置く。evorag-cartridge (v0.8) は、その版で足す。
 
 [workspace]
 resolver = "3"
@@ -10,6 +10,7 @@ members = [
     "crates/evorag-index",
     "crates/evorag-memory",
     "crates/evorag-retrieval",
+    "crates/evorag-learn",
     "crates/evorag-core",
     "crates/evorag-tui",
     "crates/evorag-update",
@@ -36,6 +37,7 @@ evorag-llm = { path = "crates/evorag-llm" }
 evorag-index = { path = "crates/evorag-index" }
 evorag-memory = { path = "crates/evorag-memory" }
 evorag-retrieval = { path = "crates/evorag-retrieval" }
+evorag-learn = { path = "crates/evorag-learn" }
 evorag-core = { path = "crates/evorag-core" }
 evorag-tui = { path = "crates/evorag-tui" }
 evorag-update = { path = "crates/evorag-update" }

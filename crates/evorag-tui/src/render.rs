@@ -487,6 +487,14 @@ pub fn draw(app: &App, f: &mut Frame) {
         }
         _ => {}
     }
+    // 承認待ちの学習の候補 (07 §2.1 の「学習の知らせ」)。
+    if app.learning_pending > 0 {
+        limited.push_str(" │ ");
+        limited.push_str(&app.catalog.with(
+            MessageKey::UiLearnedStatus,
+            &[("count", &app.learning_pending.to_string())],
+        ));
+    }
     // 忘れるの指示と合わないターンと、ジャーナルの書き直しの残り (04 §7.2・§7.8)。
     if let Some(fs) = st.forget {
         if fs.mismatched > 0 {
@@ -629,6 +637,17 @@ pub fn draw(app: &App, f: &mut Frame) {
                     .join("\n"),
                 &app.old_root_footer(ask, crate::old_root::OldRootThen::Delete),
                 ask.scroll,
+            );
+        }
+        Mode::ConfirmLearned { title, body, .. } => {
+            // `/learned approve`・`rollback` の確認の画面 (07 §3)。
+            let r = centered(area, 78, 18);
+            f.render_widget(Clear, r);
+            f.render_widget(
+                Paragraph::new(body.clone())
+                    .wrap(Wrap { trim: false })
+                    .block(Block::new().borders(Borders::ALL).title(title.clone())),
+                r,
             );
         }
         Mode::ConfirmBroken { n } => {

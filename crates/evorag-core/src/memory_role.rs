@@ -28,6 +28,8 @@ pub struct MemoryConfig {
     pub reasoning_budget: u32,
     /// 優先度と別名の鍵のスイッチ (v0.6、07 §4.2)。
     pub switches: PrioritySwitches,
+    /// 学習の輪のスイッチ (v0.6、07 §4.2 の `learning.*`、13 §9)。
+    pub learning: crate::LearningSwitches,
 }
 
 impl Default for MemoryConfig {
@@ -37,6 +39,7 @@ impl Default for MemoryConfig {
             request_extra: RequestExtra::new(),
             reasoning_budget: crate::probe::DEFAULT_REASONING_BUDGET,
             switches: PrioritySwitches::default(),
+            learning: crate::LearningSwitches::default(),
         }
     }
 }

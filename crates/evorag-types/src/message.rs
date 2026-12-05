@@ -1722,6 +1722,90 @@ message_keys! {
     /// 読むだけのコマンド (`doctor`・`export`・`backups list`) で、DB を読む redb が panic した (v0.6、03 §8 の「読む途中の
     /// redb の panic」)。DB には触れず、次の起動で `broken/` へ移して戻すかを尋ねることを示す。
     CliDbCrashed => "cli.db_crashed",
+    // 学習 (13、07 §3 の `/learned`、v0.6 の M6.8)。
+    LearnedOff => "error.learned.off",
+    /// 引数: `switch`。
+    LearnedStageOff => "error.learned.stage_off",
+    /// 引数: `until`。
+    LearnedWatching => "error.learned.watching",
+    LearnedStale => "error.learned.stale",
+    LearnedNotFound => "error.learned.not_found",
+    LearnedNothing => "error.learned.nothing",
+    LearnedNotSaved => "error.learned.not_saved",
+    /// 引数: `have`, `need`。
+    LearnedNoSlice => "error.learned.no_slice",
+    UiLearnedTitle => "ui.learned.title",
+    UiLearnedOff => "ui.learned.off",
+    UiLearnedPending => "ui.learned.pending",
+    UiLearnedAdopted => "ui.learned.adopted",
+    UiLearnedRolledBack => "ui.learned.rolled_back",
+    UiLearnedNone => "ui.learned.none",
+    UiLearnedStageRecall => "ui.learned.stage_recall",
+    UiLearnedStageVariant => "ui.learned.stage_variant",
+    UiLearnedStageDictionary => "ui.learned.stage_dictionary",
+    UiLearnedStageEntityAlias => "ui.learned.stage_entity_alias",
+    UiLearnedStageQueryWords => "ui.learned.stage_query_words",
+    /// 引数: `name`。
+    UiLearnedStageOther => "ui.learned.stage_other",
+    UiLearnedNameThreshold => "ui.learned.name_threshold",
+    UiLearnedNameFloor => "ui.learned.name_floor",
+    /// 引数: `name`, `before`, `after`。
+    UiLearnedChange => "ui.learned.change",
+    /// 引数: `cases`, `improved`, `worsened`, `p`, `false_rate`。
+    UiLearnedEvidence => "ui.learned.evidence",
+    /// 引数: `n`, `stage`, `at`。
+    UiLearnedRow => "ui.learned.row",
+    /// 引数: `fires`, `need`, `until`。
+    UiLearnedWatching => "ui.learned.watching",
+    UiLearnedWatched => "ui.learned.watched",
+    UiLearnedNotInUse => "ui.learned.not_in_use",
+    /// 引数: `list`。
+    UiLearnedDownstream => "ui.learned.downstream",
+    UiLearnedManual => "ui.learned.manual",
+    /// 引数: `reason`。
+    UiLearnedAuto => "ui.learned.auto",
+    UiLearnedReasonIrrelevant => "ui.learned.reason_irrelevant",
+    UiLearnedReasonBadRetry => "ui.learned.reason_bad_retry",
+    UiLearnedReasonTokens => "ui.learned.reason_tokens",
+    UiLearnedReasonTtft => "ui.learned.reason_ttft",
+    UiLearnedReasonRecheck => "ui.learned.reason_recheck",
+    /// 引数: `code`。
+    UiLearnedReasonOther => "ui.learned.reason_other",
+    UiLearnedStops => "ui.learned.stops",
+    UiLearnedStopOff => "ui.learned.stop_off",
+    /// 引数: `stage`。
+    UiLearnedStopStageOff => "ui.learned.stop_stage_off",
+    UiLearnedStopNoCalibration => "ui.learned.stop_no_calibration",
+    /// 引数: `have`, `need`。
+    UiLearnedStopSlice => "ui.learned.stop_slice",
+    /// 引数: `negative`, `need_negative`, `positive`, `need_positive`。
+    UiLearnedStopMaterial => "ui.learned.stop_material",
+    UiLearnedStopDaily => "ui.learned.stop_daily",
+    /// 引数: `until`。
+    UiLearnedStopWatching => "ui.learned.stop_watching",
+    UiLearnedStopPending => "ui.learned.stop_pending",
+    UiLearnedHint => "ui.learned.hint",
+    UiLearnedApproveTitle => "ui.learned.approve_title",
+    /// 引数: `stage`, `changes`, `fires`, `days`。
+    UiLearnedApproveConfirm => "ui.learned.approve_confirm",
+    UiLearnedRollbackTitle => "ui.learned.rollback_title",
+    /// 引数: `stage`, `at`, `also`。
+    UiLearnedRollbackConfirm => "ui.learned.rollback_confirm",
+    /// 引数: `list`。
+    UiLearnedRollbackAlso => "ui.learned.rollback_also",
+    UiLearnedApproved => "ui.learned.approved",
+    UiLearnedRejected => "ui.learned.rejected",
+    UiLearnedRolled => "ui.learned.rolled",
+    /// 引数: `stage`。
+    UiLearnedCandidate => "ui.learned.candidate",
+    /// 引数: `stage`, `reason`。
+    UiLearnedAutoRollback => "ui.learned.auto_rollback",
+    /// 引数: `count`。
+    UiLearnedStatus => "ui.learned.status",
+    UiLearnedPrecepts => "ui.learned.precepts",
+    UiLearnedNoList => "ui.learned.no_list",
+    CliConfigApprovalIgnored => "cli.config_approval_ignored",
+    CliSleepStepLearning => "cli.sleep.step.learning",
 }
 
 /// 漢字・仮名・全角の文字を含むか。`ja` 以外の文言カタログの検査 (`cargo xtask i18n`) と、英語の UI の試験で

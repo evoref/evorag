@@ -175,6 +175,12 @@ pub enum Mode {
     },
     /// `/forget` の確認の画面 (07 §3、04 §7.1)。既定のまま Enter で実行できる。
     ConfirmForget(Box<ForgetConfirm>),
+    /// `/learned approve`・`/learned rollback` の確認の画面 (07 §3、v0.6)。Enter で送る。
+    ConfirmLearned {
+        action: crate::learned::LearnedConfirm,
+        title: String,
+        body: String,
+    },
     /// 忘れるの後に、`broken/` に残っている `n` 件のファイルを消すかを尋ねる (04 §7.2)。
     ConfirmBroken {
         n: usize,
@@ -422,6 +428,10 @@ pub struct App {
     /// `//` で始めて送った発話の、送った本文と、打ち消しで除いた頭 (先頭の空白と `/`)。断られたら、打った本文に
     /// 戻すために使う (07 §3、#355)。発話が保存されたか断られたら消す。
     escaped_send: Option<(String, String)>,
+    /// 最後に表示した学習の一覧 (`L`・`A` の番号、07 §3 の `/learned`、v0.6)。
+    pub(crate) learned: Option<evorag_types::api::LearnedList>,
+    /// 承認待ちの学習の候補の数 (状態の行の `学習: 確認待ち N`、07 §2.1)。
+    pub learning_pending: u32,
 }
 
 impl App {
@@ -448,6 +458,8 @@ impl App {
             ask_max_scroll: std::cell::Cell::new(0),
             outbox: Vec::new(),
             escaped_send: None,
+            learned: None,
+            learning_pending: 0,
         }
     }
 
@@ -1004,7 +1016,7 @@ impl App {
     }
 
     /// 窓を開く。確認の画面などほかの窓を開いているときは、それを閉じない (番号の対応だけが新しくなる)。
-    fn open_panel(&mut self, title: String, body: String) {
+    pub(crate) fn open_panel(&mut self, title: String, body: String) {
         self.units.toc = None;
         if matches!(self.mode, Mode::Chat | Mode::Panel { .. }) {
             self.mode = Mode::Panel {
@@ -1747,7 +1759,11 @@ impl App {
     }
 
     fn apply_event(&mut self, ev: Event) {
-        if self.on_unit_event(&ev) || self.on_forget_event(&ev) || self.on_old_root_event(&ev) {
+        if self.on_unit_event(&ev)
+            || self.on_forget_event(&ev)
+            || self.on_old_root_event(&ev)
+            || self.on_learned_event(&ev)
+        {
             return;
         }
         match ev {
@@ -2217,6 +2233,7 @@ impl App {
                 | Mode::ConfirmPrivateOff { .. }
                 | Mode::ConfirmForget(_)
                 | Mode::ConfirmBroken { .. }
+                | Mode::ConfirmLearned { .. }
         )
     }
 
@@ -2334,6 +2351,7 @@ impl App {
             Mode::ConfirmForget(_) => self.on_forget_key(key),
             Mode::ConfirmDeleteOldRoot(_) => self.on_old_root_key(key),
             Mode::ConfirmBroken { .. } => self.on_broken_key(key),
+            Mode::ConfirmLearned { .. } => self.on_learned_key(key),
             Mode::Chat => self.on_chat_key(key),
         }
     }
@@ -2648,9 +2666,19 @@ impl App {
             | Slash::Private(_)
             | Slash::PrivateOff(_)
             | Slash::Forget(_)) => self.unit_command(cmd),
+            cmd @ (Slash::Learned
+            | Slash::LearnedApprove(_)
+            | Slash::LearnedReject(_)
+            | Slash::LearnedRollback(_)) => self.learned_command(cmd),
             Slash::Style(set) => {
                 self.style_picker = set.is_none();
                 c(Command::Style { set })
+            }
+            // `/precepts` は v0.6 で `/learned` に置き換わった (07 §3)。
+            Slash::NotYet(name) if name == "/precepts" => {
+                let m = self.catalog.key(MessageKey::UiLearnedPrecepts);
+                self.notice(m);
+                Vec::new()
             }
             Slash::NotYet(name) => {
                 let m = self.catalog.with(MessageKey::UiNotYet, &[("name", &name)]);

@@ -15,6 +15,7 @@ pub mod calibration;
 pub mod deep;
 pub(crate) mod embedding;
 pub mod forget_key;
+mod learning;
 mod old_root;
 pub mod power;
 mod sleep;
@@ -34,6 +35,7 @@ pub use ledgers::changed::{KeyFingerprints, KeyReads};
 pub use ledgers::{HaltReason, LedgerStats};
 mod masking;
 mod memory_role;
+pub use learning::{LearningSwitches, WATCH_PERIOD as LEARNING_WATCH_PERIOD};
 pub use memory_role::{MemoryCall, MemoryConfig, MemoryRoute, PrioritySwitches, VerifyError};
 mod organize;
 mod orphans;
@@ -282,6 +284,8 @@ struct Inner {
     pub(crate) reasoning_budget: u32,
     /// 優先度と別名の鍵のスイッチ (v0.6、07 §4.2)。
     pub(crate) switches: PrioritySwitches,
+    /// 学習の輪のスイッチ (v0.6、07 §4.2・13 §9)。
+    pub(crate) learning_switches: LearningSwitches,
     /// 最後に知らせた memory の役割の状態 (変わったときだけ知らせる)。
     memory_shown: Mutex<Option<MemoryState>>,
     /// 繋がらない役割を試し直す task と、点検の task (終了のときに止める)。
@@ -372,6 +376,8 @@ struct Inner {
     title_keys: Mutex<ledgers::title_keys::State>,
     /// 別名の鍵の手順の状態 (04 §5.9、v0.6)。
     aliases: Mutex<aliases::State>,
+    /// 学習の手順の状態 (13、v0.6)。
+    learning: Mutex<learning::State>,
     memory_enabled: bool,
     /// 値の鍵と再び覚えない印の鍵 (03 §3.1.1)。使えなければ事実の機能を止める。
     facts_key: forget_key::FactsKey,
@@ -768,6 +774,7 @@ impl Core {
             memory_request_extra: cfg.memory.request_extra,
             reasoning_budget: cfg.memory.reasoning_budget,
             switches: cfg.memory.switches,
+            learning_switches: cfg.memory.learning,
             memory_shown: Mutex::new(None),
             aux_task: Mutex::new(None),
             sleep_task: Mutex::new(None),
@@ -811,6 +818,7 @@ impl Core {
             titles: Mutex::new(ledgers::titles::State::default()),
             title_keys: Mutex::new(ledgers::title_keys::State::default()),
             aliases: Mutex::new(aliases::State::default()),
+            learning: Mutex::new(learning::State::default()),
             memory_enabled: cfg.memory_enabled,
             facts_key,
             clock: cfg.clock,
@@ -900,6 +908,7 @@ impl Core {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(sleep::remaining_steps(&done));
             sleep::show_pending(&done);
+            learning::startup(&done);
             done.activity.kick();
         });
         core.inner
@@ -2169,6 +2178,7 @@ impl Inner {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .and_then(|b| calibration::usable(b).map(|(t, band)| (t, band, b.version)));
+        let learned = threshold.and_then(|t| learning::recall_values(self, &origin.model_key, t));
         recall::RerankMode::Use(recall::RerankUse {
             client,
             key: origin.model_key,
@@ -2177,6 +2187,7 @@ impl Inner {
             cache: self.rerank_cache.clone(),
             enumeration: self.enumeration(probe.as_ref()),
             organize: organize::enabled(self),
+            learned,
         })
     }
 
@@ -2751,6 +2762,11 @@ async fn handle_command(inner: &Arc<Inner>, cmd: Command) {
         Command::Sleep => sleep::start_foreground(inner),
         // 利用者の中止の操作 (04 §4 の「譲る」): 前景の実行の手順が、飛んでいる要求を止めて書き終えたものを残す。
         Command::StopSleep => inner.activity.touch(),
+        // 学習の照会と操作 (13 §6.3、07 §3 の `/learned`、v0.6)。
+        Command::ShowLearned => learning::show(inner),
+        Command::ApproveLearned { id } => learning::run(inner, learning::Op::Approve(id)),
+        Command::RejectLearned { id } => learning::run(inner, learning::Op::Reject(id)),
+        Command::RollbackLearned { id } => learning::run(inner, learning::Op::Rollback(id)),
         _ => {}
     }
 }
@@ -3206,6 +3222,7 @@ async fn rate(inner: &Arc<Inner>, good: bool, reason: Option<String>) {
     };
     if write(inner, ops).await.is_ok() {
         emit(inner, Event::Rated { good });
+        learning::mark_watch(inner);
         if !good {
             aliases::after_signal(inner, target).await;
         }
@@ -3375,6 +3392,7 @@ async fn regenerate(inner: &Arc<Inner>, retry: bool) {
             && write(inner, ops).await.is_ok()
         {
             aliases::after_signal(inner, target).await;
+            learning::mark_watch(inner);
         }
     }
     start_generation(inner, sid, uid, Vec::new());
@@ -4060,6 +4078,7 @@ async fn attach_band(inner: &Arc<Inner>, answer: Id, target: Id) {
                 tracing::warn!(error = %e, "recall feedback not written");
             } else {
                 aliases::note_pending(inner);
+                learning::mark_cases(inner);
             }
         }
         Err(e) => tracing::warn!(error = %e, "recall feedback not built"),
@@ -4090,7 +4109,12 @@ async fn toggle_irrelevant(inner: &Arc<Inner>, answer: Id, target: Id) {
         .find(|(_, b)| b.op == evorag_memory::FEEDBACK_IRRELEVANT && b.target == target);
     let w = writes(inner);
     let (ops, irrelevant) = match existing {
-        Some((e, _)) => (Ok(w.delete_feedback(e.id)), false),
+        // 取り消すときは、その印から導いた学習の事例も同じ書き込みで消す (13 §3.3、AC-FR-601-2)。
+        Some((e, _)) => {
+            let mut ops = w.delete_feedback(e.id);
+            ops.extend(learning::feedback_case_deletes(inner, answer, e.id));
+            (Ok(ops), false)
+        }
         None => (
             w.recall_feedback(&feedback_body(
                 evorag_memory::FEEDBACK_IRRELEVANT,
@@ -4110,6 +4134,7 @@ async fn toggle_irrelevant(inner: &Arc<Inner>, answer: Id, target: Id) {
         reject(inner, MessageKey::FeedbackNotSaved);
         return;
     }
+    learning::mark_cases(inner);
     if irrelevant {
         // その往復を別名で候補に足していれば、その別名を外す。「無関係」の付いた応答の往復の別名も求め直す
         // (04 §5.9 の「外すとき」・「足す時機」)。
@@ -4561,6 +4586,7 @@ async fn generate(
         timing: recall_obs.timing,
         enumerate: recall_obs.enumerate,
         alias_hits: recall_obs.alias_hits,
+        recall_params: recall_obs.recall_params,
         rephrase: memory
             .as_ref()
             .filter(|m| m.record.decision == evorag_memory::RecallDecision::Fire)
@@ -4585,6 +4611,12 @@ async fn generate(
         .chain(
             (inner.unit_index.is_some() && inner.switches.alias_keys)
                 .then(|| ("alias".to_owned(), evorag_memory::ALIAS_VERSION.to_string())),
+        )
+        // 使っている学習の採用の ID (13 §8.3)。
+        .chain(
+            recall_obs
+                .adoption
+                .map(|id| ("adoption".to_owned(), id.to_string())),
         )
         .collect(),
         ..Default::default()
@@ -4794,6 +4826,7 @@ async fn generate(
                 let hidden = irrelevant_in_session(inner, &session_turns);
                 let mut view = views::turn_of(&env, &t);
                 decorate(inner, &mut view, &t, &hidden);
+                learning::mark_watch(inner);
                 emit(inner, Event::ResponseFinished { turn: view, notice });
             }
         }
