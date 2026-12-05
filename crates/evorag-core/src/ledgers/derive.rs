@@ -257,6 +257,8 @@ pub(crate) struct UnitsCheck {
     unit_index: Option<std::sync::Arc<evorag_index::unit::Generation>>,
     /// 問いの entity の集合と、それを集めた導出の指紋 (05 §3.1 の 6)。
     entities: Option<(String, std::sync::Arc<std::collections::BTreeSet<String>>)>,
+    /// 優先度と別名の鍵のスイッチ (v0.6、07 §4.2)。
+    pub(crate) switches: crate::PrioritySwitches,
 }
 
 impl UnitsCheck {
@@ -266,6 +268,7 @@ impl UnitsCheck {
             has_unit_index: inner.unit_index.is_some(),
             unit_index: inner.unit_index.as_ref().and_then(|ix| ix.current()),
             entities: super::unit_index::entities(inner),
+            switches: inner.switches,
         }
     }
 

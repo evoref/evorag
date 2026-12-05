@@ -1467,6 +1467,7 @@ fn main() -> ExitCode {
         client: memory_client,
         request_extra: cfg.memory_request_extra(),
         reasoning_budget: cfg.reasoning_budget(),
+        switches: cfg.priority_switches(),
     };
     let model_name = cfg.llm.chat.model.clone().unwrap_or_else(|| url.clone());
     let make_cfg = || CoreConfig {

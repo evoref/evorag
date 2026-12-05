@@ -339,10 +339,14 @@ impl Forget {
     /// の指示の ID より前のとき。
     #[must_use]
     pub fn hits(&self, p: &Probe<'_>) -> bool {
-        self.applies_at(p.turn)
-            && p.keys.any_in(&self.vks)
-            && self.entity.contains(p)
-            && self.aspect.admits(p)
+        self.applies_at(p.turn) && self.matches(p)
+    }
+
+    /// 当て方の述語のうち、印を解いたかを問わない部分 (値の鍵か照合の鍵、entity の同値類、属性)。`pin` を当てるかの
+    /// 判定 (04 §5.8 の「守り」。忘れて印を解いた後に言い直した値にも、前の `pin` を効かせない) に使う。
+    #[must_use]
+    pub fn matches(&self, p: &Probe<'_>) -> bool {
+        p.keys.any_in(&self.vks) && self.entity.contains(p) && self.aspect.admits(p)
     }
 }
 
@@ -466,6 +470,53 @@ impl Private {
             && self.entity.contains(p)
             && p.turn > self.id;
         successor.then_some(PrivateHit::Successor)
+    }
+}
+
+/// 固定の指示 1 つ (04 §7.5 の `pin`、§5.8)。`pin_off` で解いたものは [`DirectiveSet`] に入らない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pin {
+    id: Id,
+    vks: BTreeSet<ValueKey>,
+    entity: EntityClass,
+    aspect: DirectiveAspect,
+    at: Option<TurnSpan>,
+}
+
+impl Pin {
+    fn new(
+        id: Id,
+        b: &DirectiveBody,
+        vks: BTreeSet<ValueKey>,
+        resolve: &dyn Fn(&str) -> String,
+    ) -> Self {
+        Self {
+            id,
+            vks,
+            entity: b.entity.as_deref().map_or_else(EntityClass::any, |e| {
+                EntityClass::of(e, &b.aliases, resolve)
+            }),
+            aspect: DirectiveAspect::of(b),
+            at: b.at,
+        }
+    }
+
+    /// 指示の ID。
+    #[must_use]
+    pub fn id(&self) -> Id {
+        self.id
+    }
+
+    /// 単位に当たるか (04 §7.5 の `pin`): private と同じ当て方のうち、値の鍵か照合の鍵 (entity の同値類と属性も
+    /// 比べる) か根拠の位置。効く範囲は持たず、いつも「この値だけ」(後継には当てない)。
+    #[must_use]
+    pub fn hits(&self, u: &UnitProbe<'_, '_>, red: &TurnRedactions) -> bool {
+        let p = u.probe;
+        (p.keys.any_in(&self.vks) && self.entity.contains(p) && self.aspect.admits(p))
+            || self
+                .at
+                .as_ref()
+                .is_some_and(|at| u.anchors.iter().any(|a| at_hits(at, false, a, red)))
     }
 }
 
@@ -711,6 +762,7 @@ pub struct DirectiveCounts {
 pub struct DirectiveSet {
     forgets: Vec<Forget>,
     privates: Vec<Private>,
+    pins: Vec<Pin>,
     adoptions: Vec<Adoption>,
     ends: Vec<End>,
     redactions: TurnRedactions,
@@ -738,6 +790,7 @@ impl DirectiveSet {
             let wanted = match b.op() {
                 DirectiveOp::Unblock => DirectiveOp::Forget,
                 DirectiveOp::PrivateOff => DirectiveOp::Private,
+                DirectiveOp::PinOff => DirectiveOp::Pin,
                 DirectiveOp::Unknown => {
                     counts.unknown += 1;
                     continue;
@@ -768,6 +821,7 @@ impl DirectiveSet {
         let mut out = Self {
             forgets: Vec::new(),
             privates: Vec::new(),
+            pins: Vec::new(),
             adoptions: Vec::new(),
             ends: Vec::new(),
             redactions: TurnRedactions::new(
@@ -785,8 +839,6 @@ impl DirectiveSet {
                 DirectiveOp::Unknown
                     | DirectiveOp::Unblock
                     | DirectiveOp::PrivateOff
-                    // 優先度の印は忘れる・private に効かない。当て方は M6.6 (04 §5.8・§7.5)。
-                    | DirectiveOp::Pin
                     | DirectiveOp::PinOff
             ) {
                 continue;
@@ -807,6 +859,12 @@ impl DirectiveSet {
                 DirectiveOp::Private => {
                     if !cancelled.contains(&id) {
                         out.privates.push(Private::new(id, b, vks, resolve));
+                    }
+                }
+                // 優先度の印は忘れる・private に効かない (04 §5.8・§7.5)。
+                DirectiveOp::Pin => {
+                    if !cancelled.contains(&id) {
+                        out.pins.push(Pin::new(id, b, vks, resolve));
                     }
                 }
                 DirectiveOp::Accept | DirectiveOp::Revert | DirectiveOp::End => {
@@ -919,6 +977,29 @@ impl DirectiveSet {
         self.privates
             .iter()
             .find_map(|p| p.hits(u, &self.redactions).map(|h| (p.id, h)))
+    }
+
+    /// 効いている固定の指示 (`pin_off` で解いたものを除く。指示の ID の順)。
+    #[must_use]
+    pub fn pins(&self) -> &[Pin] {
+        &self.pins
+    }
+
+    /// 単位に当たる固定の指示のうち、ID の最も小さいもの (04 §5.8・§7.5)。当たれば単位に `pinned` の印を付ける。
+    /// 指示より後の忘れるの指示が当て方の述語 (印を解いたかは問わない) で単位に当たるときは、その `pin` を当てない
+    /// (忘れて印を解いた後に言い直した値に、前の `pin` を効かせないため、§5.8 の「守り」)。
+    #[must_use]
+    pub fn pin_hit(&self, u: &UnitProbe<'_, '_>) -> Option<Id> {
+        self.pins
+            .iter()
+            .find(|p| {
+                p.hits(u, &self.redactions)
+                    && !self
+                        .forgets
+                        .iter()
+                        .any(|f| f.id > p.id && f.matches(u.probe))
+            })
+            .map(Pin::id)
     }
 
     /// 区切りの鍵を、private の値で導出の時点で除くか (04 §5.5): 鍵の語句か部分文字列の値の鍵か照合の鍵

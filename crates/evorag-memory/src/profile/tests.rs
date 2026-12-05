@@ -241,6 +241,61 @@ fn over_budget_keeps_priority_self_and_newest_anchor_first() {
     assert_eq!(profile_of(&units, head), None);
 }
 
+/// verifies: AC-FR-323-1 (`/memory pin` した単位が、同じ属性の中でプロファイルの先に来る。印が無ければ元の順),
+/// 04 §5.4 (v0.6 の予算: 同じ属性の多値は優先度 (`pinned`・言及の数・根拠の最も新しいターン) の高い値から入れる。
+/// 表の中の並びは変えない)
+#[test]
+fn over_budget_multi_values_follow_the_unit_priority() {
+    let mut units = vec![
+        unit(1, "self", "hobby", "釣り", "01", 10),
+        unit(2, "self", "hobby", "登山", "02", 20),
+        unit(3, "self", "hobby", "将棋", "03", 15),
+    ];
+    // 将棋は 2 つのターンで言った (言及の数 2)。
+    let mut again = units[2].1.anchors[0].clone();
+    again.turn = id(12);
+    units[2].1.anchors.push(again);
+    let head = chars(head(PromptLanguage::Ja));
+    let line = chars(
+        "| 利用者 | hobby | 釣り |
+",
+    );
+    let ranked = |units: &[(Id, UnitBody)], on: bool| {
+        let rank = |i: Id, b: &UnitBody| crate::priority::unit_priority(i, b, on, |_| false);
+        let rows = rows_ranked(
+            units.iter().map(|(i, b)| (*i, b)),
+            Dictionary::bundled(),
+            &Rules::bundled(),
+            PromptLanguage::Ja,
+            Some(&rank),
+        );
+        render(&rows, PromptLanguage::Ja, head + line, chars).expect("a profile")
+    };
+    // 優先度なし (v0.5): 根拠の新しい 登山。優先度あり: 言及の多い 将棋。
+    assert_eq!(profile_of(&units, head + line).unwrap().units, [id(2)]);
+    assert_eq!(ranked(&units, true).units, [id(3)]);
+    // 固定した 釣り が先に来る。`memory.priority = false` なら固定を見ない。
+    units[0].1.pinned = true;
+    assert_eq!(ranked(&units, true).units, [id(1)]);
+    assert_eq!(ranked(&units, false).units, [id(3)]);
+    // 予算に入るときは、表の中の並び (値の鍵の順) のまま。
+    let rank = |i: Id, b: &UnitBody| crate::priority::unit_priority(i, b, true, |_| false);
+    let all = render(
+        &rows_ranked(
+            units.iter().map(|(i, b)| (*i, b)),
+            Dictionary::bundled(),
+            &Rules::bundled(),
+            PromptLanguage::Ja,
+            Some(&rank),
+        ),
+        PromptLanguage::Ja,
+        10_000,
+        chars,
+    )
+    .unwrap();
+    assert_eq!(all.units, [id(1), id(2), id(3)]);
+}
+
 /// verifies: AC-FR-316-1 (単位が変わらなければ、渡す順に依らずプロファイルのバイト列と版が同じ。予算を超えない)
 #[test]
 fn the_same_units_make_the_same_bytes_and_version() {

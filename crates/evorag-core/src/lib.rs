@@ -33,7 +33,7 @@ pub use ledgers::changed::{KeyFingerprints, KeyReads};
 pub use ledgers::{HaltReason, LedgerStats};
 mod masking;
 mod memory_role;
-pub use memory_role::{MemoryCall, MemoryConfig, MemoryRoute, VerifyError};
+pub use memory_role::{MemoryCall, MemoryConfig, MemoryRoute, PrioritySwitches, VerifyError};
 mod organize;
 mod orphans;
 mod points;
@@ -41,6 +41,7 @@ mod points;
 pub use points::PointHook;
 mod enumerate;
 mod precompute;
+mod priority;
 pub mod probe;
 mod profile;
 mod prompt;
@@ -278,6 +279,8 @@ struct Inner {
     memory_request_extra: evorag_llm::RequestExtra,
     /// 設定 `memory.reasoning_budget` (思考だけのモデルの思考の予算、06 §6.1、v0.6)。
     pub(crate) reasoning_budget: u32,
+    /// 優先度と別名の鍵のスイッチ (v0.6、07 §4.2)。
+    pub(crate) switches: PrioritySwitches,
     /// 最後に知らせた memory の役割の状態 (変わったときだけ知らせる)。
     memory_shown: Mutex<Option<MemoryState>>,
     /// 繋がらない役割を試し直す task と、点検の task (終了のときに止める)。
@@ -761,6 +764,7 @@ impl Core {
             aux: Mutex::new(aux),
             memory_request_extra: cfg.memory.request_extra,
             reasoning_budget: cfg.memory.reasoning_budget,
+            switches: cfg.memory.switches,
             memory_shown: Mutex::new(None),
             aux_task: Mutex::new(None),
             sleep_task: Mutex::new(None),
@@ -2723,6 +2727,8 @@ async fn handle_command(inner: &Arc<Inner>, cmd: Command) {
         Command::UnblockUnit { target } => {
             unit_ops::run(inner, unit_ops::OpRequest::Unblock(target));
         }
+        Command::PinUnit { target } => unit_ops::run(inner, unit_ops::OpRequest::Pin(target)),
+        Command::UnpinUnit { target } => unit_ops::run(inner, unit_ops::OpRequest::PinOff(target)),
         Command::PreviewUnitForget { target, options } => {
             unit_ops::preview(inner, target, options);
         }

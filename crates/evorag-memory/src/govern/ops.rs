@@ -1,4 +1,4 @@
-//! 忘れる以外の統治の操作 (private・private の解除・採る・戻す・印を解く) の指示の本体を作る純粋な関数 (04 §7.5、
+//! 忘れる以外の統治の操作 (private・private の解除・採る・戻す・印を解く・固定・固定の解除) の指示の本体を作る純粋な関数 (04 §7.5、
 //! 07 §3 の `/private`・`/private off`・`/memory accept`・`/memory revert`・`/memory unblock`)。
 //!
 //! 単位から指示の鍵 (entity・属性・値の鍵と照合の鍵) と根拠の位置を取り、指示の本体にする。当てるのは導出 (§5.3) が
@@ -52,6 +52,13 @@ pub fn private_body(key: &ForgetKey, u: &DerivedUnit, scope: PrivateScope) -> Di
     b
 }
 
+/// 単位 `u` を固定する指示 (`/memory pin`、04 §7.5 の `pin`、§5.8)。private と同じ形 (値の鍵と照合の鍵・entity・
+/// 属性・根拠の位置) で、効く範囲は持たない (いつも「この値だけ」)。
+#[must_use]
+pub fn pin_body(key: &ForgetKey, u: &DerivedUnit) -> DirectiveBody {
+    keyed(DirectiveOp::Pin, key, u)
+}
+
 /// 単位 `u` の値を今の値にする指示 (`/memory accept` は `Contested` の値を、`/memory revert` は履歴の値を。
 /// 04 §7.5 の `accept`・`revert`)。
 ///
@@ -66,15 +73,19 @@ pub fn adopt_body(key: &ForgetKey, u: &DerivedUnit, op: DirectiveOp) -> Directiv
     keyed(op, key, u)
 }
 
-/// 解く指示 (`private_off`・`unblock`) の本体。相手 `target` は、それぞれ private の指示・忘れるの指示。
+/// 解く指示 (`private_off`・`unblock`・`pin_off`) の本体。相手 `target` は、それぞれ private の指示・忘れるの指示・
+/// 固定の指示。
 ///
 /// # Panics
-/// `op` が [`DirectiveOp::PrivateOff`]・[`DirectiveOp::Unblock`] でないとき。
+/// `op` が [`DirectiveOp::PrivateOff`]・[`DirectiveOp::Unblock`]・[`DirectiveOp::PinOff`] でないとき。
 #[must_use]
 pub fn release_body(op: DirectiveOp, target: Id) -> DirectiveBody {
     assert!(
-        matches!(op, DirectiveOp::PrivateOff | DirectiveOp::Unblock),
-        "release_body takes private_off or unblock"
+        matches!(
+            op,
+            DirectiveOp::PrivateOff | DirectiveOp::Unblock | DirectiveOp::PinOff
+        ),
+        "release_body takes private_off, unblock or pin_off"
     );
     let mut b = DirectiveBody::new(op);
     b.target = Some(target);
@@ -85,6 +96,38 @@ pub fn release_body(op: DirectiveOp, target: Id) -> DirectiveBody {
 /// 後継まで効くもの、その値だけのもの、削除で足したもの)。ID の順。
 #[must_use]
 pub fn privates_on(directives: &DirectiveSet, key: &ForgetKey, u: &DerivedUnit) -> Vec<Id> {
+    on_unit(key, u, |unit| {
+        let red = directives.redactions();
+        directives
+            .privates()
+            .iter()
+            .filter(|p| p.hits(unit, red).is_some())
+            .map(crate::apply::Private::id)
+            .collect()
+    })
+}
+
+/// 単位 `u` に効いているすべての固定の指示の ID (`/memory pin off <番号>` が解く相手、04 §7.5 の `pin_off`。
+/// 後の忘れるで当てなくなった `pin` も含む)。ID の順。
+#[must_use]
+pub fn pins_on(directives: &DirectiveSet, key: &ForgetKey, u: &DerivedUnit) -> Vec<Id> {
+    on_unit(key, u, |unit| {
+        let red = directives.redactions();
+        directives
+            .pins()
+            .iter()
+            .filter(|p| p.hits(unit, red))
+            .map(crate::apply::Pin::id)
+            .collect()
+    })
+}
+
+/// 単位 `u` を指示の当てる相手にして `f` を呼び、結果を ID の順に並べて重複を除く。
+fn on_unit(
+    key: &ForgetKey,
+    u: &DerivedUnit,
+    f: impl FnOnce(&UnitProbe<'_, '_>) -> Vec<Id>,
+) -> Vec<Id> {
     let mac = if u.body.free {
         aspect_key(key, &u.body.aspect).to_hex()
     } else {
@@ -126,13 +169,7 @@ pub fn privates_on(directives: &DirectiveSet, key: &ForgetKey, u: &DerivedUnit) 
         probe: &probe,
         anchors: &spans,
     };
-    let red = directives.redactions();
-    let mut out: Vec<Id> = directives
-        .privates()
-        .iter()
-        .filter(|p| p.hits(&unit, red).is_some())
-        .map(crate::apply::Private::id)
-        .collect();
+    let mut out = f(&unit);
     out.sort();
     out.dedup();
     out

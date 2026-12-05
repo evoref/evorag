@@ -125,6 +125,7 @@ Enter send / Shift+Enter, Alt+Enter new line / Esc stop generating / Ctrl+E exte
 /memory forgotten    list of forgotten facts (X1…); /memory unblock X1 lifts the block on learning it again
 /memory topic T1     open a topic group from the contents (T1…)
 /memory timeline [name|T1]  timeline, oldest first (narrow it to an entity or a topic group)
+/memory pin F1       pin a fact (goes first when packing and in the profile); /memory pin off F1 undoes it
 /private F1      keep a fact out of replies (asks first); /private off F1 undoes it
 /forget F1       forget a fact (asks first; by default redacts the source message)
 /style [item value]  default answer style (language, length, format); without a value, opens a picker (applies to all sessions)
@@ -191,7 +192,7 @@ mark_private = " [private]"
 note_sleep_off = "  No new facts are being made (memory.sleep_time = false)."
 note_probe = "  Segment calls are stopped because the model failed the model check, so nothing new is learned (evorag doctor)."
 note_key = "  Facts are turned off because the forget key (memory.forget_key) cannot be used. Fact actions are unavailable too (evorag doctor)."
-hint = "Act on a row with /forget F1, /private F1, /private off F1, /memory accept F1 or /memory history F1. The numbers are those of this list."
+hint = "Act on a row with /forget F1, /private F1, /private off F1, /memory accept F1, /memory history F1 or /memory pin F1. The numbers are those of this list."
 history_title = "Replacement history of {subject} · {attr}:"
 history_row = "  H{n} {value} (until {at}){marks}"
 history_empty = "  No history."
@@ -207,6 +208,12 @@ done_private_off = "No longer private."
 done_accept = "That value is now the current value."
 done_revert = "That value is the current value again."
 done_unblock = "The block on learning it again has been lifted."
+done_pin = "Pinned. Among close values it goes first when packing recalled records and in the profile (whether a record is attached does not change)."
+done_pin_off = "Unpinned."
+pin_already = "That row is already pinned. Nothing was done."
+pin_not_pinned = "That row is not pinned. Nothing was done."
+pin_private = "This row is private, so it is not attached to replies while it stays private, even when pinned."
+mark_pinned = " [pinned]"
 slow_next = "The next reply will take a little longer to start because the profile is rebuilt."
 
 [ui.units]
@@ -220,6 +227,7 @@ date_utterance = " (day it was said)"
 date_no_offset = " (may be off by a day)"
 mark_superseded = " [no longer current]"
 note_deriving = "  Re-deriving: rows and private marks may still change."
+note_priority_off = "  Priority is turned off (memory.priority = false). Pins are recorded but have no effect."
 note_pending = "  {n} conversation segment(s) are not organized yet (background work may add rows)."
 note_old_root = "  The old data root from before the import ({path}) is still kept. You will be asked to dispose of it before the first /forget and /delete."
 note_unmatched_privates = "  {n} private directive(s) imported from v0.4 match no unit. If those values are in the list, mark them private again with /private."

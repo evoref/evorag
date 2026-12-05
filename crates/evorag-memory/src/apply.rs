@@ -39,6 +39,6 @@ pub use scrub::{
 };
 pub use set::{
     AdoptHit, AdoptOp, Adoption, DirectiveAspect, DirectiveCounts, DirectiveSet, End, Forget,
-    Phase, Private, PrivateHit, Probe, ProbeAspect, ResolvedEntity, Slot, Timed, UnitProbe,
+    Phase, Pin, Private, PrivateHit, Probe, ProbeAspect, ResolvedEntity, Slot, Timed, UnitProbe,
     ValueKeys,
 };

@@ -241,6 +241,17 @@ message_keys! {
     UiFactsDoneAccept => "ui.facts.done_accept",
     UiFactsDoneRevert => "ui.facts.done_revert",
     UiFactsDoneUnblock => "ui.facts.done_unblock",
+    // v0.6 の `/memory pin` (07 §3、04 §5.8)。
+    UiFactsDonePin => "ui.facts.done_pin",
+    UiFactsDonePinOff => "ui.facts.done_pin_off",
+    /// すでに固定した行への `/memory pin` (何もしない)。
+    UiFactsPinAlready => "ui.facts.pin_already",
+    /// 固定していない行への `/memory pin off` (何もしない)。
+    UiFactsPinNotPinned => "ui.facts.pin_not_pinned",
+    /// private の行を固定したときに添える知らせ。
+    UiFactsPinPrivate => "ui.facts.pin_private",
+    /// 固定した行の印。
+    UiFactsMarkPinned => "ui.facts.mark_pinned",
     UiFactsSlowNext => "ui.facts.slow_next",
     // v0.5 の単位の一覧 (07 §3 の `/memory`、04 §7.1)。行の形は事実の一覧のキーを使い回し、違う分だけを足す。
     /// 出来事 (`episode`) の行の前の見出し。
@@ -262,6 +273,8 @@ message_keys! {
     UiUnitsMarkSuperseded => "ui.units.mark_superseded",
     /// 導出が今の入力で済んでいない (行や private の印が変わりうる)。
     UiUnitsNoteDeriving => "ui.units.note_deriving",
+    /// `memory.priority = false` で、固定した行があるとき (v0.6)。
+    UiUnitsNotePriorityOff => "ui.units.note_priority_off",
     /// まだ台帳の無い区切りがある。引数: `n`。
     UiUnitsNotePending => "ui.units.note_pending",
     /// 取り込んだ古い根が残っている。引数: `path`。

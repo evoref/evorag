@@ -509,9 +509,18 @@ impl App {
     fn value_marks(&self, g: &UnitGroup, r: &UnitRow, first: bool) -> String {
         let c = &self.catalog;
         let mut marks = String::new();
-        let UnitRow::Value { key, private, .. } = r else {
+        let UnitRow::Value {
+            key,
+            private,
+            pinned,
+            ..
+        } = r
+        else {
             return marks;
         };
+        if *pinned {
+            marks.push_str(&c.key(MessageKey::UiFactsMarkPinned));
+        }
         match key.state {
             Some(UnitStatus::Contested) => {
                 marks.push_str(&c.key(MessageKey::UiFactsMarkContested));
@@ -806,6 +815,7 @@ impl App {
                 UnitsNote::StoppedByProbe => MessageKey::UiFactsNoteProbe,
                 UnitsNote::KeyUnavailable => MessageKey::UiFactsNoteKey,
                 UnitsNote::Deriving => MessageKey::UiUnitsNoteDeriving,
+                UnitsNote::PriorityOff => MessageKey::UiUnitsNotePriorityOff,
             }));
         }
         if list.pending_segments > 0 {
@@ -1176,6 +1186,31 @@ impl App {
                 },
                 None => Vec::new(),
             },
+            Slash::MemoryPin(n) => match self.unit_row(n) {
+                Some((_, UnitRow::Value { key, private, .. })) if key.forgettable() => {
+                    // private の行も固定できるが、private のあいだは添えないことを添える (07 §3)。
+                    if private.is_some() {
+                        let m = self.catalog.key(MessageKey::UiFactsPinPrivate);
+                        self.notice(m);
+                    }
+                    c(Command::PinUnit { target: key })
+                }
+                Some(_) => {
+                    self.not_allowed();
+                    Vec::new()
+                }
+                None => Vec::new(),
+            },
+            Slash::MemoryPinOff(n) => match self.unit_row(n) {
+                Some((_, UnitRow::Value { key, .. })) if key.forgettable() => {
+                    c(Command::UnpinUnit { target: key })
+                }
+                Some(_) => {
+                    self.not_allowed();
+                    Vec::new()
+                }
+                None => Vec::new(),
+            },
             Slash::MemoryAccept(n) => match self.unit_row(n) {
                 Some((_, UnitRow::Value { key, .. })) if key.acceptable() => {
                     c(Command::AcceptUnit { target: key })
@@ -1525,6 +1560,8 @@ impl App {
                     UnitOp::Accept => MessageKey::UiFactsDoneAccept,
                     UnitOp::Revert => MessageKey::UiFactsDoneRevert,
                     UnitOp::Unblock => MessageKey::UiFactsDoneUnblock,
+                    UnitOp::Pin => MessageKey::UiFactsDonePin,
+                    UnitOp::PinOff => MessageKey::UiFactsDonePinOff,
                 });
                 self.notice(done.clone());
                 if *slow_next_turn {
@@ -2606,6 +2643,8 @@ impl App {
             | Slash::MemoryTopic(_)
             | Slash::MemoryTimeline(_)
             | Slash::MemoryUnblock(_)
+            | Slash::MemoryPin(_)
+            | Slash::MemoryPinOff(_)
             | Slash::Private(_)
             | Slash::PrivateOff(_)
             | Slash::Forget(_)) => self.unit_command(cmd),
@@ -3436,6 +3475,7 @@ mod tests {
             value: value.into(),
             when: None,
             private,
+            pinned: false,
         }
     }
 
@@ -3477,6 +3517,7 @@ mod tests {
             value: value.into(),
             when,
             private: None,
+            pinned: false,
         }
     }
 
@@ -3795,6 +3836,7 @@ mod tests {
                     value: "汐見坂の花火大会".into(),
                     when: dated(Some("2026-12-20"), None, UnitDateBasis::Stated),
                     private: None,
+                    pinned: false,
                 }],
                 0,
             )

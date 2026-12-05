@@ -125,6 +125,7 @@ Enter 送信 / Shift+Enter・Alt+Enter 改行 / Esc 生成の中断 / Ctrl+E 外
 /memory forgotten    忘れた事実の一覧 (X1…)。/memory unblock X1 で再び覚えない印を解く
 /memory topic T1     目次 (T1…) の話題の群を開く
 /memory timeline [名前|T1]  日付の古い順の時系列 (entity か話題の群で絞れる)
+/memory pin F1       事実を固定する (詰める順とプロファイルで先にする)。/memory pin off F1 で解く
 /private F1      事実を応答に添えないようにする (確認あり)。/private off F1 で解く
 /forget F1       事実を忘れる (確認あり。既定では出典の発話を伏せ字にする)
 /style [項目 値]  答え方の既定 (言語・長さ・書式)。値なしで選ぶ窓を開く (すべてのセッションに効く)
@@ -191,7 +192,7 @@ mark_private = " [private]"
 note_sleep_off = "  事実を新しく作っていません (memory.sleep_time = false)。"
 note_probe = "  モデルの点検に通らないので、区切りの呼び出しを止めています。新しく覚えません (evorag doctor)。"
 note_key = "  忘れるの鍵 (memory.forget_key) が使えないので、事実の機能を止めています。事実への操作もできません (evorag doctor)。"
-hint = "/forget F1・/private F1・/private off F1・/memory accept F1・/memory history F1 で操作します。番号はこの一覧のものです。"
+hint = "/forget F1・/private F1・/private off F1・/memory accept F1・/memory history F1・/memory pin F1 で操作します。番号はこの一覧のものです。"
 history_title = "{subject}・{attr} の置き換えの履歴:"
 history_row = "  H{n} {value} ({at} まで){marks}"
 history_empty = "  履歴はありません。"
@@ -207,6 +208,12 @@ done_private_off = "private を解きました。"
 done_accept = "その値を今の値にしました。"
 done_revert = "その値を今の値に戻しました。"
 done_unblock = "再び覚えない印を解きました。"
+done_pin = "固定しました。近い値の中で、詰める順とプロファイルで先にします (添えるかどうかの判定は変えません)。"
+done_pin_off = "固定を解きました。"
+pin_already = "その行はすでに固定しています。何もしませんでした。"
+pin_not_pinned = "その行は固定していません。何もしませんでした。"
+pin_private = "この行は private なので、固定しても、private のあいだは応答に添えません。"
+mark_pinned = " [固定]"
 slow_next = "次の応答は、プロファイルを作り直すので、始まるまで少し長くかかります。"
 
 [ui.units]
@@ -220,6 +227,7 @@ date_utterance = " (話した日)"
 date_no_offset = " (日付が 1 日ずれうる)"
 mark_superseded = " [今の値ではない]"
 note_deriving = "  導き直している途中です。行や private の印が変わることがあります。"
+note_priority_off = "  優先度を切っています (memory.priority = false)。固定は記録していますが、効きません。"
 note_pending = "  まだ整理していない会話の区切りが {n} 個あります (裏の処理で行が増えることがあります)。"
 note_old_root = "  取り込む前の古いデータ根 ({path}) が残っています。最初の /forget と /delete の前に、その処分を求めます。"
 note_unmatched_privates = "  v0.4 から取り込んだ private の指示のうち {n} 件が、どの単位にも当たっていません。その値が一覧にあれば、/private で private にし直してください。"

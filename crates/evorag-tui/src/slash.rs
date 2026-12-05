@@ -33,6 +33,10 @@ pub enum Slash {
     MemoryTopic(usize),
     /// `/memory timeline [<entity> | <T の番号>]` (07 §3、v0.6)。
     MemoryTimeline(TimelineArg),
+    /// `/memory pin <F の番号>` (v0.6、04 §5.8)。
+    MemoryPin(usize),
+    /// `/memory pin off <F の番号>`。
+    MemoryPinOff(usize),
     /// `/private <F の番号>` (04 §7.5)。
     Private(usize),
     /// `/private off <F の番号>`。
@@ -116,6 +120,11 @@ pub fn parse(input: &str) -> Option<Slash> {
             Some(("unblock", n)) => numbered(n.trim(), 'X', Slash::MemoryUnblock),
             Some(("topic", n)) => numbered(n.trim(), 'T', Slash::MemoryTopic),
             Some(("timeline", arg)) => Slash::MemoryTimeline(timeline_arg(arg.trim())),
+            Some(("pin", n)) => match n.trim().split_once(char::is_whitespace) {
+                Some(("off", m)) => numbered(m.trim(), 'F', Slash::MemoryPinOff),
+                _ if n.trim() == "off" => Slash::Invalid("/memory".into()),
+                _ => numbered(n.trim(), 'F', Slash::MemoryPin),
+            },
             None if a == "forgotten" => Slash::MemoryForgotten,
             None if a == "timeline" => Slash::MemoryTimeline(TimelineArg::All),
             _ => Slash::Invalid("/memory".into()),
@@ -237,6 +246,14 @@ mod tests {
         assert_eq!(parse("/private F3"), Some(Slash::Private(3)));
         assert_eq!(parse("/private 3"), Some(Slash::Private(3)));
         assert_eq!(parse("/private off F3"), Some(Slash::PrivateOff(3)));
+        assert_eq!(parse("/memory pin F2"), Some(Slash::MemoryPin(2)));
+        assert_eq!(parse("/memory pin 4"), Some(Slash::MemoryPin(4)));
+        assert_eq!(parse("/memory pin off F2"), Some(Slash::MemoryPinOff(2)));
+        assert_eq!(
+            parse("/memory pin off"),
+            Some(Slash::Invalid("/memory".into()))
+        );
+        assert_eq!(parse("/memory pin H2"), Some(Slash::BadNumber("H2".into())));
         assert_eq!(parse("/private off  3 "), Some(Slash::PrivateOff(3)));
         assert_eq!(
             parse("/private off"),

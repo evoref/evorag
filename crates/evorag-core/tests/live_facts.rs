@@ -889,6 +889,7 @@ fn v05_fact_lines_take_dictionary_world_units_in_the_v04_form() {
             value: v.into(),
             when: None,
             private: None,
+            pinned: false,
         };
     let group = |layer, entity: &UnitSubject, aspect: &UnitAspect, rows| UnitGroup {
         layer,

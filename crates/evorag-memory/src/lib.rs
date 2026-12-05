@@ -26,6 +26,7 @@ mod ledger_select;
 mod lexical;
 mod mask;
 mod prefilter;
+pub mod priority;
 pub mod profile;
 mod read;
 mod redo;

@@ -548,3 +548,63 @@ fn private_screens_keys_by_substrings() {
     assert!(s.screens_key(&keys("えびの代わり"), &units));
     assert!(!set(vec![]).screens_key(&keys("くるみの代わり"), &none));
 }
+
+fn pin(value: &str, at: Option<TurnSpan>) -> DirectiveBody {
+    let mut b = body(DirectiveOp::Pin, "self", dict("dietary"), value);
+    b.at = at;
+    b
+}
+
+/// verifies: 04 §7.5 (`pin` は private と同じく vks か根拠の位置で当たり、後継には当てない。`pin_off` で解く),
+/// 04 §5.8 (守り: それより後の忘れるの指示が当て方の述語で当たる `pin` は、印を解いた後でも当てない)
+#[test]
+fn pin_hits_by_value_or_position_and_yields_to_later_forgets() {
+    let s = set(vec![(10, pin("くるみ", Some(span(1, 0, 0, 9))))]);
+    let unit = |s: &DirectiveSet, value: &str, turn: u64, anchors: &[TurnSpan]| {
+        let p = probe("self", dict("dietary"), value, turn);
+        s.pin_hit(&UnitProbe { probe: &p, anchors })
+    };
+    assert_eq!(unit(&s, "くるみ", 1, &[span(1, 0, 0, 9)]), Some(id(10)));
+    assert_eq!(unit(&s, "胡桃", 1, &[span(1, 0, 0, 9)]), Some(id(10)));
+    // 後継 (同じ属性の後の値) には当てない。
+    assert_eq!(unit(&s, "えび", 30, &[span(30, 0, 0, 6)]), None);
+    // 別の entity の同じ値には当てない。
+    let p = probe("鈴木", dict("dietary"), "くるみ", 30);
+    assert_eq!(
+        s.pin_hit(&UnitProbe {
+            probe: &p,
+            anchors: &[]
+        }),
+        None
+    );
+    let off = set(vec![
+        (10, pin("くるみ", None)),
+        (20, cancel(DirectiveOp::PinOff, id(10))),
+    ]);
+    assert!(off.pins().is_empty());
+    assert_eq!(unit(&off, "くるみ", 30, &[span(30, 0, 0, 9)]), None);
+    // 種類の違う相手を指す pin_off は当てない。
+    let wrong = set(vec![
+        (10, pin("くるみ", None)),
+        (15, private("えび", PrivateScope::ValueOnly, None)),
+        (20, cancel(DirectiveOp::PinOff, id(15))),
+    ]);
+    assert_eq!(wrong.pins().len(), 1);
+    assert_eq!(wrong.counts().unmatched_cancels, 1);
+    // 後の忘れる (と印を解く) の後に言い直した値には、前の pin を当てない。前の忘れるは効かない。
+    let forgotten = set(vec![
+        (10, pin("くるみ", None)),
+        (20, forget("self", dict("dietary"), "くるみ")),
+        (25, cancel(DirectiveOp::Unblock, id(20))),
+    ]);
+    assert_eq!(unit(&forgotten, "くるみ", 30, &[span(30, 0, 0, 9)]), None);
+    let earlier = set(vec![
+        (5, forget("self", dict("dietary"), "くるみ")),
+        (6, cancel(DirectiveOp::Unblock, id(5))),
+        (10, pin("くるみ", None)),
+    ]);
+    assert_eq!(
+        unit(&earlier, "くるみ", 30, &[span(30, 0, 0, 9)]),
+        Some(id(10))
+    );
+}

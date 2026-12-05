@@ -1055,6 +1055,7 @@ async fn fallback_after(swap_to: ReplayClient, label: &str) {
                 client: Some(memory.clone() as Arc<dyn LlmClient>),
                 request_extra: Default::default(),
                 reasoning_budget: evorag_core::probe::DEFAULT_REASONING_BUDGET,
+                ..Default::default()
             },
             sleep,
         ),
@@ -1591,6 +1592,7 @@ async fn a_too_small_context_stops_before_the_call() {
                 client: Some(memory.clone() as Arc<dyn LlmClient>),
                 request_extra: Default::default(),
                 reasoning_budget: evorag_core::probe::DEFAULT_REASONING_BUDGET,
+                ..Default::default()
             },
             evorag_core::SleepConfig {
                 idle: Duration::from_secs(2),
