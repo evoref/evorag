@@ -181,6 +181,7 @@ message_keys! {
     UiMemoryDegradedRerankError => "ui.memory.degraded_rerank_error",
     UiMemoryDegradedNoThreshold => "ui.memory.degraded_no_threshold",
     UiMemoryDegradedNoIndex => "ui.memory.degraded_no_index",
+    UiMemoryDegradedNoUnitIndex => "ui.memory.degraded_no_unit_index",
     /// 引数: `reason`。
     UiMemoryDegradedOther => "ui.memory.degraded_other",
     // 事実の一覧と事実への操作 (04 §7.1・§7.4〜§7.6、07 §3)。

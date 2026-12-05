@@ -472,6 +472,9 @@ fn v0_4_observations_are_read_by_the_v0_3_shape() {
                 id: id("019a6a2b-0000-7000-8000-00000000000a"),
                 lex: Some(1),
                 vec: None,
+                unit_lex: None,
+                unit_vec: None,
+                alias: None,
             }],
             packed: Some(Packed {
                 windows: vec![WindowRef {
@@ -479,9 +482,13 @@ fn v0_4_observations_are_read_by_the_v0_3_shape() {
                     rev: 0,
                     start: 0,
                     end: 12,
+                    center: None,
+                    unit: None,
+                    when: None,
                 }],
                 tokens: 40,
                 budget: 300,
+                ..Packed::default()
             }),
             query: Some(QueryObs {
                 count: true,

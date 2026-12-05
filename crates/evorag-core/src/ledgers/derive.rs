@@ -235,6 +235,12 @@ pub(super) fn recorded_matches(r: &ReadTxn<'_>, choice: &Choice) -> bool {
     components(choice, &versions, directives, &[]).stamp_counted(count, max) == rec.stamp
 }
 
+/// 記録した導出の指紋 (`memory.derive_fingerprint` の `fingerprint`。無い・読めなければ `None`)。単位の索引が、
+/// 世代を作ったときの指紋と比べる (05 §2.5)。
+pub(crate) fn recorded_fingerprint(r: &ReadTxn<'_>) -> Option<String> {
+    recorded(r).map(|x| x.fingerprint)
+}
+
 /// 単位が今の入力で導き終えてあるか ([`recorded_matches`] を今の選択で)。プロファイル (`crate::profile`) が、
 /// 導出で付けた private の印を信じてよいかを確かめる (04 §5.4。区切りの鍵と同じフェイルクローズ、§5.5)。
 pub(crate) fn units_current(inner: &Inner, r: &ReadTxn<'_>) -> bool {
@@ -243,16 +249,64 @@ pub(crate) fn units_current(inner: &Inner, r: &ReadTxn<'_>) -> bool {
 
 /// 導出が今の入力で済んでいるかを、後で別の読み取りの中で確かめるための今の選択 (想起が、材料を読むのと同じ
 /// 読み取りで確かめる、04 §7.5 の「想起での private」)。
-pub(crate) struct UnitsCheck(Choice);
+pub(crate) struct UnitsCheck {
+    choice: Choice,
+    /// 単位の索引を持つ根か (v0.6 の根。持たない根では、単位の索引の候補も縮退の理由も足さない、05 §2.5)。
+    has_unit_index: bool,
+    /// この想起で使う単位の索引の世代 (作った時点のもの)。
+    unit_index: Option<std::sync::Arc<evorag_index::unit::Generation>>,
+    /// 問いの entity の集合と、それを集めた導出の指紋 (05 §3.1 の 6)。
+    entities: Option<(String, std::sync::Arc<std::collections::BTreeSet<String>>)>,
+}
 
 impl UnitsCheck {
     pub(crate) fn of(inner: &Inner) -> Self {
-        Self(Choice::of(inner))
+        Self {
+            choice: Choice::of(inner),
+            has_unit_index: inner.unit_index.is_some(),
+            unit_index: inner.unit_index.as_ref().and_then(|ix| ix.current()),
+            entities: super::unit_index::entities(inner),
+        }
+    }
+
+    /// 読み取り `r` で、問い `query` の entity が決まるか (05 §3.1 の 6)。単位の索引の世代が使え、entity の集合が
+    /// その世代と同じ導出から集めたものであるときだけ判定する (そうでなければ `None`)。
+    pub(crate) fn query_entity(
+        &self,
+        r: &ReadTxn<'_>,
+        query: &str,
+    ) -> Option<evorag_memory::unit_index::QueryEntity> {
+        let g = self.unit_index.as_ref()?;
+        let (derive, set) = self.entities.as_ref()?;
+        if derive != g.derive() || !self.unit_index_usable(r, g) {
+            return None;
+        }
+        evorag_memory::unit_index::query_entity(query, set)
+    }
+
+    /// 単位の索引を持つ根か。
+    pub(crate) fn has_unit_index(&self) -> bool {
+        self.has_unit_index
+    }
+
+    /// この想起で使う単位の索引の世代 (使えるかは [`Self::unit_index_usable`] で確かめる)。
+    pub(crate) fn unit_index(&self) -> Option<&std::sync::Arc<evorag_index::unit::Generation>> {
+        self.unit_index.as_ref()
+    }
+
+    /// 読み取り `r` で、単位の索引の世代 `g` を使えるか (05 §2.5 の「使えるか」: 導出の成分が今と合い、世代の
+    /// 導出の指紋が記録と同じ)。
+    pub(crate) fn unit_index_usable(
+        &self,
+        r: &ReadTxn<'_>,
+        g: &evorag_index::unit::Generation,
+    ) -> bool {
+        self.current(r) && recorded_fingerprint(r).as_deref() == Some(g.derive())
     }
 
     /// 読み取り `r` で、記録した導出の成分が今と合うか ([`recorded_matches`])。
     pub(crate) fn current(&self, r: &ReadTxn<'_>) -> bool {
-        recorded_matches(r, &self.0)
+        recorded_matches(r, &self.choice)
     }
 }
 

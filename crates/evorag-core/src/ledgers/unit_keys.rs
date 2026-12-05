@@ -76,6 +76,8 @@ fn state(inner: &Inner) -> std::sync::MutexGuard<'_, State> {
 /// 単位が変わったかもしれない (導き終えた・セッションを消した・忘れるを当て直した・索引の整理の job を流した)。
 pub(crate) fn touch(inner: &Inner) {
     state(inner).version += 1;
+    // 単位の索引も同じ時機に確かめ直す (05 §2.5 の「作り直すか」)。
+    super::unit_index::touch(inner);
 }
 
 /// 次の突き合わせで全件を読ませる (埋め込みの手順が、本文を読んでいない単位の鍵を要るとき)。

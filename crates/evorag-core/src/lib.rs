@@ -351,6 +351,9 @@ struct Inner {
 
     /// 語彙の索引 (開けなければ `None`。想起は Skip になる)。
     index: Option<Arc<evorag_index::lex::LexIndex>>,
+    /// 単位の索引 (v0.6 の根だけ。開けなければ `None`、05 §2.5)。
+    unit_index: Option<Arc<evorag_index::unit::UnitIndex>>,
+    unit_index_state: Mutex<ledgers::unit_index::State>,
     memory_enabled: bool,
     /// 値の鍵と再び覚えない印の鍵 (03 §3.1.1)。使えなければ事実の機能を止める。
     facts_key: forget_key::FactsKey,
@@ -731,6 +734,8 @@ impl Core {
 
         // 語彙の索引 (05 §2.3)。DB との突き合わせは裏で行う。
         let (index, rebuild_index) = recall::open_index(store.data_root());
+        // 単位の索引 (v0.6 の根、05 §2.5)。今の単位との比べは裏で行う。
+        let unit_index = ledgers::unit_index::open(&store);
 
         let (events, rx) = mpsc::unbounded_channel();
         let (commands, mut cmd_rx) = mpsc::unbounded_channel();
@@ -780,6 +785,8 @@ impl Core {
             threshold: Mutex::new(None),
 
             index,
+            unit_index,
+            unit_index_state: Mutex::new(ledgers::unit_index::State::default()),
             memory_enabled: cfg.memory_enabled,
             facts_key,
             clock: cfg.clock,
@@ -853,6 +860,8 @@ impl Core {
             ledgers::keys::sync(&worker).await;
             // 単位の鍵も同じく合わせる (導出が今の入力で済んでいなければ、すべて外す、04 §5.5)。
             ledgers::unit_keys::sync(&worker).await;
+            // 単位の索引も、世代の導出の指紋を今と比べて合わせる (合っていれば単位を読まない、05 §2.5)。
+            ledgers::unit_index::sync(&worker).await;
             tracing::debug!(derived, "segment keys checked at startup");
             // プロファイルを作っておく (最初の応答の経路で数えないように、04 §5.4)。
             profile::prepare(&worker).await;
@@ -1289,6 +1298,13 @@ impl Core {
     #[doc(hidden)]
     pub fn key_fingerprints(&self) -> KeyFingerprints {
         ledgers::changed::fingerprints(self.inner.store.data_root())
+    }
+
+    /// 試験のため: 単位の索引の今の世代に入っている単位 (世代が無ければ `None`、05 §2.5)。
+    #[doc(hidden)]
+    pub fn unit_index_units(&self) -> Option<std::collections::BTreeSet<Id>> {
+        let g = self.inner.unit_index.as_ref()?.current()?;
+        Some(g.units().into_iter().collect())
     }
 
     /// 試験のため: 語彙の索引に入れた単位の鍵の単位の ID (ID の順、04 §5.5)。
@@ -2768,7 +2784,8 @@ pub(crate) fn remove_from_indexes(inner: &Inner, gone: &std::collections::HashSe
         }
     });
     let vectors = embedding::remove_everywhere(inner, gone);
-    lex && vectors
+    let units = ledgers::unit_index::remove(inner, gone);
+    lex && vectors && units
 }
 
 /// 残っている整理の job。
@@ -4345,6 +4362,8 @@ async fn generate(
         candidates: recall_obs.candidates,
         query: recall_obs.query,
         packed: recall_obs.packed,
+        units: recall_obs.units,
+        timing: recall_obs.timing,
         rephrase: memory
             .as_ref()
             .filter(|m| m.record.decision == evorag_memory::RecallDecision::Fire)
@@ -4354,6 +4373,12 @@ async fn generate(
             ("context".to_owned(), context::CONTEXT_VERSION.to_owned()),
         ]
         .into_iter()
+        .chain(inner.unit_index.is_some().then(|| {
+            (
+                "unit_index".to_owned(),
+                evorag_memory::unit_index::UNIT_INDEX_VERSION.to_string(),
+            )
+        }))
         .collect(),
         ..Default::default()
     };

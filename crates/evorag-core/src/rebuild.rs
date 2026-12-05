@@ -173,6 +173,11 @@ fn rebuild(
     crate::ledgers::keys::remove_recorded(&root).map_err(|e| RebuildError::Index(e.to_string()))?;
     crate::ledgers::unit_keys::remove_recorded(&root)
         .map_err(|e| RebuildError::Index(e.to_string()))?;
+    // 単位の索引 (v0.6 の根) も消す (次の起動の後に、導き終えた単位から作り直す、05 §2.5)。
+    let units = crate::ledgers::unit_index::dir(&root);
+    if units.exists() {
+        std::fs::remove_dir_all(&units).map_err(|e| RebuildError::Index(e.to_string()))?;
+    }
     let lex = crate::recall::index_dir(&root);
     if lex.exists() {
         std::fs::remove_dir_all(&lex).map_err(|e| RebuildError::Index(e.to_string()))?;

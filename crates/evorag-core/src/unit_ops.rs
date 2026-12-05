@@ -448,6 +448,8 @@ async fn execute(inner: &Arc<Inner>, req: OpRequest) {
         // 手順を待つと、その前に送るターンの検索が、private にした値の鍵に当たる。
         crate::ledgers::keys::sync(inner).await;
         crate::ledgers::unit_keys::sync(inner).await;
+        // 単位の索引も、導き直した単位で操作の中で作り直す (05 §2.5 の「忘れる・削除の後」)。
+        crate::ledgers::unit_index::sync(inner).await;
     }
     let list = inner
         .store

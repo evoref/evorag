@@ -37,6 +37,7 @@ mod segment_restore;
 mod sentences;
 mod topic;
 mod unit;
+pub mod unit_index;
 pub mod unit_keys;
 mod value_key;
 mod write;
@@ -69,21 +70,25 @@ pub use import_v04::{
     read_kind, v04_ended,
 };
 pub use kinds::{
-    ChunkBody, DEGRADED_EMBED_DEADLINE, DEGRADED_NO_EMBED, DEGRADED_NO_INDEX, DEGRADED_NO_RERANK,
-    DEGRADED_NO_THRESHOLD, DEGRADED_RERANK_DEADLINE, DEGRADED_RERANK_ERROR, DEGRADED_RERANK_SLOW,
-    EmbeddingBody, FEEDBACK_ATTACH, FEEDBACK_IRRELEVANT, GenerationRecord, JOB_FORGET_BACKUPS,
+    AutoLabels, CENTER_HEAD, CENTER_LEX, CENTER_UNIT, ChunkBody, DEGRADED_EMBED_DEADLINE,
+    DEGRADED_ENUM_SLOW, DEGRADED_NO_EMBED, DEGRADED_NO_ENUM_THRESHOLD, DEGRADED_NO_INDEX,
+    DEGRADED_NO_RERANK, DEGRADED_NO_THRESHOLD, DEGRADED_NO_UNIT_INDEX, DEGRADED_RERANK_DEADLINE,
+    DEGRADED_RERANK_ERROR, DEGRADED_RERANK_SLOW, DateRange, EmbeddingBody, EnumerateFrom,
+    EnumerateObs, FEEDBACK_ATTACH, FEEDBACK_IRRELEVANT, GenerationRecord, JOB_FORGET_BACKUPS,
     JOB_PURGE_BACKUPS, JOB_PURGE_INDEXES, JOB_REDO_LEDGERS, JobBody, KIND_CHUNK, KIND_EMBEDDING,
     KIND_JOB, KIND_MODEL_BINDING, KIND_MODEL_PROBE, KIND_RECALL_FEEDBACK, KIND_SESSION,
     KIND_SETTING, KIND_SIGNAL, KIND_THRESHOLD, KIND_TURN, METHOD_BUNDLED, ModelBindingBody,
-    ModelOrigin, ModelProbeBody, PREFETCH_NONE, Packed, PrefetchObs, QueryObs,
+    ModelOrigin, ModelProbeBody, PARAM_ADOPTED, PARAM_BUNDLED, PARAM_CALIBRATED, PARAM_DEFAULT,
+    PREFETCH_NONE, Packed, ParamUse, PrefetchObs, QUERY_ENTITY_NAMED, QUERY_ENTITY_SELF, QueryObs,
     RECALL_BEFORE_UTTERANCE, RECALL_SEPARATE_MESSAGE, REL_CHUNK_OF, REL_EMBEDDING_OF,
     REL_FEEDBACK_ANSWER, REL_FEEDBACK_TARGET, REL_IN_SESSION, REL_REPLY_TO, REL_TARGET, ROLE_CHAT,
     ROLE_EMBED, ROLE_MEMORY, ROLE_RERANK, RecallCandidate, RecallDecision, RecallFeedbackBody,
-    RecallRecord, Reranked, SETTING_ANSWER_FORMAT, SETTING_ANSWER_LANGUAGE, SETTING_ANSWER_LENGTH,
-    SETTING_IGNORED_CONFIG, SessionBody, SessionState, SettingBody, SignalBody, SignalKind, SrcRev,
-    TARGET_CONVERSATION, TURN_REV_FIELD, ThresholdBody, TurnBody, TurnObs, TurnRole, TurnState,
-    UNIT_CHUNK, UNIT_KEY, UNIT_SEGMENT_KEY, UNIT_UNIT_KEY, WindowRef, carried_on_restore, kinds,
-    kinds_v05, kinds_v06, round_long_inputs, turn_rev, turn_rev_checked, v05_root, v06_root,
+    RecallParams, RecallRecord, Reranked, SETTING_ANSWER_FORMAT, SETTING_ANSWER_LANGUAGE,
+    SETTING_ANSWER_LENGTH, SETTING_IGNORED_CONFIG, SessionBody, SessionState, SettingBody,
+    SignalBody, SignalKind, SrcRev, TARGET_CONVERSATION, TURN_REV_FIELD, ThresholdBody, TimingObs,
+    TurnBody, TurnObs, TurnRole, TurnState, UNIT_CHUNK, UNIT_KEY, UNIT_SEGMENT_KEY,
+    UNIT_UNIT_INDEX, UNIT_UNIT_KEY, UnitHit, WindowRef, carried_on_restore, kinds, kinds_v05,
+    kinds_v06, round_long_inputs, turn_rev, turn_rev_checked, v05_root, v06_root,
 };
 pub use learning::{
     ACTION_ADOPT, ACTION_EVALUATE, ACTION_MERGE, ACTION_RECHECK, ACTION_REJECT, ACTION_ROLLBACK,

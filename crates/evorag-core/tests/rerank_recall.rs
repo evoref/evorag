@@ -241,7 +241,8 @@ async fn the_top_exchange_above_the_threshold_is_attached_and_the_next_goes_to_t
     assert_eq!(obs.reranker.as_deref(), Some(rr_key().as_str()));
     assert_eq!(obs.threshold_version, Some(1));
     assert_eq!(obs.band, [r.car]);
-    assert_eq!(obs.degraded, ["no_embed"]);
+    // 単位を導いていない根なので、単位の索引も使えない (05 §2.5・§3.5)。
+    assert_eq!(obs.degraded, ["no_embed", "no_unit_index"]);
     assert_eq!(
         obs.recall_position.as_deref(),
         Some(evorag_memory::RECALL_SEPARATE_MESSAGE)
@@ -284,7 +285,11 @@ async fn without_a_passed_threshold_the_top_exchanges_only_go_to_the_band() {
         );
         let obs = r.answer.obs.unwrap();
         assert_eq!(obs.band, [r.plant, r.car], "{name}");
-        assert_eq!(obs.degraded, ["no_embed", "no_threshold"], "{name}");
+        assert_eq!(
+            obs.degraded,
+            ["no_embed", "no_unit_index", "no_threshold"],
+            "{name}"
+        );
         assert_eq!(obs.threshold_version, None);
     }
 }

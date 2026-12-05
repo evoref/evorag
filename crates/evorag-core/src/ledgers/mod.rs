@@ -33,6 +33,7 @@ pub(crate) mod keys;
 pub(crate) mod report;
 mod save;
 mod snapshot;
+pub(crate) mod unit_index;
 pub(crate) mod unit_keys;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -178,6 +179,9 @@ pub struct LedgerStats {
     pub segment_key_reads: changed::KeyReads,
     /// このプロセスの間の、単位の鍵の突き合わせの読み方。
     pub unit_key_reads: changed::KeyReads,
+    /// このプロセスの間に、単位の索引の世代を書いた回数と、外した回数 (05 §2.5)。
+    pub unit_index_built: usize,
+    pub unit_index_withdrawn: usize,
 }
 
 pub(crate) fn stats(inner: &Inner) -> LedgerStats {
@@ -198,6 +202,8 @@ pub(crate) fn stats(inner: &Inner) -> LedgerStats {
         import_ends: d.import_ends,
         segment_key_reads: keys::reads(inner),
         unit_key_reads: unit_keys::reads(inner),
+        unit_index_built: unit_index::counts(inner).0,
+        unit_index_withdrawn: unit_index::counts(inner).1,
     }
 }
 
