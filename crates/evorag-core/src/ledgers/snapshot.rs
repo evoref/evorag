@@ -203,6 +203,8 @@ pub(super) struct Judge<'a> {
     pub(super) extra_hash: Option<&'a str>,
     /// 思考だけのモデルの今の思考の予算 (思考で上限を使い切った台帳の予算と比べる。ほかは `None`、v0.6)。
     pub(super) reasoning_budget: Option<u32>,
+    /// 今呼ぶ先のスロットの文脈の長さ (`request_rejected` の台帳の `n_ctx` と比べる。分からなければ `None`、v0.6)。
+    pub(super) n_ctx: Option<u32>,
     /// 直前の選択の model_key。
     pub(super) previous: Option<String>,
     pub(super) unsent: &'a HashMap<Id, usize>,
@@ -220,6 +222,7 @@ impl<'a> Judge<'a> {
             build_info: &target.build_info,
             extra_hash: Some(&target.extra_hash),
             reasoning_budget: target.reasoning_budget,
+            n_ctx: target.n_ctx,
             previous,
             unsent,
         }
@@ -512,6 +515,7 @@ fn select_env<'a>(
         build_info: judge.build_info,
         extra_hash: judge.extra_hash,
         reasoning_budget: judge.reasoning_budget,
+        n_ctx: judge.n_ctx,
         previous: judge.previous.as_deref().map(|model_key| Selection {
             variant: b2::VARIANT,
             model_key,

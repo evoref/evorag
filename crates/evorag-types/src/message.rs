@@ -1208,6 +1208,14 @@ message_keys! {
     ResetLeftoverFoundOld => "reset.leftover_found_old",
     /// 終了のために中断した。
     InterruptedByShutdown => "response.interrupted_by_shutdown",
+    /// 応答が、本文が空のまま思考で生成の上限を使い切った (失敗のターン、06 §6.1、v0.6)。
+    ResponseThinkingExhausted => "response.thinking_exhausted",
+    /// 応答の本文の頭に混ざった思考 (`<think>`) が、`</think>` の無いまま終わった (失敗のターン、06 §6.1、v0.6)。
+    ResponseThinkingUnclosed => "response.thinking_unclosed",
+    /// 応答の欄の「考えています」に思考の経過の秒を添えた形 (07 §2.2、v0.6)。引数: `secs`。
+    UiThinkingFor => "ui.thinking_for",
+    /// 状態の行の「考えています」に思考の経過の秒を添えた形 (07 §2.2、v0.6)。引数: `secs`。
+    UiStatusThinkingFor => "ui.status.thinking_for",
     /// 並べた語の区切り (`ja` は読点)。セッションの題名・点検の理由・書き出した記録の種類を並べる。
     UiSepComma => "ui.sep.comma",
     /// 並べた短い項目の区切り (`ja` は中黒)。事実の変化の件数・忘れるの選択を並べる。

@@ -337,6 +337,10 @@ pub struct LedgerBody {
     /// (v0.6、06 §3.3 の `extra_hash` の作り方)。`failed` の台帳を呼び直すかの判定に使う (04 §5.2.1 の `needs_call`)。
     /// この項目を足す前の台帳は null (書かない。比べない)。
     pub extra_hash: Option<String>,
+    /// 送ったとき (送らなかった台帳は判定したとき) の呼ぶ先のスロットの文脈の長さ (`/props` の `n_ctx`。v0.6、04
+    /// §5.2.1 の「呼ぶのをやめた区切りの記録」)。理由 `request_rejected` の `failed` の台帳を呼び直すかの判定に使う
+    /// (04 §5.2.1 の `needs_call`)。この項目を足す前の台帳は null (書かない。比べない)。
+    pub n_ctx: Option<u32>,
     /// 知らない項目 (後の版が最上位に足した項目、04 §5.2.1 の「項目の足し方」)。
     #[serde(flatten)]
     pub extra: UnknownFields,
@@ -359,6 +363,7 @@ serialize_with_extra!(LedgerBody {
     failed_parts;
     reasoning,
     extra_hash,
+    n_ctx,
 });
 
 /// 台帳の `reasoning` (v0.6、06 §6.1): 思考の予算 (トークン)・届いた思考の断片の数・最初の思考の断片から最初の本文の
@@ -412,6 +417,17 @@ impl LedgerBody {
                 .invalid()
                 .values()
                 .any(|r| r == "thinking_exhausted")
+    }
+
+    /// 要求が受け付けられなかった (4xx) `failed` の台帳か (`invalid` の符号 `request_rejected`、v0.6、04 §5.2.1)。
+    #[must_use]
+    pub fn request_rejected(&self) -> bool {
+        self.status() == LedgerStatus::Failed
+            && self
+                .output
+                .invalid()
+                .values()
+                .any(|r| r == "request_rejected")
     }
 
     /// 出典のターンと改訂の番号 (`sentences` と `inputs` の `refs`。有効性と書く前の確かめと掃除の対象、§5.2.1)。

@@ -647,6 +647,7 @@ fn select_all<'a>(
         build_info: &choice.build_info,
         extra_hash: None,
         reasoning_budget: None,
+        n_ctx: None,
         previous: choice.previous_selection(),
         versions: RuleVersions::current(CORRECTION_V1),
         turn_rev: |id: Id| revs.get(&id).copied(),

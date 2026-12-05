@@ -93,6 +93,7 @@ fn env_with<'a>(
         build_info: BUILD,
         extra_hash: None,
         reasoning_budget: None,
+        n_ctx: None,
         previous,
         versions: RuleVersions::current(CORR_V),
         turn_rev: move |t: Id| revs.get(&t).copied(),
@@ -678,6 +679,57 @@ fn a_failed_ledger_is_retried_after_the_request_extra_or_the_budget_changes() {
             &[(500, &not_json)],
             &with(Some("e1"), Some(4_096))
         ),
+        CallDecision::Keep(KeepReason::FailedUnchanged)
+    );
+}
+
+/// 要求が受け付けられなかった (`request_rejected`) `failed` の台帳は、送ったときのスロットの文脈の長さ (`n_ctx`) より
+/// 今の長さが大きければ呼び直す。`n_ctx` の無い台帳と、今の長さを知らない読み手は比べない。ほかの理由の `failed` には
+/// 当てない。
+///
+/// verifies: 04 §5.2.1 (`needs_call` の (v0.6) の `request_rejected` と `n_ctx`)
+#[test]
+fn a_rejected_ledger_is_retried_after_the_slot_context_grows() {
+    let revs = revs();
+    let mut rejected = ledger(A, "failed", 3);
+    rejected
+        .output
+        .set_invalid("keys", "request_rejected")
+        .expect("a reason");
+    rejected.n_ctx = Some(4_096);
+    let with = |n_ctx: Option<u32>| SelectEnv {
+        n_ctx,
+        ..env_a(&revs)
+    };
+    for (now, want) in [
+        (None, CallDecision::Keep(KeepReason::FailedUnchanged)),
+        (Some(2_048), CallDecision::Keep(KeepReason::FailedUnchanged)),
+        (Some(4_096), CallDecision::Keep(KeepReason::FailedUnchanged)),
+        (
+            Some(8_192),
+            CallDecision::Call(CallReason::FailedContextGrew),
+        ),
+    ] {
+        assert_eq!(
+            decide(&segment(3, true), &[(500, &rejected)], &with(now)),
+            want,
+            "{now:?}"
+        );
+    }
+    let mut old = rejected.clone();
+    old.n_ctx = None;
+    assert_eq!(
+        decide(&segment(3, true), &[(500, &old)], &with(Some(8_192))),
+        CallDecision::Keep(KeepReason::FailedUnchanged)
+    );
+    let mut not_json = ledger(A, "failed", 3);
+    not_json
+        .output
+        .set_invalid("keys", "not_json")
+        .expect("a reason");
+    not_json.n_ctx = Some(4_096);
+    assert_eq!(
+        decide(&segment(3, true), &[(500, &not_json)], &with(Some(8_192))),
         CallDecision::Keep(KeepReason::FailedUnchanged)
     );
 }

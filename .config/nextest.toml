@@ -38,3 +38,9 @@ slow-timeout = { period = "60s", terminate-after = 240 }
 [[profile.default.overrides]]
 filter = 'test(=bm_108_background_cost)'
 slow-timeout = { period = "60s", terminate-after = 480 }
+
+# 思考の型ごとのモデルの試験 (09 §3.4、AC-FR-516-4) は、思考するモデルの点検・応答・区切りの呼び出しを実際の
+# llama-server で流すので、思考の分だけ長い (DR-Tulu2-4B で点検だけで約 2 分)。この試験だけ上限を 60 分にする。
+[[profile.default.overrides]]
+filter = 'test(the_probe_sorts_how_the_model_thinks_and_segment_calls_write_a_ledger)'
+slow-timeout = { period = "60s", terminate-after = 60 }

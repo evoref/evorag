@@ -51,12 +51,15 @@ in_progress = "A fact is being forgotten. Wait a moment until it is done, then s
 [response]
 interrupted = "Interrupted. What was received has been saved."
 interrupted_by_shutdown = "Interrupted because evorag is closing. What was received has been saved."
+thinking_exhausted = "The model used up the output limit while thinking, so there is no reply text. Raise llm.chat.generation.max_tokens or context.reserve_for_output in config.toml, or put a setting that makes the model think less in llm.chat.request_extra. Your message is kept, so you can send it again."
+thinking_unclosed = "The thinking mixed into the reply text (<think>) never closed, so there is no reply text. Restart llama-server with --reasoning-format deepseek (the default auto also works) to receive the thinking apart from the text. If the reply was cut at the output limit, raise llm.chat.generation.max_tokens or context.reserve_for_output in config.toml. Your message is kept, so you can send it again."
 
 [ui]
 key_held = "The key that sent the disposal was still being received, so it was ignored. Press another key (such as Down) once, then press it again."
 you = "You"
 assistant = "evorag"
 thinking = "(thinking…)"
+thinking_for = "(thinking… {secs} s)"
 quit_hint = "Press Ctrl+C again to quit."
 quit_segments = "{count} conversation segment(s) are not organized yet. Run evorag sleep to finish them."
 default_session_title = "New chat"
@@ -85,6 +88,7 @@ recall_failed = "Recall: candidates only → evorag setup"
 recall_rebuilding = "Recall: rebuilding {percent}%"
 generating = "Generating (Esc to stop)"
 thinking = "Thinking (Esc to stop)"
+thinking_for = "Thinking ({secs} s; Esc to stop)"
 forget_mismatched = "Unverifiable texts: {count}"
 forget_journal = "Journal rewrite pending"
 memory_fallback = "memory: using chat"

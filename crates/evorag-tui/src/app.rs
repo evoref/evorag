@@ -303,6 +303,8 @@ pub struct Streaming {
     pub text: String,
     /// モデルが思考している (本文がまだ来ていない)。
     pub thinking: bool,
+    /// 思考が始まった時 (「考えています (N 秒)」の経過の秒を数える、07 §2.2)。
+    pub thinking_since: Option<std::time::Instant>,
 }
 
 /// 入力が止まったとみなす長さ (05 §4.5)。
@@ -1140,6 +1142,25 @@ impl App {
 
     /// 入力が止まったときに先に済ませる処理へ渡す本文 (05 §4.5)。そのまま Enter で送れば発話になる
     /// ときだけ (空・スラッシュコマンド・生成中・セッションが無いときは `None`)。
+    /// 「考えています」の文言 (07 §2.2)。思考している間だけ。`status` なら状態の行の形。思考の経過の秒を添える
+    /// (1 秒未満は秒を添えない。描画のたびに `now` で数え直すので、1 秒ごとに描き直される)。
+    pub fn thinking_text(&self, status: bool, now: std::time::Instant) -> Option<String> {
+        let s = self.streaming.as_ref().filter(|s| s.thinking)?;
+        let secs = s
+            .thinking_since
+            .map_or(0, |t| now.saturating_duration_since(t).as_secs());
+        Some(match (status, secs) {
+            (true, 0) => self.catalog.key(MessageKey::UiStatusThinking),
+            (false, 0) => self.catalog.key(MessageKey::UiThinking),
+            (true, n) => self
+                .catalog
+                .with(MessageKey::UiStatusThinkingFor, &[("secs", &n.to_string())]),
+            (false, n) => self
+                .catalog
+                .with(MessageKey::UiThinkingFor, &[("secs", &n.to_string())]),
+        })
+    }
+
     pub fn idle_text(&self) -> Option<String> {
         let text = self.input.text();
         if text.trim().is_empty()
@@ -1240,6 +1261,7 @@ impl App {
                     reply_to,
                     text: String::new(),
                     thinking: false,
+                    thinking_since: None,
                 });
             }
             Event::Token { reply_to, text } => {
@@ -1251,6 +1273,7 @@ impl App {
             Event::Thinking { reply_to } => {
                 if let Some(s) = self.streaming.as_mut().filter(|s| s.reply_to == reply_to) {
                     s.thinking = true;
+                    s.thinking_since.get_or_insert_with(std::time::Instant::now);
                 }
             }
             Event::ResponseFinished { turn, notice } => {
@@ -2404,6 +2427,22 @@ mod tests {
         a.on_event(Event::ResponseStarted { reply_to: id(1) });
         a.on_event(Event::Thinking { reply_to: id(1) });
         assert!(a.streaming.as_ref().unwrap().thinking, "thinking is shown");
+        // 思考の経過の秒を添える (07 §2.2)。1 秒未満は秒を添えない。
+        let since = a.streaming.as_ref().unwrap().thinking_since.unwrap();
+        assert_eq!(
+            a.thinking_text(false, since).as_deref(),
+            Some("(考えています…)")
+        );
+        assert_eq!(
+            a.thinking_text(false, since + std::time::Duration::from_secs(12))
+                .as_deref(),
+            Some("(考えています… 12 秒)")
+        );
+        assert_eq!(
+            a.thinking_text(true, since + std::time::Duration::from_secs(12))
+                .as_deref(),
+            Some("考えています (12 秒、Esc で中断)")
+        );
         assert!(
             !a.has_no_reply(&a.turns[0].clone()),
             "streaming is not a missing reply"
@@ -2418,6 +2457,11 @@ mod tests {
         });
         assert_eq!(a.streaming.as_ref().unwrap().text, "こんにちは");
         assert!(!a.streaming.as_ref().unwrap().thinking);
+        assert_eq!(
+            a.thinking_text(true, since),
+            None,
+            "not while the text streams"
+        );
         // 生成中の Enter は送らず、入力欄に残す。
         type_text(&mut a, "次");
         assert!(a.on_key(Key::Enter { newline: false }).is_empty());
@@ -3980,6 +4024,7 @@ mod tests {
             reply_to: id(1),
             text: String::new(),
             thinking: false,
+            thinking_since: None,
         });
         assert!(run(&mut a, "/forget F1").is_empty());
         assert_eq!(a.mode, Mode::Chat);

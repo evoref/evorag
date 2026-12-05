@@ -51,12 +51,15 @@ in_progress = "事実を忘れています。終わるまで少し待ってか�
 [response]
 interrupted = "中断しました。受け取ったところまでを保存しました。"
 interrupted_by_shutdown = "終了のため中断しました。受け取ったところまでを保存しました。"
+thinking_exhausted = "思考で生成の上限を使い切り、本文が出ませんでした。config.toml の llm.chat.generation.max_tokens か context.reserve_for_output を増やすか、思考の量を下げる指定を llm.chat.request_extra に書いてください。発話は残っているので、送り直せます。"
+thinking_unclosed = "本文に混ざった思考 (<think>) が閉じないまま応答が終わり、本文が出ませんでした。llama-server を --reasoning-format deepseek (既定の auto でもかまいません) で起動し直すと、思考を本文と分けて受け取れます。上限で切れたときは、config.toml の llm.chat.generation.max_tokens か context.reserve_for_output を増やしてください。発話は残っているので、送り直せます。"
 
 [ui]
 key_held = "処分を送ったのと同じキーが続いたので、受けていません。ほかのキー (↓ など) を一度押してから、押し直してください。"
 you = "あなた"
 assistant = "evorag"
 thinking = "(考えています…)"
+thinking_for = "(考えています… {secs} 秒)"
 quit_hint = "もう一度 Ctrl+C で終了します。"
 quit_segments = "会話の区切りが {count} 個、まだ整理されていません。evorag sleep で済ませられます。"
 default_session_title = "新しい会話"
@@ -85,6 +88,7 @@ recall_failed = "想起: 候補だけ → evorag setup"
 recall_rebuilding = "想起: 作り直し中 {percent}%"
 generating = "生成中 (Esc で中断)"
 thinking = "考えています (Esc で中断)"
+thinking_for = "考えています ({secs} 秒、Esc で中断)"
 forget_mismatched = "確かめられない本文 {count} 件"
 forget_journal = "ジャーナルの書き直し待ち"
 memory_fallback = "memory: chat で代行"

@@ -169,9 +169,12 @@ pub fn conversation_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     }
     if let Some(s) = &app.streaming {
         lines.push(header(app, Role::Assistant, None, None));
-        if s.thinking && s.text.is_empty() {
+        if let Some(t) = app
+            .thinking_text(false, std::time::Instant::now())
+            .filter(|_| s.text.is_empty())
+        {
             lines.push(Line::styled(
-                format!("  {}", app.catalog.key(MessageKey::UiThinking)),
+                format!("  {t}"),
                 Style::new().add_modifier(Modifier::DIM),
             ));
         }
@@ -415,8 +418,8 @@ pub fn draw(app: &App, f: &mut Frame) {
         input,
     );
 
-    let state = if app.streaming.as_ref().is_some_and(|s| s.thinking) {
-        app.catalog.key(MessageKey::UiStatusThinking)
+    let state = if let Some(t) = app.thinking_text(true, std::time::Instant::now()) {
+        t
     } else if app.generating() {
         app.catalog.key(MessageKey::UiStatusGenerating)
     } else {

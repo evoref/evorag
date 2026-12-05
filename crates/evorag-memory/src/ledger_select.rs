@@ -168,6 +168,9 @@ pub struct SelectEnv<'a, F> {
     /// 今の思考の予算 (`memory.reasoning_budget`。v0.6)。[`needs_call`] が、思考で上限を使い切った `failed` の台帳の
     /// 予算と比べる (今の方が大きければ呼び直す)。`None` なら比べない。
     pub reasoning_budget: Option<u32>,
+    /// 今呼ぶ先のスロットの文脈の長さ (`/props` の `n_ctx`。v0.6)。[`needs_call`] が、理由 `request_rejected` の
+    /// `failed` の台帳の `n_ctx` と比べる (今の方が大きければ呼び直す)。`None` なら比べない。
+    pub n_ctx: Option<u32>,
     /// 直前の選択 (06 §3.1 の履歴の前の model_key と、そのとき使っていた変種)。無ければ `None`。
     pub previous: Option<Selection<'a>>,
     /// 今の規則の版。
@@ -323,6 +326,9 @@ pub enum CallReason {
     FailedExtraChanged,
     /// 今の選択の、思考で上限を使い切った `failed` の台帳の思考の予算より、今の予算が大きい (v0.6)。
     FailedBudgetGrew,
+    /// 今の選択の、要求が受け付けられなかった (理由 `request_rejected`) `failed` の台帳を送ったときのスロットの文脈の
+    /// 長さより、今の長さが大きい (v0.6。サーバの `-c`・`-np` を直した)。
+    FailedContextGrew,
 }
 
 /// 区切りを呼ばない理由 ([`CallDecision::Keep`])。
@@ -371,8 +377,8 @@ fn tail_reason(segment: &SegmentBody, l: &LedgerBody) -> Option<CallReason> {
 }
 
 impl<F> SelectEnv<'_, F> {
-    /// `failed` の台帳を呼び直す理由 (呼ぶ先が変わった・要求の付け足しが変わった・思考の予算が増えた。04 §5.2.1 の
-    /// `needs_call`)。当たらなければ `None`。
+    /// `failed` の台帳を呼び直す理由 (呼ぶ先が変わった・要求の付け足しが変わった・思考の予算が
+    /// 増えた・スロットの文脈の長さが増えた。04 §5.2.1 の `needs_call`)。当たらなければ `None`。
     fn failed_retry(&self, l: &LedgerBody) -> Option<CallReason> {
         if self.target_changed(l) {
             return Some(CallReason::FailedRetry);
@@ -388,6 +394,13 @@ impl<F> SelectEnv<'_, F> {
             && l.reasoning.map_or(0, |r| r.budget) < now
         {
             return Some(CallReason::FailedBudgetGrew);
+        }
+        // `n_ctx` の無い台帳 (v0.5 までの台帳) は比べない。
+        if let (Some(now), Some(then)) = (self.n_ctx, l.n_ctx)
+            && l.request_rejected()
+            && then < now
+        {
+            return Some(CallReason::FailedContextGrew);
         }
         None
     }
@@ -411,8 +424,8 @@ impl<F> SelectEnv<'_, F> {
 /// 「呼ぶ先が変わった」は、台帳の `model_key`・`build_info` と、今呼ぶ先 (縮退の間は chat のモデル) の
 /// model_key と [`SelectEnv::build_info`] の組を比べて決める (`build_info` の無い台帳は model_key だけで比べる)。
 /// `failed` の台帳は、v0.6 から、台帳の `extra_hash` が今の要求の付け足しのハッシュと違うときと、思考で上限を使い
-/// 切った台帳の思考の予算より今の予算が大きいときも、呼ぶ先が変わったものとして扱う (`extra_hash` の無い台帳は
-/// 比べない)。
+/// 切った台帳の思考の予算より今の予算が大きいときと、要求が受け付けられなかった台帳の `n_ctx` より今のスロットの
+/// 文脈の長さが大きいときも、呼ぶ先が変わったものとして扱う (`extra_hash`・`n_ctx` の無い台帳は比べない)。
 ///
 /// 次の順に決める。
 /// 1. 使う台帳 ([`select_ledger`]) が無い: 今の選択の、有効な `failed` の台帳 (最も新しいもの) があれば、その後に

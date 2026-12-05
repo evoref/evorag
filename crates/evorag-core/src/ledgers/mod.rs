@@ -416,6 +416,9 @@ pub(crate) struct Target {
     extra_hash: String,
     /// 思考だけのモデルの思考の予算 (ほかは `None`)。
     reasoning_budget: Option<u32>,
+    /// 呼ぶ先のスロットの文脈の長さ (区切りを読む前に確かめた `/props` の `n_ctx`。確かめられなければ `None`、v0.6)。
+    /// `request_rejected` の台帳を呼び直すかの判定に使う (04 §5.2.1 の `needs_call`)。
+    n_ctx: Option<u32>,
 }
 
 impl Target {
@@ -431,6 +434,7 @@ impl Target {
                     .unwrap_or(crate::probe::DEFAULT_REASONING_BUDGET),
             ),
             reasoning_budget: c.reasoning_budget,
+            n_ctx: None,
         }
     }
 
@@ -522,7 +526,12 @@ async fn run_inner(inner: &Arc<Inner>, generation: u64, busy: &mut bool) -> Opti
         }
         _ => None,
     };
-    let target = call.as_ref().map(Target::of);
+    let mut target = call.as_ref().map(Target::of);
+    // 呼ぶ先のスロットの文脈の長さを、区切りを読む前に確かめる (`request_rejected` の台帳を呼び直すかの判定、04
+    // §5.2.1 の `needs_call` の (v0.6))。確かめられなければ比べない (呼ぶ前の確かめが、呼ぶ先の変わりを扱う)。
+    if let (Some(c), Some(t)) = (call.as_ref(), target.as_mut()) {
+        t.n_ctx = stop.run(c.verify()).await?.ok().map(|info| info.n_ctx);
+    }
     let unsent = state(inner).unsent.clone();
     let store = inner.store.clone();
     let lang = inner.language;
@@ -606,7 +615,7 @@ async fn run_inner(inner: &Arc<Inner>, generation: u64, busy: &mut bool) -> Opti
             );
             return Some(false);
         }
-        match calling.segment(work, &info.build_info, &mut stop).await {
+        match calling.segment(work, &info, &mut stop).await {
             Done::Written => {
                 progressed = true;
                 // 台帳が増えた・替わったので導き直し、使う台帳が替わりうるので区切りの鍵を突き合わせ直す (04 §4 の
