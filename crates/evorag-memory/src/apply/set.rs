@@ -689,8 +689,10 @@ pub enum Timed<'s> {
 pub struct DirectiveCounts {
     /// 知らない `op` の指示 (当てずに残す、04 §7.5)。
     pub unknown: usize,
-    /// 相手を見つけられない解く指示 (`private_off`・`unblock`。相手が無い・種類が違う・相手より ID が小さい)。
+    /// 相手を見つけられない解く指示 (`private_off`・`unblock`。相手が無い・種類が違う)。
     pub unmatched_cancels: usize,
+    /// 解く相手より ID の小さい解く指示 (時計が戻ったときに書いたもの。04 §7.5 の「解く指示の ID」)。
+    pub early_cancels: usize,
     /// entity か属性を欠いて当てない `end`・採る・戻す (04 §7.5 の「当て方の補い」)。
     pub incomplete: usize,
     /// `vks` に読めない要素 (64 桁の小文字の 16 進でないもの) を持つ指示 (読めた要素だけで当てる)。
@@ -745,11 +747,15 @@ impl DirectiveSet {
             // 解く指示は、相手より後に足したものだけ (時計が戻ったとき、忘れる自身の根拠まで解けないため)。
             let Some(target) = b
                 .target
-                .filter(|t| *t < id && all.get(t).is_some_and(|t| t.op() == wanted))
+                .filter(|t| all.get(t).is_some_and(|t| t.op() == wanted))
             else {
                 counts.unmatched_cancels += 1;
                 continue;
             };
+            if target >= id {
+                counts.early_cancels += 1;
+                continue;
+            }
             if wanted == DirectiveOp::Forget {
                 unblocks
                     .entry(target)

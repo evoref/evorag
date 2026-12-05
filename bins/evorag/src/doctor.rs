@@ -108,7 +108,9 @@ pub fn run(
     };
     match &report.db {
         // v0.4 の根は、この版では修復も作り直しもしない (v0.4 で一度開いて閉じてから取り込む、03 §8)。
-        DbState::Missing | DbState::NeedsRepair(_) | DbState::Unreadable(_) if v04.is_some() => {
+        DbState::Missing | DbState::NeedsRepair(_) | DbState::Unreadable(_) | DbState::Crashed
+            if v04.is_some() =>
+        {
             let unknown = c.key(MessageKey::CliFormatUnknown);
             let format = v04
                 .as_ref()
@@ -129,6 +131,8 @@ pub fn run(
         DbState::Missing => say(c, MessageKey::DoctorDbMissing, &[]),
         DbState::NeedsRepair(d) => say(c, MessageKey::DoctorDbRepair, &[("detail", d)]),
         DbState::Unreadable(d) => say(c, MessageKey::DoctorDbBad, &[("detail", d)]),
+        // 読む途中で redb が panic した (03 §8 の「読む途中の redb の panic」): DB に触れずに示して 1 で終わる。
+        DbState::Crashed => say(c, MessageKey::CliDbCrashed, &[]),
         DbState::Opened => {
             let get = |k: &str| report.meta.get(k).cloned().unwrap_or_default();
             say(
@@ -263,8 +267,13 @@ pub fn run(
             say(c, MessageKey::DoctorIndexRebuild, &[("detail", &d)]);
         }
     }
-    show_probes(c, &report, cfg.reasoning_budget());
-    show_memory(c, cfg, rt, &report, llm_state.as_ref().ok());
+    let memory = memory_server(cfg, rt);
+    let servers = Servers {
+        chat: llm_state.as_ref().ok(),
+        memory: memory.as_ref().and_then(|(_, m)| m.as_ref().ok()),
+    };
+    show_probes(c, &report, cfg.reasoning_budget(), &servers);
+    show_memory(c, cfg, &report, llm_state.as_ref().ok(), memory.as_ref());
     if v05_opened {
         show_v05(c, cfg, data_root, &report);
     }
@@ -289,7 +298,11 @@ pub fn run(
             ],
         );
     }
-    ExitCode::SUCCESS
+    if report.db == DbState::Crashed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// `evorag doctor --deep` (03 §10.1)。読むだけの点検 ([`run`]) の後に呼ぶ。データ根のロックを取ったまま DB を
@@ -306,7 +319,13 @@ pub fn run_deep(c: &Catalog, cfg: &crate::config::Config, data_root: &Path) -> E
         say(c, MessageKey::DoctorDeepNeedsImport, &[]);
         return ExitCode::from(1);
     }
-    let copy = match RootCopy::open(data_root) {
+    // 写しを開く・調べる途中で redb が panic しても落ちない (03 §8 の「読む途中の redb の panic」。`doctor --deep` も
+    // 読むだけの経路と同じく、DB に触れずに示して 1 で終わる)。
+    let Some(opened) = evorag_store::root_probe::without_panic(|| RootCopy::open(data_root)) else {
+        say(c, MessageKey::CliDbCrashed, &[]);
+        return ExitCode::from(1);
+    };
+    let copy = match opened {
         Ok(copy) => copy,
         Err(CopyError::NoDatabase) if unfinished_import_in_journal(data_root) => {
             println!("{}", crate::import::unfinished_import_text(c, data_root));
@@ -333,6 +352,11 @@ pub fn run_deep(c: &Catalog, cfg: &crate::config::Config, data_root: &Path) -> E
             say(c, MessageKey::DoctorDeepNeedsImport, &[]);
             return ExitCode::from(1);
         }
+        // 写しを開けない (壊れた DB。写しの側で broken/ へ移した): データ根の DB には触れずに示して 1 で終わる (03 §8)。
+        Err(CopyError::Open(OpenError::Broken { .. })) => {
+            say(c, MessageKey::CliDbCrashed, &[]);
+            return ExitCode::from(1);
+        }
         Err(CopyError::Open(OpenError::UnfinishedImport)) => {
             println!("{}", crate::import::unfinished_import_text(c, data_root));
             return ExitCode::from(1);
@@ -349,10 +373,17 @@ pub fn run_deep(c: &Catalog, cfg: &crate::config::Config, data_root: &Path) -> E
     let lang = copy
         .prompt_language()
         .unwrap_or_else(|| cfg.prompt_language());
-    let broken = integrity_lines(c, &copy);
-    let mismatched = derive_lines(c, &copy, lang, cfg.memory_role().is_some());
-    let left = forget_lines(c, &copy, cfg.storage.backup_dir.as_deref(), lang);
-    if broken || mismatched || left {
+    let found = evorag_store::root_probe::without_panic(|| {
+        let broken = integrity_lines(c, &copy);
+        let mismatched = derive_lines(c, &copy, lang, cfg.memory_role().is_some());
+        let left = forget_lines(c, &copy, cfg.storage.backup_dir.as_deref(), lang);
+        broken || mismatched || left
+    });
+    let Some(found) = found else {
+        say(c, MessageKey::CliDbCrashed, &[]);
+        return ExitCode::from(1);
+    };
+    if found {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
@@ -654,6 +685,9 @@ fn forget_lines(
             ],
         );
     }
+    if let Some(line) = backup_facts_line(c, &b.facts) {
+        println!("{line}");
+    }
     if scan.old_root > 0 {
         say(
             c,
@@ -679,21 +713,100 @@ fn forget_lines(
     true
 }
 
+/// 今繋がっている chat と memory のサーバ (繋がらない・設定が無ければ `None`)。
+struct Servers<'a> {
+    chat: Option<&'a evorag_llm::ServerInfo>,
+    memory: Option<&'a evorag_llm::ServerInfo>,
+}
+
+impl Servers<'_> {
+    fn of(&self, role: &str) -> Option<&evorag_llm::ServerInfo> {
+        match role {
+            evorag_memory::ROLE_CHAT => self.chat,
+            evorag_memory::ROLE_MEMORY => self.memory,
+            _ => None,
+        }
+    }
+}
+
+/// 共有の置き場所に残った v0.4 の退避の事実の行 (v0.6、07 §5 の #363)。終了コード 1 の判定 (退避の残り) と同じ数
+/// (忘れた値に当たる事実と、確かめられない事実) を示し、`backups purge` を添える。どちらも無ければ出さない。
+fn backup_facts_line(c: &Catalog, facts: &evorag_core::deep::Leftovers) -> Option<String> {
+    facts.any().then(|| {
+        c.with(
+            MessageKey::DoctorDeepForgetBackupFacts,
+            &[
+                ("left", &facts.left.to_string()),
+                ("unknown", &facts.unknown.to_string()),
+            ],
+        )
+    })
+}
+
 /// モデルの点検の結果 (06 §3.3)。役割ごとに、いちばん新しいもの。chat と memory は思考の行も出す (v0.6、06 §6.1)。
-/// `budget` は設定の思考の予算 (`memory.reasoning_budget`)。
-fn show_probes(c: &Catalog, report: &evorag_store::inspect::Inspection, budget: u32) {
+/// `budget` は設定の思考の予算 (`memory.reasoning_budget`)。B2 を出しうる役割 (chat と memory) は、スロットの文脈の
+/// 長さが区切りの呼び出しに足りなければ、点検の失敗の英語の詳細の代わりに、専用の行を出す (v0.6、06 §2.1)。
+fn show_probes(
+    c: &Catalog,
+    report: &evorag_store::inspect::Inspection,
+    budget: u32,
+    servers: &Servers<'_>,
+) {
     let newest = newest_probes(report);
     if newest.is_empty() {
         say(c, MessageKey::DoctorProbeNone, &[]);
     }
     for (role, p) in &newest {
-        for line in probe_lines(c, role, p)
+        let server = servers.of(role);
+        let context = server.and_then(|s| b2_context_line(c, role, p, budget, s));
+        // 今のサーバの様子が分かれば、文脈の長さの失敗の英語の詳細は出さない (点検の結果にだけ残す)。
+        let shown = if server.is_some() && evorag_core::probe::b2_context_short(p) {
+            let mut q = p.clone();
+            q.error = None;
+            std::borrow::Cow::Owned(q)
+        } else {
+            std::borrow::Cow::Borrowed(p)
+        };
+        for line in probe_lines(c, role, &shown)
             .into_iter()
+            .chain(context)
             .chain(thinking_lines(c, role, p, budget))
         {
             println!("{line}");
         }
     }
+}
+
+/// B2 の文脈の長さの行 (v0.6、06 §2.1 の「`doctor` の専用の行」、07 §5): 役割 `role` (chat か memory) のサーバ
+/// `server` のスロットの文脈の長さが、区切りの呼び出しに要る長さ (思考だけのモデルは思考の予算 `budget` を含む) に
+/// 足りないときだけ、要る長さと今の長さと直し方を示す。`-c` は起動の引数を読めないので `n_ctx` × スロットの数で示す。
+fn b2_context_line(
+    c: &Catalog,
+    role: &str,
+    p: &ModelProbeBody,
+    budget: u32,
+    server: &evorag_llm::ServerInfo,
+) -> Option<String> {
+    if role != evorag_memory::ROLE_CHAT && role != evorag_memory::ROLE_MEMORY {
+        return None;
+    }
+    let needed = evorag_core::probe::b2_context_needed(p, budget) as u64;
+    let n_ctx = u64::from(server.n_ctx);
+    if n_ctx >= needed {
+        return None;
+    }
+    let slots = u64::from(server.total_slots.max(1));
+    Some(c.with(
+        MessageKey::DoctorB2Context,
+        &[
+            ("role", role),
+            ("needed", &needed.to_string()),
+            ("n_ctx", &n_ctx.to_string()),
+            ("c", &(n_ctx * slots).to_string()),
+            ("np", &slots.to_string()),
+            ("c_needed", &(needed * slots).to_string()),
+        ],
+    ))
 }
 
 /// 役割ごとに、いちばん新しい点検の結果。
@@ -750,41 +863,18 @@ fn probe_unusable(p: &ModelProbeBody, extra: &evorag_llm::RequestExtra, budget: 
             && p.b2_ok != Some(false))
 }
 
-/// memory の役割と縮退 (06 §2.1)。設定した memory のサーバに繋いで、記録と点検の結果と比べる。chat の点検の結果は、
-/// 今繋がっている chat のモデル (`chat`) のものだけを見る。
-fn show_memory(
-    c: &Catalog,
+/// 設定した memory の役割と、そのサーバの様子 (繋いだ結果)。
+type MemoryServer = (
+    crate::config::RoleConfig,
+    Result<evorag_llm::ServerInfo, evorag_llm::LlmError>,
+);
+
+/// 設定した memory のサーバに繋いで、様子を求める (設定が無ければ `None`)。10 秒で諦める。
+fn memory_server(
     cfg: &crate::config::Config,
     rt: &tokio::runtime::Runtime,
-    report: &evorag_store::inspect::Inspection,
-    chat: Option<&evorag_llm::ServerInfo>,
-) {
-    let chat_extra = cfg.chat_aux_request_extra();
-    let chat_unusable = chat
-        .and_then(|s| {
-            probe_for(
-                report,
-                evorag_memory::ROLE_CHAT,
-                &s.model_key,
-                &s.build_info,
-            )
-        })
-        .is_some_and(|p| probe_unusable(&p, &chat_extra, cfg.reasoning_budget()));
-    let Some(r) = cfg.memory_role() else {
-        say(c, MessageKey::DoctorMemoryDefault, &[]);
-        if chat_unusable {
-            say(c, MessageKey::DoctorMemoryStopped, &[]);
-        }
-        return;
-    };
-    let recorded = report
-        .collected
-        .get(evorag_memory::KIND_MODEL_BINDING)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.body_as::<ModelBindingBody>().ok())
-        .find(|b| b.role == evorag_memory::ROLE_MEMORY)
-        .map(|b| b.current);
+) -> Option<MemoryServer> {
+    let r = cfg.memory_role()?;
     let connected = Endpoint::new(&r.url, r.api_key.clone(), cfg.llm.allow_remote)
         .and_then(|e| HttpClient::new(e, RetryPolicy { delays: Vec::new() }))
         .map(|client| client.with_model(r.model.clone()));
@@ -799,6 +889,44 @@ fn show_memory(
         }),
         Err(e) => Err(e),
     };
+    Some((r, info))
+}
+
+/// memory の役割と縮退 (06 §2.1)。設定した memory のサーバに繋いで、記録と点検の結果と比べる。chat の点検の結果は、
+/// 今繋がっている chat のモデル (`chat`) のものだけを見る。
+fn show_memory(
+    c: &Catalog,
+    cfg: &crate::config::Config,
+    report: &evorag_store::inspect::Inspection,
+    chat: Option<&evorag_llm::ServerInfo>,
+    memory: Option<&MemoryServer>,
+) {
+    let chat_extra = cfg.chat_aux_request_extra();
+    let chat_unusable = chat
+        .and_then(|s| {
+            probe_for(
+                report,
+                evorag_memory::ROLE_CHAT,
+                &s.model_key,
+                &s.build_info,
+            )
+        })
+        .is_some_and(|p| probe_unusable(&p, &chat_extra, cfg.reasoning_budget()));
+    let Some((r, info)) = memory else {
+        say(c, MessageKey::DoctorMemoryDefault, &[]);
+        if chat_unusable {
+            say(c, MessageKey::DoctorMemoryStopped, &[]);
+        }
+        return;
+    };
+    let recorded = report
+        .collected
+        .get(evorag_memory::KIND_MODEL_BINDING)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.body_as::<ModelBindingBody>().ok())
+        .find(|b| b.role == evorag_memory::ROLE_MEMORY)
+        .map(|b| b.current);
     let fallback = match info {
         Err(e) => {
             say(
@@ -809,7 +937,7 @@ fn show_memory(
             true
         }
         Ok(info) => {
-            let now = evorag_core::origin(&info);
+            let now = evorag_core::origin(info);
             match &recorded {
                 None => {
                     say(
@@ -1074,6 +1202,14 @@ fn show_v05(
             }
         }
     }
+    // 当てずに数えた指示 (v0.6、03 §10・04 §7.5)。
+    if let Ok(Some(counts)) =
+        evorag_store::inspect::with_read(data_root, |r| root_report::directive_counts(r, lang))
+    {
+        for line in directive_count_lines(c, counts.as_ref()) {
+            println!("{line}");
+        }
+    }
     // 欠けた組のジャーナルの行 (03 §6 の「そろわない組」。忘れる・削除のやり直しを勧める)。
     let partial = report
         .meta
@@ -1086,6 +1222,44 @@ fn show_v05(
             &[("count", &n(partial))],
         );
     }
+}
+
+/// 当てずに数えた指示の数 (v0.6、03 §10 の `doctor` の行、04 §7.5) を、理由ごとに利用者に見せる行にする。数だけを
+/// 示し、値は示さない。知らない `op` の指示があれば、後の版が書いた指示を当てていないことを添える。`counts` が
+/// `None` なら、読めない指示があって数えられないことを示す。
+fn directive_count_lines(
+    c: &Catalog,
+    counts: Option<&evorag_memory::apply::DirectiveCounts>,
+) -> Vec<String> {
+    let Some(d) = counts else {
+        return vec![c.key(MessageKey::DoctorDirectivesSkippedUnreadable)];
+    };
+    let items: Vec<String> = [
+        (MessageKey::DirectiveSkipUnknownOp, d.unknown),
+        (
+            MessageKey::DirectiveSkipUnmatchedCancel,
+            d.unmatched_cancels,
+        ),
+        (MessageKey::DirectiveSkipEarlyCancel, d.early_cancels),
+        (MessageKey::DirectiveSkipIncomplete, d.incomplete),
+        (MessageKey::DirectiveSkipUnreadableKeys, d.unreadable_keys),
+        (MessageKey::DirectiveSkipOtherNorm, d.other_norm),
+    ]
+    .into_iter()
+    .filter(|(_, n)| *n > 0)
+    .map(|(key, n)| format!("{} {n}", c.key(key)))
+    .collect();
+    if items.is_empty() {
+        return vec![c.key(MessageKey::DoctorDirectivesSkippedNone)];
+    }
+    let mut out = vec![c.with(
+        MessageKey::DoctorDirectivesSkipped,
+        &[("items", &items.join(&c.key(MessageKey::UiSepComma)))],
+    )];
+    if d.unknown > 0 {
+        out.push(c.key(MessageKey::DoctorDirectivesSkippedNewer));
+    }
+    out
 }
 
 /// 最後の導出で数えた理由の件数 (04 §5.3 の「数えた理由」、OQ-56 の 3) を、利用者に見せる行にする。理由の名前
@@ -1314,6 +1488,11 @@ pub fn list_backups(c: &Catalog, data_root: &Path, backup_dir: Option<&Path>) ->
                 ("seq", &seq),
             ],
         );
+    }
+    // 今の根の DB を読む途中で redb が panic した: DB に触れずに示して 1 で終わる (03 §8 の「読む途中の redb の panic」)。
+    if evorag_store::inspect::meta_crashes(&data_root.join(evorag_store::DB_FILE)) {
+        say(c, MessageKey::CliDbCrashed, &[]);
+        return ExitCode::from(1);
     }
     ExitCode::SUCCESS
 }
@@ -1568,5 +1747,195 @@ mod tests {
             "{lines}"
         );
         assert!(lines.contains("not matching the type: 2"), "{lines}");
+    }
+
+    fn server(n_ctx: u32, total_slots: u32) -> evorag_llm::ServerInfo {
+        evorag_llm::ServerInfo {
+            build_info: "b1".into(),
+            model_path: "m.gguf".into(),
+            model_name: "m".into(),
+            total_slots,
+            n_ctx,
+            meta: evorag_llm::ModelMeta::default(),
+            model_key: "k".into(),
+        }
+    }
+
+    /// B2 の文脈の長さの行 (v0.6、06 §2.1 の「`doctor` の専用の行」): スロットの文脈の長さが足りない chat と memory の
+    /// 役割だけに、要る長さ (思考だけのモデルは思考の予算を含む)・今の長さ・`-c` と `-np`・直し方を、利用者の言語で示す。
+    /// 足りているときと、ほかの役割には出さない。
+    ///
+    /// verifies: 06 §2.1 (`doctor` の専用の行), 07 §5 (`doctor` の v0.6 で足す行の「B2 の文脈の長さ」)
+    #[test]
+    fn the_b2_context_line_shows_the_needed_length_and_how_to_fix_it() {
+        let plain = ModelProbeBody {
+            role: evorag_memory::ROLE_CHAT.into(),
+            structured_ok: Some(true),
+            thinking: Some("none".into()),
+            thinking_off: Some(true),
+            ..ModelProbeBody::default()
+        };
+        let only = ModelProbeBody {
+            thinking: Some("always".into()),
+            thinking_off: Some(false),
+            ..plain.clone()
+        };
+        for lang in ["ja", "en"] {
+            let c = Catalog::load(lang);
+            let line = b2_context_line(
+                &c,
+                evorag_memory::ROLE_CHAT,
+                &plain,
+                2_048,
+                &server(4_096, 2),
+            )
+            .expect("too small");
+            for part in ["5632", "4096", "-c 8192", "-np 2", "11264"] {
+                assert!(line.contains(part), "{part}: {line}");
+            }
+            // 思考だけのモデルは思考の予算の分も要る (5,632 + 2,048)。
+            let line = b2_context_line(
+                &c,
+                evorag_memory::ROLE_MEMORY,
+                &only,
+                2_048,
+                &server(6_000, 1),
+            )
+            .expect("too small");
+            for part in ["7680", "6000", "-c 6000", "-np 1"] {
+                assert!(line.contains(part), "{part}: {line}");
+            }
+            assert!(
+                b2_context_line(
+                    &c,
+                    evorag_memory::ROLE_CHAT,
+                    &plain,
+                    2_048,
+                    &server(5_632, 2)
+                )
+                .is_none()
+            );
+            assert!(
+                b2_context_line(
+                    &c,
+                    evorag_memory::ROLE_MEMORY,
+                    &only,
+                    2_048,
+                    &server(7_680, 1)
+                )
+                .is_none()
+            );
+            assert!(
+                b2_context_line(
+                    &c,
+                    evorag_memory::ROLE_EMBED,
+                    &plain,
+                    2_048,
+                    &server(512, 1)
+                )
+                .is_none()
+            );
+        }
+        // 点検の失敗の英語の詳細は、専用の行に置き換える形のもの (b2_context_short) と分かる。
+        let short = ModelProbeBody {
+            error: Some(format!(
+                "{}4096) is smaller than 5632",
+                evorag_core::probe::B2_CONTEXT_SHORT
+            )),
+            ..plain.clone()
+        };
+        assert!(evorag_core::probe::b2_context_short(&short));
+        assert!(!evorag_core::probe::b2_context_short(&plain));
+    }
+
+    /// 共有の置き場所に残った v0.4 の退避の事実の数 (v0.6、07 §5 の #363): 終了コード 1 の判定と同じ数 (残りと確かめ
+    /// られないもの) を示し、`backups purge` を添える。無ければ出さない。
+    ///
+    /// verifies: 07 §5 (`doctor` の v0.6 で足す行の「v0.4 の退避の件数」) (#363)
+    #[test]
+    fn the_v04_backup_facts_line_shows_the_counts_that_make_the_exit_code_1() {
+        use evorag_core::deep::Leftovers;
+        for lang in ["ja", "en"] {
+            let c = Catalog::load(lang);
+            assert_eq!(backup_facts_line(&c, &Leftovers::default()), None);
+            let line = backup_facts_line(
+                &c,
+                &Leftovers {
+                    left: 3,
+                    unknown: 1,
+                },
+            )
+            .expect("a line");
+            assert!(line.contains('3') && line.contains('1'), "{line}");
+            assert!(
+                line.contains("v0.4") && line.contains("evorag backups purge"),
+                "{line}"
+            );
+            assert!(
+                backup_facts_line(
+                    &c,
+                    &Leftovers {
+                        left: 0,
+                        unknown: 2
+                    }
+                )
+                .is_some()
+            );
+        }
+    }
+
+    /// 当てずに数えた指示 (v0.6、03 §10・04 §7.5): 理由ごとの数だけを示し、知らない `op` があれば後の版の指示を当てて
+    /// いないことを添える。無ければ「ありません」、読めない指示があれば数えられないと示す。
+    ///
+    /// verifies: 03 §10 (`doctor` の v0.6 の行: 当てずに数えた指示), 04 §7.5 (知らない `op` の読み方)
+    #[test]
+    fn directive_count_lines_show_counts_by_reason() {
+        use evorag_memory::apply::DirectiveCounts;
+        let c = Catalog::load("ja");
+        assert_eq!(
+            directive_count_lines(&c, Some(&DirectiveCounts::default())),
+            [c.key(MessageKey::DoctorDirectivesSkippedNone)]
+        );
+        assert_eq!(
+            directive_count_lines(&c, None),
+            [c.key(MessageKey::DoctorDirectivesSkippedUnreadable)]
+        );
+        let counts = DirectiveCounts {
+            unknown: 2,
+            unmatched_cancels: 1,
+            early_cancels: 3,
+            incomplete: 4,
+            unreadable_keys: 5,
+            other_norm: 6,
+        };
+        let lines = directive_count_lines(&c, Some(&counts));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for (key, n) in [
+            (MessageKey::DirectiveSkipUnknownOp, 2),
+            (MessageKey::DirectiveSkipUnmatchedCancel, 1),
+            (MessageKey::DirectiveSkipEarlyCancel, 3),
+            (MessageKey::DirectiveSkipIncomplete, 4),
+            (MessageKey::DirectiveSkipUnreadableKeys, 5),
+            (MessageKey::DirectiveSkipOtherNorm, 6),
+        ] {
+            let item = format!("{} {n}", c.key(key));
+            assert!(lines[0].contains(&item), "{item}: {}", lines[0]);
+        }
+        assert_eq!(lines[1], c.key(MessageKey::DoctorDirectivesSkippedNewer));
+        // 知らない `op` が無ければ、添え書きは出さず、0 の理由は並べない。
+        let c = Catalog::load("en");
+        let lines = directive_count_lines(
+            &c,
+            Some(&DirectiveCounts {
+                incomplete: 1,
+                ..DirectiveCounts::default()
+            }),
+        );
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].ends_with(&format!("{} 1", c.key(MessageKey::DirectiveSkipIncomplete))),
+            "{}",
+            lines[0]
+        );
     }
 }

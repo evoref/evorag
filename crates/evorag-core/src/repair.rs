@@ -129,12 +129,25 @@ pub fn run(o: RepairOptions) -> Result<RepairReport, RepairError> {
         return Err(RepairError::ReadOnly(r.clone()));
     }
     let extra: Vec<&std::path::Path> = o.config_file.as_deref().into_iter().collect();
-    let backup = store
-        .pre_op_backup("repair", &extra)
-        .map_err(|e| RepairError::Backup(e.to_string()))?;
-    let repaired = store
-        .repair(evorag_memory::is_forget_record)
-        .map_err(|e| RepairError::Repair(e.to_string()))?;
+    // 退避と記録の読み直しの途中で redb が panic したら (壊れたページ)、開けない DB と同じに broken/ へ移して断る
+    // (03 §8 の「読む途中の redb の panic」。CLI は起動のときと同じ文言で restore を案内する)。
+    let done = evorag_store::root_probe::without_panic(|| {
+        let backup = store
+            .pre_op_backup("repair", &extra)
+            .map_err(|e| RepairError::Backup(e.to_string()))?;
+        let repaired = store
+            .repair(evorag_memory::is_forget_record)
+            .map_err(|e| RepairError::Repair(e.to_string()))?;
+        Ok::<_, RepairError>((backup, repaired))
+    });
+    let Some(done) = done else {
+        drop(store);
+        let reason = evorag_store::inspect::CRASHED.to_owned();
+        let moved_to = evorag_store::restore::move_broken(&o.data_root, o.clock.now().as_millis())
+            .map_err(OpenError::from)?;
+        return Err(RepairError::Open(OpenError::Broken { moved_to, reason }));
+    };
+    let (backup, repaired) = done?;
     // ここから先の失敗は、ストアの層でしたことと退避の場所を添えて返す。
     let after = |e: RepairError| RepairError::AfterStore {
         store: Box::new(repaired.clone()),

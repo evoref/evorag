@@ -7,6 +7,7 @@
 //! - 台帳の数・使う台帳の選び方の段ごとの区切りの数・残っている区切りの数 ([`LedgerCensus`]。04 §5.2.1)。
 //! - どの単位にも当たらなかった取り込みの private の数 ([`ImportedPrivates`]。04 §7.5)。
 //! - 欠けた組のジャーナルの行の数 (`meta` の `journal.partial_groups`、[`partial_group_records`]。03 §6)。
+//! - 当てずに数えた指示の数 ([`directive_counts`]。v0.6、04 §7.5)。
 //! - 導出の指紋が合うか ([`DeriveRecord`])。導き直さずに、今の台帳と指示の成分から指紋を求めて記録と比べる
 //!   (`doctor --deep` と同じ比べ方と選択)。最後の導出で数えた理由の件数 ([`DeriveCounts`]。04 §5.3) も、記録から読む。
 //!
@@ -125,6 +126,17 @@ pub fn report(
     now_ms: i64,
 ) -> RootReport {
     crate::ledgers::report::report(r, lang, memory_configured, now_ms)
+}
+
+/// 当てずに数えた指示の数 (v0.6、03 §10 の `doctor` の行、04 §7.5)。記録した指示から、効いている指示の集合を作る
+/// ときに数えたもの ([`evorag_memory::DirectiveSet::counts`]) を読むだけで、何も書かない。読めない指示があれば
+/// `None` (忘れるの範囲を確かめられないので、数を示さない)。
+#[must_use]
+pub fn directive_counts(
+    r: &ReadTxn<'_>,
+    lang: PromptLanguage,
+) -> Option<evorag_memory::apply::DirectiveCounts> {
+    crate::ledgers::directive_set(r, lang).map(|s| s.counts())
 }
 
 /// 取り込みの記録 (`meta` の `import.report`、03 §3.1.1) の要約。ID と値を持たない。

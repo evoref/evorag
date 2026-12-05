@@ -9,6 +9,7 @@ use crate::journal;
 use crate::lock::DataRootLock;
 use crate::meta;
 use crate::restore::{self, BROKEN_DIR, BackupInfo};
+use crate::root_probe::without_panic;
 use crate::store::{
     Census, DB_FILE, KindSpec, OpenError, census_of, classify, kind_map, read_meta_db_any,
     split_record_key,
@@ -23,6 +24,18 @@ pub enum DbState {
     /// 前回の終わり方のせいで、読むだけでは開けない (次の起動で修復される)。
     NeedsRepair(String),
     Unreadable(String),
+    /// 読む途中で redb が panic した (壊れたページ。v0.6、03 §8 の「読む途中の redb の panic」)。読むだけの経路は DB に
+    /// 触れず、次の起動で `broken/` へ移して戻すかを尋ねることを示す。
+    Crashed,
+}
+
+/// 読む途中で redb が panic したときの、[`OpenError::Unreadable`] の理由 (03 §8 の「読む途中の redb の panic」)。
+pub const CRASHED: &str = "the database is damaged (redb stopped while reading it)";
+
+/// [`with_view`]・[`with_read`] が、読む途中の redb の panic を受け止めたか。
+#[must_use]
+pub fn is_crashed(e: &OpenError) -> bool {
+    matches!(e, OpenError::Unreadable(r) if r == CRASHED)
 }
 
 /// 点検の結果。
@@ -70,7 +83,7 @@ pub fn inspect(
 /// 開けなければ `None`。使っているプロセスがあれば断る (03 §9)。
 ///
 /// # Errors
-/// データ根のロックを取れないとき。
+/// データ根のロックを取れないとき。読む途中で redb が panic したとき ([`is_crashed`])。
 pub fn with_view<T>(
     root: &Path,
     f: impl FnOnce(&crate::export::ExportView<'_>) -> T,
@@ -80,13 +93,13 @@ pub fn with_view<T>(
     if !file.is_file() {
         return Ok(None);
     }
-    let Ok(db) = ReadOnlyDatabase::open(&file) else {
-        return Ok(None);
-    };
-    let Ok(rtx) = redb::ReadableDatabase::begin_read(&db) else {
-        return Ok(None);
-    };
-    Ok(Some(f(&crate::export::ExportView::new(&rtx))))
+    // 壊れた DB で redb が panic しても落ちない (03 §8 の「読む途中の redb の panic」)。
+    without_panic(|| {
+        let db = ReadOnlyDatabase::open(&file).ok()?;
+        let rtx = redb::ReadableDatabase::begin_read(&db).ok()?;
+        Some(f(&crate::export::ExportView::new(&rtx)))
+    })
+    .ok_or_else(|| OpenError::Unreadable(CRASHED.into()))
 }
 
 /// [`with_view`] と同じく、データ根 `root` のロックを何も書かずに取り、DB を読むだけで開いて、読み取り
@@ -96,7 +109,7 @@ pub fn with_view<T>(
 /// では開けない (修復が要る) ときは `Ok(None)`。
 ///
 /// # Errors
-/// ロックを取れないとき (使っているプロセスがある)。
+/// ロックを取れないとき (使っているプロセスがある)。読む途中で redb が panic したとき ([`is_crashed`])。
 pub fn with_read<T>(
     root: &Path,
     f: impl FnOnce(&crate::ReadTxn<'_>) -> T,
@@ -106,13 +119,13 @@ pub fn with_read<T>(
     if !file.is_file() {
         return Ok(None);
     }
-    let Ok(db) = ReadOnlyDatabase::open(&file) else {
-        return Ok(None);
-    };
-    let Ok(rtx) = redb::ReadableDatabase::begin_read(&db) else {
-        return Ok(None);
-    };
-    Ok(Some(f(&crate::ReadTxn::detached(rtx))))
+    // 壊れた DB で redb が panic しても落ちない (03 §8 の「読む途中の redb の panic」)。
+    without_panic(|| {
+        let db = ReadOnlyDatabase::open(&file).ok()?;
+        let rtx = redb::ReadableDatabase::begin_read(&db).ok()?;
+        Some(f(&crate::ReadTxn::detached(rtx)))
+    })
+    .ok_or_else(|| OpenError::Unreadable(CRASHED.into()))
 }
 
 /// DB のファイル `db_file` を、読むだけで開き、読み取りのトランザクションを `f` に渡す (`doctor --deep` が、データ根の
@@ -126,12 +139,15 @@ pub fn with_db_view<T>(
     if !db_file.is_file() {
         return None;
     }
-    let db = ReadOnlyDatabase::open(db_file).ok()?;
-    let out = redb::ReadableDatabase::begin_read(&db)
-        .ok()
-        .map(|rtx| f(&crate::export::ExportView::new(&rtx)));
-    let _ = db.close();
-    out
+    without_panic(|| {
+        let db = ReadOnlyDatabase::open(db_file).ok()?;
+        let out = redb::ReadableDatabase::begin_read(&db)
+            .ok()
+            .map(|rtx| f(&crate::export::ExportView::new(&rtx)));
+        let _ = db.close();
+        out
+    })
+    .flatten()
 }
 
 /// ジャーナルの、種類 `kind` の `put` の行の単調に増える項目 `field` の値 (ID ごとに、行の数だけ)。何も書かない
@@ -157,13 +173,16 @@ pub fn copy_meta(copy: &Path) -> Option<std::collections::BTreeMap<String, Strin
     if !copy.is_file() {
         return None;
     }
-    if let Ok(db) = ReadOnlyDatabase::open(copy) {
-        let m = read_meta_db_any(&db).ok();
-        let _ = db.close();
-        return m;
-    }
-    let db = redb::Database::open(copy).ok()?;
-    read_meta_db_any(&db).ok()
+    without_panic(|| {
+        if let Ok(db) = ReadOnlyDatabase::open(copy) {
+            let m = read_meta_db_any(&db).ok();
+            let _ = db.close();
+            return m;
+        }
+        let db = redb::Database::open(copy).ok()?;
+        read_meta_db_any(&db).ok()
+    })
+    .flatten()
 }
 
 /// データ根の DB の `meta` を、何も書かずに読むだけで開いて読む (`evorag update rollback` のデータの案内、
@@ -182,7 +201,7 @@ pub fn read_meta_locked(
     if !file.is_file() {
         return (DbState::Missing, Default::default());
     }
-    match ReadOnlyDatabase::open(&file) {
+    without_panic(|| match ReadOnlyDatabase::open(&file) {
         Ok(db) => match read_meta_db_any(&db) {
             Ok(meta) => (DbState::Opened, meta),
             Err(e) => (DbState::Unreadable(e.to_string()), Default::default()),
@@ -192,7 +211,8 @@ pub fn read_meta_locked(
             Default::default(),
         ),
         Err(e) => (DbState::Unreadable(e.to_string()), Default::default()),
-    }
+    })
+    .unwrap_or_else(|| (DbState::Crashed, Default::default()))
 }
 
 /// DB のファイル `db_file` (データ根か退避の `evorag.redb`) の形式の版 (`meta` の `format.version`) を、何も書かずに
@@ -203,11 +223,29 @@ pub fn format_version(db_file: &Path) -> Option<String> {
     if !db_file.is_file() {
         return None;
     }
-    let db = ReadOnlyDatabase::open(db_file).ok()?;
-    let m = read_meta_db_any(&db).ok();
-    // 閉じるときも書かない (読むだけの取っ手)。
-    let _ = db.close();
+    let m = without_panic(|| {
+        let db = ReadOnlyDatabase::open(db_file).ok()?;
+        let m = read_meta_db_any(&db).ok();
+        // 閉じるときも書かない (読むだけの取っ手)。
+        let _ = db.close();
+        m
+    })
+    .flatten();
     m?.get(meta::FORMAT_VERSION).cloned()
+}
+
+/// DB のファイル `db_file` の `meta` を読むだけで開いて読む途中で、redb が panic するか (03 §8 の「読む途中の redb の
+/// panic」。`backups list` が、今の根の DB が壊れていることを示すため)。ファイルが無い・開けないだけなら偽。何も書かない。
+#[must_use]
+pub fn meta_crashes(db_file: &Path) -> bool {
+    db_file.is_file()
+        && without_panic(|| {
+            if let Ok(db) = ReadOnlyDatabase::open(db_file) {
+                let _ = read_meta_db_any(&db);
+                let _ = db.close();
+            }
+        })
+        .is_none()
 }
 
 /// [`inspect`] に加えて、`collect` の種類の読める記録を集める (`doctor` が中身を見せるため)。
@@ -230,26 +268,49 @@ pub fn inspect_collect(
         collected: Default::default(),
     };
     if file.is_file() {
-        match ReadOnlyDatabase::open(&file) {
-            Ok(db) => {
-                out.db = DbState::Opened;
-                out.meta = read_meta_db_any(&db).unwrap_or_default();
-                if let Ok(rtx) = redb::ReadableDatabase::begin_read(&db) {
-                    out.census = census_of(&rtx, &kinds).unwrap_or_default();
-                    out.collected = collect_of(&rtx, collect);
+        // 壊れた DB で redb が panic しても落ちない。読めた分は捨てて、DB に触れずに壊れていると示す (03 §8 の「読む
+        // 途中の redb の panic」)。
+        let read = without_panic(|| {
+            let mut got = Inspection {
+                db: DbState::Missing,
+                meta: Default::default(),
+                census: Census::default(),
+                journal: journal::Summary::default(),
+                backups: Vec::new(),
+                broken: Vec::new(),
+                collected: Default::default(),
+            };
+            match ReadOnlyDatabase::open(&file) {
+                Ok(db) => {
+                    got.db = DbState::Opened;
+                    got.meta = read_meta_db_any(&db).unwrap_or_default();
+                    if let Ok(rtx) = redb::ReadableDatabase::begin_read(&db) {
+                        got.census = census_of(&rtx, &kinds).unwrap_or_default();
+                        got.collected = collect_of(&rtx, collect);
+                    }
+                }
+                Err(redb::DatabaseError::RepairAborted) => {
+                    got.db = DbState::NeedsRepair("repair aborted".into());
+                }
+                Err(e) => {
+                    let s = e.to_string();
+                    got.db = if s.contains("repair") {
+                        DbState::NeedsRepair(s)
+                    } else {
+                        DbState::Unreadable(s)
+                    };
                 }
             }
-            Err(redb::DatabaseError::RepairAborted) => {
-                out.db = DbState::NeedsRepair("repair aborted".into());
+            got
+        });
+        match read {
+            Some(got) => {
+                out.db = got.db;
+                out.meta = got.meta;
+                out.census = got.census;
+                out.collected = got.collected;
             }
-            Err(e) => {
-                let s = e.to_string();
-                out.db = if s.contains("repair") {
-                    DbState::NeedsRepair(s)
-                } else {
-                    DbState::Unreadable(s)
-                };
-            }
+            None => out.db = DbState::Crashed,
         }
     }
     let last: u64 = out

@@ -64,10 +64,14 @@ fn backup_meta_of(file: &Path) -> BTreeMap<String, String> {
     // 読むだけで開く (書き込みのできる開き方は、開くときと閉じるときにファイルの頭を書くので、`doctor` と
     // `backups list` が退避を書き換えてしまう。AC-FR-207-1)。読むだけで開けない (修復が要る) 退避は、版と根の ID を
     // 示さない。
-    redb::ReadOnlyDatabase::open(file)
-        .ok()
-        .and_then(|db| crate::store::read_meta_db_any(&db).ok())
-        .unwrap_or_default()
+    // 壊れた退避で redb が panic しても落ちない (読めない退避として示す、03 §8 の「読む途中の redb の panic」)。
+    crate::root_probe::without_panic(|| {
+        redb::ReadOnlyDatabase::open(file)
+            .ok()
+            .and_then(|db| crate::store::read_meta_db_any(&db).ok())
+    })
+    .flatten()
+    .unwrap_or_default()
 }
 
 /// 退避がどの根のものか ([`BackupOwner::judge`]、03 §7.1 の「退避と根の ID」)。
@@ -148,10 +152,14 @@ impl BackupOwner {
     #[must_use]
     pub fn of(root: &Path, broken_db: Option<&Path>) -> Self {
         let id_in = |file: &Path| {
-            let db = redb::ReadOnlyDatabase::open(file).ok()?;
-            let m = crate::store::read_meta_db_any(&db).ok();
-            let _ = db.close();
-            let mut m = m?;
+            // 壊れた DB で redb が panic したら、読めない DB と同じに扱う (03 §8 の「読む途中の redb の panic」)。
+            let mut m = crate::root_probe::without_panic(|| {
+                let db = redb::ReadOnlyDatabase::open(file).ok()?;
+                let m = crate::store::read_meta_db_any(&db).ok();
+                let _ = db.close();
+                m
+            })
+            .flatten()?;
             // 取り込みの照合の結果の無い根 (断る前にジャーナルから作った DB) の ID は、作り直したときの新しい ID で、
             // 失った DB の退避の ID と合わない。案内した `backups list` に退避が出るように、分からないとみなす。
             if m.contains_key(crate::meta::IMPORT_SOURCE)
@@ -242,6 +250,33 @@ pub fn restore_candidates(
         .partition(|(of, _)| *of == BackupOf::ThisRoot);
     own.extend(rest);
     own
+}
+
+/// DB のファイルを失った根で戻せる、この根の退避 (03 §8 の「DB のファイルが無いとき」、v0.6): DB のファイルが無く
+/// (移行や compact の跡も無く)、ジャーナルに行があれば、この根のものと確かめられた退避 ([`BackupOf::ThisRoot`]) を新しい
+/// 順に返す。どれかが欠ければ空 (今までどおりジャーナルだけから作り直す)。何も書かない。呼ぶ側はデータ根のロックを
+/// 持っていること。
+///
+/// 根の ID は DB に無いので、ジャーナルの `import.source` と会話の記録の ID で見分ける (§7.1 の「ID が分からない根の
+/// 退避の見分け」)。どの根のものか分からない退避は数えない (尋ねずに作り直す今までの形に倒す)。
+#[must_use]
+pub fn lost_database_backups(root: &Path, backups: Option<&Path>) -> Vec<BackupInfo> {
+    if std::fs::symlink_metadata(root.join(DB_FILE)).is_ok()
+        || crate::migrate::leftover(root).is_some()
+    {
+        return Vec::new();
+    }
+    let lines =
+        crate::journal::summarize(root, 0, crate::journal::Tail::Unknown).map_or(0, |s| s.lines);
+    if lines == 0 {
+        return Vec::new();
+    }
+    let owner = BackupOwner::of(root, None);
+    restore_candidates(root, backups, &owner)
+        .into_iter()
+        .filter(|(of, _)| *of == BackupOf::ThisRoot)
+        .map(|(_, b)| b)
+        .collect()
 }
 
 /// 退避を置くフォルダ (種類ごと)。日次と週次は `backups` (省くとデータ根の `backups/`) の下。移行と作り直しの
@@ -606,27 +641,46 @@ pub fn restore(
     carry: &dyn Fn(&Envelope) -> bool,
 ) -> Result<Option<PathBuf>, OpenError> {
     let src = backup_db(backup);
-    // 退避の写しが開けることを先に確かめる。
-    Database::open(&src).map_err(|e| OpenError::Unreadable(format!("{}: {e}", src.display())))?;
+    // 退避の写しが開けることを先に確かめる (壊れた退避で redb が panic しても落ちない、03 §8)。
+    match crate::root_probe::without_panic(|| Database::open(&src).map(drop)) {
+        Some(Ok(())) => {}
+        Some(Err(e)) => return Err(OpenError::Unreadable(format!("{}: {e}", src.display()))),
+        None => {
+            return Err(OpenError::Unreadable(format!(
+                "{}: {}",
+                src.display(),
+                crate::inspect::CRASHED
+            )));
+        }
+    }
     let _lock = DataRootLock::acquire(root)?;
     let main = root.join(DB_FILE);
     let mut pre_op = None;
     let mut carried = Carried::default();
     if main.exists() {
-        match Database::open(&main) {
+        // 今の DB を退避して、引き継ぐものを読む。開けない DB と、読む途中で redb が panic した DB は、broken/ へ移して
+        // 指した退避から戻す (03 §8 の「読む途中の redb の panic」)。
+        let current = crate::root_probe::without_panic(|| match Database::open(&main) {
             Ok(db) => {
                 let extra: Vec<&Path> = config_file.into_iter().collect();
                 let fmt = String::from("current");
                 let unreadable = |e: StoreError| OpenError::Unreadable(e.to_string());
-                pre_op = Some(
-                    backup::pre_op(&db, root, now_ms, "restore", &fmt, &extra)
-                        .map_err(unreadable)?,
-                );
-                carried = read_carried(&db, carry).map_err(unreadable)?;
+                let made = backup::pre_op(&db, root, now_ms, "restore", &fmt, &extra)
+                    .map_err(unreadable)?;
+                let carried = read_carried(&db, carry).map_err(unreadable)?;
+                Ok(Some((made, carried)))
             }
-            Err(_) => {
+            Err(_) => Ok(None),
+        });
+        match current {
+            Some(Ok(Some((made, c)))) => {
+                pre_op = Some(made);
+                carried = c;
+            }
+            Some(Ok(None)) | None => {
                 move_broken(root, now_ms)?;
             }
+            Some(Err(e)) => return Err(e),
         }
     }
     let tmp = root.join(format!("{DB_FILE}.restoring"));

@@ -160,8 +160,17 @@ thread_local! {
 
 /// 壊れた DB を読む `f` の panic を受け止める (redb 4.6.0 は、壊れたページで `unreachable!` に当たる)。`f` の間だけ、この
 /// スレッドの panic を hook に渡さない (TUI の hook は端末を元に戻し、既定の hook は英語の文を出すため)。ほかの
-/// スレッドの panic は、元の hook に渡す。
-pub(crate) fn without_panic<T>(f: impl FnOnce() -> T) -> Option<T> {
+/// スレッドの panic は、元の hook に渡す。受け止めたら `None` (panic の文はログにだけ書く、03 §8 の「読む途中の redb の
+/// panic」)。`f` の中で入れ子に呼んでもよい (内側は hook を替えずに受け止める)。
+pub fn without_panic<T>(f: impl FnOnce() -> T) -> Option<T> {
+    // 入れ子: 外側が hook を替えて受け止めているので、内側は受け止めるだけ (外側の錠を取り直すと止まるため)。
+    if CAUGHT.get() {
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok();
+        if out.is_none() {
+            tracing::warn!("redb panicked while reading a damaged database; the panic was caught");
+        }
+        return out;
+    }
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let prev = Arc::new(std::panic::take_hook());
@@ -556,9 +565,9 @@ mod tests {
         }
     }
 
-    /// 受け止めた panic は hook に渡さず、後の panic とほかのスレッドの panic は元の hook に渡す。
+    /// 受け止めた panic は hook に渡さず、後の panic とほかのスレッドの panic は元の hook に渡す。入れ子に呼んでも止まらない。
     ///
-    /// verifies: AC-FR-220-2 (ストアの層: 壊れた DB で止まらない), 03 §10.2 (古い根の読み方)
+    /// verifies: AC-FR-220-2 (ストアの層: 壊れた DB で止まらない), 03 §10.2 (古い根の読み方), 03 §8 (読む途中の redb の panic)
     #[test]
     fn a_caught_panic_does_not_reach_the_hook() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -571,6 +580,9 @@ mod tests {
             }
         }));
         let caught = without_panic(|| -> u8 { panic!("probe-panic-test") });
+        // 入れ子に呼んでも止まらず、内側で受け止める。
+        let nested = without_panic(|| without_panic(|| -> u8 { panic!("probe-panic-test") }));
+        assert_eq!(nested, Some(None));
         let quiet = SEEN.load(Ordering::SeqCst);
         let other = without_panic(|| {
             std::thread::spawn(|| panic!("probe-panic-test"))

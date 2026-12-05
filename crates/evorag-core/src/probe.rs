@@ -104,6 +104,26 @@ pub fn thinking_only(p: &ModelProbeBody) -> bool {
     thinking_of(p).is_some_and(Thinking::thinking_only)
 }
 
+/// B2 の 1 回の呼び出しに要るスロットの文脈の長さ (06 §2.1 の「文脈の長さ」): 要求の上限と生成の上限の和。思考だけの
+/// モデル (点検の結果 `p` で決める) は、思考の予算 `budget` を足す。
+#[must_use]
+pub fn b2_context_needed(p: &ModelProbeBody, budget: u32) -> usize {
+    let reasoning = if thinking_only(p) { budget } else { 0 };
+    b2::REQUEST_TOKENS + b2::MAX_TOKENS as usize + reasoning as usize
+}
+
+/// B2 の型の点検で、スロットの文脈の長さが足りずに呼ばなかったときの、点検の結果の `error` の頭 (英語の詳細。`doctor` が
+/// 利用者の言語の専用の行に置き換える、06 §2.1)。
+pub const B2_CONTEXT_SHORT: &str = "b2: the slot context (";
+
+/// 点検の結果 `p` の失敗が、スロットの文脈の長さが B2 に足りないためのものか ([`B2_CONTEXT_SHORT`])。
+#[must_use]
+pub fn b2_context_short(p: &ModelProbeBody) -> bool {
+    p.error
+        .as_deref()
+        .is_some_and(|e| e.starts_with(B2_CONTEXT_SHORT))
+}
+
 /// 点検の結果のうち、使えない機能 (状態の行と `doctor` に出す理由)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeIssue {
@@ -629,9 +649,9 @@ pub async fn add_b2(
     };
     if !usize::try_from(n_ctx).is_ok_and(|n| b2::fits_with(n, reasoning)) {
         p.b2_ok = Some(false);
+        let needed = b2_context_needed(p, budget);
         p.error.get_or_insert(format!(
-            "b2: the slot context ({n_ctx}) is smaller than {}",
-            b2::REQUEST_TOKENS + b2::MAX_TOKENS as usize + reasoning as usize
+            "{B2_CONTEXT_SHORT}{n_ctx}) is smaller than {needed}"
         ));
         return;
     }
