@@ -141,7 +141,7 @@ pub(crate) enum Step {
 
 impl Step {
     /// すべての手順。
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Probe,
         Self::Calibrate,
         Self::Embed,
@@ -152,8 +152,28 @@ impl Step {
         Self::Derive,
         Self::SegmentKeys,
         Self::UnitKeys,
+        Self::UnitIndex,
         Self::Profile,
     ];
+
+    /// [`Self::ALL`] での位置 (手順を足したときに `ALL` へ入れ忘れないよう、試験が突き合わせる)。
+    #[cfg(test)]
+    const fn position(self) -> usize {
+        match self {
+            Self::Probe => 0,
+            Self::Calibrate => 1,
+            Self::Embed => 2,
+            Self::Backup => 3,
+            Self::Cleanup => 4,
+            Self::Forget => 5,
+            Self::Ledgers => 6,
+            Self::Derive => 7,
+            Self::SegmentKeys => 8,
+            Self::UnitKeys => 9,
+            Self::UnitIndex => 10,
+            Self::Profile => 11,
+        }
+    }
 }
 
 /// `step` だけを見るための待たせ方 (ほかの手順をすべて待たせる)。終えた手順が進まずにまだ要るかを確かめるときに、
@@ -824,4 +844,19 @@ async fn run_step(inner: &Arc<Inner>, step: Step, generation: u64) -> Option<Ran
     };
     inner.working.store(false, Ordering::SeqCst);
     done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `ALL` はすべての手順を 1 度ずつ持つ。抜けると、進まずに終えた手順を待たせる判定 ([`only`]) が抜けた手順に
+    /// 隠され、済まない整理と鍵の手順を休みなく繰り返す (08 §6)。手順を足して [`Step::position`] の `match` が
+    /// 通らなくなったら、`ALL` にも足す。
+    #[test]
+    fn all_lists_every_step_once() {
+        for (i, step) in Step::ALL.into_iter().enumerate() {
+            assert_eq!(step.position(), i, "{step:?} is out of place in Step::ALL");
+        }
+    }
 }
