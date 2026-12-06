@@ -42,6 +42,11 @@ commands:
       [--settle SECS]      wait for the background steps up to SECS per question (default 1800)
       [--no-typing]        do not send 'input idle' before the question (05 §4.5)
       [--limit N]          only the first N questions (a smoke run; marked partial)
+      [--ids ID,ID,...]    only these questions of the set, in the set's order (09 §5.5); runs
+                           split by ids are compared as one set once together they cover it
+      [--learning on|off]  off: answer with learning.enabled = false (09 §5.5 (7)); the data roots
+                           are ingested the same way and shared; results get -learning-off
+      [--tag T]            add -T to the result file names
   lme-compare --base FILE... --new FILE... [--out FILE]
                            paired comparison of LongMemEval results (McNemar exact test, 09 §5.2)
   facts-compare --base FILE... --new FILE... [--out FILE]
@@ -336,9 +341,10 @@ fn live_llm(root: &Path, args: &[String]) -> bool {
 /// LongMemEval での評価 (09 §5.2)。データ (`--data`) はリポジトリの外に置く。結果は既定で
 /// docs/perf/<X.Y.Z>/EVAL-longmemeval[-holdout-<切片>].json。
 fn longmemeval(root: &Path, args: &[String]) -> bool {
-    const USAGE_LME: &str = "usage: cargo xtask longmemeval --data FILE [--out DIR] [--set S] [--roots DIR]          [--ingest-only] [--settle SECS] [--no-typing] [--limit N]";
+    const USAGE_LME: &str = "usage: cargo xtask longmemeval --data FILE [--out DIR] [--set S] [--roots DIR]          [--ingest-only] [--settle SECS] [--no-typing] [--limit N] [--ids ID,...] [--learning on|off]          [--tag T]";
     let (mut data, mut out, mut limit, mut set, mut roots, mut settle) =
         (None, None, None, None, None, None);
+    let (mut ids, mut learning, mut tag) = (None, None, None);
     let (mut ingest_only, mut no_typing) = (false, false);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -364,6 +370,11 @@ fn longmemeval(root: &Path, args: &[String]) -> bool {
             "--set" => set = Some(value.clone()),
             "--limit" if value.parse::<usize>().is_ok() => limit = Some(value.clone()),
             "--settle" if value.parse::<u64>().is_ok() => settle = Some(value.clone()),
+            "--ids" if value.split(',').any(|s| !s.trim().is_empty()) => ids = Some(value.clone()),
+            "--learning" if value == "on" || value == "off" => learning = Some(value.clone()),
+            "--tag" if !value.is_empty() && !value.contains(['/', '\\']) => {
+                tag = Some(value.clone());
+            }
             _ => {
                 eprintln!("{USAGE_LME}");
                 return false;
@@ -424,6 +435,15 @@ fn longmemeval(root: &Path, args: &[String]) -> bool {
     }
     if no_typing {
         cmd.env("EVORAG_LME_TYPING", "0");
+    }
+    if let Some(i) = ids {
+        cmd.env("EVORAG_LME_IDS", i);
+    }
+    if let Some(l) = learning {
+        cmd.env("EVORAG_LME_LEARNING", l);
+    }
+    if let Some(t) = tag {
+        cmd.env("EVORAG_LME_TAG", t);
     }
     cmd.status().is_ok_and(|s| s.success())
 }

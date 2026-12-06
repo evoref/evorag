@@ -2,9 +2,16 @@
 //! エンジンに依らず、エンジンごとに違うところだけをここに置く: データ根の作り方と見本の書き込み、コアの設定、
 //! 点検の結果の持ち越し、止めた呼び出しの出力を残す台帳の読み方。
 //!
-//! この作業ツリーのエンジンは v0.5 の根 ([`Engine::V05`]、区切りの呼び出しと導出) だけ (比較の台の v0.4 の形式の
-//! 根は M5.5 で旧エンジンと一緒に外した)。起点 (v0.4.0 のエンジン) はコミット `03ad9ac` の作業ツリーで、このファイルを
-//! `engine_03ad9ac.rs` の中身で置き換えて流す (同じ名前と形の口。08 §2.6 の「M5.5 の PR の単位と順」の 4)。
+//! この作業ツリーのエンジンは v0.6 の根 ([`Engine::V06`]、区切りの呼び出しと導出。B2 の変種は `sr3`) だけ (比較の台の
+//! v0.4 の形式の根は M5.5 で旧エンジンと一緒に外した)。v0.5 の判定の起点 (v0.4.0 のエンジン) はコミット `03ad9ac` の
+//! 作業ツリーで、このファイルを `engine_03ad9ac.rs` の中身で置き換えて流した (同じ名前と形の口。08 §2.6 の「M5.5 の
+//! PR の単位と順」の 4)。v0.6 で流すときの起点 (`EVORAG_BM108_BASELINE`) は、この道具 (エンジンに依らない
+//! `live_background.rs` と `bm108/mod.rs`) で流し直した、別の名のエンジンの記録にする (09 §5.1 の「v0.6 の足し」)。
+//!
+//! エンジンの名 ([`Engine::label`]) は記録の `engine` に書き、起点の記録と別のエンジンであることの確かめ
+//! (`bm108::load_baseline`) と、同じエンジンの前の記録の行の持ち越し (`bm108::merge_runs`) に使う (09 §5.1 の
+//! 「起点の指定」)。起点と同じ名だと起点を読めないので、版ごとに変える。このファイルは道具の SHA-256 に含めない
+//! (09 §5.1 の「起点との照合」) ので、名を変えても起点を取り直さなくてよい。
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -22,38 +29,38 @@ use crate::eval::{self, Checks, Servers};
 /// 測るエンジン。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
-    /// v0.5 の根: 区切りの呼び出し (B2) と導出。
-    V05,
+    /// v0.6 の根: 区切りの呼び出し (B2) と導出。
+    V06,
 }
 
 impl Engine {
     /// 偽のサーバの試験で流すエンジン。
     pub fn all() -> Vec<Self> {
-        vec![Self::V05]
+        vec![Self::V06]
     }
 
-    /// 本番で流すエンジン (この作業ツリーでは v0.5 だけ)。
+    /// 本番で流すエンジン (この作業ツリーでは v0.6 だけ)。
     pub fn from_env() -> Self {
-        Self::V05
+        Self::V06
     }
 
     /// 記録に書くエンジンの名前。
     pub fn label(self) -> &'static str {
         match self {
-            Self::V05 => "v0.5",
+            Self::V06 => "v0.6",
         }
     }
 
-    /// 記録に書くデータ根の形式の版。
+    /// 記録に書くデータ根の形式の版 (製品と同じく v0.6 の根を作る、03 §12.1)。
     pub fn root_format(self) -> &'static str {
         match self {
-            Self::V05 => "0.5",
+            Self::V06 => "0.6",
         }
     }
 
     /// 止めた呼び出しの出力を `partial` の台帳に残すエンジンか (起点の旧エンジンは止めたら結果を捨てる)。
     pub fn keeps_partials(self) -> bool {
-        self == Self::V05
+        self == Self::V06
     }
 
     /// 起点のエンジンか (起点のエンジンだけ、起点の記録が無くても流せる。09 §5.1)。
@@ -63,7 +70,7 @@ impl Engine {
 
     /// memory の役割 (06 §2.1) を使うエンジンか (起点の旧エンジンは使わない)。
     pub fn has_memory_role(self) -> bool {
-        self == Self::V05
+        self == Self::V06
     }
 
     /// コアの設定 (評価の設定: temperature 0・固定の seed・sleep-time はすぐに動かす。プロンプトは日本語)。
@@ -87,7 +94,7 @@ impl Engine {
         let clock = Arc::new(ManualClock::new(Timestamp::from_millis(first)));
         let dyn_clock: Arc<dyn Clock> = clock.clone();
         let (kinds, plan) = match self {
-            Self::V05 => evorag_memory::v05_root(),
+            Self::V06 => evorag_memory::v06_root(),
         };
         let (store, _) = Store::open_with(
             OpenOptions {
