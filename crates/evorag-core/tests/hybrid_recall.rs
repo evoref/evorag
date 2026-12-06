@@ -821,3 +821,94 @@ async fn the_top_exchange_is_kept_with_a_tight_window_when_the_budget_is_small()
         packed.tokens
     );
 }
+
+/// 同じセッションの 3 つの往復 (応答は長い)。どれも問いに当たるので、1 つの出典にまとまる。
+const PARTS: [(&str, &str); 3] = [
+    (
+        "モンステラの水やりの頻度を教えて",
+        "モンステラの水やりの頻度は、春から秋は土の表面が乾いたら、たっぷり与えるくらいが目安になります。日当たりの良い窓辺に置くと、葉が大きく広がって元気に育ちやすくなります。冬の寒い時期は暖房の風が直接当たらない場所へ移して、葉の乾きを防ぐと安心です。葉の表面にほこりがたまったら、柔らかい布で優しく拭き取ってあげると見た目も整います。",
+    ),
+    (
+        "モンステラの植え替えの頻度は？",
+        "モンステラの植え替えの頻度は、二年に一度くらいで、根が鉢の底から出てきたら合図になります。日当たりの良い窓辺に置くと、葉が大きく広がって元気に育ちやすくなります。冬の寒い時期は暖房の風が直接当たらない場所へ移して、葉の乾きを防ぐと安心です。葉の表面にほこりがたまったら、柔らかい布で優しく拭き取ってあげると見た目も整います。",
+    ),
+    (
+        "モンステラの肥料の頻度は？",
+        "モンステラの肥料の頻度は、生育期の春から秋に二か月に一度、緩効性の粒を土に置く形で十分です。日当たりの良い窓辺に置くと、葉が大きく広がって元気に育ちやすくなります。冬の寒い時期は暖房の風が直接当たらない場所へ移して、葉の乾きを防ぐと安心です。葉の表面にほこりがたまったら、柔らかい布で優しく拭き取ってあげると見た目も整います。",
+    ),
+];
+
+/// 予算に入らない出典は、狭い窓で試し直し、それでも入らなければ往復ごとに分けて、値の高い順に入るだけ詰める。
+/// 予算は超えない。
+///
+/// verifies: 05 §3.8 (4 の「入らない出典の詰め直し」), AC-FR-417-6
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oversized_source_is_packed_exchange_by_exchange() {
+    let _serial = serial().await;
+    let score_of = |(u, a): (&str, &str)| f64::from(toy_rerank(ASK, &exchange_text("ja", u, a)));
+    let scores: Vec<f64> = PARTS.iter().map(|p| score_of(*p)).collect();
+    // 水やりの往復がいちばん高い。
+    assert!(scores[0] > scores[1] && scores[0] > scores[2], "{scores:?}");
+    let low = scores.iter().copied().fold(f64::INFINITY, f64::min);
+    // どの往復も添える (下限 = しきい値)。出典 1 つの狭い窓でも入らず、往復 1 つなら入る予算。
+    windows_with_budgets(800, 200);
+    let dir = TempDir::new("windows-split");
+    prepare(dir.path(), Some((true, low - 0.5, low - 1.5)), None);
+    let one = |text: &str| {
+        format!(
+            r#"{{"events": [{{"delta": {}}}, {{"done": {{}}}}]}}"#,
+            serde_json::to_string(text).unwrap()
+        )
+    };
+    let chats: Vec<String> = PARTS
+        .iter()
+        .map(|(_, a)| one(a))
+        .chain([one(REPLY)])
+        .collect();
+    let llm = ReplayClient::from_json(&format!(
+        r#"{{
+          "props": {{"build_info": "b1-test", "model_path": "/m/chat.gguf", "total_slots": 1,
+                     "default_generation_settings": {{"n_ctx": 8192}}}},
+          "models": {{"data": [{{"id": "test", "meta": {{"n_params": 1, "size": 2, "n_vocab": 3}}}}]}},
+          "chats": [{}]
+        }}"#,
+        chats.join(", ")
+    ))
+    .unwrap();
+    let (core, mut rx, _) = Core::start(config(dir.path(), Some(reranker())), Arc::new(llm))
+        .await
+        .unwrap();
+    core.settle().await;
+    session(&core, &mut rx, "観葉植物").await;
+    let mut users = Vec::new();
+    for (u, _) in PARTS {
+        let t = say(&core, &mut rx, u).await;
+        users.push((t.reply_to.unwrap(), t.id));
+    }
+    core.settle_background().await;
+    session(&core, &mut rx, "今日").await;
+    let answer = say(&core, &mut rx, ASK).await;
+    core.shutdown().await;
+    let answer = turn_body(dir.path(), answer.id);
+
+    assert_eq!(answer.recall.unwrap().decision, RecallDecision::Fire);
+    let obs = answer.obs.unwrap();
+    // 3 つの往復をどれも採った (値はしきい値以上)。
+    assert_eq!(obs.reranked.len(), 3, "{:?}", obs.reranked);
+    assert!(obs.reranked.iter().all(|r| f64::from(r.score) >= low - 0.5));
+    // 値の最も高い往復 (水やり) だけを、狭い窓で詰めた。
+    assert_eq!(answer.attached, [users[0].0, users[0].1]);
+    let packed = obs.packed.unwrap();
+    assert!(
+        packed.tokens as usize <= 200,
+        "within the budget: {}",
+        packed.tokens
+    );
+    assert!(
+        packed
+            .windows
+            .iter()
+            .all(|w| w.turn == users[0].0 || w.turn == users[0].1),
+        "{packed:?}"
+    );
+}

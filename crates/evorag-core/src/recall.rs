@@ -519,7 +519,12 @@ pub struct RecallObs {
     pub recall_params: Option<evorag_memory::RecallParams>,
     /// 使っている段 1 の採用の記録 (`versions` の `adoption`、13 §8.3)。
     pub adoption: Option<Id>,
+    /// 候補に使った単位の索引の世代の導出の指紋の頭 16 桁 (`versions` の `derive`、05 §3.6)。
+    pub derive: Option<String>,
 }
+
+/// 観測値に残す導出の指紋の頭の桁数 (05 §3.6 の `versions`)。
+const DERIVE_HEAD: usize = 16;
 
 /// 観測値に残す候補の数 (05 §3.6)。
 const CANDIDATES_OBS: usize = 30;
@@ -1174,6 +1179,37 @@ impl RerankCache {
     }
 }
 
+/// リランクの要求が使えなかった訳 (05 §3.5 の `rerank_deadline`・`rerank_error`)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RerankFail {
+    /// 締切に間に合わない。
+    Deadline,
+    /// 要求が失敗した (繋がらない、値の数が合わない)。
+    Error,
+}
+
+/// 問い `query` で文書 `docs` をリランクする (キャッシュにあればそれ)。締切 `until` を過ぎたら
+/// [`RerankFail::Deadline`]。値の数が合わない結果はキャッシュに残さない。
+async fn rerank_cached(
+    u: &RerankUse,
+    query: &str,
+    docs: Vec<String>,
+    until: tokio::time::Instant,
+) -> Result<Vec<f32>, RerankFail> {
+    let key: RerankKey = (u.key.clone(), query.to_owned(), docs);
+    if let Some(s) = u.cache.get(&key) {
+        return Ok(s);
+    }
+    match tokio::time::timeout_at(until, u.client.rerank(query, &key.2)).await {
+        Ok(Ok(s)) if s.len() == key.2.len() => {
+            u.cache.put(key, s.clone());
+            Ok(s)
+        }
+        Ok(_) => Err(RerankFail::Error),
+        Err(_) => Err(RerankFail::Deadline),
+    }
+}
+
 /// 問いの埋め込みとリランクの締切。応答の経路は 05 §3.4 の値。先に済ませる処理は利用者を待たせない
 /// ので長くする (遅いサーバでも、送ったときにキャッシュから使えるように)。
 #[derive(Debug, Clone, Copy)]
@@ -1747,6 +1783,9 @@ async fn select_for(
             qv_kept.as_ref().map(|(k, v)| (k.as_str(), v.as_slice())),
         ) {
             Some(found) => {
+                obs.derive = c
+                    .unit_index()
+                    .map(|g| g.derive().chars().take(DERIVE_HEAD).collect());
                 lists.unit_lex = Some(found.turns);
                 lists.unit_vec = found.vec_turns;
                 obs.units = found.hits;
@@ -1806,37 +1845,74 @@ async fn select_for(
         }
         return none(RecallDecision::Abstain, obs);
     }
-    // 往復と列挙の単位を 1 回のリランクの要求にまとめる (05 §3.4 の「列挙の単位」)。
-    let mut docs: Vec<String> = ex.iter().map(|x| exchange_text(lang, x)).collect();
-    docs.extend(enum_docs);
-    let key: RerankKey = (u.key.clone(), q.clone(), docs);
+    // リランクが使えなかった: その要求だけ、v0.1 の規則に戻す (05 §3.5)。v0.1 の規則は語彙の当たりだけで決めるので、
+    // 別名の鍵だけから来た候補は入らない。別名を使ったことも残さない。
+    let fall_back = |mut obs: RecallObs, fail: RerankFail| {
+        obs.alias_hits.clear();
+        obs.degraded.push(
+            match fail {
+                RerankFail::Deadline => evorag_memory::DEGRADED_RERANK_DEADLINE,
+                RerankFail::Error => evorag_memory::DEGRADED_RERANK_ERROR,
+            }
+            .to_owned(),
+        );
+        lexical(obs)
+    };
+    let ex_docs: Vec<String> = ex.iter().map(|x| exchange_text(lang, x)).collect();
+    // 列挙の単位は、件数・一覧の言い方を除いた問いでリランクする (05 §3.9 の 4 の「単位の問い」)。
+    let unit_q = evorag_retrieval::window::without_count_words(&q);
     let rerank_started = std::time::Instant::now();
-    let reranked = match u.cache.get(&key) {
-        Some(s) => Ok(Ok(s)),
-        None => tokio::time::timeout(deadlines.rerank, u.client.rerank(&q, &key.2)).await,
+    // 往復と単位の要求を合わせた締切 (05 §3.4 の「単位の問いが違うとき」)。
+    let until = tokio::time::Instant::now() + deadlines.rerank;
+    let (scores, unit_scores): (Vec<f32>, Option<Vec<f32>>) = if enum_docs.is_empty() || unit_q == q
+    {
+        // 往復と列挙の単位を 1 回のリランクの要求にまとめる (05 §3.4 の「列挙の単位」)。
+        let n = ex_docs.len();
+        let mut docs = ex_docs;
+        docs.extend(enum_docs);
+        match rerank_cached(u, &q, docs, until).await {
+            Ok(mut s) => {
+                let units = s.split_off(n);
+                (s, Some(units))
+            }
+            Err(fail) => {
+                timing.rerank = Some(millis(rerank_started.elapsed()));
+                obs.timing = Some(timing);
+                return fall_back(obs, fail);
+            }
+        }
+    } else {
+        // 問いが違うので 2 回にする。往復の要求を先に、続けて単位の要求を送る。
+        let ex_scores = if ex_docs.is_empty() {
+            Vec::new()
+        } else {
+            match rerank_cached(u, &q, ex_docs, until).await {
+                Ok(s) => s,
+                Err(fail) => {
+                    timing.rerank = Some(millis(rerank_started.elapsed()));
+                    obs.timing = Some(timing);
+                    return fall_back(obs, fail);
+                }
+            }
+        };
+        match rerank_cached(u, &unit_q, enum_docs, until).await {
+            Ok(s) => (ex_scores, Some(s)),
+            // 単位の要求だけが締切に遅れた: 単位の列挙をせずに、往復だけで答える (`enum_slow`)。
+            Err(RerankFail::Deadline) => {
+                obs.degraded
+                    .push(evorag_memory::DEGRADED_ENUM_SLOW.to_owned());
+                (ex_scores, None)
+            }
+            Err(fail @ RerankFail::Error) => {
+                timing.rerank = Some(millis(rerank_started.elapsed()));
+                obs.timing = Some(timing);
+                return fall_back(obs, fail);
+            }
+        }
     };
     timing.rerank = Some(millis(rerank_started.elapsed()));
     obs.timing = Some(timing);
-    let scores = match reranked {
-        Ok(Ok(s)) if s.len() == key.2.len() => {
-            u.cache.put(key, s.clone());
-            s
-        }
-        failed => {
-            // その要求だけ、v0.1 の規則に戻す (05 §3.5)。v0.1 の規則は語彙の当たりだけで決めるので、別名の鍵だけから
-            // 来た候補は入らない。別名を使ったことも残さない。
-            obs.alias_hits.clear();
-            obs.degraded.push(
-                match failed {
-                    Err(_) => evorag_memory::DEGRADED_RERANK_DEADLINE,
-                    Ok(_) => evorag_memory::DEGRADED_RERANK_ERROR,
-                }
-                .to_owned(),
-            );
-            return lexical(obs);
-        }
-    };
-    let (scores, unit_scores) = scores.split_at(ex.len());
+    let scores = scores.as_slice();
     // 値の高い順。同じ値は新しい往復を先にする (05 §3.4)。
     let mut order: Vec<(usize, f32)> = scores.iter().copied().enumerate().collect();
     order.sort_by(|a, b| b.1.total_cmp(&a.1).then(ex[b.0].rep.cmp(&ex[a.0].rep)));
@@ -1883,7 +1959,8 @@ async fn select_for(
     }
     let enumerated = attempt
         .as_ref()
-        .map(|a| enumeration_result(store, a, unit_scores, session, lang, &mut obs))
+        .zip(unit_scores.as_deref())
+        .map(|(a, us)| enumeration_result(store, a, us, session, lang, &mut obs))
         .filter(|e| !e.counted.is_empty());
     // 列挙の単位だけで Fire にする (05 §3.9 の 10)。往復の窓の材料は、往復を添えるときだけ。
     let by_enum = |obs: RecallObs, enumerated: Option<crate::enumerate::Enumerated>| Selection {
@@ -2156,7 +2233,8 @@ async fn pack_inner(
 }
 
 /// 入力が止まったときに、送る前の発話 `draft` で想起し、大きな予算で引用の枠を作る (投機的な先読み、
-/// 05 §4.5)。問いの埋め込みとリランクの結果はキャッシュに残る。保存しない。
+/// 05 §4.5)。問いの埋め込みとリランクの結果はキャッシュに残る。保存しない。`spoken` は先読みの時点の時刻と UTC
+/// からのずれで、問いの分析の日付の範囲を解くのに使う (05 §3.1 の 6 の「先読みでも求める」)。
 #[allow(clippy::too_many_arguments)]
 pub async fn draft_attach(
     store: &Store,
@@ -2172,6 +2250,7 @@ pub async fn draft_attach(
     mode: &RerankMode,
     vectors: Option<&VectorQuery>,
     check: Option<&crate::ledgers::derive::UnitsCheck>,
+    spoken: evorag_memory::derive::dates::Spoken,
 ) -> Attached {
     // 送ると、今の最後の発話が「直前の発話」になる。
     let previous = user_texts(store, session, Id::from_bytes([0xff; 16]), lang)
@@ -2188,7 +2267,7 @@ pub async fn draft_attach(
         vectors,
         PRECOMPUTE_DEADLINES,
         check,
-        None,
+        Some(spoken),
     )
     .await;
     drop_unsettled(store, &mut sel.hits, lang, check);
@@ -2262,6 +2341,27 @@ fn drop_unsettled(
         };
         !hide.unsettled(&rtx, exchange_user(*id, &b), b.session)
     });
+}
+
+/// 出典のターン `turns` (時刻の順) を往復ごとに分け、往復の値の高い順 (`hit_rank` の位置の小さい順) に並べる
+/// (05 §3.8 の 4 の「入らない出典の詰め直し」)。各往復は、出典の中のターンの位置の並び (時刻の順)。採った往復に
+/// 位置の無いターン (相手だけのもの) は、同じ往復の位置で並ぶ。
+fn exchange_parts(turns: &[Turn], hit_rank: &HashMap<Id, usize>) -> Vec<Vec<usize>> {
+    let mut parts: Vec<(usize, Id, Vec<usize>)> = Vec::new();
+    for (ti, t) in turns.iter().enumerate() {
+        let user = exchange_user(t.envelope.id, &t.body);
+        let rank = hit_rank.get(&t.envelope.id).copied().unwrap_or(usize::MAX);
+        match parts.iter_mut().find(|(_, u, _)| *u == user) {
+            Some(p) => {
+                p.0 = p.0.min(rank);
+                p.2.push(ti);
+            }
+            None => parts.push((rank, user, vec![ti])),
+        }
+    }
+    // 値の順が同じ (どちらも位置が無い) なら、時刻の順のまま。
+    parts.sort_by_key(|(rank, _, _)| *rank);
+    parts.into_iter().map(|(_, _, p)| p).collect()
 }
 
 /// ターン `id` (本体 `b`) の往復の発話のターン (区切りの `pairs` が持つもの)。応答は、その発話。
@@ -2801,12 +2901,13 @@ async fn finish_windows(
                 .collect()
         })
         .collect();
-    // 出典 `si` の引用の本文と窓 (番号 `n`、数値 `tt`)。
-    let render = |si: usize, n: usize, tt: &RecallTuning| {
+    // 出典 `si` の、`only` のターン (出典の中の位置。`None` ならすべて) の引用の本文と窓 (番号 `n`、数値 `tt`)。
+    let render = |si: usize, n: usize, tt: &RecallTuning, only: Option<&[usize]>| {
         let s = &srcs[si];
-        let when = s
-            .turns
-            .first()
+        // 見出しの日時は、添える最初のターンのもの。
+        let first = only.map_or(Some(0), |o| o.iter().min().copied());
+        let when = first
+            .and_then(|ti| s.turns.get(ti))
             .map(|t| crate::localtime::datetime(t.envelope.created_at.as_millis()))
             .unwrap_or_default();
         let title = s.title.replace(&nonce, "");
@@ -2816,6 +2917,9 @@ async fn finish_windows(
         };
         let mut these = Vec::new();
         for (ti, turn) in s.turns.iter().enumerate() {
+            if only.is_some_and(|o| !o.contains(&ti)) {
+                continue;
+            }
             let o = offs[si][ti];
             let scores = &all_scores[o..o + sents[si][ti].len()];
             let anc = anchored[si][ti].as_ref();
@@ -2856,7 +2960,7 @@ async fn finish_windows(
         }
         (text, these)
     };
-    // 最上位の出典が予算に入らないときに使う、狭い窓 (当たった文だけ、05 §3.8 の 4)。
+    // 予算に入らない出典で試し直す、狭い窓 (当たった文だけ、05 §3.8 の 4)。
     let tight = RecallTuning {
         window: 0,
         hits_per_turn: 1,
@@ -2867,39 +2971,64 @@ async fn finish_windows(
     let mut body = String::new();
     let mut used = 0;
     let mut windows: Vec<evorag_memory::WindowRef> = Vec::new();
-    let mut packed_any = false;
     if let Some(e) = &enumerated {
         body.push_str(&e.text);
         used += e.cost;
         windows.extend(e.windows.iter().cloned());
     }
+    let cost_of = async |text: &str| match tokens.count(llm, model_key, text).await {
+        Some(n) => n,
+        None => estimate(text) * 5 / 4,
+    };
+    // 採った往復の値の順 (`sel.hits` の位置。添える往復の値の高い順に並んでいる)。
+    let hit_rank: HashMap<Id, usize> = sel
+        .hits
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, id)| (*id, i))
+        .collect();
     for (si, s) in srcs.iter().enumerate() {
         let existing = groups.iter().position(|(sid, _)| *sid == s.session);
         let n = base as usize + existing.unwrap_or(groups.len());
-        let mut tries = vec![*t];
-        if !packed_any && groups.is_empty() {
-            tries.push(tight);
-        }
-        for tt in &tries {
-            let (text, these) = render(si, n, tt);
-            let cost = match tokens.count(llm, model_key, &text).await {
-                Some(n) => n,
-                None => estimate(&text) * 5 / 4,
-            };
-            if used + cost > budget {
-                continue;
+        // 出典のまま、入らなければ狭い窓で試す。それでも入らなければ、往復ごとに分けて値の高い順に、狭い窓の
+        // 往復を入るだけ詰める (05 §3.8 の 4 の「入らない出典の詰め直し」)。
+        let mut fitted: Option<(String, Vec<evorag_memory::WindowRef>, Vec<usize>, usize)> = None;
+        for tt in [t, &tight] {
+            let (text, these) = render(si, n, tt, None);
+            let cost = cost_of(&text).await;
+            if used + cost <= budget {
+                fitted = Some((text, these, (0..s.turns.len()).collect(), cost));
+                break;
             }
-            used += cost;
-            body.push_str(&text);
-            let ids = s.turns.iter().map(|t| t.envelope.id);
-            match existing {
-                Some(p) => groups[p].1.extend(ids),
-                None => groups.push((s.session, ids.collect())),
-            }
-            windows.extend(these);
-            packed_any = true;
-            break;
         }
+        if fitted.is_none() {
+            let parts = exchange_parts(&s.turns, &hit_rank);
+            if parts.len() > 1 {
+                let mut kept: Vec<usize> = Vec::new();
+                for part in parts {
+                    let mut trial: Vec<usize> = kept.iter().chain(&part).copied().collect();
+                    trial.sort_unstable();
+                    let (text, these) = render(si, n, &tight, Some(&trial));
+                    let cost = cost_of(&text).await;
+                    if used + cost <= budget {
+                        kept.clone_from(&trial);
+                        fitted = Some((text, these, trial, cost));
+                    }
+                }
+            }
+        }
+        let Some((text, these, turns, cost)) = fitted else {
+            continue;
+        };
+        used += cost;
+        body.push_str(&text);
+        let ids = turns.iter().map(|&ti| s.turns[ti].envelope.id);
+        match existing {
+            Some(p) => groups[p].1.extend(ids),
+            None => groups.push((s.session, ids.collect())),
+        }
+        windows.extend(these);
     }
     let mut obs = sel.obs;
     if let (Some(e), Some(o)) = (&enumerated, obs.enumerate.as_mut()) {

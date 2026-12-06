@@ -291,6 +291,21 @@ impl Drop for Seed {
 }
 
 fn config(root: &Path, at: i64, rerank: bool) -> CoreConfig {
+    config_with(
+        root,
+        at,
+        rerank.then(|| reranker() as Arc<dyn LlmClient>),
+        false,
+    )
+}
+
+/// リランカーの口 (`rerank`) と先に済ませる処理 (`precompute`、05 §4.5) を選ぶ構成。
+fn config_with(
+    root: &Path,
+    at: i64,
+    rerank: Option<Arc<dyn LlmClient>>,
+    precompute: bool,
+) -> CoreConfig {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
     let mut aux = evorag_llm::RequestExtra::new();
     aux.insert(
@@ -312,13 +327,13 @@ fn config(root: &Path, at: i64, rerank: bool) -> CoreConfig {
         model_name: "test".into(),
         ignored_config: Vec::new(),
         embed: None,
-        rerank: rerank.then(|| reranker() as Arc<dyn LlmClient>),
+        rerank,
         memory: MemoryConfig::default(),
         aux_request_extra: aux,
         probe_models: false,
         sleep: evorag_core::SleepConfig::immediate(),
         memory_enabled: true,
-        precompute: false,
+        precompute,
         clock: clock.clone(),
         ids: Arc::new(UuidV7Gen::with_seed(clock, (at / 1_000) as u64)),
     }
@@ -342,7 +357,16 @@ async fn start(
     llm: &ReplayClient,
     rerank: bool,
 ) -> (Core, UnboundedReceiver<Event>) {
-    let (core, rx, _) = Core::start(config(root, at, rerank), Arc::new(llm.clone()))
+    start_with(root, config(root, at, rerank), llm).await
+}
+
+async fn start_with(
+    root: &Path,
+    cfg: CoreConfig,
+    llm: &ReplayClient,
+) -> (Core, UnboundedReceiver<Event>) {
+    assert_eq!(cfg.data_root, root);
+    let (core, rx, _) = Core::start(cfg, Arc::new(llm.clone()))
         .await
         .expect("start");
     core.hold(true);
@@ -424,6 +448,18 @@ async fn seeded(
     enum_passed: Option<bool>,
     answers: usize,
 ) -> (Core, UnboundedReceiver<Event>, ReplayClient, Vec<Id>) {
+    let rerank = (enum_passed.is_some() || answers > 0).then(|| reranker() as Arc<dyn LlmClient>);
+    seeded_with(root, enum_passed, answers, rerank, false).await
+}
+
+/// [`seeded`] の、リランカーの口と先に済ませる処理を選べるもの。
+async fn seeded_with(
+    root: &Path,
+    enum_passed: Option<bool>,
+    answers: usize,
+    rerank: Option<Arc<dyn LlmClient>>,
+    precompute: bool,
+) -> (Core, UnboundedReceiver<Event>, ReplayClient, Vec<Id>) {
     let sessions = {
         let seed = Seed::open(root, NOW - 90 * MIN, 1);
         seed.ready(enum_passed);
@@ -457,7 +493,7 @@ async fn seeded(
     ];
     chats.extend((0..answers).map(|i| out(&format!("答え {i}"))));
     let llm = chat(&chats);
-    let (core, rx) = start(root, NOW, &llm, enum_passed.is_some() || answers > 0).await;
+    let (core, rx) = start_with(root, config_with(root, NOW, rerank, precompute), &llm).await;
     run_background(&core).await;
     (core, rx, llm, sessions)
 }
@@ -525,7 +561,7 @@ async fn four_events_in_three_sessions_are_listed_by_date() {
         "{e:?}"
     );
     assert!(e.reranked.windows(2).all(|w| w[0].score >= w[1].score));
-    assert_eq!(obs.versions.get("enumerate").map(String::as_str), Some("2"));
+    assert_eq!(obs.versions.get("enumerate").map(String::as_str), Some("3"));
     assert!(
         !obs.degraded
             .iter()
@@ -867,4 +903,155 @@ async fn units_of_the_same_topic_join_as_topic_units() {
         reranked.contains(&photo),
         "the unit of the same topic joins: {e:?}"
     );
+}
+
+/// 列挙の単位は、件数・一覧の言い方を除いた問いでリランクする。往復の問いと違うので、要求は 2 回 (往復を先に、続けて
+/// 単位)。観測値の `versions` に、列挙の版 3・問いの分析の語の版・導出の指紋の頭 16 桁を書く。
+///
+/// verifies: 05 §3.9 (4 の「単位の問い」), 05 §3.4 (「単位の問いが違うとき」), 05 §3.6 (`versions`)
+#[tokio::test(flavor = "multi_thread")]
+async fn units_are_reranked_with_the_query_without_count_words() {
+    let dir = TempDir::new("enumerate-unit-query");
+    let rr = reranker();
+    let (core, mut rx, _llm, _) = seeded_with(
+        dir.path(),
+        Some(true),
+        1,
+        Some(rr.clone() as Arc<dyn LlmClient>),
+        false,
+    )
+    .await;
+    new_session(&core, &mut rx).await;
+    let before = rr.rerank_requests().len();
+    let obs = ask(&core, &mut rx, QUERY).await;
+    core.shutdown().await;
+
+    let e = obs.enumerate.clone().expect("enumerate");
+    assert_eq!(e.listed.len(), 4, "{e:?}");
+    let sent = rr.rerank_requests().split_off(before);
+    let unit_query = "私は映画を観た？";
+    // 往復の要求 (除く前の問い) を先に、単位の要求 (除いた問い) を後に送る。
+    let expected: Vec<(String, usize)> = (!obs.reranked.is_empty())
+        .then(|| (QUERY.to_owned(), obs.reranked.len()))
+        .into_iter()
+        .chain([(unit_query.to_owned(), e.reranked.len())])
+        .collect();
+    assert_eq!(sent, expected);
+    assert_eq!(obs.versions.get("enumerate").map(String::as_str), Some("3"));
+    assert_eq!(
+        obs.versions.get("query_words").map(String::as_str),
+        Some("1")
+    );
+    let derive = obs.versions.get("derive").expect("the derive fingerprint");
+    assert_eq!(derive.len(), 16, "{derive}");
+    assert!(derive.chars().all(|c| c.is_ascii_hexdigit()), "{derive}");
+}
+
+/// 先読み (入力が止まったときに下書きで想起を済ませる経路) でも、先読みの時点の時刻とずれで問いの日付の範囲を求め、
+/// 送った発話が下書きと同じなら、その観測値 (`query.date_range`) を残す。
+///
+/// verifies: 05 §3.1 (6 の「先読みでも求める」), 05 §4.5 (入力が止まったとき), 05 §3.6 (`query` の `date_range`)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prefetched_recall_resolves_the_date_range() {
+    let dir = TempDir::new("enumerate-prefetch-date");
+    let (core, mut rx, _llm, _) = seeded_with(
+        dir.path(),
+        Some(true),
+        1,
+        Some(reranker() as Arc<dyn LlmClient>),
+        true,
+    )
+    .await;
+    new_session(&core, &mut rx).await;
+    let draft = "2026年3月に映画を何回観た？";
+    core.command(Command::InputIdle { text: draft.into() });
+    core.settle_precompute().await;
+    let obs = ask(&core, &mut rx, draft).await;
+    core.shutdown().await;
+
+    assert_eq!(
+        obs.prefetch.as_ref().map(|p| p.kind.as_str()),
+        Some("a"),
+        "the prefetched recall is used: {obs:?}"
+    );
+    let q = obs.query.clone().expect("query");
+    assert_eq!(
+        q.date_range
+            .as_ref()
+            .map(|d| (d.from.as_str(), d.to.as_str())),
+        Some(("2026-03", "2026-03")),
+        "{q:?}"
+    );
+    // 解けた範囲で列挙の条件を満たし、先読みの想起で列挙した。
+    let e = obs.enumerate.clone().expect("enumerate");
+    assert!(!e.listed.is_empty(), "{e:?}");
+}
+
+/// 単位の要求 (件数の言い方を除いた問い) だけを `delay` 遅らせるリランカー。
+struct SlowUnits(Arc<ReplayClient>, Duration);
+
+impl LlmClient for SlowUnits {
+    fn health(&self) -> evorag_llm::BoxFuture<'_, Result<(), evorag_llm::LlmError>> {
+        self.0.health()
+    }
+    fn server_info(
+        &self,
+    ) -> evorag_llm::BoxFuture<'_, Result<evorag_llm::ServerInfo, evorag_llm::LlmError>> {
+        self.0.server_info()
+    }
+    fn count_tokens<'a>(
+        &'a self,
+        text: &'a str,
+    ) -> evorag_llm::BoxFuture<'a, Result<usize, evorag_llm::LlmError>> {
+        self.0.count_tokens(text)
+    }
+    fn chat(
+        &self,
+        req: evorag_llm::ChatRequest,
+    ) -> evorag_llm::BoxFuture<'_, Result<Box<dyn evorag_llm::ChatStream>, evorag_llm::LlmError>>
+    {
+        self.0.chat(req)
+    }
+    fn rerank<'a>(
+        &'a self,
+        query: &'a str,
+        documents: &'a [String],
+    ) -> evorag_llm::BoxFuture<'a, Result<Vec<f32>, evorag_llm::LlmError>> {
+        Box::pin(async move {
+            if query == evorag_retrieval::window::without_count_words(QUERY) {
+                tokio::time::sleep(self.1).await;
+            }
+            self.0.rerank(query, documents).await
+        })
+    }
+}
+
+/// 単位の要求だけが締切 (往復と合わせて 400 ms) に遅れたときは、単位の列挙をせずに往復だけで答える (`enum_slow`)。
+///
+/// verifies: 05 §3.4 (「単位の問いが違うとき」の締切), 05 §3.5 (`enum_slow`)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_unit_request_is_enum_slow() {
+    let dir = TempDir::new("enumerate-unit-late");
+    let rr = reranker();
+    let slow: Arc<dyn LlmClient> = Arc::new(SlowUnits(rr.clone(), Duration::from_millis(600)));
+    let (core, mut rx, _llm, _) = seeded_with(dir.path(), Some(true), 1, Some(slow), false).await;
+    new_session(&core, &mut rx).await;
+    let obs = ask(&core, &mut rx, QUERY).await;
+    core.shutdown().await;
+
+    assert!(obs.enumerate.is_none(), "{obs:?}");
+    assert!(
+        obs.degraded.iter().any(|d| d == "enum_slow"),
+        "{:?}",
+        obs.degraded
+    );
+    assert!(
+        !obs.degraded
+            .iter()
+            .any(|d| d == "rerank_deadline" || d == "rerank_error"),
+        "{:?}",
+        obs.degraded
+    );
+    // 単位の要求は送った (締切に遅れた)。
+    assert_eq!(obs.query.and_then(|q| q.enumerate), Some(true));
 }

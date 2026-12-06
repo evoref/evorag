@@ -264,6 +264,8 @@ fn start_idle(inner: &Arc<Inner>, text: String) {
             &mode,
             vectors.as_ref(),
             crate::units_check(&worker).as_ref(),
+            // 先読みの時点の時刻とずれ (発話のターンの `tz_offset` と同じ求め方、05 §3.1 の 6・§4.5)。
+            crate::spoken_now(&worker),
         )
         .await;
         // 枠の先読みは、応答の接続先がループバックのときだけ。添えるものが無ければ、次のターンの分のまま。
