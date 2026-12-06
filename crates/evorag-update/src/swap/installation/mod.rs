@@ -384,7 +384,7 @@ impl Installation {
             return Ok(PrevInfo {
                 sha256,
                 version,
-                db_format: done.current.db_format,
+                db_format: recorded_db_format(version, done.current.db_format),
                 source: PrevSource::Record,
             });
         }
@@ -497,6 +497,16 @@ fn role(sha256: Sha256Digest, build: &Build) -> Role {
         sha256,
         version: Some(build.version.to_string()),
         db_format: build.db_format.clone(),
+    }
+}
+
+/// 記録の DB の形式の版を、記録した版の誤りを補って返す (12 §7.2 の rollback の 2)。v0.5.x は、自分が書く
+/// 形式の版を v0.4 までの定数で `0.3` と記録した (`--version` の `db format:` は正しく `0.5`) ので、0.5.x の
+/// `0.3` は `0.5` とみなす。v0.5.x は v0.6 の根も読み書きできる (03 §12.1、§4.2 の規則 12 の「v0.6 の根」)。
+fn recorded_db_format(version: Version, db_format: Option<String>) -> Option<String> {
+    match (version.major(), version.minor(), db_format.as_deref()) {
+        (0, 5, Some("0.3")) => Some("0.5".to_owned()),
+        _ => db_format,
     }
 }
 

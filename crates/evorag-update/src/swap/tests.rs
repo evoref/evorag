@@ -376,6 +376,35 @@ fn apply_rollback_apply_round_trips_by_sha256() {
     }
 }
 
+/// verifies: 12 §7.2 (rollback の 2: 版が 0.5.x で DB の形式の版が `0.3` の記録は `0.5` とみなす。ほかの版の
+/// 記録はそのまま使う)
+#[test]
+fn a_v05_record_of_format_0_3_is_read_as_0_5() {
+    for (version, recorded, expected) in [
+        ("0.5.0", Some("0.3"), Some("0.5")),
+        ("0.5.3", Some("0.3"), Some("0.5")),
+        ("0.5.0", Some("0.5"), Some("0.5")),
+        ("0.5.0", None, None),
+        ("0.4.2", Some("0.3"), Some("0.3")),
+        ("0.6.0", Some("0.6"), Some("0.6")),
+    ] {
+        let fx = Fixture::new(Some(OLD_PREV));
+        let probe = FakeProbe::default();
+        let mut env = Env::new(&probe);
+        let mut inst = fx.open(Method::HOST, Purpose::Update).expect("open");
+        let current = Build::new(
+            version.parse().expect("version"),
+            recorded.map(str::to_owned),
+        );
+        inst.apply_bytes(&exe(NEXT), sha(NEXT), &current, &build(NEXT), &mut env)
+            .expect("apply");
+        let prev = inst.identify_prev(&mut env).expect("prev");
+        assert_eq!(prev.source(), super::PrevSource::Record);
+        assert_eq!(prev.version(), version.parse::<Version>().expect("v"));
+        assert_eq!(prev.db_format(), expected, "{version} {recorded:?}");
+    }
+}
+
 /// verifies: AC-FR-805-1 (記録の無い `evorag.prev` は `--version` で版を知る)
 #[test]
 fn a_prev_without_a_record_is_identified_by_its_version_output() {
