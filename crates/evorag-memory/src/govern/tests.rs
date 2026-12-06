@@ -57,6 +57,7 @@ fn derived(mut units: Vec<DerivedUnit>) -> Derived {
         cache: CacheStats::default(),
         adopted: Vec::new(),
         reach: crate::derive::Reach::default(),
+        renamed: std::collections::BTreeMap::new(),
     }
 }
 

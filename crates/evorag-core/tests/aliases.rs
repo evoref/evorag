@@ -773,15 +773,17 @@ fn plant_learning(seed: &Seed, target: Id, other: Id) -> [(&'static str, Id); 5]
         LearnedSupport, SrcRev, case_id, case_ops, learned_id, learned_ops,
     };
     let now = Timestamp::from_millis(NOW - MIN);
+    // 段 1 (`recall`) の事例は、起動の後の短い待機の突き合わせ (想起への操作から導き直す) が、操作の無い事例を
+    // 消すので、突き合わせの対象でない段の名で植える (忘れる・削除の波及は段を問わない)。
     let case = |turn: Id| {
         let src = vec![SrcRev { turn, rev: 0 }];
         let target = CaseTarget {
             pair: Some(turn),
             units: Vec::new(),
         };
-        let id = case_id("recall", &src, &target);
+        let id = case_id("analysis", &src, &target);
         let body = CaseBody {
-            stage: "recall".into(),
+            stage: "analysis".into(),
             src,
             input: CaseInput::default(),
             target,
@@ -829,7 +831,7 @@ fn has(core: &Core, (kind, id): (&str, Id)) -> bool {
 /// 忘れると、対象のターンを出典か目当てに持つ学習の事例と、支えがすべて消える候補を、同じ依頼で消す。ほかの往復の
 /// 事例と、ほかの支えが残る候補と、支えの無い候補は残す。
 ///
-/// verifies: 04 §7.9 (学習の事例・学習の結果と候補の行), 04 §5.10
+/// verifies: AC-FR-612-1, 04 §7.9 (学習の事例・学習の結果と候補の行), 04 §5.10
 #[tokio::test(flavor = "multi_thread")]
 async fn forgetting_a_value_deletes_the_learning_records_built_on_it() {
     let dir = TempDir::new("learning-forget");
@@ -884,7 +886,7 @@ async fn forgetting_a_value_deletes_the_learning_records_built_on_it() {
 
 /// セッションを消すと、そのターンを出典か目当てに持つ学習の事例と、支えがすべて消える候補を消す。
 ///
-/// verifies: 04 §7.9 (学習の事例・学習の結果と候補の行), 04 §7.1 (セッションの削除)
+/// verifies: AC-FR-612-3, 04 §7.9 (学習の事例・学習の結果と候補の行), 04 §7.1 (セッションの削除)
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_a_session_deletes_the_learning_records_built_on_it() {
     let dir = TempDir::new("learning-delete");

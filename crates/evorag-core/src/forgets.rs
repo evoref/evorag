@@ -307,8 +307,8 @@ async fn recheck_locked(inner: &Arc<Inner>) -> Outcome {
                     .iter()
                     .flat_map(|f| f.targets().iter().copied())
                     .collect();
-                // 別名と学習の事例・候補 (04 §5.9・§7.9、§5.10。v0.6、M6.7): 当て直しでも、忘れるの操作と同じ判定で
-                // 消す。印を解いた忘れる (`unblock`) の値の鍵は、出典 (別名はきっかけの問い) がその指示より前の記録
+                // 別名と学習の事例・候補 (04 §5.9・§7.9、§5.10。v0.6、M6.7。段 3 の候補は M6.8、13 §12): 当て直しでも、
+                // 忘れるの操作と同じ判定で消す。印を解いた忘れる (`unblock`) の値の鍵は、出典 (別名はきっかけの問い) がその指示より前の記録
                 // だけに当てる (解いた後に言い直した値の記録を起動のたびに消さない、04 §7.2)。消える単位の鍵は、当て
                 // 直しで消す単位の鍵。
                 let forgets: Vec<evorag_memory::PurgeForget<'_>> = set
@@ -337,7 +337,7 @@ async fn recheck_locked(inner: &Arc<Inner>) -> Outcome {
                 let vanished = evorag_memory::UnitKeys::of(&before, Some(k))
                     .minus(&evorag_memory::UnitKeys::of(&after, Some(k)));
                 extra.extend(
-                    evorag_memory::learning_forget_deletes(
+                    evorag_learn::purge::forget_deletes(
                         &r,
                         &evorag_memory::LearningPurge {
                             turns: &turns,

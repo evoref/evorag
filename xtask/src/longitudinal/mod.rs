@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// 生成の出力の形式の版。項目を変えたら上げる。
-pub const GEN_FORMAT: u32 = 1;
+/// 生成の出力の形式の版。項目を変えたら上げる (2: 台の自己点検の `expect` を足した)。
+pub const GEN_FORMAT: u32 = 2;
 /// 1 日のミリ秒。
 pub const DAY_MS_I64: i64 = 86_400_000;
 
@@ -109,6 +109,7 @@ fn run_cmd(args: &[String]) -> Result<(), String> {
         return Err("no generated input (*.json)".into());
     }
     let mut results = Vec::new();
+    let mut failures = Vec::new();
     for path in &inputs {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -123,10 +124,56 @@ fn run_cmd(args: &[String]) -> Result<(), String> {
         }
         let dir = out.join(&g.scenario);
         let runs = run::run_all(&g, &configs, &dir, live.as_deref())?;
-        results.push(report::scenario_report(&g, &runs));
+        let r = report::scenario_report(&g, &runs);
+        if live.is_none()
+            && let Some(e) = &g.expect
+        {
+            failures.extend(self_check(&g.scenario, e, &r));
+        }
+        results.push(r);
     }
     let v = report::document(&results, live.is_some());
-    write_json(&out.join("EVAL-longitudinal.json"), &v)
+    write_json(&out.join("EVAL-longitudinal.json"), &v)?;
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "self-check failed:
+  {}",
+            failures.join(
+                "
+  "
+            )
+        ))
+    }
+}
+
+/// 台の自己点検 (13 §11.1 の作りの細目): toy の流しの報告 `r` が、筋書きの期待 `e` を満たすか。満たさない点を返す。
+/// 学習を入れた構成を流さなかったときは確かめない。
+fn self_check(scenario: &str, e: &scenario::Expect, r: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(learning) = r["configs"].get("learning") else {
+        return out;
+    };
+    let evaluations = learning["adoption"]["evaluations"]
+        .as_array()
+        .map_or(0, |v| {
+            v.iter()
+                .filter(|x| x["stage"] == evorag_learn::STAGE_RECALL)
+                .count()
+        });
+    if evaluations < e.stage1_evaluations as usize {
+        out.push(format!(
+            "{scenario}: {evaluations} stage-1 evaluation(s); the scenario expects at least {}",
+            e.stage1_evaluations
+        ));
+    }
+    if e.rollback_checked && r["rollback"]["worked"].is_null() {
+        out.push(format!(
+            "{scenario}: no adoption before the degrade days, so the automatic rollback was not checked"
+        ));
+    }
+    out
 }
 
 pub(crate) fn write_json(path: &Path, v: &serde_json::Value) -> Result<(), String> {
@@ -212,6 +259,9 @@ pub struct Generated {
     pub last_days: u32,
     pub schedule: Vec<Day>,
     pub truth: Truth,
+    /// 台の自己点検の期待 (筋書きの `[expect]`。無ければ確かめない)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<scenario::Expect>,
 }
 
 /// 1 日分。

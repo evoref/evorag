@@ -146,6 +146,8 @@ pub(crate) struct State {
     maps_generation: u64,
     /// 段 3 の候補ごとの、指示の当たる単位が縮むかの確かめの結果 (確かめた時点の印と、縮むか)。
     shrunk: BTreeMap<Id, (String, bool)>,
+    /// 段 3 の見張りの関門で捨てた数の比べの結果 (比べた時点の印と、悪化なら採用の ID・符号・比)。
+    gate_seen: Option<(String, Option<stage3::GateWorse>)>,
 }
 
 fn state(inner: &Inner) -> std::sync::MutexGuard<'_, State> {
@@ -940,7 +942,8 @@ fn auto_rollback(s: &Snapshot, target: Id, code: &str, rate: Option<f64>) -> Opt
 // 裏の処理の手順
 // ---------------------------------------------------------------------------------------------------------------
 
-/// 短い待機の手順 (事例の突き合わせと見張り)。進んだかは返さない (要るかは状態の印で決まる)。
+/// 短い待機の手順 (事例の突き合わせと見張り)。進んだかは、段 3 の縮むかの確かめを次の回に送ったとき (13 §6.5 の
+/// 作りの細目。進んだが、まだ要る) だけ真を返す (ほかは、要るかを状態の印で決める)。
 pub(crate) async fn run_short(inner: &Arc<Inner>) -> bool {
     let (dirty, _) = {
         let mut st = state(inner);
@@ -953,13 +956,11 @@ pub(crate) async fn run_short(inner: &Arc<Inner>) -> bool {
         write_locked(inner, reconcile_ops).await;
     }
     let stage3_due = std::mem::take(&mut state(inner).stage3_due);
-    if stage3_due {
-        stage3::reconcile(inner).await;
-    }
+    let deferred = stage3_due && stage3::reconcile(inner).await;
     check_watch(inner).await;
     stage3::check_watch(inner).await;
     refresh(inner);
-    false
+    deferred
 }
 
 /// 見張り: 使っている採用の期間の率が悪くなっていれば、自動で戻す (13 §5.5)。

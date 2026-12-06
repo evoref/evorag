@@ -12,16 +12,17 @@ use evorag_core::{Core, CoreConfig, LearningSwitches, MemoryConfig, PromptLangua
 use evorag_llm::replay::ReplayClient;
 use evorag_llm::{BoxFuture, ChatRequest, ChatStream, Generation, LlmClient, LlmError, ServerInfo};
 use evorag_memory::{
-    AdoptionBody, AssistantTurn, DirectiveBody, DirectiveOp, EvalSummary, KIND_ADOPTION,
-    KIND_SESSION, KIND_TURN, KIND_UNIT, LearnedPayload, ModelProbeBody, TurnState, UnitBody,
-    Writes,
+    AdoptionBody, AssistantTurn, CaseBody, DirectiveBody, DirectiveOp, EvalSummary, KIND_ADOPTION,
+    KIND_CASE, KIND_DIRECTIVE, KIND_LEARNED, KIND_SESSION, KIND_TURN, KIND_UNIT, LearnedBody,
+    LearnedPayload, ModelProbeBody, TurnState, UnitBody, Writes,
 };
 use evorag_store::testutil::TempDir;
 use evorag_store::{
     Envelope, OpenOptions, Read, Store, WriteOp, WriteRequest, Writer, WriterHandle,
 };
 use evorag_types::api::{
-    Command, Event, LearnedList, LearnedStage, LearningStop, UnitList, UnitRef, UnitRow,
+    Command, Event, ForgetOptions, LearnedList, LearnedStage, LearningStop, PrivateScope,
+    UnitAspect, UnitList, UnitRef, UnitRow,
 };
 use evorag_types::{Id, ManualClock, MessageKey, Timestamp, UuidV7Gen};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -58,6 +59,16 @@ const HIKE: &str = "太郎は登山が好きです。";
 const TARO: &str = "タロは釣りが好きです。";
 const TARO2: &str = "タロは将棋が好きです。";
 const ALIAS: &str = "タロって太郎のことね。";
+const DOG3: &str = "相棒の犬種は秋田犬です。";
+const HANAKO: &str = "花子は読書が好きです。";
+const HANA: &str = "ハナは料理が好きです。";
+const ALIAS2: &str = "ハナって花子のことね。";
+const JIRO: &str = "次郎は水泳が好きです。";
+const JI: &str = "ジロは囲碁が好きです。";
+const ALIAS3: &str = "ジロって次郎のことね。";
+const SABURO: &str = "三郎は写真が好きです。";
+const SABU: &str = "サブは陶芸が好きです。";
+const ALIAS4: &str = "サブって三郎のことね。";
 
 fn unit(e: &str, a: &str, v: &str) -> String {
     format!(
@@ -74,6 +85,13 @@ fn b2_answer(text: &str) -> String {
         (HIKE, unit("太郎", "好きなこと", "登山")),
         (TARO, unit("タロ", "好きなこと", "釣り")),
         (TARO2, unit("タロ", "好きなこと", "将棋")),
+        (DOG3, unit("self", "相棒の犬種", "秋田犬")),
+        (HANAKO, unit("花子", "好きなこと", "読書")),
+        (HANA, unit("ハナ", "好きなこと", "料理")),
+        (JIRO, unit("次郎", "好きなこと", "水泳")),
+        (JI, unit("ジロ", "好きなこと", "囲碁")),
+        (SABURO, unit("三郎", "好きなこと", "写真")),
+        (SABU, unit("サブ", "好きなこと", "陶芸")),
     ]
     .into_iter()
     .filter(|(said, _)| text.contains(said))
@@ -262,7 +280,7 @@ impl Drop for Seed {
     }
 }
 
-fn config(root: &Path, clock: Arc<ManualClock>) -> CoreConfig {
+fn config_with(root: &Path, clock: Arc<ManualClock>, learning: LearningSwitches) -> CoreConfig {
     let mut aux = evorag_llm::RequestExtra::new();
     aux.insert(
         "chat_template_kwargs".into(),
@@ -288,7 +306,7 @@ fn config(root: &Path, clock: Arc<ManualClock>) -> CoreConfig {
         embed: None,
         rerank: None,
         memory: MemoryConfig {
-            learning: LearningSwitches::default(),
+            learning,
             ..MemoryConfig::default()
         },
         aux_request_extra: aux,
@@ -305,11 +323,19 @@ fn config(root: &Path, clock: Arc<ManualClock>) -> CoreConfig {
 }
 
 async fn start(root: &Path, at: i64) -> (Core, UnboundedReceiver<Event>, Arc<ManualClock>) {
+    start_with(root, at, LearningSwitches::default()).await
+}
+
+async fn start_with(
+    root: &Path,
+    at: i64,
+    learning: LearningSwitches,
+) -> (Core, UnboundedReceiver<Event>, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(at)));
     let llm = Arc::new(Router {
         base: ReplayClient::from_json(CHAT_SERVER).expect("a cassette"),
     });
-    let (core, rx, _) = Core::start(config(root, clock.clone()), llm)
+    let (core, rx, _) = Core::start(config_with(root, clock.clone(), learning), llm)
         .await
         .expect("start");
     core.settle().await;
@@ -701,4 +727,448 @@ async fn rolling_back_upstream_drags_downstream_but_keeps_merges() {
     let rollback = rollback.expect("a rollback record");
     assert_eq!(rollback.target, Some(upstream));
     assert_eq!(rollback.also, vec![downstream]);
+}
+
+// ---- 忘れる・削除の波及 (13 §12)、スイッチ (13 §9)、指示の別名 (13 §6.5) ----
+
+/// 一覧の、値が `value` で属性が `aspect` の行。
+fn row_of(list: &UnitList, value: &str, aspect: &UnitAspect) -> UnitRef {
+    list.groups
+        .iter()
+        .flat_map(|g| &g.rows)
+        .find_map(|r| match r {
+            UnitRow::Value { key, value: v, .. } if v == value && key.aspect == *aspect => {
+                Some(key.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no row for {value} {aspect:?}: {list:?}"))
+}
+
+/// 行を伏せ字にして忘れる (見本を求めてから実行する)。
+async fn forget(core: &Core, rx: &mut UnboundedReceiver<Event>, target: UnitRef) {
+    let options = ForgetOptions {
+        redact: true,
+        history: false,
+        echo: true,
+        others: false,
+    };
+    core.command(Command::PreviewUnitForget {
+        target: target.clone(),
+        options,
+    });
+    let Event::UnitForgetPreviewInfo { preview } =
+        until(rx, |e| matches!(e, Event::UnitForgetPreviewInfo { .. })).await
+    else {
+        unreachable!()
+    };
+    core.command(Command::ForgetUnit {
+        target,
+        options,
+        plan: preview.plan.expect("a plan"),
+    });
+    let ev = until(rx, |e| {
+        matches!(
+            e,
+            Event::UnitForgotten { .. } | Event::UnitForgetRejected { .. }
+        )
+    })
+    .await;
+    assert!(matches!(ev, Event::UnitForgotten { .. }), "{ev:?}");
+}
+
+/// 段 3 の `learned` の記録 (ID と本体)。
+fn stage3_learned(core: &Core) -> Vec<(Id, LearnedBody)> {
+    core.records(KIND_LEARNED)
+        .into_iter()
+        .filter_map(|e| Some((e.id, e.body_as::<LearnedBody>().ok()?)))
+        .filter(|(_, b)| b.stage == "dictionary" || b.stage == "entity_alias")
+        .collect()
+}
+
+/// 学習の事例・候補の本体に、値の鍵 `vk` (16 進) が残っているか。
+fn learning_mentions(core: &Core, vk: &str) -> bool {
+    let cases = core.records(KIND_CASE).into_iter().any(|e| {
+        e.body_as::<CaseBody>()
+            .is_ok_and(|b| b.target.units.iter().any(|u| u.vk == vk))
+    });
+    let learned = stage3_learned(core).into_iter().any(|(_, b)| {
+        b.payload.src_vks.iter().any(|v| v == vk) || b.support.units.iter().any(|u| u.vk == vk)
+    });
+    cases || learned
+}
+
+/// 段 3 の材料 (辞書の写しの候補と、entity の別名の候補ができる会話) を書く。
+fn seed_stage3(root: &Path, seed: u64) {
+    let s = Seed::open(root, NOW - DAY, seed);
+    s.ready();
+    for text in [PET, DOG1, DOG2, HIKE, TARO, ALIAS] {
+        s.talk(text);
+    }
+}
+
+/// 忘れると、忘れた値に支えられた承認の前の写し (辞書の写し・entity の別名の候補) が消え、学習の事例と候補のどこ
+/// にも忘れた値の鍵が残らない。entity の別名の候補は、支えの発話 (別名の言い方) が残っていても、出典の値の鍵の
+/// 一部が忘れた値に当たれば消える (13 §12 の作りの細目)。
+///
+/// verifies: AC-FR-612-1
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_removes_the_forgotten_unit_from_cases_and_candidates() {
+    let dir = TempDir::new("dictionary-forget");
+    let root = dir.path();
+    seed_stage3(root, 4);
+    let (core, mut rx, _) = start(root, NOW).await;
+    let list = learned(&core, &mut rx).await;
+    assert!(
+        candidate(&list, &LearnedStage::Dictionary).is_some(),
+        "{list:?}"
+    );
+    assert!(
+        candidate(&list, &LearnedStage::EntityAlias).is_some(),
+        "{list:?}"
+    );
+
+    // 自由記述の属性の「柴犬」(辞書の写しの出典) を忘れる。
+    let rows = units_list(&core, &mut rx).await;
+    let dog = row_of(&rows, "柴犬", &UnitAspect::Free("相棒の犬種".into()));
+    let dog_vk = dog.vk.clone();
+    forget(&core, &mut rx, dog).await;
+    core.settle_background().await;
+    assert!(
+        !learning_mentions(&core, &dog_vk),
+        "the forgotten value is left"
+    );
+    let list = learned(&core, &mut rx).await;
+    assert!(
+        candidate(&list, &LearnedStage::Dictionary).is_none(),
+        "{list:?}"
+    );
+
+    // 「太郎」の「登山」(entity の別名の候補の出典の値の 1 つ) を忘れる。
+    let rows = units_list(&core, &mut rx).await;
+    let hike = row(&rows, "登山");
+    let hike_vk = hike.vk.clone();
+    forget(&core, &mut rx, hike).await;
+    core.settle_background().await;
+    assert!(
+        !learning_mentions(&core, &hike_vk),
+        "the forgotten value is left"
+    );
+    let list = learned(&core, &mut rx).await;
+    assert!(
+        candidate(&list, &LearnedStage::EntityAlias).is_none(),
+        "{list:?}"
+    );
+    core.shutdown().await;
+}
+
+/// 段 3 のスイッチ (`learning.dictionary`) を切っている間の忘れるも、入れていた間に作った段 3 の候補に当たり、同じ
+/// 依頼で消す (切っている間は候補を導き直さないので、消えるのは忘れるの波及による)。支えの発話は残り、出典の値の鍵
+/// の一部だけが当たる候補も消す。
+///
+/// verifies: AC-FR-606-2
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forget_while_switched_off_reaches_the_records_made_before() {
+    let dir = TempDir::new("dictionary-forget-off");
+    let root = dir.path();
+    seed_stage3(root, 5);
+    let alias = {
+        let (core, mut rx, _) = start(root, NOW).await;
+        let list = learned(&core, &mut rx).await;
+        let id = candidate(&list, &LearnedStage::EntityAlias).expect("an alias candidate");
+        core.shutdown().await;
+        id
+    };
+    let off = LearningSwitches {
+        dictionary: false,
+        ..LearningSwitches::default()
+    };
+    let (core, mut rx, _) = start_with(root, NOW + MIN, off).await;
+    assert!(
+        stage3_learned(&core).iter().any(|(id, _)| *id == alias),
+        "switching off keeps the records"
+    );
+    let rows = units_list(&core, &mut rx).await;
+    let hike = row(&rows, "登山");
+    let hike_vk = hike.vk.clone();
+    forget(&core, &mut rx, hike).await;
+    core.settle_background().await;
+    let left = stage3_learned(&core);
+    assert!(
+        !left.iter().any(|(id, _)| *id == alias),
+        "the candidate is left: {left:?}"
+    );
+    assert!(!learning_mentions(&core, &hike_vk));
+    core.shutdown().await;
+}
+
+/// 忘れるの `vks` に出典が当たる採用の対応付け (辞書の写し) は、導出で使われない。写しで辞書の属性になっていた
+/// ほかの値は、自由記述の属性に戻り、`/learned` の採用は「使っていない」になる。
+///
+/// verifies: AC-FR-612-2
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adopted_mapping_hit_by_a_forget_is_not_used() {
+    let dir = TempDir::new("dictionary-forget-adopted");
+    let root = dir.path();
+    {
+        let s = Seed::open(root, NOW - DAY, 6);
+        s.ready();
+        for text in [DOG3, PET, DOG1, DOG2, HIKE] {
+            s.talk(text);
+        }
+    }
+    let (core, mut rx, _) = start(root, NOW).await;
+    let list = learned(&core, &mut rx).await;
+    let dict = candidate(&list, &LearnedStage::Dictionary).expect("a dictionary candidate");
+    answer(
+        &core,
+        &mut rx,
+        Command::ApproveLearned {
+            id: dict,
+            canonical: None,
+        },
+    )
+    .await
+    .expect("adopted");
+    core.settle_background().await;
+    let mapped = units(&core);
+    assert!(
+        mapped
+            .iter()
+            .any(|u| !u.free && u.aspect == "pet" && u.value == "秋田犬"),
+        "{mapped:?}"
+    );
+    // 写しの出典の値 (「柴犬」) を忘れる。
+    let rows = units_list(&core, &mut rx).await;
+    let dog = row_of(&rows, "柴犬", &UnitAspect::Dict("pet".into()));
+    forget(&core, &mut rx, dog).await;
+    core.settle_background().await;
+    let after = units(&core);
+    assert!(
+        after
+            .iter()
+            .any(|u| u.free && u.aspect == "相棒の犬種" && u.value == "秋田犬"),
+        "the mapping is still used: {after:?}"
+    );
+    let list = learned(&core, &mut rx).await;
+    let adopted = list
+        .adopted
+        .iter()
+        .find(|a| a.stage == LearnedStage::Dictionary)
+        .expect("the adoption is listed");
+    assert!(!adopted.in_use, "{adopted:?}");
+    core.shutdown().await;
+}
+
+/// 利用者の `pin` は、学習の巻き戻しで消えない (指示はそのまま残り、戻した後も単位に当たる)。
+///
+/// verifies: AC-FR-605-3
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_survives_rolling_back_the_mapping() {
+    let dir = TempDir::new("dictionary-pin");
+    let root = dir.path();
+    {
+        let s = Seed::open(root, NOW - DAY, 8);
+        s.ready();
+        for text in [PET, DOG1, DOG2, HIKE] {
+            s.talk(text);
+        }
+    }
+    let (core, mut rx, _) = start(root, NOW).await;
+    let list = learned(&core, &mut rx).await;
+    let dict = candidate(&list, &LearnedStage::Dictionary).expect("a dictionary candidate");
+    let list = answer(
+        &core,
+        &mut rx,
+        Command::ApproveLearned {
+            id: dict,
+            canonical: None,
+        },
+    )
+    .await
+    .expect("adopted");
+    let adoption = list.adopted[0].id;
+    core.settle_background().await;
+    let rows = units_list(&core, &mut rx).await;
+    core.command(Command::PinUnit {
+        target: row_of(&rows, "柴犬", &UnitAspect::Dict("pet".into())),
+    });
+    until(&mut rx, |e| matches!(e, Event::UnitsUpdated { .. })).await;
+    core.settle_background().await;
+    assert!(units(&core).iter().any(|u| u.value == "柴犬" && u.pinned));
+    answer(
+        &core,
+        &mut rx,
+        Command::RollbackLearned { id: Some(adoption) },
+    )
+    .await
+    .expect("rolled back");
+    core.settle_background().await;
+    let pins = core
+        .records(KIND_DIRECTIVE)
+        .into_iter()
+        .filter_map(|e| e.body_as::<DirectiveBody>().ok())
+        .filter(|b| matches!(b.op(), DirectiveOp::Pin | DirectiveOp::PinOff))
+        .map(|b| b.op())
+        .collect::<Vec<_>>();
+    assert_eq!(pins, vec![DirectiveOp::Pin], "the pin stays as it was");
+    let after = units(&core);
+    assert!(
+        after
+            .iter()
+            .any(|u| u.free && u.aspect == "相棒の犬種" && u.value == "柴犬" && u.pinned),
+        "the pin still reaches the unit after the rollback: {after:?}"
+    );
+    core.shutdown().await;
+}
+
+/// entity の別名を採った後に書く指示は、写す前の呼び名を `aliases` に持ち、別名の採用を戻した後も、写す前の呼び名の
+/// 単位に当たり続ける (13 §6.5 の作りの細目 (M6.8)、04 §7.5)。
+///
+/// verifies: 13 §6.5 (指示の `aliases`), 04 §7.5, 04 §7.6 (entity の同値類)
+#[tokio::test(flavor = "multi_thread")]
+async fn directives_written_after_an_alias_keep_the_old_name() {
+    let dir = TempDir::new("dictionary-aliases");
+    let root = dir.path();
+    {
+        let s = Seed::open(root, NOW - DAY, 9);
+        s.ready();
+        for text in [HIKE, TARO, ALIAS] {
+            s.talk(text);
+        }
+    }
+    let (core, mut rx, _) = start(root, NOW).await;
+    let list = learned(&core, &mut rx).await;
+    let alias = candidate(&list, &LearnedStage::EntityAlias).expect("an alias candidate");
+    let list = answer(
+        &core,
+        &mut rx,
+        Command::ApproveLearned {
+            id: alias,
+            canonical: None,
+        },
+    )
+    .await
+    .expect("adopted");
+    let adoption = list.adopted[0].id;
+    core.settle_background().await;
+    assert!(
+        units(&core)
+            .iter()
+            .any(|u| u.entity == "太郎" && u.value == "釣り")
+    );
+    let rows = units_list(&core, &mut rx).await;
+    core.command(Command::SetUnitPrivate {
+        target: row(&rows, "釣り"),
+        scope: PrivateScope::ValueOnly,
+    });
+    until(&mut rx, |e| matches!(e, Event::UnitsUpdated { .. })).await;
+    let private = core
+        .records(KIND_DIRECTIVE)
+        .into_iter()
+        .filter_map(|e| e.body_as::<DirectiveBody>().ok())
+        .find(|b| b.op() == DirectiveOp::Private)
+        .expect("a private directive");
+    assert_eq!(private.entity.as_deref(), Some("太郎"));
+    assert_eq!(private.aliases, vec!["タロ".to_owned()]);
+    answer(
+        &core,
+        &mut rx,
+        Command::RollbackLearned { id: Some(adoption) },
+    )
+    .await
+    .expect("rolled back");
+    core.settle_background().await;
+    let after = units(&core);
+    assert!(
+        after
+            .iter()
+            .any(|u| u.entity == "タロ" && u.value == "釣り" && u.private),
+        "the directive no longer reaches the old name: {after:?}"
+    );
+    core.shutdown().await;
+}
+
+/// 縮まないことの確かめを 1 回に 3 件までにしても (13 §6.5 の作りの細目)、送った候補は次の回に確かめて、すべて
+/// 承認待ちに出る。
+///
+/// verifies: 13 §6.5 (確かめの費用の上限)
+#[tokio::test(flavor = "multi_thread")]
+async fn shrink_checks_beyond_the_cap_are_done_in_later_runs() {
+    let dir = TempDir::new("dictionary-cap");
+    let root = dir.path();
+    {
+        let s = Seed::open(root, NOW - DAY, 10);
+        s.ready();
+        for text in [
+            HIKE, TARO, ALIAS, HANAKO, HANA, ALIAS2, JIRO, JI, ALIAS3, SABURO, SABU, ALIAS4,
+        ] {
+            s.talk(text);
+        }
+    }
+    let (core, mut rx, _) = start(root, NOW).await;
+    core.settle_background().await;
+    let list = learned(&core, &mut rx).await;
+    let n = list
+        .pending
+        .iter()
+        .filter(|p| p.stage == LearnedStage::EntityAlias)
+        .count();
+    assert_eq!(n, 4, "{list:?}");
+    core.shutdown().await;
+}
+
+/// セッションを消すと、そのターンに支えの一部がある段 3 の候補 (entity の別名の候補で、別名の言い方の発話の 1 つが
+/// そのセッションにあるもの) を同じ依頼で消す (13 §12 の作りの細目。残りの支えでの数え直しは導き直しで行う)。段 3
+/// のスイッチを切って、導き直しで消えるのではないことを確かめる。
+///
+/// verifies: AC-FR-612-3, 13 §12 (セッションの削除と段 3 の候補)
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_session_removes_stage3_candidates_partly_supported_by_it() {
+    let dir = TempDir::new("dictionary-delete-session");
+    let root = dir.path();
+    {
+        let s = Seed::open(root, NOW - DAY, 11);
+        s.ready();
+        for text in [HIKE, TARO, ALIAS, ALIAS] {
+            s.talk(text);
+        }
+    }
+    let alias = {
+        let (core, mut rx, _) = start(root, NOW).await;
+        let list = learned(&core, &mut rx).await;
+        let c = list
+            .pending
+            .iter()
+            .find(|p| p.stage == LearnedStage::EntityAlias)
+            .expect("an alias candidate");
+        assert_eq!(c.evidence.cases, 2);
+        let id = c.id;
+        core.shutdown().await;
+        id
+    };
+    let off = LearningSwitches {
+        dictionary: false,
+        ..LearningSwitches::default()
+    };
+    let (core, mut rx, _) = start_with(root, NOW + MIN, off).await;
+    assert!(stage3_learned(&core).iter().any(|(id, _)| *id == alias));
+    let session = core
+        .records(KIND_TURN)
+        .into_iter()
+        .filter_map(|e| e.body_as::<evorag_memory::TurnBody>().ok())
+        .find(|t| t.text == ALIAS)
+        .expect("an alias turn")
+        .session;
+    core.command(Command::OpenSession { id: session });
+    until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
+    core.command(Command::DeleteSession);
+    until(&mut rx, |e| matches!(e, Event::SessionDeleted { .. })).await;
+    core.settle().await;
+    let left = stage3_learned(&core);
+    assert!(
+        !left.iter().any(|(id, _)| *id == alias),
+        "the candidate is left: {left:?}"
+    );
+    core.shutdown().await;
 }

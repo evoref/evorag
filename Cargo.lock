@@ -676,6 +676,7 @@ name = "evorag-learn"
 version = "0.5.0"
 dependencies = [
  "evorag-memory",
+ "evorag-store",
  "evorag-types",
  "thiserror 2.0.21",
  "toml",

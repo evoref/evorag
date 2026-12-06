@@ -23,6 +23,17 @@ use evorag_types::Id;
 /// 決める)。
 pub const MIN_SEGMENTS: usize = 3;
 
+/// 1 回の裏の処理 (短い待機の段 3 の手順) で、縮まないことの確かめ (13 §6.5。候補ごとに導出を最大 2 回) をする
+/// 候補の数の上限 (13 §6.5 の作りの細目 (M6.8))。覚えた結果を使い回せる候補は数えない。残りは次の回に送る。
+pub const SHRINK_CHECKS_PER_RUN: usize = 3;
+
+/// 覚えた結果の無い候補 `unchecked` (ID の順) を、この回に確かめるもの (先頭の [`SHRINK_CHECKS_PER_RUN`] 件) と、次の
+/// 回に送るものに分ける。
+#[must_use]
+pub fn split_checks(unchecked: &[Id]) -> (&[Id], &[Id]) {
+    unchecked.split_at(unchecked.len().min(SHRINK_CHECKS_PER_RUN))
+}
+
 /// 数える単位 1 つ (値の文字列は持たない)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnitFact {
@@ -174,6 +185,17 @@ mod tests {
         // 2 区切りでは足りない。
         let few = vec![unit("F1", true, "v1", &[1]), unit("pet", false, "v1", &[2])];
         assert!(candidates(&few, &BTreeSet::new(), |_| true).is_empty());
+    }
+
+    /// verifies: 13 §6.5 (1 回の裏の処理で確かめる候補は 3 件まで。残りは次の回に送る)
+    #[test]
+    fn shrink_checks_are_capped_per_run() {
+        let ids: Vec<Id> = (1..=5).map(seg).collect();
+        let (now, later) = split_checks(&ids);
+        assert_eq!(now, &ids[..3]);
+        assert_eq!(later, &ids[3..]);
+        let (now, later) = split_checks(&ids[..2]);
+        assert_eq!((now.len(), later.len()), (2, 0));
     }
 
     /// verifies: 13 §7.3 (private の単位・守りに当たる名前・済んだ鍵からは作らない。同点は採らない)

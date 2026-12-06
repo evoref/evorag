@@ -308,6 +308,9 @@ pub struct Derived {
     pub adopted: Vec<Adopted>,
     /// 指示ごとの当たった根拠の位置 (13 §6.5)。メモリの上の結果だけに持つ。
     pub reach: Reach,
+    /// 採った entity の別名で写した呼び名: 写した先の呼び名 → 写す前の呼び名 (候補の entity の書き方)。指示の
+    /// `aliases` を埋めるのに使う (13 §6.5 の作りの細目 (M6.8)、04 §7.5)。メモリの上の結果だけに持つ。
+    pub renamed: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Derived {
@@ -664,9 +667,11 @@ pub fn derive(inputs: &Inputs<'_>, cache: &mut GateCache) -> Derived {
     cache.map = used;
 
     let names = maps.name_table();
-    if !names.is_empty() {
-        rename_entities(&mut cands, &names, inputs.env.key);
-    }
+    let renamed = if names.is_empty() {
+        BTreeMap::new()
+    } else {
+        rename_entities(&mut cands, &names, inputs.env.key)
+    };
 
     let (folded, mut adopted, ended) = fold::Folder::new(
         &cands,
@@ -703,6 +708,7 @@ pub fn derive(inputs: &Inputs<'_>, cache: &mut GateCache) -> Derived {
         cache: stats,
         adopted,
         reach,
+        renamed,
     }
 }
 
@@ -717,12 +723,13 @@ fn said_spots(b: &UnitBody) -> Vec<Spot> {
 
 /// 採った entity の別名 (呼び名の鍵 → まとめた後の呼び名の鍵、`names`) で、候補の entity を写す (04 §5.10)。まとめた
 /// 後の呼び名は、その鍵に当たる候補の entity (正規化 v1 の後なので、同じ鍵の候補は同じ書き方) にし、当たる候補が
-/// 無ければ写さない。写した候補は組と単位の ID を作り直す。本人 (`self`) は写さない。
+/// 無ければ写さない。写した候補は組と単位の ID を作り直す。本人 (`self`) は写さない。写した先の呼び名ごとに、写す
+/// 前の呼び名を返す。
 fn rename_entities(
     cands: &mut [Cand],
     names: &BTreeMap<String, String>,
     key: &crate::value_key::ForgetKey,
-) {
+) -> BTreeMap<String, BTreeSet<String>> {
     let keys: Vec<Option<String>> = cands
         .iter()
         .map(|c| (c.passed.entity != b3::SELF).then(|| name_key(key, &c.passed.entity).to_hex()))
@@ -742,10 +749,16 @@ fn rename_entities(
             present.get(canonical.as_str()).cloned()
         })
         .collect();
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (c, to) in cands.iter_mut().zip(renamed) {
         let Some(to) = to else {
             continue;
         };
+        if c.passed.entity != to {
+            out.entry(to.clone())
+                .or_default()
+                .insert(c.passed.entity.clone());
+        }
         c.passed.entity.clone_from(&to);
         c.group.entity = to;
         c.id = unit_id(
@@ -757,6 +770,7 @@ fn rename_entities(
             c.date.as_deref(),
         );
     }
+    out
 }
 
 /// 畳んだ単位を本体の形にする: 根拠を (ターン, 値の始まり) の順に並べ、`when` を根拠の順で最初の解けた日付にし

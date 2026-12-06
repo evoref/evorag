@@ -463,8 +463,12 @@ fn shrinks(inner: &Inner, stage: &str, p: &LearnedPayload) -> bool {
     crate::ledgers::derive::shrinking(inner, &map_of(stage, p)).is_none_or(|v| !v.is_empty())
 }
 
-/// あるべき段 3 の `learned` (ID → 本体)。読めなければ `None`。
-fn wanted(inner: &Inner, r: &ReadTxn<'_>) -> Option<BTreeMap<Id, LearnedBody>> {
+/// あるべき段 3 の `learned` (ID → 本体) と、縮むかの確かめを次の回に送った候補の ID。読めなければ `None`。
+///
+/// 縮むかの確かめ (13 §6.5) は、覚えた結果の無い候補を ID の順に 1 回に [`dictionary::SHRINK_CHECKS_PER_RUN`] 件
+/// までにする (13 §6.5 の作りの細目 (M6.8)。確かめは候補ごとに導出を最大 2 回するため)。送った候補は、この回は
+/// 足さず、すでに書いた候補も消さずに残す (承認の時に鍵の下で確かめ直すので、縮む候補は採られない)。
+fn wanted(inner: &Inner, r: &ReadTxn<'_>) -> Option<(BTreeMap<Id, LearnedBody>, BTreeSet<Id>)> {
     let key = inner.facts_key.key()?.clone();
     let ledger = load_ledger(r)?;
     let targets = forget_targets(inner, r)?;
@@ -485,22 +489,32 @@ fn wanted(inner: &Inner, r: &ReadTxn<'_>) -> Option<BTreeMap<Id, LearnedBody>> {
         &targets,
         &taken_keys(&ledger, STAGE_ENTITY_ALIAS),
     )?);
-    for b in found {
-        let id = candidate_id(&b.stage, &b.payload);
-        let cached = state(inner)
+    let found: BTreeMap<Id, LearnedBody> = found
+        .into_iter()
+        .map(|b| (candidate_id(&b.stage, &b.payload), b))
+        .collect();
+    let cached = |id: &Id| {
+        state(inner)
             .shrunk
-            .get(&id)
+            .get(id)
             .filter(|(c, _)| *c == context)
-            .map(|(_, v)| *v);
-        let blocked = match cached {
-            Some(v) => v,
-            None => {
-                let v = shrinks(inner, &b.stage, &b.payload);
-                state(inner).shrunk.insert(id, (context.clone(), v));
-                v
-            }
-        };
-        if !blocked {
+            .map(|(_, v)| *v)
+    };
+    let unchecked: Vec<Id> = found
+        .keys()
+        .filter(|id| cached(id).is_none())
+        .copied()
+        .collect();
+    let (now, later) = dictionary::split_checks(&unchecked);
+    for id in now {
+        if let Some(b) = found.get(id) {
+            let v = shrinks(inner, &b.stage, &b.payload);
+            state(inner).shrunk.insert(*id, (context.clone(), v));
+        }
+    }
+    let deferred: BTreeSet<Id> = later.iter().copied().collect();
+    for (id, b) in found {
+        if cached(&id) == Some(false) {
             out.insert(id, b);
         }
     }
@@ -515,22 +529,25 @@ fn wanted(inner: &Inner, r: &ReadTxn<'_>) -> Option<BTreeMap<Id, LearnedBody>> {
             );
         }
     }
-    Some(out)
+    Some((out, deferred))
 }
 
 /// 段 3 の `learned` を突き合わせる (短い待機。`learning.dictionary` を切っていれば何もしない)。新しい候補が
-/// できたら `LearningCandidate` を知らせる。
-pub(super) async fn reconcile(inner: &Arc<Inner>) {
+/// できたら `LearningCandidate` を知らせる。縮むかの確かめを次の回に送った候補があれば真 (進んだが、まだ要る)。
+pub(super) async fn reconcile(inner: &Arc<Inner>) -> bool {
     if !dictionary_on(inner) {
-        return;
+        return false;
     }
     if let Some(s) = stamp(inner) {
         state(inner).stage3_stamp = Some(s);
     }
     let made = Arc::new(std::sync::Mutex::new(Vec::new()));
     let out = made.clone();
+    let deferred_any = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let deferred_flag = deferred_any.clone();
     super::write_locked(inner, move |inner, r| {
-        let wanted = wanted(inner, r)?;
+        let (wanted, deferred) = wanted(inner, r)?;
+        deferred_flag.store(!deferred.is_empty(), std::sync::atomic::Ordering::SeqCst);
         let mut existing: BTreeMap<Id, (evorag_store::Envelope, Option<LearnedBody>)> =
             BTreeMap::new();
         r.for_each(KIND_LEARNED, |x| {
@@ -564,13 +581,18 @@ pub(super) async fn reconcile(inner: &Arc<Inner>) {
             }
         }
         for (id, (env, _)) in &existing {
-            if !wanted.contains_key(id) {
+            if !wanted.contains_key(id) && !deferred.contains(id) {
                 ops.extend(evorag_memory::learned_delete_ops(env));
             }
         }
         Some(ops)
     })
     .await;
+    let deferred = deferred_any.load(std::sync::atomic::Ordering::SeqCst);
+    if deferred {
+        // 確かめを送った候補があれば、次の短い待機でまた導く (13 §6.5 の作りの細目)。
+        state(inner).stage3_due = true;
+    }
     let made = std::mem::take(&mut *made.lock().unwrap_or_else(|e| e.into_inner()));
     let stages: BTreeSet<String> = made.into_iter().collect();
     for s in stages {
@@ -581,6 +603,7 @@ pub(super) async fn reconcile(inner: &Arc<Inner>) {
             },
         );
     }
+    deferred
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -691,11 +714,86 @@ pub(super) fn learned_watch(p: &watch::Progress) -> LearnedWatch {
     }
 }
 
+/// 関門で捨てた数の悪化: 見張る採用の ID・理由の符号・比。
+pub(super) type GateWorse = (Id, &'static str, f64);
+
+/// 見張りの間の段 3 の採用の、関門で捨てた数の比べ (13 §5.5 の作りの細目 (M6.8)): 見張りの期間に始まった区切り
+/// (最初の往復の時刻で決める) の台帳を、今の対応付けと、見張る採用の対応付けだけを除いた対応付けで導いて比べる。
+/// 比べた結果は、採用と対応付けと記録した導出の指紋と区切りが同じ間は覚えて使い回す。見張っていない・区切りが無い・
+/// 導けないときは `None` (悪化としない)。
+fn gate_verdict(inner: &Inner) -> Option<GateWorse> {
+    let r = inner.store.read().ok()?;
+    if !Snapshot::needs_upstream(&load_ledger(&r)?) {
+        return None;
+    }
+    let s = super::snapshot(inner, &r)?;
+    let (id, p) = s.watching3()?;
+    let a = s.ledger.active().into_iter().find(|a| a.id == id)?;
+    let watched = map_of(a.stage.name(), a.payload?);
+    let start = s.ledger.watch_from(id).timestamp();
+    let mut segments = BTreeSet::new();
+    r.for_each(KIND_SEGMENT, |x| {
+        if let Read::Ok(e) = x
+            && let Ok(b) = e.body_as::<SegmentBody>()
+            && let Some(seg) = b.id()
+            && let Some(first) = b.pairs.iter().min()
+            && first.timestamp() >= start
+            && first.timestamp() < p.until
+        {
+            segments.insert(seg);
+        }
+        true
+    })
+    .ok()?;
+    if segments.is_empty() {
+        return None;
+    }
+    let with = maps(inner);
+    let stamp = format!(
+        "{id}|{:?}|{:?}|{segments:?}",
+        with.digest(),
+        crate::ledgers::derive::recorded_fingerprint(&r)
+    );
+    drop(r);
+    if let Some((c, v)) = &state(inner).gate_seen
+        && *c == stamp
+    {
+        return *v;
+    }
+    let without = LearnedMaps {
+        aspects: with
+            .aspects
+            .iter()
+            .filter(|m| !watched.aspects.contains(m))
+            .cloned()
+            .collect(),
+        names: with
+            .names
+            .iter()
+            .filter(|m| !watched.names.contains(m))
+            .cloned()
+            .collect(),
+    };
+    let (w, wo) = crate::ledgers::derive::gate_discards(inner, &with, &without, &segments)?;
+    let v = match watch::judge_gates(w, wo) {
+        watch::Verdict::Worse { code, rate } => Some((id, code, rate)),
+        watch::Verdict::Fine => None,
+    };
+    state(inner).gate_seen = Some((stamp, v));
+    v
+}
+
 /// 段 3 の見張り: 期間の率が悪くなっていれば、自動で戻す (13 §5.5)。
 pub(super) async fn check_watch(inner: &Arc<Inner>) {
     if !dictionary_on(inner) {
         return;
     }
+    // 関門で捨てた数の比べは導出を 2 回するので、鍵の外で先に求める (鍵の下では、見張る採用が同じかだけを確かめる)。
+    let worker = inner.clone();
+    let gates = tokio::task::spawn_blocking(move || gate_verdict(&worker))
+        .await
+        .ok()
+        .flatten();
     let slot = Arc::new(std::sync::Mutex::new(None));
     let out = slot.clone();
     let wrote = super::write_adoption(inner, move |s| {
@@ -703,7 +801,14 @@ pub(super) async fn check_watch(inner: &Arc<Inner>) {
         let (_, period) = s.watch3(id).ok_or(None)?;
         let start = s.ledger.watch_from(id).timestamp();
         let before = watch::upstream_before(&s.upstream, start, period.len());
-        match watch::judge_upstream(&period, &before) {
+        let verdict = match watch::judge_upstream(&period, &before) {
+            watch::Verdict::Fine => match gates {
+                Some((g, code, rate)) if g == id => watch::Verdict::Worse { code, rate },
+                _ => watch::Verdict::Fine,
+            },
+            worse => worse,
+        };
+        match verdict {
             watch::Verdict::Fine => Err(None),
             watch::Verdict::Worse { code, rate } => {
                 let stage = s

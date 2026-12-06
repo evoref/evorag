@@ -2858,6 +2858,28 @@ async fn delete(inner: &Arc<Inner>) {
         let mut ops =
             evorag_memory::delete_session_keyed(&rtx, &s.envelope, worker.facts_key.key())
                 .map_err(|e| e.to_string())?;
+        // 段 3 の候補 (辞書の写し・entity の別名) は、支えの一部でもそのセッションのターンか消える単位の鍵に当たれば
+        // 同じ依頼で消す (13 §12 の作りの細目 (M6.8)。支えがすべて消える候補は上の操作が消す)。
+        let turns: std::collections::BTreeSet<Id> = ops
+            .iter()
+            .filter_map(|op| match op {
+                WriteOp::Delete { kind, id } if kind == evorag_memory::KIND_TURN => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let vanished = evorag_memory::session_vanished_keys(&rtx, &turns, worker.facts_key.key())
+            .map_err(|e| e.to_string())?;
+        let stage3 = evorag_learn::purge::stage3_deletes(
+            &rtx,
+            &evorag_memory::LearningPurge {
+                turns: &turns,
+                forgets: &[],
+                vanished: &vanished,
+            },
+            &ops,
+        )
+        .map_err(|e| e.to_string())?;
+        ops.extend(stage3);
         // v0.5 の根: そのセッションのターンを根拠に持つ単位を同じ依頼で消し、導出の指紋を消す (次の導出で全件を
         // 導き直す。04 §7.1・§7.2 の表の `evorag.redb` の行)。
         if rtx.is_v05_root() {

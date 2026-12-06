@@ -43,6 +43,22 @@ pub struct Scenario {
     pub entity_alias: Vec<EntityAlias>,
     #[serde(default)]
     pub secret: Vec<Secret>,
+    /// 台の自己点検 (toy の流しで、学習の経路が走ったことを確かめる。13 §11.1 の作りの細目)。
+    #[serde(default)]
+    pub expect: Option<Expect>,
+}
+
+/// 台の自己点検の期待 (toy の流しだけで確かめる。実際の llama-server (`--live`) では B2 の抽出が筋書きの正解と
+/// 違いうるので確かめない)。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Expect {
+    /// 学習を入れた構成で、段 1 の評価の記録 (`evaluate`) がこの数以上ある。
+    #[serde(default)]
+    pub stage1_evaluations: u32,
+    /// 悪化の日より前に採用があり、自動の巻き戻しの確かめが走る (`rollback.worked` が null でない)。
+    #[serde(default)]
+    pub rollback_checked: bool,
 }
 
 fn two() -> u32 {

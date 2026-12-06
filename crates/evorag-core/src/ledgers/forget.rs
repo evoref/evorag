@@ -175,7 +175,7 @@ impl Ready {
             .filter_map(|h| evorag_memory::ValueKey::from_hex(h))
             .collect();
         // 別名と学習の事例・候補 (04 §7.9、§5.10): 対象のターンか忘れる値の鍵に当たるもの (学習の候補は支えがすべて
-        // 消えるもの) を、同じ依頼で消す (v0.6、M6.7)。起動の当て直し (`forgets.rs`) と同じ判定にするため、効いている
+        // 消えるもの。段 3 の候補は支えの一部でも当たるもの、13 §12) を、同じ依頼で消す (v0.6、M6.7・M6.8)。起動の当て直し (`forgets.rs`) と同じ判定にするため、効いている
         // すべての忘れる (この操作の分を足す。印を解いた忘れるは解く前の記録にだけ当てる) で判定する。
         let set = crate::ledgers::directive_set(r, inner.language);
         let mut all_turns = turns.clone();
@@ -202,7 +202,7 @@ impl Ready {
             Some(key),
         ));
         ops.extend(
-            evorag_memory::learning_forget_deletes(
+            evorag_learn::purge::forget_deletes(
                 r,
                 &evorag_memory::LearningPurge {
                     turns: &all_turns,
@@ -280,7 +280,7 @@ pub(crate) fn plan(
         resolve: &resolve,
     };
     let id = inner.ids.next_id();
-    let plan = match plan_forget(&world, &facts.unit, options, id).map_err(|e| e.to_string())? {
+    let mut plan = match plan_forget(&world, &facts.unit, options, id).map_err(|e| e.to_string())? {
         Planned::Ready(p) => *p,
         Planned::Aborted(warnings) => {
             return Ok(Outcome::Aborted {
@@ -290,6 +290,10 @@ pub(crate) fn plan(
         }
         Planned::NotAValue => return Ok(Outcome::NotAValue),
     };
+    // 指示の entity に、使っている entity の別名で写した前の呼び名を `aliases` として持たせる (04 §7.5、13 §6.5 の
+    // 作りの細目 (M6.8))。足す `end` も同じ。
+    plan.directive.aliases =
+        super::derive::aliases_of(&before.renamed, plan.directive.entity.as_deref());
     // 計画を当てた入力。
     let mut directives = snap.directives.clone();
     directives.push((id, plan.directive.clone()));
@@ -339,6 +343,7 @@ pub(crate) fn plan(
             for e in found {
                 let mut b = e.body();
                 b.cause = Some(id);
+                b.aliases = super::derive::aliases_of(&before.renamed, b.entity.as_deref());
                 let eid = inner.ids.next_id();
                 directives.push((eid, b.clone()));
                 ends.push((eid, b));

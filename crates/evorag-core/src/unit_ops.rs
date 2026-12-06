@@ -693,6 +693,16 @@ fn plan(inner: &Inner, req: &OpRequest) -> Result<Planned, String> {
     let organize =
         evorag_memory::topic_deletes_for(&r, &touched, &std::collections::BTreeSet::new())
             .map_err(|e| e.to_string())?;
+    // 指示の entity に、使っている entity の別名で写した前の呼び名を `aliases` として持たせる (04 §7.5、13 §6.5 の
+    // 作りの細目 (M6.8)。別名の採用を戻して写さなくなっても、この指示が前の呼び名の単位に当たり続けるため)。
+    let mut bodies = bodies;
+    if bodies.iter().any(|b| b.entity.is_some()) {
+        let renamed =
+            crate::ledgers::derive::renamed_now(inner).ok_or("the units could not be derived")?;
+        for b in &mut bodies {
+            b.aliases = crate::ledgers::derive::aliases_of(&renamed, b.entity.as_deref());
+        }
+    }
     let mut planned = directives(inner, bodies)?;
     if let Planned::Write(ops) = &mut planned {
         ops.extend(organize);

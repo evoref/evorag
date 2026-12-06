@@ -167,4 +167,5 @@ pub use write::{
     AssistantTurn, CleanupJob, Writes, delete_segment_or_ledger, delete_session,
     delete_session_keyed, deleted_ids, expect_record, expect_turn, index_job,
     ledger_embedding_deletes, pending_cleanup_jobs, pending_purge_jobs, purge_job,
+    session_vanished_keys,
 };

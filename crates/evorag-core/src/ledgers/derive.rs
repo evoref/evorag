@@ -889,6 +889,96 @@ pub(super) fn derive_from(
     )
 }
 
+/// 指示の `aliases` (04 §7.5、13 §6.5 の作りの細目 (M6.8)): 導出が使っている entity の別名で `entity` へ写した、写す
+/// 前の呼び名 (辞書順。`entity` 自身は除く)。
+pub(crate) fn aliases_of(
+    renamed: &BTreeMap<String, BTreeSet<String>>,
+    entity: Option<&str>,
+) -> Vec<String> {
+    entity
+        .and_then(|e| renamed.get(e))
+        .map(|set| {
+            set.iter()
+                .filter(|n| Some(n.as_str()) != entity)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 今の入力で導いたときの、entity の別名で写した呼び名 ([`evorag_memory::derive::Derived::renamed`])。使う対応付けに
+/// entity の別名が無ければ導かずに空を返す。記録を読めない・鍵が無いときは `None`。
+pub(crate) fn renamed_now(inner: &Inner) -> Option<BTreeMap<String, BTreeSet<String>>> {
+    let choice = Choice::of(inner);
+    if choice.maps.names.is_empty() {
+        return Some(BTreeMap::new());
+    }
+    let key = inner.facts_key.key()?.clone();
+    let snap = read_all(&inner.store)?;
+    let revs = revs_of(&snap.turns);
+    let long = long_inputs_of(&snap.turns);
+    let turns = turn_inputs(&snap.turns, &snap.chains, &long);
+    let basis = Basis {
+        key: &key,
+        lang: inner.language,
+        choice: &choice,
+    };
+    Some(
+        derive_from(
+            &basis,
+            &snap.ledgers,
+            &turns,
+            &snap.directives,
+            &revs,
+            &mut GateCache::default(),
+        )
+        .renamed,
+    )
+}
+
+/// 区切り `segments` の台帳だけを、対応付けを `with` と `without` にして 2 回導き、関門で捨てた候補の数の組を返す
+/// (段 3 の見張りの関門で捨てた数、13 §5.5 の作りの細目 (M6.8))。記録を読めない・鍵が無いときは `None`。
+pub(crate) fn gate_discards(
+    inner: &Inner,
+    with: &evorag_memory::LearnedMaps,
+    without: &evorag_memory::LearnedMaps,
+    segments: &BTreeSet<Id>,
+) -> Option<(usize, usize)> {
+    let key = inner.facts_key.key()?.clone();
+    let snap = read_all(&inner.store)?;
+    let ledgers: HashMap<Id, Vec<(Id, LedgerBody)>> = snap
+        .ledgers
+        .iter()
+        .filter(|(seg, _)| segments.contains(seg))
+        .map(|(seg, l)| (*seg, l.clone()))
+        .collect();
+    let revs = revs_of(&snap.turns);
+    let long = long_inputs_of(&snap.turns);
+    let turns = turn_inputs(&snap.turns, &snap.chains, &long);
+    let count = |maps: &evorag_memory::LearnedMaps| {
+        let mut choice = Choice::of(inner);
+        choice.maps = Arc::new(maps.clone());
+        let basis = Basis {
+            key: &key,
+            lang: inner.language,
+            choice: &choice,
+        };
+        derive_from(
+            &basis,
+            &ledgers,
+            &turns,
+            &snap.directives,
+            &revs,
+            &mut GateCache::default(),
+        )
+        .counts
+        .gates
+        .values()
+        .sum::<usize>()
+    };
+    Some((count(with), count(without)))
+}
+
 /// 採った対応付けに `extra` を足す前後で導き、指示 (忘れる・private・`end`・`pin`) が当たる単位の集合 (根拠の
 /// (ターン, 値の範囲) で比べる) が縮む指示を返す (13 §6.5)。記録を読めない・鍵が無いときは `None` (採らない側に
 /// 倒す)。指示が 1 つも単位に当たっていなければ、足した後を導かずに空を返す。

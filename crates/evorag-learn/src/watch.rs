@@ -168,11 +168,38 @@ pub fn judge(after: &[Sample], before: &[Sample]) -> Verdict {
 /// 段 2・段 3 の見張りの悪化の符号: `/memory revert`・忘れるの操作の率 (13 §5.5 の表)。
 pub const REASON_GOVERNANCE: &str = "governance";
 
+/// 段 2・段 3 の見張りの悪化の符号: 関門で捨てた候補の数 (13 §5.5 の表と作りの細目 (M6.8))。
+pub const REASON_GATE: &str = "gate";
+
+/// 段 3 の見張りの関門で捨てた数の比べ (13 §5.5 の作りの細目 (M6.8)): 見張りの期間に始まった区切りの台帳を、見張る
+/// 採用の対応付けを入れて導いたときに関門で捨てた候補の数 `with` と、その対応付けだけを除いて導いたときの数
+/// `without` を比べる。同じ候補の組を 2 回導くので、増えた数 `with − without` を「悪くなった候補」、減った候補は
+/// 無いとみなした符号検定 (片側の正確検定) で、p が 0.05 未満 (5 件以上の増え) なら悪化とする (少なくとも増えた数の
+/// 候補が悪くなっているので、悪化を見落とさない側に倒す)。率は捨てた数の比 (`with ÷ without`。`without` が 0 なら
+/// `with`)。
+#[must_use]
+pub fn judge_gates(with: usize, without: usize) -> Verdict {
+    let d = u32::try_from(with.saturating_sub(without)).unwrap_or(u32::MAX);
+    if d == 0 || stats::mcnemar_one_sided(d, 0) >= ALPHA {
+        return Verdict::Fine;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let rate = if without == 0 {
+        with as f64
+    } else {
+        with as f64 / without as f64
+    };
+    Verdict::Worse {
+        code: REASON_GATE,
+        rate,
+    }
+}
+
 /// 段 2・段 3 の見張りの標本 1 つ (応答 1 つ。値と本文は持たない、13 §5.5)。
 ///
 /// 作りの細目 (M6.8、13 §5.5 に書いた): 標本は Fire したかに依らないすべての応答。`governed` は、その応答の後 (次の
-/// 応答まで) に利用者が忘れるか `/memory revert` の指示を書いたこと。関門で捨てた率は、導出の数えが最後の導出の
-/// ものしか残らず期間ごとに比べられないので、v0.6 では見ない。
+/// 応答まで) に利用者が忘れるか `/memory revert` の指示を書いたこと。関門で捨てた率は、応答の標本ではなく、見張りの
+/// 期間の区切りを対応付けの有無で 2 回導いて比べる ([`judge_gates`])。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UpstreamSample {
     pub at: Timestamp,
@@ -237,6 +264,28 @@ pub fn judge_upstream(after: &[UpstreamSample], before: &[UpstreamSample]) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// verifies: 13 §5.5 (段 3 の見張りの関門で捨てた数: 5 件以上増えたら悪化)
+    #[test]
+    fn more_gate_discards_with_the_mapping_are_worse() {
+        assert_eq!(judge_gates(4, 0), Verdict::Fine);
+        assert_eq!(judge_gates(10, 6), Verdict::Fine);
+        assert_eq!(judge_gates(3, 9), Verdict::Fine);
+        assert_eq!(
+            judge_gates(5, 0),
+            Verdict::Worse {
+                code: REASON_GATE,
+                rate: 5.0
+            }
+        );
+        assert!(matches!(
+            judge_gates(12, 6),
+            Verdict::Worse {
+                code: REASON_GATE,
+                ..
+            }
+        ));
+    }
 
     /// 段 3 の採用の後に忘れるの操作が増えたら、悪化と判定する (13 §5.5 の表の段 2・段 3)。
     #[test]

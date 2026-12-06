@@ -11,6 +11,8 @@ publish.workspace = true
 [dependencies]
 evorag-types = { workspace = true }
 evorag-memory = { workspace = true }
+# 忘れる・削除の波及の口 (13 §12) で、学習の記録を読み取りのトランザクションで読む。
+evorag-store = { workspace = true }
 # 開発側の表 (13 §10) を TOML で同梱して読む。
 toml = { workspace = true }
 thiserror = { workspace = true }

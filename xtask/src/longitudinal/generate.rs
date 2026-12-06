@@ -427,6 +427,7 @@ pub fn generate(sc: &Scenario, seed: u64, days: u32) -> Result<Generated, String
             entity_aliases: aliases,
             degrade_days: degrade_days.into_iter().collect(),
         },
+        expect: sc.expect.clone(),
     })
 }
 
@@ -632,7 +633,13 @@ mod tests {
             }
             #[allow(clippy::cast_precision_loss)]
             let rate = explicit as f64 / 58.0;
-            assert!((0.2..=1.2).contains(&rate), "{}: {rate}", sc.id);
+            // 筋書きの率の 1/3〜2 倍 (信号の多い筋書きは、1 日の問いの数で頭打ちになる)。
+            let want = sc.signals_per_day;
+            assert!(
+                (want / 3.0..=want * 2.0).contains(&rate),
+                "{}: {rate} (scenario {want})",
+                sc.id
+            );
             // 正解: 辞書の写し (言い換えとそうでないもの)、entity の別名、悪化の日、操作の 3 種。
             assert!(
                 g.truth
