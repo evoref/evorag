@@ -196,6 +196,11 @@ impl Seed {
     }
 
     fn threshold(&self, version: u32) {
+        self.threshold_with(version, 0.0);
+    }
+
+    /// しきい値 100・帯の下限 `band_low` の較正の値。
+    fn threshold_with(&self, version: u32, band_low: f64) {
         let ops = self
             .writes()
             .save_threshold(&ThresholdBody {
@@ -206,7 +211,7 @@ impl Seed {
                 cases: evorag_retrieval::calibrate::cases_id("ja"),
                 passed: true,
                 threshold: Some(100.0),
-                band_low: Some(0.0),
+                band_low: Some(band_low),
                 stats: Default::default(),
             })
             .expect("a threshold");
@@ -875,4 +880,246 @@ async fn switched_off_learning_writes_nothing() {
         assert!(cases(root).is_empty());
         assert!(adoptions(root).is_empty());
     }
+}
+
+/// 候補の往復に別のセッションの往復を持つ事例は、そのセッションを消すと消え、次の短い待機 (ここでは起動の後の
+/// 突き合わせ) でも作り直されない。候補にその往復を持たない事例は残る。
+///
+/// verifies: AC-FR-612-1, AC-FR-612-3
+#[tokio::test(flavor = "multi_thread")]
+async fn a_case_with_a_candidate_from_a_deleted_session_is_not_rebuilt() {
+    let dir = TempDir::new("learning-candidate-delete");
+    let root = dir.path();
+    let (other_session, other, kept) = {
+        let seed = Seed::open(root, NOW, 71);
+        seed.threshold(1);
+        let pool = memory_pairs(&seed);
+        let other_session = seed.session("別の話");
+        let (other, _) = seed.pair(other_session, "週末の山歩きの予定", None, false);
+        let s = seed.session("問い");
+        // 想起の候補に、別のセッションの往復 `other` を持つ応答への印。
+        let (_, a) = seed.pair(
+            s,
+            "観葉植物の水やりの頻度",
+            Some(obs(&[(pool[4], 120.0), (other, 70.0), (pool[0], 40.0)])),
+            true,
+        );
+        seed.feedback("attach", a, pool[0]);
+        // 候補に `other` を持たない応答への印 (残る)。
+        let (_, b) = seed.pair(
+            s,
+            "観葉植物の置き場所",
+            Some(obs(&[(pool[4], 120.0), (pool[1], 10.0)])),
+            true,
+        );
+        seed.feedback("irrelevant", b, pool[1]);
+        (other_session, other, b)
+    };
+    let with_other = |c: &CaseBody| c.input.candidates.iter().any(|x| x.pair == other);
+    let (core, mut rx, _) = Core::start(
+        config(root, NOW + HOUR, LearningSwitches::default()),
+        Arc::new(chat(0)),
+    )
+    .await
+    .expect("start");
+    core.settle_background().await;
+    let before: Vec<CaseBody> = live(&core, KIND_CASE).into_iter().map(|(_, b)| b).collect();
+    assert_eq!(before.len(), 2, "{before:?}");
+    assert_eq!(before.iter().filter(|c| with_other(c)).count(), 1);
+    core.command(Command::OpenSession { id: other_session });
+    until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
+    core.command(Command::DeleteSession);
+    until(&mut rx, |e| matches!(e, Event::SessionDeleted { .. })).await;
+    core.settle_background().await;
+    let after: Vec<CaseBody> = live(&core, KIND_CASE).into_iter().map(|(_, b)| b).collect();
+    assert!(!after.iter().any(with_other), "deleted with the session");
+    core.shutdown().await;
+    // 起動の後の突き合わせ (想起への操作の全件から導き直す) でも戻らない。
+    let (core, _rx, _) = Core::start(
+        config(root, NOW + 2 * HOUR, LearningSwitches::default()),
+        Arc::new(chat(0)),
+    )
+    .await
+    .expect("start");
+    core.settle_background().await;
+    let again: Vec<CaseBody> = live(&core, KIND_CASE).into_iter().map(|(_, b)| b).collect();
+    core.shutdown().await;
+    assert!(!again.iter().any(with_other), "not rebuilt: {again:?}");
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].src[1].turn, kept, "the other case stays");
+}
+
+/// `learning.enabled` を入れたまま段のスイッチ (`learning.recall`・`learning.variant`・`learning.dictionary`・
+/// `learning.query_words`) をすべて切ると、裏の処理で学習の手順に入らない (07 §4.2・13 §9 の「切ると裏の処理の手順に
+/// 入らず」)。段を入れた基準では、同じ材料で学習の手順に入る。
+///
+/// verifies: AC-FR-606-1
+#[tokio::test(flavor = "multi_thread")]
+async fn all_stages_off_skip_the_learning_step() {
+    let off = LearningSwitches {
+        enabled: true,
+        recall: false,
+        variant: false,
+        dictionary: false,
+        query_words: false,
+    };
+    for (switches, expect) in [(LearningSwitches::default(), true), (off, false)] {
+        let dir = TempDir::new("learning-stages-off");
+        let root = dir.path();
+        {
+            let seed = Seed::open(root, NOW, 81);
+            seed.threshold(1);
+            let pool = memory_pairs(&seed);
+            seed_cases(&seed, &pool);
+        }
+        let mut cfg = config(root, NOW + HOUR, switches);
+        cfg.sleep.enabled = false;
+        let (core, mut rx, _) = Core::start(cfg, Arc::new(chat(0))).await.expect("start");
+        core.command(Command::Sleep);
+        let mut steps = Vec::new();
+        tokio::time::timeout(WAIT, async {
+            loop {
+                match rx.recv().await.expect("events") {
+                    Event::SleepProgress { step, .. } => steps.push(step),
+                    Event::SleepFinished { .. } => return,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the foreground sleep ends");
+        core.shutdown().await;
+        assert_eq!(
+            steps.contains(&evorag_types::api::SleepStep::Learning),
+            expect,
+            "{switches:?}: {steps:?}"
+        );
+        if !expect {
+            assert!(cases(root).is_empty());
+        }
+    }
+}
+
+/// 較正の値が変わって確かめ直しに落ちる (差を新しい較正の値に当てると読むときの守りの外) と、`recheck` の記録と
+/// 自動の巻き戻しを 1 つの依頼で書き、知らせのイベントが出る。
+///
+/// verifies: AC-FR-607-1, AC-FR-605-1
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_recheck_and_its_rollback_are_one_write() {
+    let dir = TempDir::new("learning-recheck-fail");
+    let root = dir.path();
+    let adoption = {
+        let seed = Seed::open(root, NOW, 91);
+        seed.threshold(1);
+        let pool = memory_pairs(&seed);
+        seed_cases(&seed, &pool);
+        seed.clock.advance(1_000);
+        let (_, adoption) = seed_adoption(&seed, -10.0);
+        // 帯の下限を 95 に上げる: 2 件目の下限の既定は 97.5 で、差 -10 を当てた 87.5 は帯の下限より下 (守りの外)。
+        seed.clock.advance(1_000);
+        seed.threshold_with(2, 95.0);
+        adoption
+    };
+    let mut cfg = config(root, NOW + HOUR, LearningSwitches::default());
+    cfg.sleep.enabled = false;
+    let (core, mut rx, _) = Core::start(cfg, Arc::new(chat(0))).await.expect("start");
+    core.record_points(None);
+    core.command(Command::Sleep);
+    let mut rolled = None;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match rx.recv().await.expect("events") {
+                Event::LearningRolledBack { reason, .. } => rolled = reason,
+                Event::SleepFinished { .. } => return,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the foreground sleep ends");
+    let points = core.take_points();
+    core.shutdown().await;
+    assert_eq!(rolled.as_deref(), Some("recheck"));
+    let records = adoptions(root);
+    let recheck = records
+        .iter()
+        .find(|(_, b)| b.action == "recheck")
+        .expect("a recheck");
+    assert_eq!(recheck.1.target, Some(adoption));
+    assert_eq!(recheck.1.eval.as_ref().and_then(|e| e.passed), Some(false));
+    let rollback = records
+        .iter()
+        .find(|(_, b)| b.action == "rollback")
+        .expect("a rollback");
+    assert_eq!(rollback.1.target, Some(adoption));
+    assert_eq!(rollback.1.origin.as_deref(), Some(ORIGIN_LEARNING_AUTO));
+    assert!(recheck.0 < rollback.0);
+    assert_eq!(
+        points.iter().filter(|p| **p == "adoption_commit").count(),
+        1,
+        "the recheck and the rollback are one write: {points:?}"
+    );
+}
+
+/// 本体を読めない事例 (新しい版・壊れた記録) は、事例の突き合わせで消さない (04 §7.9 の作りの細目 (M6.7)、13 §3.3)。
+///
+/// verifies: AC-FR-601-1
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_case_is_kept_by_the_reconciliation() {
+    let dir = TempDir::new("learning-unreadable-case");
+    let root = dir.path();
+    let planted = {
+        let seed = Seed::open(root, NOW, 101);
+        seed.threshold(1);
+        let pool = memory_pairs(&seed);
+        let s = seed.session("問い");
+        mark(&seed, s, &pool, true, 0);
+        // 想起への操作の無い事例 (読めれば突き合わせで消える) の本体を、読めない形にする。
+        let src = vec![evorag_memory::SrcRev {
+            turn: pool[1],
+            rev: 0,
+        }];
+        let target = evorag_memory::CaseTarget {
+            pair: Some(pool[2]),
+            units: Vec::new(),
+        };
+        let id = evorag_memory::case_id("recall", &src, &target);
+        let body = CaseBody {
+            stage: "recall".into(),
+            src,
+            input: evorag_memory::CaseInput::default(),
+            target,
+            label: evorag_memory::CaseLabel {
+                positive: true,
+                record: pool[3],
+            },
+            at: NOW,
+            rules: 1,
+        };
+        let ops = evorag_memory::case_ops(id, Timestamp::from_millis(NOW), &body, None)
+            .expect("case")
+            .into_iter()
+            .map(|op| match op {
+                WriteOp::Put(mut e) => {
+                    e.set_body(&serde_json::json!({"stage": 7}))
+                        .expect("a body");
+                    WriteOp::Put(e)
+                }
+                other => other,
+            })
+            .collect();
+        seed.write(ops);
+        id
+    };
+    let (core, _rx, _) = Core::start(
+        config(root, NOW + HOUR, LearningSwitches::default()),
+        Arc::new(chat(0)),
+    )
+    .await
+    .expect("start");
+    core.settle_background().await;
+    let ids: Vec<Id> = core.records(KIND_CASE).iter().map(|e| e.id).collect();
+    core.shutdown().await;
+    assert!(ids.contains(&planted), "the unreadable case stays: {ids:?}");
+    assert_eq!(ids.len(), 2, "the mark became a case: {ids:?}");
 }

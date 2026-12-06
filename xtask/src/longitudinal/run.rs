@@ -923,14 +923,12 @@ fn scan(core: &Core, st: &State, day: u32) -> serde_json::Value {
             };
             let text = v.to_string();
             if ids.iter().any(|i| text.contains(i.as_str())) {
-                // 事例は、指すターン (出典と目当て) と、候補の並びに出るだけのターンを分けて数える。
-                let points = e.body_as::<CaseBody>().ok().is_none_or(|c| {
-                    c.src
-                        .iter()
-                        .map(|s| s.turn)
-                        .chain(c.target.pair)
-                        .any(|t| ids.contains(&t.to_string()))
-                });
+                // 事例は、指すターン (出典・問い・入力の候補の往復・目当て。04 §7.9 で消す対象) と、それ以外の項目に
+                // 出るだけの ID を分けて数える。
+                let points = e
+                    .body_as::<CaseBody>()
+                    .ok()
+                    .is_none_or(|c| c.turns().any(|t| ids.contains(&t.to_string())));
                 if points {
                     id_hits += 1;
                 } else {

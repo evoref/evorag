@@ -463,18 +463,12 @@ fn shrinks(inner: &Inner, stage: &str, p: &LearnedPayload) -> bool {
     crate::ledgers::derive::shrinking(inner, &map_of(stage, p)).is_none_or(|v| !v.is_empty())
 }
 
-/// あるべき段 3 の `learned` (ID → 本体) と、縮むかの確かめを次の回に送った候補の ID。読めなければ `None`。
-///
-/// 縮むかの確かめ (13 §6.5) は、覚えた結果の無い候補を ID の順に 1 回に [`dictionary::SHRINK_CHECKS_PER_RUN`] 件
-/// までにする (13 §6.5 の作りの細目 (M6.8)。確かめは候補ごとに導出を最大 2 回するため)。送った候補は、この回は
-/// 足さず、すでに書いた候補も消さずに残す (承認の時に鍵の下で確かめ直すので、縮む候補は採られない)。
-fn wanted(inner: &Inner, r: &ReadTxn<'_>) -> Option<(BTreeMap<Id, LearnedBody>, BTreeSet<Id>)> {
+/// 頻度と型から導いた段 3 の候補 (ID → 本体。縮むかの確かめの前) と、採用の記録。読めなければ `None`。
+fn found_candidates(inner: &Inner, r: &ReadTxn<'_>) -> Option<(BTreeMap<Id, LearnedBody>, Ledger)> {
     let key = inner.facts_key.key()?.clone();
     let ledger = load_ledger(r)?;
     let targets = forget_targets(inner, r)?;
     let units = read_units(r)?;
-    let mut out = BTreeMap::new();
-    let context = shrink_context(inner, r);
     let mut found = dictionary_candidates(
         &key,
         r,
@@ -489,33 +483,74 @@ fn wanted(inner: &Inner, r: &ReadTxn<'_>) -> Option<(BTreeMap<Id, LearnedBody>, 
         &targets,
         &taken_keys(&ledger, STAGE_ENTITY_ALIAS),
     )?);
-    let found: BTreeMap<Id, LearnedBody> = found
+    let found = found
         .into_iter()
         .map(|b| (candidate_id(&b.stage, &b.payload), b))
         .collect();
-    let cached = |id: &Id| {
-        state(inner)
-            .shrunk
-            .get(id)
-            .filter(|(c, _)| *c == context)
-            .map(|(_, v)| *v)
+    Some((found, ledger))
+}
+
+/// 覚えた、印 `context` のときの候補 `id` の縮むかの確かめの結果。
+fn cached_shrink(inner: &Inner, id: &Id, context: &str) -> Option<bool> {
+    state(inner)
+        .shrunk
+        .get(id)
+        .filter(|(c, _)| c == context)
+        .map(|(_, v)| *v)
+}
+
+/// 縮むかの確かめを、鍵 (`facts_lock`) の外で求めて覚える (13 §6.5 の作りの細目 (M6.8)。段 3 の見張りの関門の比べ
+/// ([`gate_verdict`]) と同じ形)。覚えた結果の無い候補を ID の順に 1 回に [`dictionary::SHRINK_CHECKS_PER_RUN`] 件まで
+/// 確かめる。確かめの前と後で入力の印 ([`shrink_context`]) が変わっていれば覚えない (次の回に確かめ直す)。
+fn precheck_shrinks(inner: &Inner) {
+    let Some((context, found)) = inner.store.read().ok().and_then(|r| {
+        let (found, _) = found_candidates(inner, &r)?;
+        Some((shrink_context(inner, &r), found))
+    }) else {
+        return;
     };
     let unchecked: Vec<Id> = found
         .keys()
-        .filter(|id| cached(id).is_none())
+        .filter(|id| cached_shrink(inner, id, &context).is_none())
         .copied()
         .collect();
-    let (now, later) = dictionary::split_checks(&unchecked);
-    for id in now {
-        if let Some(b) = found.get(id) {
-            let v = shrinks(inner, &b.stage, &b.payload);
-            state(inner).shrunk.insert(*id, (context.clone(), v));
-        }
+    let (now, _) = dictionary::split_checks(&unchecked);
+    let results: Vec<(Id, bool)> = now
+        .iter()
+        .filter_map(|id| {
+            found
+                .get(id)
+                .map(|b| (*id, shrinks(inner, &b.stage, &b.payload)))
+        })
+        .collect();
+    if results.is_empty() || stamp(inner).as_deref() != Some(context.as_str()) {
+        return;
     }
-    let deferred: BTreeSet<Id> = later.iter().copied().collect();
+    let mut st = state(inner);
+    for (id, v) in results {
+        st.shrunk.insert(id, (context.clone(), v));
+    }
+}
+
+/// あるべき段 3 の `learned` (ID → 本体) と、縮むかの確かめを次の回に送った候補の ID。読めなければ `None`。
+///
+/// 鍵の下で呼ぶ。縮むかの確かめ (13 §6.5) はここでは導かず、鍵の外で求めて覚えた結果 ([`precheck_shrinks`]) が、
+/// 読み直した入力の印と同じときだけ使う。覚えた結果の無い候補 (確かめを送ったか、確かめた後に入力が変わった) は、
+/// この回は足さず、すでに書いた候補も消さずに残す (承認の時に鍵の下で確かめ直すので、縮む候補は採られない)。
+fn wanted(inner: &Inner, r: &ReadTxn<'_>) -> Option<(BTreeMap<Id, LearnedBody>, BTreeSet<Id>)> {
+    let (found, ledger) = found_candidates(inner, r)?;
+    let context = shrink_context(inner, r);
+    let mut out = BTreeMap::new();
+    let mut deferred = BTreeSet::new();
     for (id, b) in found {
-        if cached(&id) == Some(false) {
-            out.insert(id, b);
+        match cached_shrink(inner, &id, &context) {
+            Some(false) => {
+                out.insert(id, b);
+            }
+            Some(true) => {}
+            None => {
+                deferred.insert(id);
+            }
         }
     }
     // 却下の写し (同じ候補を繰り返さない印、04 §5.10)。
@@ -541,6 +576,9 @@ pub(super) async fn reconcile(inner: &Arc<Inner>) -> bool {
     if let Some(s) = stamp(inner) {
         state(inner).stage3_stamp = Some(s);
     }
+    // 縮むかの確かめは導出を 2 回するので、鍵の外で先に求める (鍵の下では、入力の印が同じかだけを見る)。
+    let worker = inner.clone();
+    let _ = tokio::task::spawn_blocking(move || precheck_shrinks(&worker)).await;
     let made = Arc::new(std::sync::Mutex::new(Vec::new()));
     let out = made.clone();
     let deferred_any = Arc::new(std::sync::atomic::AtomicBool::new(false));

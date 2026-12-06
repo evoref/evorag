@@ -173,9 +173,16 @@ fn has_any(r: &ReadTxn<'_>, kind: &str) -> bool {
     any
 }
 
-/// 短い待機の手順が要るか。起動の後の最初の問いで、事例・採用の記録があれば突き合わせと見張りを 1 回流す。
+/// 短い待機の手順で動く段があるか (13 §9 の「切ると裏の処理の手順に入らず」、07 §4.2)。v0.6 で動くのは段 1
+/// (`learning.recall`) と段 3 (`learning.dictionary`) だけ (段 2 と問いの分析の語は動かすものが無い、13 §7.2・§7.3)。
+fn any_stage_on(inner: &Inner) -> bool {
+    recall_on(inner) || stage3::dictionary_on(inner)
+}
+
+/// 短い待機の手順が要るか。起動の後の最初の問いで、事例・採用の記録があれば突き合わせと見張りを 1 回流す。動く段が
+/// 無ければ (段のスイッチをすべて切っている) 入らない。
 pub(crate) fn needed(inner: &Inner) -> bool {
-    if !enabled(inner) || !inner.startup_done.load(std::sync::atomic::Ordering::SeqCst) {
+    if !any_stage_on(inner) || !inner.startup_done.load(std::sync::atomic::Ordering::SeqCst) {
         return false;
     }
     // 単位・指示・対応付けが変わったら、段 3 の候補を導き直す (縮むかの確かめも変わるため、13 §6.5)。
@@ -592,19 +599,12 @@ fn turn(r: &ReadTxn<'_>, id: Id) -> Option<(Envelope, TurnBody)> {
     }
 }
 
-/// 想起への操作 1 件から、事例の材料を作る。ターンが無い・忘れるの対象のときは `None`。
-fn feedback_input(
-    r: &ReadTxn<'_>,
-    targets: &BTreeSet<Id>,
-    record: Id,
-    b: &RecallFeedbackBody,
-) -> Option<FeedbackInput> {
+/// 想起への操作 1 件から、事例の材料を作る。問いか応答のターンが無いときは `None`。忘れるの対象と、DB に無いターン
+/// (目当て・入力の候補の往復) の判定は、作った事例が指すターンのすべてで行う ([`case_allowed`])。
+fn feedback_input(r: &ReadTxn<'_>, record: Id, b: &RecallFeedbackBody) -> Option<FeedbackInput> {
     let (ae, answer) = turn(r, b.answer)?;
     let q = answer.reply_to?;
     let (qe, _) = turn(r, q)?;
-    if targets.contains(&q) || targets.contains(&b.answer) || targets.contains(&b.target) {
-        return None;
-    }
     let obs = answer.obs?;
     Some(FeedbackInput {
         record,
@@ -626,6 +626,35 @@ fn feedback_input(
     })
 }
 
+/// 事例を作ってよいか (13 §3.3): 事例が指すターン (出典・問い・入力の候補の往復・目当て、[`CaseBody::turns`]) の
+/// どれも忘れるの対象でなく、DB にあるとき。忘れる・セッションの削除で消す側 (04 §7.9、
+/// `evorag_memory::learning_forget_deletes`) と同じターンの集合で判定するので、消した事例を作り直さない
+/// (AC-FR-612-3)。DB に無いかは `seen` に覚える。読み取りに失敗したら `None`。
+fn case_allowed(
+    r: &ReadTxn<'_>,
+    targets: &BTreeSet<Id>,
+    seen: &mut BTreeMap<Id, bool>,
+    body: &CaseBody,
+) -> Option<bool> {
+    for t in body.turns() {
+        if targets.contains(&t) {
+            return Some(false);
+        }
+        let there = match seen.get(&t) {
+            Some(&v) => v,
+            None => {
+                let v = r.get(KIND_TURN, t).ok()?.is_some();
+                seen.insert(t, v);
+                v
+            }
+        };
+        if !there {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
 /// あるべき事例と DB の事例を突き合わせる操作 (段 1 の事例だけ)。
 fn reconcile_ops(inner: &Inner, r: &ReadTxn<'_>) -> Option<Vec<WriteOp>> {
     let targets = forget_targets(inner, r)?;
@@ -633,20 +662,38 @@ fn reconcile_ops(inner: &Inner, r: &ReadTxn<'_>) -> Option<Vec<WriteOp>> {
     r.for_each(KIND_RECALL_FEEDBACK, |x| {
         if let Read::Ok(e) = x
             && let Ok(b) = e.body_as::<RecallFeedbackBody>()
-            && let Some(f) = feedback_input(r, &targets, e.id, &b)
+            && let Some(f) = feedback_input(r, e.id, &b)
         {
             inputs.push(f);
         }
         true
     })
     .ok()?;
-    let wanted = cases::wanted(&inputs);
-    let mut existing: BTreeMap<Id, (Envelope, Option<CaseBody>)> = BTreeMap::new();
+    let mut wanted = cases::wanted(&inputs);
+    let mut seen = BTreeMap::new();
+    let mut keep = BTreeSet::new();
+    for (id, body) in &wanted {
+        if case_allowed(r, &targets, &mut seen, body)? {
+            keep.insert(*id);
+        }
+    }
+    wanted.retain(|id, _| keep.contains(id));
+    // 本体を読めない事例 (新しい版・壊れた記録) は、消さず書き換えない (04 §7.9 の作りの細目 (M6.7))。
+    let mut existing: BTreeMap<Id, (Envelope, CaseBody)> = BTreeMap::new();
+    let mut unreadable: BTreeSet<Id> = BTreeSet::new();
     r.for_each(KIND_CASE, |x| {
-        if let Read::Ok(e) = x {
-            let b = e.body_as::<CaseBody>().ok();
-            if b.as_ref().is_none_or(|b| b.stage == STAGE_RECALL) {
-                existing.insert(e.id, (e, b));
+        match x {
+            Read::Ok(e) => match e.body_as::<CaseBody>() {
+                Ok(b) if b.stage == STAGE_RECALL => {
+                    existing.insert(e.id, (e, b));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    unreadable.insert(e.id);
+                }
+            },
+            Read::Newer { id, .. } | Read::Corrupt { id, .. } => {
+                unreadable.insert(id);
             }
         }
         true
@@ -655,8 +702,11 @@ fn reconcile_ops(inner: &Inner, r: &ReadTxn<'_>) -> Option<Vec<WriteOp>> {
     let now = inner.clock.now();
     let mut ops = Vec::new();
     for (id, body) in &wanted {
+        if unreadable.contains(id) {
+            continue;
+        }
         let prev = existing.get(id);
-        if prev.is_some_and(|(_, b)| b.as_ref() == Some(body)) {
+        if prev.is_some_and(|(_, b)| b == body) {
             continue;
         }
         match evorag_memory::case_ops(*id, now, body, prev.map(|(e, _)| e)) {
@@ -738,17 +788,33 @@ async fn write_locked(
 struct Write {
     eval: Option<AdoptionBody>,
     body: AdoptionBody,
+    /// `body` の `target` を `eval` の ID にする (評価とそれを指す採用・却下)。偽なら書き換えない。
+    retarget: bool,
 }
 
 impl Write {
     fn one(body: AdoptionBody) -> Self {
-        Self { eval: None, body }
+        Self {
+            eval: None,
+            body,
+            retarget: false,
+        }
     }
 
     fn pair(eval: AdoptionBody, body: AdoptionBody) -> Self {
         Self {
             eval: Some(eval),
             body,
+            retarget: true,
+        }
+    }
+
+    /// `first` と、それに続く `body` (`target` はそのまま) を 1 つの依頼で書く (落ちた確かめ直しと自動の巻き戻し)。
+    fn then(first: AdoptionBody, body: AdoptionBody) -> Self {
+        Self {
+            eval: Some(first),
+            body,
+            retarget: false,
         }
     }
 }
@@ -781,8 +847,11 @@ async fn write_records(
         let w = crate::writes(&worker);
         let built = match &write.eval {
             None => w.adoption(&write.body),
-            Some(e) => w
+            Some(e) if write.retarget => w
                 .adoption_pair(e, &write.body)
+                .map(|(ids, req)| (ids[1], req)),
+            Some(e) => w
+                .adoption_then(e, &write.body)
                 .map(|(ids, req)| (ids[1], req)),
         };
         let (id, req) = built.map_err(|_| Some(Message::new(MessageKey::LearnedNotSaved)))?;
@@ -1080,7 +1149,9 @@ pub(crate) async fn run_eval(inner: &Arc<Inner>) -> bool {
     state(inner).eval_due = false;
     let outcome = Arc::new(std::sync::Mutex::new(None));
     let out = outcome.clone();
-    let wrote = write_adoption(inner, move |s| {
+    // 確かめ直しに落ちたら、`recheck` の記録と自動の巻き戻し (13 §8.3) を 1 つの依頼で書く (段 3 の承認の評価と
+    // 採用と同じ。途中で落ちて、落ちた確かめ直しだけが残り、戻さないまま使い続けることがない)。
+    let wrote = write_records(inner, move |s| {
         let (cal, _) = s.cal.as_ref().ok_or(None)?;
         let scope = s.scope().ok_or(None)?;
         let p = plan(s).map_err(|_| None)?;
@@ -1120,35 +1191,35 @@ pub(crate) async fn run_eval(inner: &Arc<Inner>) -> bool {
                 (b, v.passed(), None)
             }
         };
-        *out.lock().unwrap_or_else(|e| e.into_inner()) = Some((passed, recheck_of));
-        Ok(body)
+        let back = match recheck_of {
+            Some(adoption) if !passed => auto_rollback(s, adoption, watch::REASON_RECHECK, None),
+            _ => None,
+        };
+        *out.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((passed, recheck_of.is_some(), back.is_some()));
+        Ok(match back {
+            Some(rollback) => Write::then(body, rollback),
+            None => Write::one(body),
+        })
     })
     .await;
     let result = *outcome.lock().unwrap_or_else(|e| e.into_inner());
     if wrote.is_ok() {
         match result {
-            Some((true, None)) => emit(
+            Some((true, false, _)) => emit(
                 inner,
                 Event::LearningCandidate {
                     stage: LearnedStage::Recall,
                 },
             ),
-            // 確かめ直しに落ちた: 自動で戻す (13 §8.3)。
-            Some((false, Some(adoption))) => {
-                let back = write_adoption(inner, move |s| {
-                    auto_rollback(s, adoption, watch::REASON_RECHECK, None).ok_or(None)
-                })
-                .await;
-                if back.is_ok() {
-                    emit(
-                        inner,
-                        Event::LearningRolledBack {
-                            stage: LearnedStage::Recall,
-                            reason: Some(watch::REASON_RECHECK.to_owned()),
-                        },
-                    );
-                }
-            }
+            // 確かめ直しに落ちて、自動で戻した (13 §8.3)。
+            Some((false, true, true)) => emit(
+                inner,
+                Event::LearningRolledBack {
+                    stage: LearnedStage::Recall,
+                    reason: Some(watch::REASON_RECHECK.to_owned()),
+                },
+            ),
             _ => {}
         }
     }

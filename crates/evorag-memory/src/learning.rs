@@ -129,6 +129,20 @@ pub struct CaseBody {
     pub rules: u32,
 }
 
+impl CaseBody {
+    /// 事例が指すターン: 出典 (`src`)・問い・入力の候補の往復・目当ての往復 (04 §7.9 の「学習の事例」の行の対象の
+    /// ターン)。忘れる・セッションの削除で消す判定 ([`learning_forget_deletes`]) と、事例を作るときの判定 (13 §3.3。
+    /// どれかが忘れるの対象か DB に無ければ作らない) が同じ集合を使う (消した事例が次の短い待機で戻らないため)。
+    pub fn turns(&self) -> impl Iterator<Item = Id> + '_ {
+        self.src
+            .iter()
+            .map(|s| s.turn)
+            .chain(self.input.query)
+            .chain(self.input.candidates.iter().map(|c| c.pair))
+            .chain(self.target.pair)
+    }
+}
+
 /// ID の作り方の印 (04 §5.10)。
 const CASE_ID_TAG: &[u8] = b"evorag.case.1";
 const LEARNED_ID_TAG: &[u8] = b"evorag.learned.1";
@@ -571,6 +585,29 @@ impl Writes<'_> {
         eval: &AdoptionBody,
         then: &AdoptionBody,
     ) -> Result<([Id; 2], WriteRequest), BodyError> {
+        self.adoption_two(eval, then, true)
+    }
+
+    /// 2 つの記録 `first`・`then` を、この順の ID で 1 つの依頼で足す。`target` を書き換えない (確かめ直しに落ちた
+    /// ときの `recheck` と、それに続く自動の巻き戻し、13 §8.3 の作りの細目。途中で落ちて、落ちた確かめ直しだけが
+    /// 残ることがない)。
+    ///
+    /// # Errors
+    /// 本体を CBOR にできないとき。
+    pub fn adoption_then(
+        &self,
+        first: &AdoptionBody,
+        then: &AdoptionBody,
+    ) -> Result<([Id; 2], WriteRequest), BodyError> {
+        self.adoption_two(first, then, false)
+    }
+
+    fn adoption_two(
+        &self,
+        eval: &AdoptionBody,
+        then: &AdoptionBody,
+        retarget: bool,
+    ) -> Result<([Id; 2], WriteRequest), BodyError> {
         let first = self.ids.next_id();
         let second = self.ids.next_id();
         let now = self.clock.now();
@@ -584,7 +621,9 @@ impl Writes<'_> {
         }
         .new_ops()?;
         let mut then = then.clone();
-        then.target = Some(first);
+        if retarget {
+            then.target = Some(first);
+        }
         ops.extend(
             Record {
                 kind: KIND_ADOPTION,
@@ -710,10 +749,7 @@ pub fn learning_forget_deletes(
         if let evorag_store::Read::Ok(e) = x
             && let Ok(b) = e.body_as::<CaseBody>()
         {
-            let by_turn = b.src.iter().any(|s| turns.contains(&s.turn))
-                || b.input.query.is_some_and(|q| turns.contains(&q))
-                || b.input.candidates.iter().any(|c| turns.contains(&c.pair))
-                || b.target.pair.is_some_and(|q| turns.contains(&q));
+            let by_turn = b.turns().any(|t| turns.contains(&t));
             let at = b.src.iter().map(|s| s.turn).max();
             if by_turn || b.target.units.iter().any(|u| p.hit(&u.vk, at)) {
                 ops.extend(case_delete_ops(&e));

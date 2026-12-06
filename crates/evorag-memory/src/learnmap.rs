@@ -180,14 +180,16 @@ impl LearnedMaps {
         }
         let mut out = BTreeMap::new();
         for start in direct.keys() {
-            let mut seen = BTreeSet::new();
+            // たどった鍵の並び (輪を見つけたら、2 度目に出た鍵から後ろが輪で、その前は輪の外の鍵)。
+            let mut path: Vec<String> = Vec::new();
             let mut cur = start.clone();
             while let Some(next) = direct.get(&cur) {
-                if !seen.insert(cur.clone()) {
-                    // 輪: 輪の中の最小の鍵にまとめる。
-                    cur = seen.iter().next().cloned().unwrap_or(cur);
+                if let Some(at) = path.iter().position(|k| *k == cur) {
+                    // 輪: 輪の中 (輪の外から入った鍵を除く) の最小の鍵にまとめる。
+                    cur = path[at..].iter().min().cloned().unwrap_or(cur);
                     break;
                 }
+                path.push(cur.clone());
                 cur = next.clone();
             }
             if cur != *start {
@@ -269,5 +271,25 @@ mod tests {
         // 同じ対で向きが逆の 2 つ: どちらも写す先があり、輪になる。輪は最小の鍵にまとめる。
         let t = looped.name_table();
         assert_eq!(t.get("b").map(String::as_str), Some("a"));
+    }
+
+    /// 輪の外から輪に入る鎖 (0 → a → b → c → a) は、輪の中の最小の鍵 (a) にまとめる。輪の外の鍵 (0) は、辞書順で
+    /// 最小でも選ばない。
+    #[test]
+    fn a_chain_into_a_loop_picks_the_smallest_key_inside_the_loop() {
+        let m = LearnedMaps {
+            aspects: Vec::new(),
+            names: vec![
+                name("0", "a", "a", &[]),
+                name("a", "b", "b", &[]),
+                name("b", "c", "c", &[]),
+                name("c", "a", "a", &[]),
+            ],
+        };
+        let t = m.name_table();
+        for k in ["0", "b", "c"] {
+            assert_eq!(t.get(k).map(String::as_str), Some("a"), "{k}: {t:?}");
+        }
+        assert_eq!(t.get("a"), None, "{t:?}");
     }
 }

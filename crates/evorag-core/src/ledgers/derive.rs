@@ -88,6 +88,13 @@ fn state(inner: &Inner) -> std::sync::MutexGuard<'_, State> {
     inner.derive.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 本筋の導出の関門の結果の覚えの写し (段 3 の縮むかの確かめ・見張りの比べ・別名の呼び名の導き直しが使う)。覚えの
+/// 鍵には版と鍵の由来と辞書の要約が入るので、ほかの対応付けで導いても誤らない (04 §5.3)。写しを使い、本筋の覚えは
+/// 書き換えない (ほかの対応付けで導くと、その回に使わなかった鍵が除かれるため)。本筋の導出が取り出している間は空。
+fn cache_copy(inner: &Inner) -> GateCache {
+    state(inner).cache.clone()
+}
+
 /// 導出の入力 (台帳・指示・選択) が変わったかもしれない。
 pub(crate) fn touch(inner: &Inner) {
     state(inner).version += 1;
@@ -930,7 +937,7 @@ pub(crate) fn renamed_now(inner: &Inner) -> Option<BTreeMap<String, BTreeSet<Str
             &turns,
             &snap.directives,
             &revs,
-            &mut GateCache::default(),
+            &mut cache_copy(inner),
         )
         .renamed,
     )
@@ -955,7 +962,8 @@ pub(crate) fn gate_discards(
     let revs = revs_of(&snap.turns);
     let long = long_inputs_of(&snap.turns);
     let turns = turn_inputs(&snap.turns, &snap.chains, &long);
-    let count = |maps: &evorag_memory::LearnedMaps| {
+    let mut cache = cache_copy(inner);
+    let mut count = |maps: &evorag_memory::LearnedMaps| {
         let mut choice = Choice::of(inner);
         choice.maps = Arc::new(maps.clone());
         let basis = Basis {
@@ -969,7 +977,7 @@ pub(crate) fn gate_discards(
             &turns,
             &snap.directives,
             &revs,
-            &mut GateCache::default(),
+            &mut cache,
         )
         .counts
         .gates
@@ -989,7 +997,9 @@ pub(crate) fn shrinking(inner: &Inner, extra: &evorag_memory::LearnedMaps) -> Op
     let revs = revs_of(&snap.turns);
     let long = long_inputs_of(&snap.turns);
     let turns = turn_inputs(&snap.turns, &snap.chains, &long);
-    let derive_with = |choice: &Choice| {
+    // 前の導出は本筋と同じ対応付けなので、本筋の覚えの写しでほぼすべて当たる。後の導出も、同じ写しを使い回す。
+    let mut cache = cache_copy(inner);
+    let mut derive_with = |choice: &Choice| {
         let basis = Basis {
             key: &key,
             lang: inner.language,
@@ -1001,7 +1011,7 @@ pub(crate) fn shrinking(inner: &Inner, extra: &evorag_memory::LearnedMaps) -> Op
             &turns,
             &snap.directives,
             &revs,
-            &mut GateCache::default(),
+            &mut cache,
         )
     };
     let before = derive_with(&choice);
