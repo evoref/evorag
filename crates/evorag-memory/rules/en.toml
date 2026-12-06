@@ -18,7 +18,7 @@
 #   `rules/dates.toml` when the old engine was removed in M5.5 (04 §5.2, the move of the rule files). [instruction]
 #   replaced [safety].instruction_clause* on 2026-12-02 (04 §5.2, the instruction check).
 
-version = 7
+version = 8
 language = "en"
 
 [prefilter]
@@ -482,6 +482,17 @@ address_shapes = [
   "{n} {ws} boulevard", "{n} {ws} blvd", "{n} {ws} lane", "{n} {ws} drive", "{n} {w} terrace", "{n} {w} way",
   "{n} {w} court", "{n} {w} place", "apt {n}", "apt. {n}", "apartment {n}", "suite {n}",
 ]
+# A number right before one of these words (a space or "-" between) is a time, distance or count, not a house
+# number ("a 30 minute drive", "a 10 km road"). Rules version 8 (v0.6, M6.9).
+address_units = [
+  "second", "seconds", "sec", "secs", "minute", "minutes", "min", "mins", "hour", "hours", "hr", "hrs", "day",
+  "days", "week", "weeks", "month", "months", "year", "years", "km", "kilometer", "kilometers", "kilometre",
+  "kilometres", "m", "meter", "meters", "metre", "metres", "mile", "miles", "mi", "ft", "foot", "feet", "yard",
+  "yards", "block", "blocks", "lap", "laps", "step", "steps", "percent", "times",
+]
+# Only the whole value (trimmed of spaces and marks) is matched against these (rules version 8). A bare occupation
+# "therapist" is kept; "I see a therapist" with a longer value, or "therapy", is still dropped by "therap*".
+exclude_whole = ["therapist", "therapists"]
 
 [sensitive.words]
 health = [

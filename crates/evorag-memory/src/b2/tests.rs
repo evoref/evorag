@@ -608,9 +608,9 @@ fn the_variant_pins_the_prompt() {
     assert_eq!(
         got,
         [
-            "sr2",
-            "4275697fd044287401aa9568db60a6242f19217175a58efacb9bbecaf1be9d9b",
-            "59d9b1253f62cee22089c6b0b99065f77cbddf42d6a3948ee56d25483f6265ef"
+            "sr3",
+            "61459366a48118c38112c3efd90fd6767f1f839805d587cc4696383e8b036a27",
+            "f0c58237b6b68d5a88598a3ff5ef337b3da510afdce6afc6e4fb272d4e800101"
         ],
         "the B2 prompt changed: raise VARIANT"
     );
@@ -657,7 +657,8 @@ fn a_valid_output_is_kept_as_wire_values() {
         SectionTally {
             kept: 1,
             mismatched: 0,
-            over_limit: 0
+            over_limit: 0,
+            duplicate: 0,
         }
     );
     let out = p.to_output().unwrap();
@@ -693,6 +694,7 @@ fn elements_that_do_not_fit_the_reading_type_are_dropped_and_counted() {
         kept,
         mismatched,
         over_limit: 0,
+        duplicate: 0,
     };
     assert_eq!(t.keys, tally(2, 1));
     assert_eq!(t.units, tally(2, 3));
@@ -714,8 +716,16 @@ fn elements_over_the_limits_are_dropped_not_cut() {
     let keys: Vec<String> = std::iter::once(long_key.clone())
         .chain((0..10).map(|i| format!("鍵{i}")))
         .collect();
-    let units: Vec<Value> = (0..30).map(|_| unit(1)).collect();
-    let corrections = vec![json!({"id": 1, "verdict": "accept"}); 3];
+    let units: Vec<Value> = (0..30)
+        .map(|i| {
+            let mut u = unit(1);
+            u["v"] = json!(format!("値{i}"));
+            u
+        })
+        .collect();
+    let corrections: Vec<Value> = (1..=3)
+        .map(|id| json!({"id": id, "verdict": "accept"}))
+        .collect();
     let text = json!({"keys": keys, "units": units, "corrections": corrections}).to_string();
     let p = complete(read_output(&request(), &text, StreamEnd::Finished));
     let t = p.tally();
@@ -723,12 +733,45 @@ fn elements_over_the_limits_are_dropped_not_cut() {
         kept,
         mismatched: 0,
         over_limit,
+        duplicate: 0,
     };
     assert_eq!(t.keys, over(8, 3));
     assert_eq!(t.units, over(24, 6));
     assert_eq!(t.corrections, over(1, 2));
     // 長い鍵は切らずに残す (区切りの鍵の検査、04 §5.5)。
     assert_eq!(p.to_output().unwrap().keys().items[0], long_key);
+}
+
+/// 繰り返し (同じ呼び出しの前の要素とまったく同じ要素) は、上限より先に数えて捨て、上限の数に入れない
+/// (04 §5.2.1 の「書くときの読み取り」。M6.9)。
+#[test]
+fn repeated_elements_are_dropped_before_the_limit_and_counted() {
+    let mut other = unit(1);
+    other["v"] = json!("犬");
+    // 同じ単位を 30 回繰り返した後に、別の単位が 1 つ来る (繰り返しで上限を使い切らない)。
+    let units: Vec<Value> = std::iter::repeat_n(unit(1), 30)
+        .chain(std::iter::once(other))
+        .collect();
+    let text = json!({
+        "keys": ["東京", "東京", "暮らし"],
+        "units": units,
+        "corrections": [{"id": 1, "verdict": "accept"}, {"id": 1, "verdict": "accept"}]
+    })
+    .to_string();
+    let p = complete(read_output(&request(), &text, StreamEnd::Finished));
+    let t = p.tally();
+    let dup = |kept, duplicate| SectionTally {
+        kept,
+        mismatched: 0,
+        over_limit: 0,
+        duplicate,
+    };
+    assert_eq!(t.keys, dup(2, 1));
+    assert_eq!(t.units, dup(2, 29));
+    assert_eq!(t.corrections, dup(1, 1));
+    let out = p.to_output().unwrap();
+    assert_eq!(out.units().items.len(), 2);
+    assert_eq!(out.units().items[1].value, "犬");
 }
 
 #[test]
@@ -834,7 +877,8 @@ fn a_cut_output_asks_for_a_split_and_a_stopped_one_keeps_complete_elements() {
         SectionTally {
             kept: 1,
             mismatched: 1,
-            over_limit: 0
+            over_limit: 0,
+            duplicate: 0,
         }
     );
     assert_eq!(p.tally().unknown_sections, 1);

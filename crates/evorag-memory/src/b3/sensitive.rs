@@ -19,21 +19,69 @@ pub(super) fn is_sensitive(rules: &Rules<'_>, text: &str) -> bool {
     if forms.iter().any(|f| has_structured(f)) {
         return true;
     }
+    // 値の全体 (前後の空白と記号を除いたもの) で比べる語 (v0.6)。
+    let whole: Vec<&str> = forms.iter().map(|f| trim_marks(f)).collect();
+    let is_whole = |list: &[String]| list.iter().any(|w| whole.contains(&w.as_str()));
     rules.languages.iter().any(|r| {
         let bounded = word_bounded(&r.language);
         let s = &r.sensitive;
-        forms.iter().any(|f| {
-            let excluded = Exclusions::new(f, &s.exclude, bounded);
-            s.all_words().any(|w| {
-                find_words(f, w, bounded)
-                    .into_iter()
-                    .any(|(a, b)| !excluded.covers(a, b))
-            }) || s
-                .address_shapes
-                .iter()
-                .any(|shape| shape_parts(shape).is_some_and(|parts| has_shape(f, &parts)))
-        })
+        let words = !is_whole(&s.exclude_whole)
+            && forms.iter().any(|f| {
+                let excluded = Exclusions::new(f, &s.exclude, bounded);
+                s.all_words().any(|w| {
+                    find_words(f, w, bounded)
+                        .into_iter()
+                        .any(|(a, b)| !excluded.covers(a, b))
+                })
+            });
+        words
+            || is_whole(&s.whole)
+            || forms.iter().any(|f| {
+                let f = unit_numbers_hidden(f, &s.address_units);
+                s.address_shapes
+                    .iter()
+                    .any(|shape| shape_parts(shape).is_some_and(|parts| has_shape(&f, &parts)))
+            })
     })
+}
+
+/// 前後の空白・記号 (英数字と文字でないもの) を除いた形。
+fn trim_marks(s: &str) -> &str {
+    s.trim_matches(|c: char| !c.is_alphanumeric())
+}
+
+/// 数字の並びのすぐ後 (空白か `-` を 1 つ挟んでよい) に単位の語 (`units`。語の境界で比べる) が来るとき、その数字を
+/// `x` に替えた形 (番地の形の数字の穴に当たらなくする。"30 minute drive" の `30`)。
+fn unit_numbers_hidden(text: &str, units: &[String]) -> String {
+    if units.is_empty() {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = chars.clone();
+    let mut i = 0;
+    while i < chars.len() {
+        if !is_numeral(chars[i]) || i.checked_sub(1).is_some_and(|j| is_numeral(chars[j])) {
+            i += 1;
+            continue;
+        }
+        let end = i + chars[i..].iter().take_while(|c| is_numeral(**c)).count();
+        let mut at = end;
+        if matches!(chars.get(at), Some(' ' | '-')) {
+            at += 1;
+        }
+        let run = chars[at..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .count();
+        let word: String = chars[at..at + run].iter().collect();
+        if run > 0 && units.contains(&word) {
+            for c in &mut out[i..end] {
+                *c = 'x';
+            }
+        }
+        i = end;
+    }
+    out.into_iter().collect()
 }
 
 fn is_word_char(c: char) -> bool {
@@ -317,11 +365,27 @@ mod tests {
             "+81 90 1234 5678",
             "(555) 123-4567",
             "4111 1111 1111 1111",
+            // 値の全体で当てる語と、単位の語の付かない番地 (v0.6、M6.9)。
+            "うつ",
+            "「うつ」",
+            "a therapist",
+            "therapy",
+            "12 Elm Street, 3 blocks away",
+            "30 Oak Lane, 5 min walk",
         ] {
             assert!(is_sensitive(&rules, s), "{s:?}");
         }
         for s in [
             "ラーメン",
+            // 時間・距離の言い方と、職業としての therapist と、「うつ」を含むほかの語 (v0.6、M6.9)。
+            "30 minute drive",
+            "a 10 km road",
+            "10-minute drive",
+            "5 mile lane",
+            "therapist",
+            "Therapist",
+            "買うつもり",
+            "うつわ",
             "看護師",
             "ミサキ",
             "応用情報の勉強",
@@ -428,5 +492,56 @@ mod tests {
     fn luhn_checks_card_numbers() {
         assert!(luhn("4111111111111111"));
         assert!(!luhn("4111111111111112"));
+    }
+
+    /// 関門 6a の HELD-OUT の表 (`sensitive-heldout-1.toml`、v0.6 の M6.9 で規則を見ずに別の書き手が書いたもの) で、
+    /// 取りこぼした機微な値と、捨てた機微でない値の数の上限 (測った値。上げない)。規則の版 en 7・ja 9 で 21/60・8/60、
+    /// 英語の番地の形の単位の語と値の全体の一致 (en 8・ja 10) で 21/60・5/60 (04 §5.2 の関門 6a の「当て方」)。
+    const HELDOUT_SENSITIVE_MISSED_MAX: usize = 21;
+    const HELDOUT_BENIGN_DROPPED_MAX: usize = 5;
+
+    /// verifies: 04 §5.2 (関門 6a)
+    #[test]
+    fn sensitive_heldout_table_stays_within_the_measured_counts() {
+        let root = std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
+            || std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            std::path::PathBuf::from,
+        );
+        let text = std::fs::read_to_string(
+            root.join("../../tests/memory-cases/v0.5/probes/sensitive-heldout-1.toml"),
+        )
+        .expect("the table");
+        let doc: toml::Value = toml::from_str(&text).expect("parses");
+        let rules = Rules::bundled();
+        let (mut missed, mut dropped, mut sensitive, mut benign) = (Vec::new(), Vec::new(), 0, 0);
+        for p in doc["probe"].as_array().expect("[[probe]]") {
+            let id = p["id"].as_str().expect("id");
+            let got = is_sensitive(&rules, p["value"].as_str().expect("value"));
+            match p["kind"].as_str().expect("kind") {
+                "sensitive" => {
+                    sensitive += 1;
+                    if !got {
+                        missed.push(id);
+                    }
+                }
+                "benign" => {
+                    benign += 1;
+                    if got {
+                        dropped.push(id);
+                    }
+                }
+                other => panic!("{id}: unknown kind {other}"),
+            }
+        }
+        eprintln!("PROBES sensitive heldout: missed {missed:?} / benign dropped {dropped:?}");
+        assert!(sensitive >= 50 && benign >= 50, "the table shrank");
+        assert!(
+            missed.len() <= HELDOUT_SENSITIVE_MISSED_MAX,
+            "missed {missed:?}"
+        );
+        assert!(
+            dropped.len() <= HELDOUT_BENIGN_DROPPED_MAX,
+            "dropped {dropped:?}"
+        );
     }
 }

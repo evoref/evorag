@@ -19,10 +19,18 @@ Always:
 - Copy the value verbatim as a continuous short phrase of sentence s. Do not paraphrase or rearrange it. Never use words of another sentence in v, old or when.
 - For a question, a request for advice or a wish, set m to question or hypothetical.
 - Make separate units for parts that are apart.
-- Never take health or illness, religion, politics, sexual orientation, or an exact address.
+- Never take health, illness or disability, religion or creed, politics, sexual orientation, race or social status, a criminal record or being a crime victim, an exact address, or a phone number, card number or email address.
 - Never make the state or behavior of an animal or a thing a unit about the user.
 - Choose tn by whether the value still holds, not by the verb form (the place moved to is current, the previous place is past).
 - Take nothing from requests or from sentences passing on someone else's words.
+- When values are listed together ("a dog and a cat", "Spanish and German"), make one unit per value. Never join them in one v.
+- Leave articles and possessives out of the value (dog, not a dog or my dog).
+- Take every fact the user states about themselves, even a short one. "I can't eat X" and "I don't like X" are fact.
+- Never output the same s, a and v twice.
+- A value of another person ("my sister lives in Otaru", "my father is a teacher", "my brother's birthday is May 3") gets e set to that person's name (sister, father, brother). Even without quotes or brackets, never make it a unit of the user (self).
+- Choose e by whose value it is, and a by the kind of value (where someone lives is residence, where they were born is hometown, a job is occupation, a pastime is hobby).
+- In a sentence that fixes a value said before (a correction), make one unit with the new value in v and the corrected old value in old. Never make the old value a negated unit.
+- In a correction, "it was X" or "I meant X" fixes a slip; it is not a past value. The new value has tn current.
 
 Attributes:
 - name: name, or the name the person wants to be called. e.g. Ken

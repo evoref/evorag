@@ -54,6 +54,18 @@ pub struct Sensitive {
     pub exclude: Vec<String>,
     /// 番地・号室・郵便番号の形の型 ([`shape_parts`])。
     pub address_shapes: Vec<String>,
+    /// 数字のすぐ後 (空白か `-` を 1 つ挟んでよい) に来たら、その数字を番地の形の数字とみなさない語 (時間・距離・
+    /// 数の単位。"30 minute drive"・"10 km road"。v0.6、04 §5.2 の関門 6a の「当て方」)。語の境界で比べる。
+    #[serde(default)]
+    pub address_units: Vec<String>,
+    /// 値の全体 (前後の空白と記号を除き、NFKC と case folding の後) がこの語と同じときだけ機微とする語 (部分一致では
+    /// 広く当たりすぎる語。「うつ」。v0.6)。
+    #[serde(default)]
+    pub whole: Vec<String>,
+    /// 値の全体がこの語と同じときは、語の一覧では機微としない語 (職業としての "therapist" など。番地の形と電話番号・
+    /// カード番号・メールアドレスの形は今までどおり当てる。v0.6)。
+    #[serde(default)]
+    pub exclude_whole: Vec<String>,
 }
 
 impl Sensitive {
@@ -66,6 +78,9 @@ impl Sensitive {
     pub(crate) fn problems(&self, out: &mut Vec<String>, at: &dyn Fn(&str) -> String) {
         check_entries(out, at, "sensitive.exclude", &self.exclude);
         check_entries(out, at, "sensitive.address_shapes", &self.address_shapes);
+        check_entries(out, at, "sensitive.address_units", &self.address_units);
+        check_entries(out, at, "sensitive.whole", &self.whole);
+        check_entries(out, at, "sensitive.exclude_whole", &self.exclude_whole);
         for (category, list) in &self.words {
             if !SENSITIVE_CATEGORIES.contains(&category.as_str()) {
                 out.push(at(&format!("sensitive.words.{category} is not a category")));

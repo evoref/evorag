@@ -224,10 +224,10 @@ mod tests {
         use crate::table::{Meta, Tables, bundled_text};
         let key = "aaaaaaaaaaaa";
         let mut text = bundled_text("ja").to_owned();
-        let head = "[b2_variant]
-version = 1
-";
-        let at = text.find(head).expect("the section") + head.len();
+        // 節の見出しと `version` の行の後に足す (表の版に依らない)。
+        let section = text.find("[b2_variant]\n").expect("the section");
+        let version = section + text[section..].find("version = ").expect("the version");
+        let at = version + text[version..].find('\n').expect("the line end") + 1;
         text.insert_str(
             at,
             &format!(
@@ -237,7 +237,7 @@ model_key = \"{key}\"
 n_params = 1
 size = 2
 n_vocab = 3
-                 variant = \"sr2\"
+                 variant = \"sr3\"
 commit = \"0123abc\"
 cases = \"ja-1:00ff\"
 measured = \"2026-12-20\"

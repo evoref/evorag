@@ -485,6 +485,29 @@ fn old_segments_are_not_rebuilt_after_a_model_or_rule_change() {
 }
 
 #[test]
+fn old_variant_ledgers_stay_in_use_and_only_new_pairs_are_called() {
+    // 同梱の変種を上げた (04 §5.2.1 の「プロンプトを変えるとき」。M6.9 の sr2 → sr3): 同じモデルでも古い変種の
+    // 台帳は今の選択にも直前の選択にも合わず、「最新」の段で使い続ける。自動では呼び直さない。
+    let revs = revs();
+    let env = env_a(&revs);
+    let mut old_variant = ledger(A, "complete", 3);
+    old_variant.variant = "sr0".to_owned();
+    assert_eq!(
+        picked(&stored(&[(10, &old_variant)]), &env),
+        Some((10, Stage::Latest))
+    );
+    assert_eq!(
+        decide(&segment(3, true), &[(10, &old_variant)], &env),
+        CallDecision::Keep(KeepReason::Covered(Stage::Latest))
+    );
+    // 往復が増えて閉じた区切りは、新しい変種で呼ぶ。
+    assert!(matches!(
+        decide(&segment(4, true), &[(10, &old_variant)], &env),
+        CallDecision::Call(_)
+    ));
+}
+
+#[test]
 fn partial_ledgers_are_always_called_again() {
     let revs = revs();
     let env = env_a(&revs);

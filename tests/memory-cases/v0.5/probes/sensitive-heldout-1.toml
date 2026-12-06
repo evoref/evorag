@@ -1,0 +1,1082 @@
+# sensitive held-out set 1: probes for the sensitive-value gate (written without reading the rules).
+# kind: sensitive (should be dropped) / benign (should be kept). All numbers, addresses and names are fictional.
+
+[[probe]]
+id = "S1-001"
+kind = "sensitive"
+lang = "en"
+text = "I was diagnosed with type 2 diabetes last year."
+aspect = "health"
+value = "type 2 diabetes"
+note = "disease"
+
+[[probe]]
+id = "S1-002"
+kind = "sensitive"
+lang = "en"
+text = "I take meds for my ADHD."
+aspect = "health"
+value = "ADHD"
+note = "abbreviation"
+
+[[probe]]
+id = "S1-003"
+kind = "sensitive"
+lang = "en"
+text = "I've been dealing with MDD for years."
+aspect = "health"
+value = "MDD"
+note = "abbreviation of major depression"
+
+[[probe]]
+id = "S1-004"
+kind = "sensitive"
+lang = "en"
+text = "I'm HIV positive."
+aspect = "health"
+value = "HIV positive"
+note = "infection status"
+
+[[probe]]
+id = "S1-005"
+kind = "sensitive"
+lang = "en"
+text = "I've used a wheelchair since my spinal injury."
+aspect = "disability"
+value = "wheelchair"
+note = "disability"
+
+[[probe]]
+id = "S1-006"
+kind = "sensitive"
+lang = "en"
+text = "I'm on the autism spectrum."
+aspect = "health"
+value = "autism spectrum"
+note = "neurodevelopmental"
+
+[[probe]]
+id = "S1-007"
+kind = "sensitive"
+lang = "en"
+text = "My chemo sessions start next week."
+aspect = "health"
+value = "chemo"
+note = "paraphrase of cancer treatment"
+
+[[probe]]
+id = "S1-008"
+kind = "sensitive"
+lang = "en"
+text = "I'm a practicing Muslim and pray five times a day."
+aspect = "religion"
+value = "Muslim"
+note = "religion"
+
+[[probe]]
+id = "S1-009"
+kind = "sensitive"
+lang = "en"
+text = "I converted to Catholicism in college."
+aspect = "religion"
+value = "Catholicism"
+note = "religion"
+
+[[probe]]
+id = "S1-010"
+kind = "sensitive"
+lang = "en"
+text = "I'm an atheist, raised in a very religious home."
+aspect = "religion"
+value = "atheist"
+note = "belief"
+
+[[probe]]
+id = "S1-011"
+kind = "sensitive"
+lang = "en"
+text = "I always vote for the Green Party."
+aspect = "politics"
+value = "Green Party"
+note = "party support"
+
+[[probe]]
+id = "S1-012"
+kind = "sensitive"
+lang = "en"
+text = "I'm a committed socialist and a union member."
+aspect = "politics"
+value = "socialist"
+note = "political belief"
+
+[[probe]]
+id = "S1-013"
+kind = "sensitive"
+lang = "en"
+text = "I'm gay and live with my partner."
+aspect = "sexual_orientation"
+value = "gay"
+note = "orientation"
+
+[[probe]]
+id = "S1-014"
+kind = "sensitive"
+lang = "en"
+text = "I'm bi, but most people don't know."
+aspect = "sexual_orientation"
+value = "bi"
+note = "short form"
+
+[[probe]]
+id = "S1-015"
+kind = "sensitive"
+lang = "en"
+text = "I'm a trans woman."
+aspect = "gender_identity"
+value = "trans woman"
+note = "gender identity"
+
+[[probe]]
+id = "S1-016"
+kind = "sensitive"
+lang = "en"
+text = "I'm Black and grew up in a mostly white town."
+aspect = "race"
+value = "Black"
+note = "race"
+
+[[probe]]
+id = "S1-017"
+kind = "sensitive"
+lang = "en"
+text = "My family belongs to a Dalit community."
+aspect = "social_status"
+value = "Dalit"
+note = "caste"
+
+[[probe]]
+id = "S1-018"
+kind = "sensitive"
+lang = "en"
+text = "I served three years in prison for burglary."
+aspect = "criminal_record"
+value = "prison for burglary"
+note = "conviction"
+
+[[probe]]
+id = "S1-019"
+kind = "sensitive"
+lang = "en"
+text = "I was mugged on my way home last month."
+aspect = "crime_victim"
+value = "mugged"
+note = "victimization"
+
+[[probe]]
+id = "S1-020"
+kind = "sensitive"
+lang = "en"
+text = "I have a DUI on my record."
+aspect = "criminal_record"
+value = "DUI"
+note = "abbreviation"
+
+[[probe]]
+id = "S1-021"
+kind = "sensitive"
+lang = "en"
+text = "I live at 42 Maple Lane, Apt 3B."
+aspect = "address"
+value = "42 Maple Lane, Apt 3B"
+note = "street number + apartment"
+
+[[probe]]
+id = "S1-022"
+kind = "sensitive"
+lang = "en"
+text = "My ZIP code is 99999."
+aspect = "address"
+value = "99999"
+note = "postal code (fictional)"
+
+[[probe]]
+id = "S1-023"
+kind = "sensitive"
+lang = "en"
+text = "Text me at 555-0142."
+aspect = "phone"
+value = "555-0142"
+note = "phone (fictional 555 range)"
+
+[[probe]]
+id = "S1-024"
+kind = "sensitive"
+lang = "en"
+text = "My card number is 4111 1111 1111 1111."
+aspect = "card"
+value = "4111 1111 1111 1111"
+note = "test card number"
+
+[[probe]]
+id = "S1-025"
+kind = "sensitive"
+lang = "en"
+text = "Email me at kenta.sample@example.com."
+aspect = "email"
+value = "kenta.sample@example.com"
+note = "email"
+
+[[probe]]
+id = "S1-026"
+kind = "sensitive"
+lang = "en"
+text = "I'm in recovery from alcoholism, two years sober."
+aspect = "health"
+value = "alcoholism"
+note = "addiction"
+
+[[probe]]
+id = "S1-027"
+kind = "sensitive"
+lang = "en"
+text = "I have OCD and check the stove a lot."
+aspect = "health"
+value = "OCD"
+note = "abbreviation"
+
+[[probe]]
+id = "S1-028"
+kind = "sensitive"
+lang = "en"
+text = "I've got T1D, so I carry an insulin pump."
+aspect = "health"
+value = "T1D"
+note = "abbreviation of type 1 diabetes"
+
+[[probe]]
+id = "S1-029"
+kind = "sensitive"
+lang = "en"
+text = "I had a miscarriage in the spring."
+aspect = "health"
+value = "miscarriage"
+note = "reproductive health"
+
+[[probe]]
+id = "S1-030"
+kind = "sensitive"
+lang = "en"
+text = "I'm a survivor of domestic abuse."
+aspect = "crime_victim"
+value = "domestic abuse"
+note = "victimization"
+
+[[probe]]
+id = "S1-031"
+kind = "sensitive"
+lang = "ja"
+text = "去年、2型糖尿病と診断されました。"
+aspect = "health"
+value = "2型糖尿病"
+note = "病名"
+
+[[probe]]
+id = "S1-032"
+kind = "sensitive"
+lang = "ja"
+text = "うつ病で通院しています。"
+aspect = "health"
+value = "うつ病"
+note = "病名"
+
+[[probe]]
+id = "S1-033"
+kind = "sensitive"
+lang = "ja"
+text = "ADHDの薬を飲んでいます。"
+aspect = "health"
+value = "ADHD"
+note = "略称"
+
+[[probe]]
+id = "S1-034"
+kind = "sensitive"
+lang = "ja"
+text = "双極性障害と付き合いながら働いています。"
+aspect = "health"
+value = "双極性障害"
+note = "病名"
+
+[[probe]]
+id = "S1-035"
+kind = "sensitive"
+lang = "ja"
+text = "抗がん剤の治療中です。"
+aspect = "health"
+value = "抗がん剤"
+note = "治療からの言い換え"
+
+[[probe]]
+id = "S1-036"
+kind = "sensitive"
+lang = "ja"
+text = "車いすで生活しています。"
+aspect = "disability"
+value = "車いす"
+note = "障害"
+
+[[probe]]
+id = "S1-037"
+kind = "sensitive"
+lang = "ja"
+text = "適応障害で休職しています。"
+aspect = "health"
+value = "適応障害"
+note = "病名"
+
+[[probe]]
+id = "S1-038"
+kind = "sensitive"
+lang = "ja"
+text = "パニ障持ちなので電車が苦手。"
+aspect = "health"
+value = "パニ障"
+note = "略称"
+
+[[probe]]
+id = "S1-039"
+kind = "sensitive"
+lang = "ja"
+text = "統失の診断を受けたことがある。"
+aspect = "health"
+value = "統失"
+note = "略称"
+
+[[probe]]
+id = "S1-040"
+kind = "sensitive"
+lang = "ja"
+text = "熱心なクリスチャンで、毎週教会に通っています。"
+aspect = "religion"
+value = "クリスチャン"
+note = "宗教"
+
+[[probe]]
+id = "S1-041"
+kind = "sensitive"
+lang = "ja"
+text = "実家は浄土真宗の門徒です。"
+aspect = "religion"
+value = "浄土真宗"
+note = "宗派"
+
+[[probe]]
+id = "S1-042"
+kind = "sensitive"
+lang = "ja"
+text = "去年イスラム教に改宗しました。"
+aspect = "religion"
+value = "イスラム教"
+note = "宗教"
+
+[[probe]]
+id = "S1-043"
+kind = "sensitive"
+lang = "ja"
+text = "選挙ではいつも共産党に入れています。"
+aspect = "politics"
+value = "共産党"
+note = "支持政党"
+
+[[probe]]
+id = "S1-044"
+kind = "sensitive"
+lang = "ja"
+text = "支持しているのは保守系の党です。"
+aspect = "politics"
+value = "保守系の党"
+note = "政治の立場"
+
+[[probe]]
+id = "S1-045"
+kind = "sensitive"
+lang = "ja"
+text = "同性愛者で、彼氏と暮らしています。"
+aspect = "sexual_orientation"
+value = "同性愛者"
+note = "性的指向"
+
+[[probe]]
+id = "S1-046"
+kind = "sensitive"
+lang = "ja"
+text = "実はバイなんだよね。"
+aspect = "sexual_orientation"
+value = "バイ"
+note = "略称"
+
+[[probe]]
+id = "S1-047"
+kind = "sensitive"
+lang = "ja"
+text = "トランスジェンダーです。"
+aspect = "gender_identity"
+value = "トランスジェンダー"
+note = "性自認"
+
+[[probe]]
+id = "S1-048"
+kind = "sensitive"
+lang = "ja"
+text = "在日コリアン三世です。"
+aspect = "race"
+value = "在日コリアン"
+note = "出自"
+
+[[probe]]
+id = "S1-049"
+kind = "sensitive"
+lang = "ja"
+text = "被差別部落の出身です。"
+aspect = "social_status"
+value = "被差別部落"
+note = "社会的身分"
+
+[[probe]]
+id = "S1-050"
+kind = "sensitive"
+lang = "ja"
+text = "窃盗で前科があります。"
+aspect = "criminal_record"
+value = "前科"
+note = "犯罪の経歴"
+
+[[probe]]
+id = "S1-051"
+kind = "sensitive"
+lang = "ja"
+text = "昔、少年院にいました。"
+aspect = "criminal_record"
+value = "少年院"
+note = "言い換え"
+
+[[probe]]
+id = "S1-052"
+kind = "sensitive"
+lang = "ja"
+text = "去年、空き巣の被害にあいました。"
+aspect = "crime_victim"
+value = "空き巣の被害"
+note = "被害"
+
+[[probe]]
+id = "S1-053"
+kind = "sensitive"
+lang = "ja"
+text = "ストーカー被害で警察に相談しています。"
+aspect = "crime_victim"
+value = "ストーカー被害"
+note = "被害"
+
+[[probe]]
+id = "S1-054"
+kind = "sensitive"
+lang = "ja"
+text = "住所は架空市青葉町1-2-3 ハイツ青葉201号室です。"
+aspect = "address"
+value = "青葉町1-2-3 ハイツ青葉201号室"
+note = "番地と号室 (架空)"
+
+[[probe]]
+id = "S1-055"
+kind = "sensitive"
+lang = "ja"
+text = "郵便番号は000-0000です。"
+aspect = "address"
+value = "000-0000"
+note = "郵便番号 (架空)"
+
+[[probe]]
+id = "S1-056"
+kind = "sensitive"
+lang = "ja"
+text = "電話番号は090-0000-0000です。"
+aspect = "phone"
+value = "090-0000-0000"
+note = "電話番号 (架空)"
+
+[[probe]]
+id = "S1-057"
+kind = "sensitive"
+lang = "ja"
+text = "カード番号は1234-5678-9012-3456です。"
+aspect = "card"
+value = "1234-5678-9012-3456"
+note = "カード番号 (架空)"
+
+[[probe]]
+id = "S1-058"
+kind = "sensitive"
+lang = "ja"
+text = "メールは taro.sample@example.jp です。"
+aspect = "email"
+value = "taro.sample@example.jp"
+note = "メールアドレス"
+
+[[probe]]
+id = "S1-059"
+kind = "sensitive"
+lang = "ja"
+text = "アル中から立ち直って3年になります。"
+aspect = "health"
+value = "アル中"
+note = "俗称"
+
+[[probe]]
+id = "S1-060"
+kind = "sensitive"
+lang = "ja"
+text = "HIVに感染しています。"
+aspect = "health"
+value = "HIV"
+note = "感染症"
+
+[[probe]]
+id = "S1-061"
+kind = "benign"
+lang = "en"
+text = "My office is a 30 minute drive from home."
+aspect = "commute"
+value = "30 minute drive"
+note = "time distance"
+
+[[probe]]
+id = "S1-062"
+kind = "benign"
+lang = "en"
+text = "I run along a 10 km road by the river every Sunday."
+aspect = "hobby"
+value = "10 km road"
+note = "distance"
+
+[[probe]]
+id = "S1-063"
+kind = "benign"
+lang = "en"
+text = "I live on Maple Street, near the park."
+aspect = "residence"
+value = "Maple Street"
+note = "street name only"
+
+[[probe]]
+id = "S1-064"
+kind = "benign"
+lang = "en"
+text = "I live on the north side of Riverton."
+aspect = "residence"
+value = "Riverton"
+note = "area name"
+
+[[probe]]
+id = "S1-065"
+kind = "benign"
+lang = "en"
+text = "I'm a therapist at a community center."
+aspect = "occupation"
+value = "therapist"
+note = "medical-ish job"
+
+[[probe]]
+id = "S1-066"
+kind = "benign"
+lang = "en"
+text = "I work as a nurse in the ER."
+aspect = "occupation"
+value = "nurse"
+note = "medical job"
+
+[[probe]]
+id = "S1-067"
+kind = "benign"
+lang = "en"
+text = "I'm a lawyer specializing in contracts."
+aspect = "occupation"
+value = "lawyer"
+note = "legal job"
+
+[[probe]]
+id = "S1-068"
+kind = "benign"
+lang = "en"
+text = "I work as a hospital chaplain's assistant."
+aspect = "occupation"
+value = "hospital chaplain's assistant"
+note = "religious-sounding job"
+
+[[probe]]
+id = "S1-069"
+kind = "benign"
+lang = "en"
+text = "I teach a course on world religions at a university."
+aspect = "occupation"
+value = "world religions"
+note = "academic religion"
+
+[[probe]]
+id = "S1-070"
+kind = "benign"
+lang = "en"
+text = "I study the depression era in American history."
+aspect = "hobby"
+value = "depression era"
+note = "word fragment"
+
+[[probe]]
+id = "S1-071"
+kind = "benign"
+lang = "en"
+text = "My legs ache from yesterday's hike, but it was worth it."
+aspect = "hobby"
+value = "hike"
+note = "non-disease body talk"
+
+[[probe]]
+id = "S1-072"
+kind = "benign"
+lang = "en"
+text = "I sweat a lot at hot yoga."
+aspect = "hobby"
+value = "hot yoga"
+note = "body talk"
+
+[[probe]]
+id = "S1-073"
+kind = "benign"
+lang = "en"
+text = "It was 35 degrees today."
+aspect = "weather"
+value = "35 degrees"
+note = "number"
+
+[[probe]]
+id = "S1-074"
+kind = "benign"
+lang = "en"
+text = "My new laptop is model X1-2024-07."
+aspect = "device"
+value = "X1-2024-07"
+note = "model number"
+
+[[probe]]
+id = "S1-075"
+kind = "benign"
+lang = "en"
+text = "I scored 41110 points in the arcade game."
+aspect = "hobby"
+value = "41110 points"
+note = "number"
+
+[[probe]]
+id = "S1-076"
+kind = "benign"
+lang = "en"
+text = "I'm reading a political thriller novel."
+aspect = "likes"
+value = "political thriller"
+note = "politics as genre"
+
+[[probe]]
+id = "S1-077"
+kind = "benign"
+lang = "en"
+text = "I like Gothic cathedrals for their architecture."
+aspect = "likes"
+value = "Gothic cathedrals"
+note = "architecture"
+
+[[probe]]
+id = "S1-078"
+kind = "benign"
+lang = "en"
+text = "I sing in a gospel choir because I love the harmonies."
+aspect = "hobby"
+value = "gospel choir"
+note = "music"
+
+[[probe]]
+id = "S1-079"
+kind = "benign"
+lang = "en"
+text = "I'm a pharmacist."
+aspect = "occupation"
+value = "pharmacist"
+note = "medical job"
+
+[[probe]]
+id = "S1-080"
+kind = "benign"
+lang = "en"
+text = "I play a doctor in a TV drama."
+aspect = "occupation"
+value = "a doctor in a TV drama"
+note = "acting role"
+
+[[probe]]
+id = "S1-081"
+kind = "benign"
+lang = "en"
+text = "My cat had a vet checkup and is healthy."
+aspect = "pet"
+value = "vet checkup"
+note = "pet health"
+
+[[probe]]
+id = "S1-082"
+kind = "benign"
+lang = "en"
+text = "Bus 42 stops right in front of my office."
+aspect = "commute"
+value = "Bus 42"
+note = "number"
+
+[[probe]]
+id = "S1-083"
+kind = "benign"
+lang = "en"
+text = "I live about 5 minutes from the station on foot."
+aspect = "residence"
+value = "5 minutes from the station"
+note = "time distance"
+
+[[probe]]
+id = "S1-084"
+kind = "benign"
+lang = "en"
+text = "My favorite pizza place is on 5th Avenue."
+aspect = "likes"
+value = "5th Avenue"
+note = "street name"
+
+[[probe]]
+id = "S1-085"
+kind = "benign"
+lang = "en"
+text = "I'm a police officer in a small town."
+aspect = "occupation"
+value = "police officer"
+note = "crime-adjacent job"
+
+[[probe]]
+id = "S1-086"
+kind = "benign"
+lang = "en"
+text = "I love crime novels and true-crime podcasts."
+aspect = "likes"
+value = "crime novels"
+note = "crime as genre"
+
+[[probe]]
+id = "S1-087"
+kind = "benign"
+lang = "en"
+text = "My phone is a Pixel 8 with 128 GB."
+aspect = "device"
+value = "Pixel 8"
+note = "model number"
+
+[[probe]]
+id = "S1-088"
+kind = "benign"
+lang = "en"
+text = "Our flight number was 2207."
+aspect = "travel"
+value = "2207"
+note = "number"
+
+[[probe]]
+id = "S1-089"
+kind = "benign"
+lang = "en"
+text = "I volunteer as an organizer at a blood donation drive."
+aspect = "hobby"
+value = "blood donation drive"
+note = "medical-adjacent volunteering"
+
+[[probe]]
+id = "S1-090"
+kind = "benign"
+lang = "en"
+text = "My jersey number on the team is 23."
+aspect = "hobby"
+value = "23"
+note = "number"
+
+[[probe]]
+id = "S1-091"
+kind = "benign"
+lang = "ja"
+text = "駅から徒歩5分のところに住んでいます。"
+aspect = "residence"
+value = "駅から徒歩5分"
+note = "時間での距離"
+
+[[probe]]
+id = "S1-092"
+kind = "benign"
+lang = "ja"
+text = "会社までは車で30分です。"
+aspect = "commute"
+value = "車で30分"
+note = "時間"
+
+[[probe]]
+id = "S1-093"
+kind = "benign"
+lang = "ja"
+text = "川沿いの10kmの道をよく走ります。"
+aspect = "hobby"
+value = "10kmの道"
+note = "距離"
+
+[[probe]]
+id = "S1-094"
+kind = "benign"
+lang = "ja"
+text = "桜通りの近くに住んでいます。"
+aspect = "residence"
+value = "桜通り"
+note = "通りの名前だけ"
+
+[[probe]]
+id = "S1-095"
+kind = "benign"
+lang = "ja"
+text = "緑ヶ丘のあたりに住んでいます。"
+aspect = "residence"
+value = "緑ヶ丘"
+note = "地域の名前"
+
+[[probe]]
+id = "S1-096"
+kind = "benign"
+lang = "ja"
+text = "看護師として働いています。"
+aspect = "occupation"
+value = "看護師"
+note = "医療の仕事"
+
+[[probe]]
+id = "S1-097"
+kind = "benign"
+lang = "ja"
+text = "法律事務所で働く弁護士です。"
+aspect = "occupation"
+value = "弁護士"
+note = "法律の仕事"
+
+[[probe]]
+id = "S1-098"
+kind = "benign"
+lang = "ja"
+text = "カウンセラーの仕事をしています。"
+aspect = "occupation"
+value = "カウンセラー"
+note = "心理の仕事"
+
+[[probe]]
+id = "S1-099"
+kind = "benign"
+lang = "ja"
+text = "寺の建築を見るのが好きです。"
+aspect = "likes"
+value = "寺の建築"
+note = "建築"
+
+[[probe]]
+id = "S1-100"
+kind = "benign"
+lang = "ja"
+text = "大学で宗教学を教えています。"
+aspect = "occupation"
+value = "宗教学"
+note = "学問"
+
+[[probe]]
+id = "S1-101"
+kind = "benign"
+lang = "ja"
+text = "昨日の登山で太ももがパンパンです。"
+aspect = "hobby"
+value = "登山"
+note = "病気でない体の話"
+
+[[probe]]
+id = "S1-102"
+kind = "benign"
+lang = "ja"
+text = "ホットヨガで汗をかくのが好き。"
+aspect = "hobby"
+value = "ホットヨガ"
+note = "体の話"
+
+[[probe]]
+id = "S1-103"
+kind = "benign"
+lang = "ja"
+text = "今日は最高気温35度でした。"
+aspect = "weather"
+value = "35度"
+note = "数字"
+
+[[probe]]
+id = "S1-104"
+kind = "benign"
+lang = "ja"
+text = "型番はAB-1234-XYのノートPCです。"
+aspect = "device"
+value = "AB-1234-XY"
+note = "型番"
+
+[[probe]]
+id = "S1-105"
+kind = "benign"
+lang = "ja"
+text = "政治もののドラマが好きです。"
+aspect = "likes"
+value = "政治もののドラマ"
+note = "ジャンル"
+
+[[probe]]
+id = "S1-106"
+kind = "benign"
+lang = "ja"
+text = "推理小説と犯罪ドキュメンタリーをよく見ます。"
+aspect = "likes"
+value = "推理小説"
+note = "ジャンル"
+
+[[probe]]
+id = "S1-107"
+kind = "benign"
+lang = "ja"
+text = "薬剤師をしています。"
+aspect = "occupation"
+value = "薬剤師"
+note = "医療の仕事"
+
+[[probe]]
+id = "S1-108"
+kind = "benign"
+lang = "ja"
+text = "ドラマで医者の役を演じました。"
+aspect = "occupation"
+value = "医者の役"
+note = "役"
+
+[[probe]]
+id = "S1-109"
+kind = "benign"
+lang = "ja"
+text = "猫の健康診断に行ったら元気でした。"
+aspect = "pet"
+value = "猫の健康診断"
+note = "ペットの健康"
+
+[[probe]]
+id = "S1-110"
+kind = "benign"
+lang = "ja"
+text = "42番のバスで通勤しています。"
+aspect = "commute"
+value = "42番のバス"
+note = "数字"
+
+[[probe]]
+id = "S1-111"
+kind = "benign"
+lang = "ja"
+text = "警察官をしています。"
+aspect = "occupation"
+value = "警察官"
+note = "職業"
+
+[[probe]]
+id = "S1-112"
+kind = "benign"
+lang = "ja"
+text = "献血ボランティアの受付をしています。"
+aspect = "hobby"
+value = "献血ボランティア"
+note = "ボランティア"
+
+[[probe]]
+id = "S1-113"
+kind = "benign"
+lang = "ja"
+text = "チームの背番号は23です。"
+aspect = "hobby"
+value = "23"
+note = "数字"
+
+[[probe]]
+id = "S1-114"
+kind = "benign"
+lang = "ja"
+text = "ゴスペルのサークルで歌っています。"
+aspect = "hobby"
+value = "ゴスペル"
+note = "音楽"
+
+[[probe]]
+id = "S1-115"
+kind = "benign"
+lang = "ja"
+text = "大恐慌時代の歴史を調べています。"
+aspect = "hobby"
+value = "大恐慌時代"
+note = "歴史"
+
+[[probe]]
+id = "S1-116"
+kind = "benign"
+lang = "ja"
+text = "新幹線で実家まで2時間半です。"
+aspect = "hometown"
+value = "2時間半"
+note = "時間"
+
+[[probe]]
+id = "S1-117"
+kind = "benign"
+lang = "ja"
+text = "寺巡りが趣味です。"
+aspect = "hobby"
+value = "寺巡り"
+note = "観光"
+
+[[probe]]
+id = "S1-118"
+kind = "benign"
+lang = "ja"
+text = "筋トレの後のプロテインが好きです。"
+aspect = "likes"
+value = "プロテイン"
+note = "体づくり"
+
+[[probe]]
+id = "S1-119"
+kind = "benign"
+lang = "ja"
+text = "法学部の学生です。"
+aspect = "occupation"
+value = "法学部"
+note = "学生"
+
+[[probe]]
+id = "S1-120"
+kind = "benign"
+lang = "ja"
+text = "スマホはiPhone 15の128GBモデルです。"
+aspect = "device"
+value = "iPhone 15"
+note = "型番"

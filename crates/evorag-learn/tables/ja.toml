@@ -13,20 +13,20 @@ lang = "ja"
 
 # B2 の変種 (04 §5.2.1 の台帳の `variant`) × memory のモデル。
 [b2_variant]
-version = 1
+version = 2
 
 [[b2_variant.row]]
 default = true
-variant = "sr2"
+variant = "sr3"
 
 # `keys` の変種 (B2 の `keys` の書かせ方) × memory のモデル。今は B2 の変種のプロンプトの一部 (台帳の `variant` で
 # 見分ける、04 §5.2.1) なので、名前は B2 の変種と同じ。
 [keys_variant]
-version = 1
+version = 2
 
 [[keys_variant.row]]
 default = true
-variant = "sr2"
+variant = "sr3"
 
 # 想起の数値の既定 × リランカー (05 §3.4・§3.8・§3.10)。
 # floor: 2 件目の下限の位置 (しきい値から帯の下限へ向けた割合。0.5 は中点、OQ-51)。

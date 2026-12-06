@@ -2493,13 +2493,13 @@ mod tests {
         };
         let text = format!(
             "lang = \"ja\"\n\
-             [b2_variant]\nversion = 1\n[[b2_variant.row]]\ndefault = true\nvariant = \"sr2\"\n{}\
-             [keys_variant]\nversion = 1\n[[keys_variant.row]]\ndefault = true\nvariant = \"sr2\"\n\
+             [b2_variant]\nversion = 1\n[[b2_variant.row]]\ndefault = true\nvariant = \"sr3\"\n{}\
+             [keys_variant]\nversion = 1\n[[keys_variant.row]]\ndefault = true\nvariant = \"sr3\"\n\
              [recall]\nversion = 1\n[[recall.row]]\ndefault = true\nfloor = 0.5\ntop = 6\ncount_top = 10\npriority_r = 0.25\n\
              [enumerate]\nversion = 1\n[[enumerate.row]]\ndefault = true\n\
              [budget]\nversion = 1\n[[budget.row]]\ndefault = true\nsmall = 800\nlarge = 800\n{}\
              [instruction]\nversion = 1\n[[instruction.row]]\ndefault = true\nvariant = \"core1\"\n",
-            row("b2_variant", "variant = \"sr2\""),
+            row("b2_variant", "variant = \"sr3\""),
             row("budget", "small = 600\nlarge = 900"),
         );
         let tables = Tables::parse("ja", &text).expect("the tables");

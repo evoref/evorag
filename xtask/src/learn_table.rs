@@ -600,7 +600,8 @@ mod tests {
         check().unwrap();
         let lines = summary(table::bundled("ja"));
         assert_eq!(lines.len(), TableKind::ALL.len());
-        assert!(lines[0].starts_with("ja b2_variant v1: 1 row(s), default "));
+        assert!(lines[0].starts_with("ja b2_variant v"));
+        assert!(lines[0].contains(": 1 row(s), default "));
     }
 
     #[test]
