@@ -49,7 +49,7 @@ fn key(b: &UnitBody) -> Option<UnitKey> {
 
 /// 本文は「属性 値」で、主語は入れない。指すのは根拠のターン (種類を問わない) の新しい順で、重複は 1 つにする。
 ///
-/// verifies: 04 §5.5 (単位の鍵の中身・指す往復)
+/// verifies: AC-FR-320-1 (本文は v0.5 と同じ), 04 §5.5 (単位の鍵の中身・指す往復)
 #[test]
 fn a_key_is_the_aspect_and_the_value_and_points_at_the_anchor_turns() {
     let mut b = body("residence", "京都", &[3, 7, 3]);
@@ -63,7 +63,7 @@ fn a_key_is_the_aspect_and_the_value_and_points_at_the_anchor_turns() {
 
 /// `Live` と `Superseded` の単位だけが鍵を持つ (v0.4 の事実の鍵と同じ範囲)。
 ///
-/// verifies: 04 §5.5 (単位の鍵の範囲)
+/// verifies: AC-FR-320-1 (範囲は v0.5 と同じ), 04 §5.5 (単位の鍵の範囲)
 #[test]
 fn live_and_superseded_units_have_keys() {
     let mut b = body("residence", "京都", &[1]);
@@ -78,7 +78,7 @@ fn live_and_superseded_units_have_keys() {
 
 /// private の単位・自由記述の属性・出来事・辞書に無い属性・表の文字を除くと空になる値からは作らない。
 ///
-/// verifies: 04 §5.5 (単位の鍵の範囲: private の単位からは作らない、自由記述の属性と出来事は v0.6)
+/// verifies: AC-FR-320-1, 04 §5.5 (単位の鍵の範囲: private の単位からは作らない、自由記述の属性と出来事は v0.6)
 #[test]
 fn private_free_episode_and_unknown_units_have_no_key() {
     let mut private = body("residence", "京都", &[1]);

@@ -886,6 +886,8 @@ struct Phase {
     written: Vec<(String, Id, Envelope)>,
     /// 問いを送ったときの応答の要求 (問いを送った段だけ)。
     answer: Option<ChatRequest>,
+    /// 問いへの応答の観測値 (問いを送った段だけ)。
+    obs: Option<TurnObs>,
 }
 
 /// 根 `root` を構成 `s` で起動し、裏の処理を最後まで流す。`ask` なら、その後に新しいセッションで問いを 1 つ送る。
@@ -903,7 +905,7 @@ async fn run(root: &Path, at: i64, s: Switches, ask: bool) -> Phase {
         *calls.entry(schema_of(&r).unwrap_or_default()).or_insert(0) += 1;
     }
     let reranks = rr.aux_calls().1;
-    let answer = if ask {
+    let (answer, obs) = if ask {
         core.command(Command::NewSession {
             title: "今日".into(),
         });
@@ -913,7 +915,11 @@ async fn run(root: &Path, at: i64, s: Switches, ask: bool) -> Phase {
             text: "群青の空模様と、太郎の登山と、花子の料理の話は？".into(),
             long_inputs: Vec::new(),
         });
-        until(&mut rx, |e| matches!(e, Event::ResponseFinished { .. })).await;
+        let Event::ResponseFinished { turn, .. } =
+            until(&mut rx, |e| matches!(e, Event::ResponseFinished { .. })).await
+        else {
+            unreachable!()
+        };
         core.settle().await;
         let answers: Vec<ChatRequest> = llm
             .requests()
@@ -921,9 +927,15 @@ async fn run(root: &Path, at: i64, s: Switches, ask: bool) -> Phase {
             .filter(|r| schema_of(r).is_none())
             .collect();
         assert_eq!(answers.len(), n + 1, "one answer request");
-        answers.last().cloned()
+        let obs = core
+            .records(KIND_TURN)
+            .into_iter()
+            .find(|e| e.id == turn.id)
+            .and_then(|e| e.body_as::<evorag_memory::TurnBody>().ok())
+            .and_then(|b| b.obs);
+        (answers.last().cloned(), obs)
     } else {
-        None
+        (None, None)
     };
     // 記録を書き終えるまで待ってから閉じる。
     core.settle_background().await;
@@ -935,6 +947,7 @@ async fn run(root: &Path, at: i64, s: Switches, ask: bool) -> Phase {
         reranks,
         written,
         answer,
+        obs,
     }
 }
 
@@ -1123,6 +1136,76 @@ async fn the_material_drives_every_feature() {
     }
     assert!(two.reranks > 0, "the evaluation reranks in phase 2");
     assert!(two.answer.is_some());
+}
+
+/// 列挙と単位の索引を除く v0.6 の読み出しの機能 (優先度・明示の対・別名の鍵・学習の値) のスイッチをすべて切ると、
+/// 同じ問いの候補と詰めた窓 (`packed`) が、それらの機能を一度も使っていない構成 (v0.5 の読み出しに列挙と単位の索引
+/// だけを足した構成) と一致する。1 段目をすべて入れて流した根 (別名の鍵・学習の値・事例ができている) の 2 段目と、
+/// どちらの段も切った根の 2 段目を比べる。
+///
+/// verifies: AC-FR-427-2, 07 §4.2 (機能ごとのスイッチの約束), 05 §3.5 (v0.6 の機能)
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_v06_read_features_recall_matches_the_unit_index_and_enumeration_only() {
+    let mut reads_off = Switches::without(Some(Feature::Learning));
+    reads_off.priority.priority = false;
+    reads_off.priority.pair_priority = false;
+    reads_off.priority.alias_keys = false;
+    let a = TempDir::new("switch-reads-a");
+    let (a1, a2) = two_phases(a.path(), Switches::without(None), reads_off).await;
+    let b = TempDir::new("switch-reads-b");
+    let (_, b2) = two_phases(b.path(), reads_off, reads_off).await;
+    // 1 段目で、切る機能の記録ができている (切ったときの一致が、材料が無いからではない)。
+    for f in [Feature::AliasKeys, Feature::Recall] {
+        assert!(
+            !feature_writes(&a1, f).is_empty(),
+            "{f:?}: nothing in phase 1"
+        );
+    }
+    let (oa, ob) = (a2.obs.expect("observations"), b2.obs.expect("observations"));
+    assert!(!oa.candidates.is_empty(), "{oa:?}");
+    assert!(
+        oa.candidates
+            .iter()
+            .any(|c| c.unit_lex.is_some() || c.unit_vec.is_some()),
+        "the unit index takes part: {oa:?}"
+    );
+    assert!(oa.candidates.iter().all(|c| c.alias.is_none()), "{oa:?}");
+    // ベクトルの並びで値が同じ行 (再生の埋め込みで本文が同じ応答) の順は、索引に入った順で決まり、裏の埋め込みの
+    // 順で入れ替わりうる (`evorag-index` の `VecSnapshot::search` は同点を ID の順に並べない)。そこで、ベクトルの
+    // 順位は集合で比べ、ほかの並びの順位は候補ごとに比べる。
+    let ranks = |o: &TurnObs| {
+        let mut by_id: Vec<RecallCandidate> = o
+            .candidates
+            .iter()
+            .cloned()
+            .map(|c| RecallCandidate { vec: None, ..c })
+            .collect();
+        by_id.sort_by_key(|c| c.id);
+        let mut vec: Vec<Option<u16>> = o.candidates.iter().map(|c| c.vec).collect();
+        vec.sort();
+        (by_id, vec)
+    };
+    assert_eq!(ranks(&oa), ranks(&ob), "the candidates");
+    assert_eq!(oa.reranked, ob.reranked, "the rerank scores");
+    assert_eq!(oa.band, ob.band, "the band");
+    // 単位の ID は根ごとの鍵で作る値の鍵から決まり、根の間でそろわないので、中心にした単位があるかだけを比べる。
+    let same_roots = |p: &Option<evorag_memory::Packed>| {
+        p.clone().map(|mut p| {
+            for w in &mut p.windows {
+                w.unit = w.unit.map(|_| Id::from_bytes([0; 16]));
+            }
+            p
+        })
+    };
+    assert_eq!(
+        same_roots(&oa.packed),
+        same_roots(&ob.packed),
+        "the packed windows"
+    );
+    assert!(
+        oa.packed.as_ref().is_some_and(|p| !p.windows.is_empty()),
+        "something is packed: {oa:?}"
+    );
 }
 
 /// verifies: AC-FR-606-1 (`learning.enabled`)

@@ -182,7 +182,7 @@ fn v05_root_with_a_record(root: &Path) -> Id {
 
 #[test]
 fn a_v05_root_is_migrated_in_place() {
-    // verifies: AC-FR-214-1
+    // verifies: AC-FR-214-1, AC-FR-223-1
     let dir = TempDir::new("v06-migrate");
     let rid = v05_root_with_a_record(dir.path());
     // 単位の導出の指紋が残っている根 (v0.6 では単位を `v` 2 で導き直す)。
@@ -229,7 +229,7 @@ fn a_v05_root_is_migrated_in_place() {
 
 #[test]
 fn a_migration_that_cannot_back_up_opens_read_only_and_is_retried() {
-    // verifies: AC-FR-214-1
+    // verifies: AC-FR-214-1, AC-FR-223-1
     let dir = TempDir::new("v06-migrate-fail");
     let rid = v05_root_with_a_record(dir.path());
     // 移行の前の退避を作れない (置き場所がファイル)。
@@ -361,6 +361,9 @@ fn a_v06_root_written_by_v05_rebuilds_the_v06_derived_records() {
     assert_eq!(meta_of(&store, meta::FORGET_RECHECK).as_deref(), Some("0"));
 }
 
+/// DB を消してジャーナルから作り直すと、根の ID が前と同じ (ジャーナルの行も重ねない)。
+///
+/// verifies: AC-FR-222-1
 #[test]
 fn a_rebuilt_db_keeps_the_data_root_id_from_the_journal() {
     let dir = TempDir::new("v06-root-id");
@@ -873,7 +876,7 @@ fn a_v05_root_does_not_note_index_changes() {
 /// 2. 元を退けた後、移行先を置く前 (本体が無く、`pre-migration` と書きかけの移行先がある)。
 /// 3. 移行先を書き終えて (`migration.state` が `none`)、置く前 (本体が無く、`pre-migration` と書き終えた移行先がある)。
 ///
-/// verifies: 09 §4 (v0.6 の注入の点の移行), AC-FR-214-1, 03 §12.1
+/// verifies: 09 §4 (v0.6 の注入の点の移行), AC-FR-214-1, AC-FR-223-1, 03 §12.1
 #[test]
 fn an_interrupted_v06_migration_recovers_without_losing_records() {
     let leftovers = |root: &Path| {
@@ -906,6 +909,16 @@ fn an_interrupted_v06_migration_recovers_without_losing_records() {
     {
         let (store, _) = open_v05(dir.path());
         store.pre_op_backup("migrate", &[]).unwrap();
+    }
+    // コミットの前に止まった根は v0.5 の形のまま (v0.5 の版が移行なしで書き込みで開ける) で、正本も残る。
+    {
+        let (store, report) = open_v05(dir.path());
+        assert!(report.read_only.is_none() && report.migrated_from.is_none());
+        assert_eq!(
+            meta_of(&store, meta::FORMAT_VERSION).as_deref(),
+            Some(FORMAT_V05)
+        );
+        assert!(has(&store, "sample", rid));
     }
     check(dir.path(), rid, "before-commit");
     // 移した根は、すべての忘れるの指示の退避の写し直しを作り直させる印を持つ (03 §7.3 の作りの細目 (M6.7))。

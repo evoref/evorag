@@ -652,8 +652,8 @@ async fn deleting_a_session_removes_a_title_with_a_missing_unit() {
 
 /// private にした単位を持つ群は消え、作り直しでも private の単位は群・時系列に入らない。
 ///
-/// verifies: 04 §5.7 (群の点は private でない単位、時系列は private でない単位), 04 §7.9 (private の単位が時系列・群に
-/// 出ない)
+/// verifies: AC-FR-321-2, 04 §5.7 (群の点は private でない単位、時系列は private でない単位), 04 §7.9 (private の単位が
+/// 時系列・群に出ない)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_private_unit_leaves_topics_and_the_timeline() {
     let dir = TempDir::new("organize-private");
@@ -693,10 +693,137 @@ async fn a_private_unit_leaves_topics_and_the_timeline() {
     core.shutdown().await;
 }
 
+/// entity `e` の予定 (`episode`、時制 `planned`) の単位の候補 1 つ。
+fn planned_of(s: u32, e: &str, a: &str, v: &str, when: &str) -> String {
+    format!(
+        r#"{{"s": {s}, "l": "episode", "e": "{e}", "a": "{a}", "v": "{v}", "m": "fact", "tn": "planned", "old": "", "when": "{when}"}}"#
+    )
+}
+
+/// 日付の順を確かめる会話 (今日は `NOW` の日、2026-11-18)。書く順は日付の順と違えておく。
+const PLAN_FAR: &str = "太郎と2026年12月20日に高尾山に登る予定です。";
+const BOUGHT: &str = "太郎は2026年10月12日に登山靴を買いました。";
+const RAINWEAR: &str = "私も2026年10月12日に雨具を買いました。";
+const PLAN_NEAR: &str = "2026年12月5日に京都へ行く予定です。";
+const PLAN_PAST: &str = "2026年11月1日に健診を受ける予定でした。";
+const PLAN_SOMEDAY: &str = "いつか海の近くへ引っ越す予定です。";
+const OPENING: &str = "駅前の喫茶店は2026年12月1日に開店します。";
+
+/// 太郎の話 (予定と買い物) を 2 つのセッションに、ほかの予定と出来事をそれぞれ別のセッションに書く。B2 の答えも返す。
+fn seed_dated(root: &Path) -> Vec<String> {
+    let seed = Seed::open(root, NOW - 200 * MIN, 1);
+    seed.ready();
+    let talks: [(&str, &[&str]); 6] = [
+        ("山", &[PLAN_FAR]),
+        ("買い物", &[BOUGHT, RAINWEAR]),
+        ("旅", &[PLAN_NEAR]),
+        ("健診", &[PLAN_PAST]),
+        ("いつか", &[PLAN_SOMEDAY]),
+        ("店", &[OPENING]),
+    ];
+    for (title, texts) in talks {
+        let s = seed.session(title);
+        for t in texts {
+            seed.pair(s, t, "そうなんですね。");
+        }
+        seed.clock.advance(20 * MIN);
+    }
+    vec![
+        units_only(&[planned_of(1, "太郎", "予定", "高尾山", "2026年12月20日")]),
+        units_only(&[
+            episode_of(1, "太郎", "したこと", "登山靴", "2026年10月12日"),
+            episode_of(2, "self", "したこと", "雨具", "2026年10月12日"),
+        ]),
+        units_only(&[planned_of(1, "self", "予定", "京都", "2026年12月5日")]),
+        units_only(&[planned_of(1, "self", "予定", "健診", "2026年11月1日")]),
+        // 日付の無い予定 (`world` の単位。出来事は日付が無ければ発話の日になる)。
+        units_only(&[
+            r#"{"s": 1, "l": "world", "e": "self", "a": "residence", "v": "海の近く", "m": "fact", "tn": "planned", "old": "", "when": ""}"#
+                .to_owned(),
+        ]),
+        units_only(&[
+            r#"{"s": 1, "l": "episode", "e": "駅前の喫茶店", "a": "できごと", "v": "開店", "m": "fact", "tn": "current", "old": "", "when": "2026年12月1日"}"#
+                .to_owned(),
+        ]),
+    ]
+}
+
+/// 時系列の行の値。
+fn values(tl: &Timeline) -> (Vec<String>, usize) {
+    let Timeline::Rows { rows, undated, .. } = tl else {
+        panic!("rows: {tl:?}")
+    };
+    (rows.iter().map(|r| r.value.clone()).collect(), *undated)
+}
+
+/// `/memory` の予定の節には、時制が予定の単位のうち、今日以降の日付のものが日付の順に、その後に日付の無いものが出る
+/// (過ぎた日付の予定と、予定でない単位は出ない)。書いた順や単位の ID の順に依らない。
+///
+/// verifies: AC-FR-910-1, 07 §3 (`/memory` の頭の予定)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_schedule_lists_upcoming_and_undated_plans_in_date_order() {
+    let dir = TempDir::new("organize-schedule");
+    let root = dir.path().to_path_buf();
+    let llm = chat(&seed_dated(&root));
+    let (core, mut rx) = start(&root, &llm, true, false).await;
+    run_background(&core).await;
+    let list = unit_list(&core, &mut rx).await;
+    let outline = list.outline.expect("an outline on the v0.6 root");
+    let schedule: Vec<Id> = outline.schedule.iter().map(|r| r.unit).collect();
+    let want: Vec<Id> = ["京都", "高尾山", "海の近く"]
+        .iter()
+        .map(|v| unit_id(&core, v))
+        .collect();
+    assert_eq!(schedule, want, "{outline:?}");
+    assert_eq!(outline.schedule_more, 0);
+    core.shutdown().await;
+}
+
+/// `/memory timeline` は日付のある単位を日付の順に並べ (同じ日は層・entity・属性・ID の順)、日付の無い単位は数だけを
+/// 示す。entity で絞ると、その entity の単位だけ。話題の群で絞ると、その群の単位だけ (群の区切りにある別の entity の
+/// 単位を含み、群に入らない単位を含まない)。
+///
+/// verifies: AC-FR-911-1, 04 §5.7 (時系列の並び), 07 §3 (`/memory timeline`)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_timeline_is_in_date_order_and_narrows_by_entity_and_topic() {
+    let dir = TempDir::new("organize-timeline");
+    let root = dir.path().to_path_buf();
+    let llm = chat(&seed_dated(&root));
+    let (core, mut rx) = start(&root, &llm, true, false).await;
+    run_background(&core).await;
+
+    let all = timeline(&core, &mut rx, TimelineScope::All).await;
+    assert_eq!(
+        values(&all),
+        (
+            ["雨具", "登山靴", "健診", "開店", "京都", "高尾山"]
+                .map(str::to_owned)
+                .to_vec(),
+            1
+        ),
+        "{all:?}"
+    );
+    let taro = timeline(&core, &mut rx, TimelineScope::Entity("太郎".into())).await;
+    assert_eq!(
+        values(&taro),
+        (["登山靴", "高尾山"].map(str::to_owned).to_vec(), 0),
+        "{taro:?}"
+    );
+    let all_topics = topics(&core);
+    assert_eq!(all_topics.len(), 1, "{all_topics:?}");
+    let topic = timeline(&core, &mut rx, TimelineScope::Topic(all_topics[0].0)).await;
+    assert_eq!(
+        values(&topic),
+        (["雨具", "登山靴", "高尾山"].map(str::to_owned).to_vec(), 0),
+        "{topic:?}"
+    );
+    core.shutdown().await;
+}
+
 /// `memory.organize = false` では群を作らず、`/memory` の目次は「切っている」、時系列の群の指定は使えない。
 /// `memory.topic_titles = false` では群は作るが見出しを呼ばない。
 ///
-/// verifies: 07 §4.2 (`memory.organize`・`memory.topic_titles`), 07 §3 (切っているとき)
+/// verifies: AC-FR-910-2, 07 §4.2 (`memory.organize`・`memory.topic_titles`), 07 §3 (切っているとき)
 #[tokio::test(flavor = "multi_thread")]
 async fn the_switches_turn_topics_and_titles_off() {
     let dir = TempDir::new("organize-off");
@@ -706,6 +833,7 @@ async fn the_switches_turn_topics_and_titles_off() {
     let (core, mut rx) = start(&root, &llm, false, true).await;
     run_background(&core).await;
     assert!(topics(&core).is_empty());
+    assert!(title_ledgers(&core).is_empty());
     let list = unit_list(&core, &mut rx).await;
     let outline = list.outline.expect("an outline");
     assert!(matches!(outline.topics, OutlineTopics::Off), "{outline:?}");

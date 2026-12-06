@@ -374,7 +374,8 @@ async fn unit_keys_are_indexed_after_the_derivation_and_kept_on_restart() {
 /// 問いが単位の鍵 (「属性 値」の属性の名前) にだけ当たるとき、単位の根拠のターンの往復を添える。単位が private なら
 /// 鍵が無いので添えない。
 ///
-/// verifies: 04 §5.5 (単位の鍵の指す往復), 05 §3.2 (単位の鍵で候補を集める), 05 §3.4 (単位は添えず往復を添える)
+/// verifies: AC-FR-320-1 (private の単位は単位の鍵で引けない), 04 §5.5 (単位の鍵の指す往復), 05 §3.2 (単位の鍵で候補を
+/// 集める), 05 §3.4 (単位は添えず往復を添える)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_query_that_hits_only_a_unit_key_attaches_the_anchor_exchange() {
     const ASKED: &str = "私は京都に住んでいます。";
@@ -429,7 +430,7 @@ async fn a_query_that_hits_only_a_unit_key_attaches_the_anchor_exchange() {
 
 /// 自由記述の属性の単位からは鍵を作らない (v0.6 の単位の索引で引く)。
 ///
-/// verifies: 04 §5.5 (単位の鍵の範囲)
+/// verifies: AC-FR-320-1 (範囲は v0.5 と同じ), 04 §5.5 (単位の鍵の範囲)
 #[tokio::test(flavor = "multi_thread")]
 async fn free_attribute_units_have_no_unit_key() {
     let dir = TempDir::new("unit-keys-free");

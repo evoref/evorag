@@ -57,3 +57,9 @@ slow-timeout = { period = "60s", terminate-after = 60 }
 [[profile.default.overrides]]
 filter = 'test(=damaged_database_pages_do_not_crash_the_commands)'
 slow-timeout = { period = "60s", terminate-after = 15 }
+
+# NFR-110 (09 §5.1 の「NFR-110 の流し方」) は、BM-107 の手順を学習を切った構成・入れた構成・切った構成の 3 回
+# 続けて流すので、BM-107 の約 3 倍かかる。この試験だけ上限を 60 分にする。
+[[profile.default.overrides]]
+filter = 'test(=bm_107_ttft_with_and_without_learning)'
+slow-timeout = { period = "60s", terminate-after = 60 }

@@ -805,6 +805,78 @@ async fn a_worse_watch_rolls_back_and_approval_waits_for_the_watch() {
     core.shutdown().await;
 }
 
+/// `learning.enabled = false` の間は、確認待ちの候補の承認を断る (見張りの間の断りより先に、切っていることを理由に
+/// する) が、採用中のものの巻き戻しはできる (戻した記録を書き、採用の一覧から外れる)。
+///
+/// verifies: AC-FR-913-2, 13 §9 (学習を切っている間の `/learned`)
+#[tokio::test(flavor = "multi_thread")]
+async fn approval_is_refused_while_learning_is_off_but_rollback_works() {
+    let dir = TempDir::new("learning-off-approve");
+    let root = dir.path();
+    let (adopted, pending) = {
+        let seed = Seed::open(root, NOW, 33);
+        seed.threshold(1);
+        let (_, adopted) = seed_adoption(&seed, -10.0);
+        seed.clock.advance(1_000);
+        let mut e = AdoptionBody::new("recall", &scope(), "evaluate");
+        e.payload = Some(LearnedPayload {
+            numbers: evorag_memory::named_numbers([
+                ("floor_delta".to_owned(), -15.0),
+                ("threshold_delta".to_owned(), 0.0),
+            ]),
+            ..LearnedPayload::default()
+        });
+        e.eval = Some(EvalSummary {
+            cases: 30,
+            passed: Some(true),
+            base: evorag_memory::named_numbers([
+                ("band_low".to_owned(), 0.0),
+                ("threshold".to_owned(), 100.0),
+            ]),
+            base_versions: BTreeMap::from([("threshold".to_owned(), 1)]),
+            ..EvalSummary::default()
+        });
+        (adopted, seed.adoption(&e))
+    };
+    let off = LearningSwitches {
+        enabled: false,
+        ..LearningSwitches::default()
+    };
+    let (core, mut rx, _) = Core::start(config(root, NOW + HOUR, off), Arc::new(chat(0)))
+        .await
+        .expect("start");
+    core.settle_background().await;
+    let err = answer(
+        &core,
+        &mut rx,
+        Command::ApproveLearned {
+            id: pending,
+            canonical: None,
+        },
+    )
+    .await
+    .expect_err("refused while learning is off");
+    assert_eq!(err, MessageKey::LearnedOff);
+    let list = answer(
+        &core,
+        &mut rx,
+        Command::RollbackLearned { id: Some(adopted) },
+    )
+    .await
+    .expect("a rollback works while learning is off");
+    assert!(list.adopted.is_empty(), "{:?}", list.adopted);
+    assert_eq!(list.rolled_back.len(), 1, "{:?}", list.rolled_back);
+    assert!(!list.rolled_back[0].auto);
+    core.shutdown().await;
+    let rollbacks: Vec<AdoptionBody> = adoptions(root)
+        .into_iter()
+        .map(|(_, b)| b)
+        .filter(|b| b.action == "rollback")
+        .collect();
+    assert_eq!(rollbacks.len(), 1);
+    assert_eq!(rollbacks[0].target, Some(adopted));
+}
+
 /// 1 日の評価の回数の上限を超えた評価は、その日は走らない。
 ///
 /// verifies: AC-FR-603-2

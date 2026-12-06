@@ -1327,6 +1327,15 @@ manual = "リリースのゲートで docs/perf/<X.Y.Z>/BM-107.json があるこ
 note = "実際の llama-server が要るので CI では流さない (09 §5.1)。v0.4 は記録だけ (08 §2.5 の合格条件 (4))。"
 
 [[ac]]
+id = "AC-NFR-110-1"
+requirement = "NFR-110"
+level = "Must"
+status = "review"
+tests = ["crates/evorag-core/tests/live_ttft.rs::bm_107_ttft_with_and_without_learning", "crates/evorag-core/tests/live_ttft.rs::nfr_110_compares_the_difference_with_the_jitter_of_the_two_runs_without_learning"]
+manual = "リリースのゲートで docs/perf/<X.Y.Z>/BM-107-learning.json があり、判定 (judgement.pass) が true であることを確かめる (cargo xtask live-llm --out docs/perf/<X.Y.Z>)"
+note = "実際の llama-server が要るので CI では流さない。学習を切った構成・入れた構成・切った構成の順に流し、測りの揺れの幅は切った構成の 2 回の中央値の差 (下限 0.05 秒) (09 §5.1 の「NFR-110 の流し方」)。判定の関数は CI の単体の試験で確かめる。"
+
+[[ac]]
 id = "AC-NFR-304-3"
 requirement = "NFR-304"
 level = "Must"
