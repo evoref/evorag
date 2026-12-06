@@ -335,8 +335,15 @@ async fn memory_shows_what_the_last_answer_used() {
     let c = report.items.iter().find(|i| i.target == car).unwrap();
     assert_eq!(c.place, MemoryPlace::Band);
     assert!(c.delta_milli.unwrap() < 0, "{c:?}");
-    // 単位を導いていない根なので、単位の索引も使えない (05 §2.5・§3.5)。
-    assert_eq!(report.degraded, ["no_embed", "no_unit_index"]);
+    // 単位の索引が使えるかは、裏の処理が単位を導き終えたかで変わる (05 §2.5・§3.5) ので、時間に依らない
+    // 縮退の種類だけを比べる (rerank_recall の `degraded` と同じ扱い)。
+    let degraded: Vec<&str> = report
+        .degraded
+        .iter()
+        .map(String::as_str)
+        .filter(|d| *d != evorag_memory::DEGRADED_NO_UNIT_INDEX)
+        .collect();
+    assert_eq!(degraded, ["no_embed"]);
     assert_eq!(report.sources.len(), 1);
     assert_eq!(report.sources[0].n, 1);
 }
