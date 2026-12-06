@@ -18,7 +18,7 @@
 #   `rules/dates.toml` when the old engine was removed in M5.5 (04 §5.2, the move of the rule files). [instruction]
 #   replaced [safety].instruction_clause* on 2026-12-02 (04 §5.2, the instruction check).
 
-version = 8
+version = 9
 language = "en"
 
 [prefilter]
@@ -547,3 +547,13 @@ month_names = [
   "january", "february", "march", "april", "may", "june",
   "july", "august", "september", "october", "november", "december",
 ]
+# A month name alone ("in December") is read only right after one of these prepositions (so that "may" the verb is
+# not read as May). It is the month of the calendar year of the utterance, even when that month is still to come.
+month_prepositions = ["in", "during"]
+# "N days ago" (N in digits only; number words such as "three" or "a" are not read).
+ago_units = { "day" = "day", "days" = "day", "week" = "week", "weeks" = "week", "month" = "month", "months" = "month", "year" = "year", "years" = "year" }
+ago = ["ago"]
+# Weekdays (1 = Monday). "last <weekday>" is the nearest such day before the day of the utterance (1 to 7 days back).
+weekdays = { "monday" = 1, "tuesday" = 2, "wednesday" = 3, "thursday" = 4, "friday" = 5, "saturday" = 6, "sunday" = 7 }
+last_weekday = ["last"]
+week_weekday = {}

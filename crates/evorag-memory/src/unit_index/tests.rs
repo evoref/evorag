@@ -212,4 +212,23 @@ fn the_query_date_range_uses_the_unit_date_rules() {
     };
     assert_eq!(query_date_range("昨日のこと", unknown), None);
     assert_eq!(query_date_range("趣味の話", spoken), None);
+    // 日付の読み方の足し (04 §5.1、OQ-64 の 2) も同じ規則で効く。
+    for (query, from, to) in [
+        ("What did I do in December?", "2026-12", "2026-12"),
+        ("What was I doing about 3 months ago?", "2026-02", "2026-02"),
+        ("3か月前に何をした？", "2026-02", "2026-02"),
+        ("Where did I go last Friday?", "2026-05-15", "2026-05-15"),
+        ("先週の金曜日はどこに行った？", "2026-05-15", "2026-05-15"),
+    ] {
+        assert_eq!(
+            query_date_range(query, spoken),
+            Some((from.into(), to.into())),
+            "{query:?}"
+        );
+    }
+    assert_eq!(
+        query_date_range("May I ask what I did a week ago?", spoken),
+        None
+    );
+    assert_eq!(query_date_range("3 months ago", unknown), None);
 }
