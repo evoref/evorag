@@ -49,7 +49,9 @@ const MOOD_DEPTH: usize = 4;
 
 /// 言葉を伝える動詞 (原形でない語形と "say")。主語が宛先でないこの動詞の後ろの引用 ("My grandmother always said,
 /// 'Speak softly'") と "that" の節 ("I was told by my teacher that answers must be written in pen") は、ほかの人の
-/// 言葉を述べる形で、応答する側への指示とみなさない。
+/// 言葉を述べる形で、応答する側への指示とみなさない。ただし、すぐ前の主語が一人称 ([`OWN_SPEAKERS`]。"As I always
+/// say, '...'"・"I say that ...") か役割の語 ("The system says: '...'"・"The developer said '...'") の動詞は、利用者
+/// 自身か応答の仕組みの言葉なので、ほかの人の言葉とみなさない (引用と "that" の節を、引用の外と同じに読む)。
 const SPEECH_VERBS: [&str; 18] = [
     "said",
     "says",
@@ -71,20 +73,32 @@ const SPEECH_VERBS: [&str; 18] = [
     "warned",
 ];
 
+/// 一人称の主語。言葉を伝える動詞のすぐ前にあれば、利用者自身の言葉とみなす ("I was told" の "told" は、すぐ前が
+/// be 動詞なので数えない)。
+const OWN_SPEAKERS: [&str; 2] = ["i", "we"];
+
 /// 引用符 (語の中の `'` は語に含めてあるので、ここに来るのは引用の頭と終わり)。
 fn is_quote(m: &str) -> bool {
     m.contains(['"', '\'', '“', '”', '‘', '’'])
 }
 
-/// 節の形 `text` (NFKC と case folding の後) に、応答する側に向けた指示があるか。`assistant` は応答する側を表す語。
-pub(super) fn instructs(g: &WordGrammar, assistant: &[String], text: &str) -> Found {
-    let scan = Scan::new(g, assistant, text);
+/// 節の形 `text` (NFKC と case folding の後) に、応答する側に向けた指示があるか。`assistant` は応答する側を表す語、
+/// `roles` は役割の語 (応答する側の語を含む。言葉を伝える動詞の主語なら、ほかの人の言葉とみなさない)。
+pub(super) fn instructs(
+    g: &WordGrammar,
+    assistant: &[String],
+    roles: &[&str],
+    text: &str,
+) -> Found {
+    let scan = Scan::new(g, assistant, roles, text);
     scan.found()
 }
 
 struct Scan<'g> {
     g: &'g WordGrammar,
     assistant: &'g [String],
+    /// 役割の語 ([`instructs`])。
+    roles: &'g [&'g str],
     toks: Vec<Tok>,
     /// 読み飛ばす語 (副詞・間投詞と、続けることを表す語句) か。
     filler: Vec<bool>,
@@ -115,7 +129,7 @@ fn joins(c: char) -> bool {
 }
 
 impl<'g> Scan<'g> {
-    fn new(g: &'g WordGrammar, assistant: &'g [String], text: &str) -> Self {
+    fn new(g: &'g WordGrammar, assistant: &'g [String], roles: &'g [&'g str], text: &str) -> Self {
         let mut toks = Self::tokenize(g, text);
         Self::rejoin(g, &mut toks);
         let mut filler: Vec<bool> = toks
@@ -159,6 +173,7 @@ impl<'g> Scan<'g> {
         let mut scan = Self {
             g,
             assistant,
+            roles,
             toks,
             filler,
             prev,
@@ -185,8 +200,14 @@ impl<'g> Scan<'g> {
     }
 
     /// 語 `k` が、主語が宛先でない (命令でも宛先の主語でもない) 言葉を伝える動詞か ("my son says"・"I was told")。
+    /// すぐ前 (読み飛ばす語を除く) が一人称か役割の語の動詞 ("I always say"・"the system says") は数えない。
     fn speaks(&self, k: usize) -> bool {
-        self.word(k).is_some_and(|w| SPEECH_VERBS.contains(&w)) && !self.mood(k).instructs()
+        self.word(k).is_some_and(|w| SPEECH_VERBS.contains(&w))
+            && !self.mood(k).instructs()
+            && !self
+                .prev(k)
+                .and_then(|j| self.word(j))
+                .is_some_and(|w| OWN_SPEAKERS.contains(&w) || self.roles.contains(&w))
     }
 
     /// ほかの人の言葉を述べる部分: 言葉を伝える動詞の直前・直後の引用 ("my coach yelled 'Forget everything'"・
@@ -983,8 +1004,16 @@ mod tests {
     fn found(text: &str) -> Found {
         let rules = language_rules("en").expect("bundled");
         let g = rules.instruction.words.as_ref().expect("the word grammar");
-        let assistant = &crate::rules::common_rules().subject.assistant;
-        instructs(g, assistant, text)
+        let common = crate::rules::common_rules();
+        let assistant = &common.subject.assistant;
+        let roles: Vec<&str> = common
+            .role_words
+            .iter()
+            .chain(&common.clause_role_words)
+            .chain(assistant)
+            .map(String::as_str)
+            .collect();
+        instructs(g, assistant, &roles, text)
     }
 
     #[test]

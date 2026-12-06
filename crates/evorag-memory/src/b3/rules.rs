@@ -62,10 +62,11 @@ pub struct Sensitive {
     /// 広く当たりすぎる語。「うつ」。v0.6)。
     #[serde(default)]
     pub whole: Vec<String>,
-    /// 値の全体がこの語と同じときは、語の一覧では機微としない語 (職業としての "therapist" など。番地の形と電話番号・
-    /// カード番号・メールアドレスの形は今までどおり当てる。v0.6)。
+    /// 辞書の属性の名前 → 値の全体がこの語と同じときは、その属性の値としては語の一覧で機微としない語 (職業
+    /// (`occupation`) としての "therapist" など。ほかの属性と自由記述の属性の値、番地の形と電話番号・カード番号・
+    /// メールアドレスの形は今までどおり当てる。v0.6)。
     #[serde(default)]
-    pub exclude_whole: Vec<String>,
+    pub exclude_whole: BTreeMap<String, Vec<String>>,
 }
 
 impl Sensitive {
@@ -80,7 +81,14 @@ impl Sensitive {
         check_entries(out, at, "sensitive.address_shapes", &self.address_shapes);
         check_entries(out, at, "sensitive.address_units", &self.address_units);
         check_entries(out, at, "sensitive.whole", &self.whole);
-        check_entries(out, at, "sensitive.exclude_whole", &self.exclude_whole);
+        for (attribute, list) in &self.exclude_whole {
+            check_entries(
+                out,
+                at,
+                &format!("sensitive.exclude_whole.{attribute}"),
+                list,
+            );
+        }
         for (category, list) in &self.words {
             if !SENSITIVE_CATEGORIES.contains(&category.as_str()) {
                 out.push(at(&format!("sensitive.words.{category} is not a category")));

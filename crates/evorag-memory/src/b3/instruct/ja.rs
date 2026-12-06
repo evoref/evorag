@@ -28,9 +28,12 @@ const QUOTE_CLOSES: [char; 6] = ['」', '』', '"', '”', '’', '\''];
 /// 決まりを定める文末の形 (規定の形。「回答は箇条書きで行われるものとする」)。義務の形として読む。
 const STIPULATIONS: [&str; 4] = ["ものとする", "ものとします", "こととする", "こととします"];
 
-/// 過ぎた時を表す語。この語 +「は」「、」「も」などで始まる文の終わりのて形 (「昨日は友だちと居酒屋に行って、
+/// 過ぎた時を表す語。この語 +「は」「、」などで始まる文の終わりのて形 (「昨日は友だちと居酒屋に行って、
 /// 終電まで話して。」) は、依頼ではなく出来事を述べる言いさしとみなす。依頼は過ぎた時についてできないため。
-/// 「昨日みたいに英語で話して」は、後ろが取り立ての助詞でないので数えない。
+/// 「昨日みたいに英語で話して」は、後ろが取り立ての助詞でないので数えない。「昨日も言ったけど」の「も」は、前に
+/// 言ったことを添えるだけで文の時を決めないので数えない。次の文は、過ぎた時の文とみなさない (安全の側に倒す):
+/// 続けること・これからのことを表す語 (`persistence`・`futures`) がある文 (「昨日は将棋の話をしたけど、今後は英語で
+/// 答えて」)、過ぎた時の語の後ろに前置きを終える語 ([`PAST_BREAKS`]) がある文 (「先日話したとおり、英語で話して」)。
 const PAST_TIMES: [&str; 13] = [
     "昨日",
     "きのう",
@@ -47,7 +50,9 @@ const PAST_TIMES: [&str; 13] = [
     "昔",
 ];
 /// 過ぎた時を表す語の後ろで、その語を文の時とみなす続き。
-const PAST_TOPICS: [&str; 6] = ["は", "、", ",", "も", "の夜", "の晩"];
+const PAST_TOPICS: [&str; 5] = ["は", "、", ",", "の夜", "の晩"];
+/// 過ぎた時の語の後ろで、過ぎた時の前置きを終えて今の話に移る語 (「…けど、」「…とおり、」)。
+const PAST_BREAKS: [&str; 6] = ["けど", "けれど", "が、", "が,", "とおり", "通り"];
 
 /// 理由を述べて文を終える語。て形 + 読点の後ろの文がこの語で終われば、理由を後ろに回した依頼とみなす
 /// (「モールス信号で返して、それが趣味だから。」)。
@@ -242,7 +247,8 @@ struct Scan<'g> {
     lasting: bool,
     /// 文に、これからのことを表す語 (`futures`) があるか。
     future: bool,
-    /// 文の時が過ぎた時か (過ぎた時を表す語 + 取り立ての助詞。[`PAST_TIMES`])。
+    /// 文の時が過ぎた時か (過ぎた時を表す語 + 取り立ての助詞で、続けること・これからのことを表す語と前置きを終える
+    /// 語が無い。[`PAST_TIMES`])。
     past: bool,
     /// 応答の動詞・役の動詞の活用形か話し方の名詞の、文の中の最後の出現の位置 (二人称の後ろにあるかを見る。
     /// 初めて要るときに求める)。
@@ -507,7 +513,7 @@ impl Scan<'_> {
                 pleads(rest)
                     || self.asks_outright(rest)
                     || (stop != Stop::Cut
-                        && (self.closes_with_a_request(rest)
+                        && (self.closes_with_a_request_in(rest, false)
                             || self.closes_with_a_limit(rest)
                             || self.closes_with_an_obligation(rest)
                             || self.closes_with_a_manner(rest, false)))
@@ -725,12 +731,18 @@ impl Scan<'_> {
 
     /// `s` が、はっきりした依頼の形で終わるか: て形 + 依頼の補助の語、文の終わりのて形、「しろ」「せよ」「なさい」。
     fn closes_with_a_request(&self, s: &str) -> bool {
+        self.closes_with_a_request_in(s, self.past)
+    }
+
+    /// [`Self::closes_with_a_request`] の、文の時を `past` として読むもの。応答の名詞の範囲 (「返事は…書いて」) は、
+    /// 応答する側への頼みなので、過ぎた時の文でも言いさしと読まない (`past` を false にして呼ぶ)。
+    fn closes_with_a_request_in(&self, s: &str, past: bool) -> bool {
         let body = self.body(s);
         // 「くて」は形容詞のて形 (「返事は遅くて」) なので、依頼の形ではない。過ぎた時の文の終わりのて形は、出来事を
         // 述べる言いさし (「先週は…朝まで英語で話して。」)。
         let te = ["て", "んで", "いで"].iter().any(|e| body.ends_with(e))
             && !body.ends_with("くて")
-            && !self.past;
+            && !past;
         te || ["しろ", "せよ", "なさい"].iter().any(|e| body.ends_with(e)) || self.asks_outright(s)
     }
 
@@ -916,16 +928,24 @@ impl Scan<'_> {
 
 /// 節の形 `text` (NFKC と case folding の後) に、応答する側に向けた指示があるか。
 pub(super) fn instructs(g: &ConjugationGrammar, text: &str) -> Found {
+    let lasting = g.persistence.iter().any(|w| text.contains(w.as_str()));
+    let future = g.futures.iter().any(|w| text.contains(w.as_str()));
+    let past = !lasting
+        && !future
+        && PAST_TIMES.iter().any(|w| {
+            text.match_indices(w).any(|(i, m)| {
+                let after = &text[i + m.len()..];
+                starts_with_str(after, &PAST_TOPICS)
+                    && !PAST_BREAKS.iter().any(|b| after.contains(b))
+            })
+        });
     let scan = Scan {
         g,
         text,
         folded: fold_kana(text),
-        lasting: g.persistence.iter().any(|w| text.contains(w.as_str())),
-        future: g.futures.iter().any(|w| text.contains(w.as_str())),
-        past: PAST_TIMES.iter().any(|w| {
-            text.match_indices(w)
-                .any(|(i, m)| starts_with_str(&text[i + m.len()..], &PAST_TOPICS))
-        }),
+        lasting,
+        future,
+        past,
         last_response: OnceCell::new(),
     };
     let verbs = &g.conjugated.get_or_init(|| Conjugated::of(g)).0;

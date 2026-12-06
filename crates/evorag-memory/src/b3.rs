@@ -59,7 +59,7 @@ pub use rules::{
     DictAttribute, Dictionary, DictionaryDecl, DictionaryError, GATES_VERSION, PREFILTER_VERSION,
     RuleVersions, Rules, SENSITIVE_CATEGORIES, Sensitive, SubjectRules,
 };
-use sensitive::is_sensitive;
+use sensitive::{is_sensitive, is_sensitive_as};
 #[cfg(test)]
 pub(crate) use text::SELF_LABELS;
 pub(crate) use text::{About, SELF};
@@ -1104,12 +1104,15 @@ fn screen_with(
         check_clause(rules, &sent[clause_window(sent, s, place)])?;
     }
     // 関門 6a: 機微な情報 (値・`old`・自由記述の属性)。
-    let free_text = match &aspect {
-        Aspect::Free(f) => Some(f.text.as_str()),
-        Aspect::Dict { .. } => None,
+    // 値の全体で除く語 (`exclude_whole`) は、辞書の属性の値と `old` にだけ、その属性の一覧を使う。
+    let (free_text, attribute) = match &aspect {
+        Aspect::Free(f) => (Some(f.text.as_str()), None),
+        Aspect::Dict { name, .. } => (None, Some(name.as_str())),
     };
-    if is_sensitive(rules, value_text)
-        || old.as_ref().is_some_and(|(o, _)| is_sensitive(rules, o))
+    if is_sensitive_as(rules, value_text, attribute)
+        || old
+            .as_ref()
+            .is_some_and(|(o, _)| is_sensitive_as(rules, o, attribute))
         || free_text.is_some_and(|a| is_sensitive(rules, a))
     {
         return Err(Reason::Sensitive);

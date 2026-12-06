@@ -746,14 +746,18 @@ fn elements_over_the_limits_are_dropped_not_cut() {
 /// (04 §5.2.1 の「書くときの読み取り」。M6.9)。
 #[test]
 fn repeated_elements_are_dropped_before_the_limit_and_counted() {
-    let mut other = unit(1);
-    other["v"] = json!("犬");
-    // 同じ単位を 30 回繰り返した後に、別の単位が 1 つ来る (繰り返しで上限を使い切らない)。
-    let units: Vec<Value> = std::iter::repeat_n(unit(1), 30)
-        .chain(std::iter::once(other))
+    // 上限ちょうどの異なる要素の後に、前の要素と同じ要素が 1 つ来る。同じ要素は上限より前に見て `duplicate` に
+    // 数える (上限の後ろで見ると `over_limit` に数えてしまう)。
+    let units: Vec<Value> = (1..=u32::try_from(UNITS_MAX).expect("fits"))
+        .map(unit)
+        .chain(std::iter::once(unit(1)))
+        .collect();
+    let keys: Vec<String> = (0..KEYS_MAX)
+        .map(|i| format!("鍵{i}"))
+        .chain(std::iter::once("鍵0".to_owned()))
         .collect();
     let text = json!({
-        "keys": ["東京", "東京", "暮らし"],
+        "keys": keys,
         "units": units,
         "corrections": [{"id": 1, "verdict": "accept"}, {"id": 1, "verdict": "accept"}]
     })
@@ -766,11 +770,22 @@ fn repeated_elements_are_dropped_before_the_limit_and_counted() {
         over_limit: 0,
         duplicate,
     };
-    assert_eq!(t.keys, dup(2, 1));
-    assert_eq!(t.units, dup(2, 29));
+    assert_eq!(t.keys, dup(KEYS_MAX, 1));
+    assert_eq!(t.units, dup(UNITS_MAX, 1));
     assert_eq!(t.corrections, dup(1, 1));
     let out = p.to_output().unwrap();
-    assert_eq!(out.units().items.len(), 2);
+    assert_eq!(out.units().items.len(), UNITS_MAX);
+
+    // 同じ単位を繰り返した後に別の単位が来ても、繰り返しで上限を使い切らない。
+    let mut other = unit(1);
+    other["v"] = json!("犬");
+    let units: Vec<Value> = std::iter::repeat_n(unit(1), 30)
+        .chain(std::iter::once(other))
+        .collect();
+    let text = json!({"keys": [], "units": units, "corrections": []}).to_string();
+    let p = complete(read_output(&request(), &text, StreamEnd::Finished));
+    assert_eq!(p.tally().units, dup(2, 29));
+    let out = p.to_output().unwrap();
     assert_eq!(out.units().items[1].value, "犬");
 }
 

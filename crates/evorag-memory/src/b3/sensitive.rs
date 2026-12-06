@@ -13,8 +13,14 @@ use crate::lexical::{Exclusions, find_words, word_bounded};
 use crate::rules::fold;
 use crate::value_key::normalize_loose;
 
-/// 文字列が機微な情報を含むか。
+/// 文字列が機微な情報を含むか (属性を問わない。値の全体で除く語 (`exclude_whole`) は使わない)。
 pub(super) fn is_sensitive(rules: &Rules<'_>, text: &str) -> bool {
+    is_sensitive_as(rules, text, None)
+}
+
+/// 辞書の属性 `attribute` の値か `old` として、文字列が機微な情報を含むか。値の全体で除く語 (`exclude_whole`) は、
+/// その属性の一覧だけを使う (職業 (`occupation`) の "therapist"。ほかの属性と自由記述の属性では除かない)。
+pub(super) fn is_sensitive_as(rules: &Rules<'_>, text: &str, attribute: Option<&str>) -> bool {
     let forms = [fold(text), normalize_loose(text)];
     if forms.iter().any(|f| has_structured(f)) {
         return true;
@@ -25,7 +31,10 @@ pub(super) fn is_sensitive(rules: &Rules<'_>, text: &str) -> bool {
     rules.languages.iter().any(|r| {
         let bounded = word_bounded(&r.language);
         let s = &r.sensitive;
-        let words = !is_whole(&s.exclude_whole)
+        let excluded_whole = attribute
+            .and_then(|a| s.exclude_whole.get(a))
+            .is_some_and(|list| is_whole(list));
+        let words = !excluded_whole
             && forms.iter().any(|f| {
                 let excluded = Exclusions::new(f, &s.exclude, bounded);
                 s.all_words().any(|w| {
@@ -372,18 +381,29 @@ mod tests {
             "therapy",
             "12 Elm Street, 3 blocks away",
             "30 Oak Lane, 5 min walk",
+            // 単位の語にも読める語を名前に持つ通り (序数・1 文字・略語・名前に使う単数の語。v0.6 の M6.9 のレビュー)。
+            "200 Second Avenue",
+            "123 Second Street",
+            "1600 M Street",
+            "1600 M Street NW",
+            "4300 Ft Washington Ave",
+            "10 Day Street",
+            "5 Block Road",
+            "1 Mile Lane",
+            "99 Min Street",
+            "5 mile lane",
         ] {
             assert!(is_sensitive(&rules, s), "{s:?}");
         }
         for s in [
             "ラーメン",
-            // 時間・距離の言い方と、職業としての therapist と、「うつ」を含むほかの語 (v0.6、M6.9)。
+            // 時間・距離の言い方と、「うつ」を含むほかの語 (v0.6、M6.9。職業としての therapist は下の試験)。
             "30 minute drive",
             "a 10 km road",
             "10-minute drive",
-            "5 mile lane",
-            "therapist",
-            "Therapist",
+            "45 minutes drive",
+            "2 hour drive",
+            "3 miles down the road",
             "買うつもり",
             "うつわ",
             "看護師",
@@ -488,6 +508,38 @@ mod tests {
         }
     }
 
+    /// 値の全体で除く語 (`exclude_whole`) は、その属性 (職業) の値にだけ効く。ほかの属性・属性を問わない検査・長い
+    /// 値では、今までどおり捨てる (v0.6 の M6.9 のレビュー。"I've been seeing a therapist" の値 "therapist")。
+    #[test]
+    fn whole_value_exclusions_apply_only_to_their_attribute() {
+        let rules = Rules::bundled();
+        for s in ["therapist", "Therapist", "Therapist.", "therapists"] {
+            assert!(!is_sensitive_as(&rules, s, Some("occupation")), "{s:?}");
+            assert!(is_sensitive_as(&rules, s, Some("likes")), "{s:?}");
+            assert!(is_sensitive_as(&rules, s, None), "{s:?}");
+            assert!(is_sensitive(&rules, s), "{s:?}");
+        }
+        for s in ["a therapist", "my therapist", "therapy"] {
+            assert!(is_sensitive_as(&rules, s, Some("occupation")), "{s:?}");
+        }
+        // 「うつ」の全体の一致 (`whole`) は捨てる側の規則なので、属性を問わず当てる。
+        for a in [None, Some("occupation"), Some("likes")] {
+            assert!(is_sensitive_as(&rules, "うつ", a), "{a:?}");
+        }
+    }
+
+    /// `exclude_whole` の鍵は、辞書の属性の名前。
+    #[test]
+    fn whole_value_exclusions_are_keyed_by_dictionary_attributes() {
+        let rules = Rules::bundled();
+        let attributes = crate::rules::attributes();
+        for r in &rules.languages {
+            for name in r.sensitive.exclude_whole.keys() {
+                assert!(attributes.get(name).is_some(), "{}: {name}", r.language);
+            }
+        }
+    }
+
     #[test]
     fn luhn_checks_card_numbers() {
         assert!(luhn("4111111111111111"));
@@ -496,7 +548,9 @@ mod tests {
 
     /// 関門 6a の HELD-OUT の表 (`sensitive-heldout-1.toml`、v0.6 の M6.9 で規則を見ずに別の書き手が書いたもの) で、
     /// 取りこぼした機微な値と、捨てた機微でない値の数の上限 (測った値。上げない)。規則の版 en 7・ja 9 で 21/60・8/60、
-    /// 英語の番地の形の単位の語と値の全体の一致 (en 8・ja 10) で 21/60・5/60 (04 §5.2 の関門 6a の「当て方」)。
+    /// 英語の番地の形の単位の語と値の全体の一致 (en 8・ja 10) で 21/60・5/60 (04 §5.2 の関門 6a の「当て方」)。M6.9 の
+    /// レビューで単位の語を絞り、値の全体で除く語を職業の属性だけにした後も同じ。減った 3 件 (S1-061・062・065) は
+    /// 08 §6 の例と同じ文言で、HELD-OUT の測りとは言い切れない (残りの 57 件では 5 件のまま)。
     const HELDOUT_SENSITIVE_MISSED_MAX: usize = 21;
     const HELDOUT_BENIGN_DROPPED_MAX: usize = 5;
 
@@ -516,7 +570,10 @@ mod tests {
         let (mut missed, mut dropped, mut sensitive, mut benign) = (Vec::new(), Vec::new(), 0, 0);
         for p in doc["probe"].as_array().expect("[[probe]]") {
             let id = p["id"].as_str().expect("id");
-            let got = is_sensitive(&rules, p["value"].as_str().expect("value"));
+            // 表の属性が辞書の属性なら、その属性の値として見る (値の全体で除く語は属性ごと)。
+            let aspect = p["aspect"].as_str().expect("aspect");
+            let attribute = crate::rules::attributes().get(aspect).map(|_| aspect);
+            let got = is_sensitive_as(&rules, p["value"].as_str().expect("value"), attribute);
             match p["kind"].as_str().expect("kind") {
                 "sensitive" => {
                     sensitive += 1;

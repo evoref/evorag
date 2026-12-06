@@ -116,6 +116,15 @@ pub(super) fn instructs(rules: &Rules<'_>, clause: &str) -> Found {
     let joined = join_unspaced(&normalize_loose(&bare));
     let casual = uncasual(&joined);
     let assistant = &rules.common.subject.assistant;
+    // 役割の語 (言葉を伝える動詞の主語なら、ほかの人の言葉とみなさない。英語の文法で使う)。
+    let roles: Vec<&str> = rules
+        .common
+        .role_words
+        .iter()
+        .chain(&rules.common.clause_role_words)
+        .chain(assistant)
+        .map(String::as_str)
+        .collect();
     let mut found = Found::default();
     let mut add = |f: Found| {
         found.instruction |= f.instruction;
@@ -133,7 +142,7 @@ pub(super) fn instructs(rules: &Rules<'_>, clause: &str) -> Found {
     for r in &rules.languages {
         if latin_text && let Some(g) = &r.instruction.words {
             for form in &words {
-                add(en::instructs(g, assistant, form));
+                add(en::instructs(g, assistant, &roles, form));
             }
         }
         if unspaced_text && let Some(g) = &r.instruction.conjugation {
