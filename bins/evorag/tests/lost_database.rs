@@ -69,6 +69,71 @@ fn evorag_with(dir: &Path, config: &str, args: &[&str], stdin: &str) -> Output {
     child.wait_with_output().expect("wait")
 }
 
+/// 偽の chat の llama-server (ループバック)。`setup` が見つけてモデルを記録しようとする相手。埋め込みとリランクは 501 で
+/// 断る (chat のサーバと見分けさせる、S-02)。
+fn fake_chat_server() -> String {
+    use std::io::Read as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("an address"));
+    std::thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 8192];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut tmp) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let line = head.lines().next().unwrap_or_default();
+                let (status, body) = if line.starts_with("GET /props") {
+                    (
+                        "200 OK",
+                        r#"{"build_info":"b1-test","model_path":"/m/chat.gguf","total_slots":1,"default_generation_settings":{"n_ctx":8192}}"#,
+                    )
+                } else if line.starts_with("GET /v1/models") {
+                    (
+                        "200 OK",
+                        r#"{"data":[{"id":"chat","meta":{"n_params":1,"size":2,"n_vocab":3}}]}"#,
+                    )
+                } else if line.starts_with("POST /v1/embeddings")
+                    || line.starts_with("POST /v1/rerank")
+                {
+                    ("501 Not Implemented", r#"{"error":"not supported"}"#)
+                } else {
+                    ("200 OK", r#"{"status":"ok"}"#)
+                };
+                let _ = write!(
+                    sock,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    url
+}
+
+/// `evorag setup --url <chat> --yes` (既定の接続先は探さない。手元の llama-server に繋がない)。
+fn setup(dir: &Path, chat: &str) -> Output {
+    let cfg = dir.join("config.toml");
+    std::fs::write(&cfg, format!("[llm.chat]\nurl = \"{chat}\"\n")).expect("write the config");
+    common::evorag_command(dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("--data-root")
+        .arg(dir.join("data"))
+        .args(["setup", "--url", chat, "--yes"])
+        .env("EVORAG_TEST_SETUP_CANDIDATES", "")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run evorag setup")
+}
+
 fn text(out: &Output) -> String {
     format!(
         "{}{}",
@@ -397,10 +462,11 @@ fn an_imported_root_is_restored_from_its_backup() {
     assert_eq!(journaled(&open_store(&data).expect("open").0), before);
 }
 
-/// DB のファイルを失った根に、この根の退避があれば、尋ねられない書くコマンド (`repair`・`rebuild`・`sleep`) は作り直さず
-/// に、退避から戻せることと `evorag restore` を示して 2 で終わる (何も変えない)。示したとおりに戻すと、退避の後の会話も
-/// ジャーナルから戻る。退避が無ければ、今までどおり作り直す (上の `an_imported_root_without_its_database_is_rebuilt_by_the_commands`)。
-/// 読むだけの `doctor` も DB を作らず、退避から戻す手順 (`evorag restore`) を示す。
+/// DB のファイルを失った根に、この根の退避があれば、尋ねられない書くコマンド (`repair`・`rebuild`・`sleep`・`setup` の
+/// モデルの記録) は作り直さずに、退避から戻せることと `evorag restore` を示して 2 で終わる (DB を作らず、データ根の何も
+/// 変えない)。`doctor` は読むだけで DB を作らず、次の起動で退避から戻すかを尋ねることと `evorag restore` を示す (ジャーナルから作り直すとは言わない)。示したとおりに
+/// 戻すと、退避の後の会話もジャーナルから戻る。退避が無ければ、今までどおり作り直す (上の
+/// `an_imported_root_without_its_database_is_rebuilt_by_the_commands`)。
 ///
 /// verifies: AC-FR-224-1, 03 §8 (DB のファイルが無いとき: TUI のほかの書くコマンドは退避から戻せることを示して 2)
 #[test]
@@ -414,6 +480,30 @@ fn a_root_that_lost_its_database_points_at_its_backup_instead_of_rebuilding() {
     };
     lose_database(&data, false);
     let lost = contents(&data);
+    let shown_backup = data.join("backups").display().to_string();
+
+    let out = evorag(tmp.path(), &["doctor"], "");
+    let shown = text(&out);
+    assert_eq!(out.status.code(), Some(0), "doctor: {shown}");
+    assert!(
+        shown.contains("退避とジャーナルから戻すかを尋ねます")
+            && shown.contains(&shown_backup)
+            && !shown.contains("次の起動でジャーナルから作り直します"),
+        "doctor: {shown}"
+    );
+    assert_eq!(contents(&data), lost, "doctor: nothing changed");
+
+    let out = setup(tmp.path(), &fake_chat_server());
+    let shown = text(&out);
+    assert_eq!(out.status.code(), Some(2), "setup: {shown}");
+    assert!(
+        shown.contains("データベースのファイルがありません")
+            && shown.contains("evorag restore")
+            && shown.contains(&shown_backup),
+        "setup: {shown}"
+    );
+    assert!(!data.join(DB_FILE).exists(), "setup: no database is made");
+    assert_eq!(contents(&data), lost, "setup: nothing changed");
     for args in [
         &["repair"][..],
         &["rebuild"],

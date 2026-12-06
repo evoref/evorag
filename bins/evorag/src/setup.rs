@@ -689,8 +689,14 @@ pub fn run(
     }
 
     // 4. 役割ごとのモデルを、データ根の記録と比べる (06 §3.2)。新しいデータ根では、最初の起動で記録する。
-    if config_only || !data_root.join(evorag_store::DB_FILE).exists() {
+    if config_only {
         return ExitCode::SUCCESS;
+    }
+    if !data_root.join(evorag_store::DB_FILE).exists() {
+        // DB を失った根にこの根の退避があれば、DB を作らずに (退避を使わずに作り直さない)、退避から戻せることと
+        // `evorag restore` を示して 2 で終わる (03 §8 の「DB のファイルが無いとき」、v0.6)。設定は書いたまま。
+        return crate::refuse_lost_database(c, data_root, cfg.storage.backup_dir.as_deref())
+            .unwrap_or(ExitCode::SUCCESS);
     }
     let clock = Arc::new(SystemClock);
     let models = match DataRootModels::open(
