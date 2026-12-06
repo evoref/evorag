@@ -57,7 +57,7 @@ fn current_build() -> Result<Build, String> {
         .map_err(|e| format!("CARGO_PKG_VERSION: {e}"))?;
     Ok(Build::new(
         version,
-        Some(evorag_store::FORMAT_VERSION.to_owned()),
+        Some(evorag_store::FORMAT_V06.to_owned()),
     ))
 }
 
@@ -1201,6 +1201,15 @@ mod tests {
 
     fn held_elsewhere(root: &Path) -> bool {
         matches!(DataRootLock::acquire(root), Err(LockError::InUse { .. }))
+    }
+
+    /// verifies: 12 §7.2 (状態のファイルの `current` の DB の形式の版は、自分が書く版。v0.4 までの定数の `0.3`
+    /// ではなく、開くデータ根の形式の版)
+    #[test]
+    fn the_current_build_records_the_format_it_writes() {
+        let build = current_build().expect("build");
+        let (_, plan) = evorag_memory::v06_root();
+        assert_eq!(build.db_format.as_deref(), Some(plan.version.as_str()));
     }
 
     /// 起動の片付けは、データ根のロックを取って持ったまま片付け、そのロックを返す。zip でない入れ方では

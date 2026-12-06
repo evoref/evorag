@@ -775,6 +775,50 @@ fn rollback_from_a_v05_root_points_at_the_old_root_from_before_the_import() {
     assert!(back.guidance.pre_op_backups.is_empty());
 }
 
+/// verifies: 12 §7.2 (rollback の 2: 版が 0.5.x で DB の形式の版が `0.3` の記録は `0.5` とみなす)、AC-FR-805-1
+/// (戻した版で使えるときは、そう示して 0)
+#[test]
+fn rollback_to_v05_reads_the_format_v05_recorded_as_0_3() {
+    // v0.5.0 の `update apply` は、自分の形式の版を v0.4 までの定数で `0.3` と記録した。
+    for imported in [false, true] {
+        let fx = Fx::running("0.5.0", "0.3");
+        fx.open_data_root(evorag_store::migrate::FormatPlan::v06());
+        if imported {
+            // 取り込みで作った根でも、古い根は案内しない (v0.5 で開ける)。
+            let recorded = fx.data.with_file_name(OLD_ROOT_NAME);
+            let source = serde_json::json!({
+                "v": 1,
+                "data_root_id": "01900000-0000-7000-8000-000000000001",
+                "path": recorded.to_str().expect("a test path"),
+                "imported_at": 1_796_083_200_000_i64,
+                "evorag": "0.5.0",
+                "journal_last_seq": 3,
+                "files": 2,
+                "files_sha256": "0".repeat(64),
+            });
+            raw_set_meta(&fx.data, meta::IMPORT_SOURCE, &source.to_string());
+            raw_set_meta(&fx.data, meta::IMPORT_OLD_ROOT, meta::IMPORT_OLD_ROOT_KEPT);
+        }
+        let data_before = snapshot(&fx.data);
+        let server = Server::default();
+        server.list(&[("v0.6.0", false, false)]);
+        server.publish(&Rel::new("0.6.0"), &key());
+        let probe = Probe::default();
+        let ctx = fx.ctx(&server, &probe, "zip");
+        flow::apply(&ctx, None, &mut |_| {}).expect("apply");
+
+        let calls = probe.calls.get();
+        let back = flow::rollback(&ctx, &mut |_| {}).expect("rollback");
+        // 記録から版を知る (`--version` を動かさない)。
+        assert_eq!(probe.calls.get(), calls);
+        assert_eq!(back.to, v("0.5.0"));
+        assert_eq!(back.guidance.verdict, DataVerdict::Usable, "{imported}");
+        assert!(!back.guidance.needs_restore());
+        assert!(back.guidance.pre_op_backups.is_empty());
+        assert_eq!(snapshot(&fx.data), data_before, "the data root changed");
+    }
+}
+
 /// 署名の合わない (中身を書き換えた・鍵の違う・prehash でない) `release.json` を、5 で断る。
 fn refused_without_change(fx: &Fx, server: &Server, expected_code: u8) -> FlowError {
     let install_before = snapshot(&fx.install);
