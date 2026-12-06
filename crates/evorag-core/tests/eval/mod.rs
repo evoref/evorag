@@ -291,11 +291,17 @@ pub fn write_sessions_ids(
 }
 
 /// 前のデータ根で済んだ点検 (06 §3.3) と較正 (05 §3.7) の結果。同じサーバなら、次のデータ根に書いておき、
-/// 事例ごとに点検と較正をやり直さない (setup で済ませた後の状態と同じ)。
+/// 事例ごとに点検と較正をやり直さない (setup で済ませた後の状態と同じ。09 §5.2 の「点検と較正の結果は、同じ
+/// サーバなら次の事例のデータ根に持ち越してよい」)。
+///
+/// 較正は 2 つ: 往復のしきい値 (対象 `conversation`) と、v0.6 の列挙用のしきい値 (対象 `unit`)。どちらもコアは
+/// 開くときにデータ根の記録 (リランカーの model_key と対象ごとのいちばん新しい版) を読み、今の同梱の事例で求めた
+/// ものなら使い、無ければ裏の処理で求める (05 §3.7)。合格しなかった記録も持ち越す (コアも記録して求め直さない)。
 #[derive(Debug, Default)]
 pub struct Checks {
     probes: Vec<ModelProbeBody>,
     threshold: Option<ThresholdBody>,
+    enum_threshold: Option<ThresholdBody>,
 }
 
 impl Checks {
@@ -321,6 +327,14 @@ impl Checks {
         if let Some(t) = core.threshold() {
             self.threshold = Some(t);
         }
+        if let Some(t) = core.enum_threshold() {
+            self.enum_threshold = Some(t);
+        }
+    }
+
+    /// 持ち越す列挙用のしきい値の記録 (試験で確かめるため)。
+    pub fn enum_threshold(&self) -> Option<&ThresholdBody> {
+        self.enum_threshold.as_ref()
     }
 
     /// 新しいデータ根 (コアを開く前) に書く。
@@ -329,7 +343,7 @@ impl Checks {
     ///
     /// データ根を開けない・書けないとき。
     pub fn seed(&self, root: &Path) {
-        if self.probes.is_empty() && self.threshold.is_none() {
+        if self.probes.is_empty() && self.threshold.is_none() && self.enum_threshold.is_none() {
             return;
         }
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -345,6 +359,9 @@ impl Checks {
         }
         if let Some(t) = &self.threshold {
             m.save_threshold(t).expect("save the threshold");
+        }
+        if let Some(t) = &self.enum_threshold {
+            m.save_threshold(t).expect("save the enumeration threshold");
         }
     }
 }

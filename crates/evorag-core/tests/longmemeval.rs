@@ -14,7 +14,17 @@
 //! - `EVORAG_LME_ROOTS` を置くと、閉じた時点のデータ根を問いごとに保存し、次からは取り込みを省いて使い回す
 //!   (取り込みの手順の版 `WRITE_PATH` とモデルが同じときだけ)。想起と文脈だけを変える比べ方で使う。v0.5 は
 //!   書き込みの経路を変えた版なので `WRITE_PATH` を 2 にし、v0.4 で保存したデータ根は使わずに取り込み直す
-//!   (09 §5.3)。
+//!   (09 §5.3)。v0.6 は B2 の変種を `sr3` に上げた (M6.9) ので 3 にし、v0.5 で保存したデータ根は使わない (09 §5.5)。
+//! - 学習を切った構成 (`EVORAG_LME_LEARNING=off`、09 §5.5 の (7)): 答える段のコアを、設定の
+//!   `learning.enabled = false` と同じスイッチ (`learning.*` をまとめて切り、`learning.pair_priority`・
+//!   `learning.alias_keys` も切る、07 §4.2) で開く。取り込み (と `EVORAG_LME_RESAVE`) は既定の構成のままなので、保存
+//!   したデータ根は学習を入れた構成と使い回せる。結果のファイルの名前に `-learning-off` を足し、中身の `learning` に
+//!   `on`・`off` を書く。
+//! - 問いの ID で絞る (`EVORAG_LME_IDS=<id>,<id>,...`): 組の中の問いだけを、組の順で流す (組に無い ID は断る)。
+//!   `EVORAG_LONGMEMEVAL_LIMIT` と合わせれば、絞った後の先頭から数える。組の全部でなければ `partial` を真にし、
+//!   `selected_by` (`ids`・`limit`) と組の問いの数 (`set_size`) を書く。ID で分けて流した結果は、組の全部の問いが
+//!   そろえば `cargo xtask lme-compare` で 1 つの組として比べられる。タグ (`EVORAG_LME_TAG`) が無ければ、ファイルの
+//!   名前に `-ids-<ID の並びの SHA-256 の先頭 8 桁>` を足し、組の全部の結果を上書きしない。
 //! - 根拠のターンの被覆率 (09 §5.3、記録だけ): 問いに答えさせる前のデータ根で、データの根拠の印 (`has_answer`)
 //!   の付いた利用者のターンのうち、そのターンを `anchors` に持つ単位があるものを数える。根拠の印の付いた応答の
 //!   ターンは別に数える。保留の切片は `EVAL-coverage.json` に切片ごとに並べ (開けた切片の累積)、ほかの組は
@@ -36,7 +46,7 @@ use std::time::{Duration, Instant};
 
 use eval::judge;
 use eval::{Checks, Servers, Session, Speaker};
-use evorag_core::{Core, PromptLanguage};
+use evorag_core::{Core, CoreConfig, LearningSwitches, PromptLanguage};
 use evorag_store::testutil::TempDir;
 use evorag_types::{Clock, ManualClock, Timestamp};
 use serde::Deserialize;
@@ -654,7 +664,11 @@ fn plan(subset: &Subset) -> Plan {
 /// - 2: v0.5 (v0.5 の根。区切りの呼び出しと台帳・全件の導出と単位・区切りと単位の鍵・プロファイル・埋め込み。
 ///   発話のターンに UTC からのずれを書く)。v0.5 は書き込みの経路を変えた版なので、v0.4 で保存したデータ根は
 ///   使わずに取り込み直す (09 §5.3)。
-const WRITE_PATH: u32 = 2;
+/// - 3: v0.6 (v0.6 の根。B2 の変種を `sr3` に上げた (M6.9、04 §5.2.1) ので、区切りの台帳と導出した単位の中身が
+///   変わる。ほかに話題の群・別名の鍵・列挙用のしきい値の較正の記録が根に加わる)。09 §5.5 のとおり、変種を上げた
+///   版なので、v0.5 で保存したデータ根は使わずに取り込み直す。学習を切った構成 (`EVORAG_LME_LEARNING=off`) は
+///   答える段だけを変えるので、同じ版の保存したデータ根を使い回す。
+const WRITE_PATH: u32 = 3;
 
 /// 保存したデータ根 (`EVORAG_LME_ROOTS`)。問いごとに `<dir>/<id>/data` と `<dir>/<id>/ingest.json`。
 /// 取り込み (書き込みと裏の処理) を済ませ、問いを送る前の状態を保存し、想起と文脈だけを変える比べ方で使い回す
@@ -751,6 +765,119 @@ fn tuning_from_env() -> Option<evorag_core::RecallTuning> {
         }
     }
     Some(t)
+}
+
+/// 答える段の学習の構成 (`EVORAG_LME_LEARNING`、09 §5.5 の (7))。`on` (既定) か `off`。
+fn learning_from_env() -> bool {
+    match std::env::var("EVORAG_LME_LEARNING").as_deref() {
+        Err(_) | Ok("on") => true,
+        Ok("off") => false,
+        Ok(other) => panic!("EVORAG_LME_LEARNING is on or off (got {other:?})"),
+    }
+}
+
+/// 設定の `learning.enabled = false` (ほかの `learning.*` は書かない) と同じスイッチにする: 学習の輪の段を
+/// まとめて切り、`learning.pair_priority`・`learning.alias_keys` も切る (07 §4.2。製品の読み方は
+/// `bins/evorag/src/config.rs` の `learning_switches`・`priority_switches`)。`memory.priority` は学習のスイッチ
+/// ではないので変えない。
+fn learning_off(cfg: &mut CoreConfig) {
+    cfg.memory.learning = LearningSwitches {
+        enabled: false,
+        ..LearningSwitches::default()
+    };
+    cfg.memory.switches.pair_priority = false;
+    cfg.memory.switches.alias_keys = false;
+}
+
+/// `EVORAG_LME_IDS` (問いの ID をカンマで区切る)。無ければ `None`。
+fn ids_from_env() -> Option<Vec<String>> {
+    let spec = std::env::var("EVORAG_LME_IDS").ok()?;
+    Some(
+        spec.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// 流す問い (組の順) と、組の一部だけを選んだときの選び方 (`ids`・`limit`)。
+#[derive(Debug, PartialEq, Eq)]
+struct Selection {
+    /// (層, ID)。
+    ids: Vec<(String, String)>,
+    /// 組の全部なら `None`。`--limit` で先頭を切ったら `limit` (比べられない試しの流し)、ID で絞っただけなら `ids`。
+    by: Option<&'static str>,
+    /// ID で絞ったとき、絞った ID の並び (組の順) の SHA-256 の先頭 8 桁 (結果のファイルの名前に使う)。
+    ids_sha8: Option<String>,
+}
+
+/// 組の問い `all` (層, ID) を、ID の並び `ids` (あれば) で絞り、先頭の `limit` 問 (あれば) にする。組の順は変えない。
+/// 組に無い ID・重なった ID・空の並びは断る。
+fn select_questions(
+    all: &[(String, String)],
+    ids: Option<&[String]>,
+    limit: Option<usize>,
+) -> Result<Selection, String> {
+    let mut picked: Vec<(String, String)> = all.to_vec();
+    let mut ids_sha8 = None;
+    if let Some(ids) = ids {
+        if ids.is_empty() {
+            return Err("EVORAG_LME_IDS has no question ids".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for id in ids {
+            if !seen.insert(id.as_str()) {
+                return Err(format!("EVORAG_LME_IDS: {id} appears twice"));
+            }
+            if !all.iter().any(|(_, i)| i == id) {
+                return Err(format!("EVORAG_LME_IDS: {id} is not in the set"));
+            }
+        }
+        picked.retain(|(_, i)| seen.contains(i.as_str()));
+        let mut h = Sha256::new();
+        for (_, id) in &picked {
+            h.update(id.as_bytes());
+            h.update(b"\n");
+        }
+        ids_sha8 = Some(hex(&h.finalize())[..8].to_owned());
+    }
+    let mut by = ids_sha8.as_ref().map(|_| "ids");
+    if let Some(n) = limit
+        && n < picked.len()
+    {
+        picked.truncate(n);
+        by = Some("limit");
+    }
+    if by == Some("ids") && picked.len() == all.len() {
+        by = None;
+    }
+    Ok(Selection {
+        ids: picked,
+        by,
+        ids_sha8,
+    })
+}
+
+/// 結果のファイルの名前の、組の名前の後ろに足す部分: 学習を切った構成は `-learning-off`、続けてタグ (`-<tag>`)、
+/// タグが無く ID で組の一部を絞ったとき (`--limit` と合わせたときも) は `-ids-<8 桁>`。
+fn result_suffix(learning: bool, tag: Option<&str>, selection: &Selection) -> String {
+    let mut s = String::new();
+    if !learning {
+        s.push_str("-learning-off");
+    }
+    match (tag, selection.by, &selection.ids_sha8) {
+        (Some(t), _, _) => {
+            s.push('-');
+            s.push_str(t);
+        }
+        (None, Some(_), Some(h)) => {
+            s.push_str("-ids-");
+            s.push_str(h);
+        }
+        _ => {}
+    }
+    s
 }
 
 /// 1 問の取り込み: 新しい v0.5 の根 `root` に以前の会話を書き込みの入口で書き (09 §5.2 の「流し方」)、問いの
@@ -953,6 +1080,11 @@ async fn live_longmemeval_baseline() {
     let limit: Option<usize> = std::env::var("EVORAG_LONGMEMEVAL_LIMIT")
         .ok()
         .map(|v| v.parse().expect("EVORAG_LONGMEMEVAL_LIMIT is a number"));
+    let selection = select_questions(&plan.ids, ids_from_env().as_deref(), limit)
+        .unwrap_or_else(|e| panic!("{e} ({})", plan.file));
+    let partial = selection.by.is_some();
+    // 答える段の学習の構成 (09 §5.5 の (7))。取り込みは構成に依らない (保存したデータ根を使い回す)。
+    let learning = learning_from_env();
     let settle_limit = std::env::var("EVORAG_LME_SETTLE_SECS")
         .ok()
         .map_or(SETTLE, |v| {
@@ -967,6 +1099,7 @@ async fn live_longmemeval_baseline() {
         evorag_core::set_tuning(t);
     }
     let tag = std::env::var("EVORAG_LME_TAG").ok();
+    let suffix = result_suffix(learning, tag.as_deref(), &selection);
     let by_id: HashMap<&str, &Entry> = entries
         .iter()
         .map(|e| (e.question_id.as_str(), e))
@@ -987,7 +1120,7 @@ async fn live_longmemeval_baseline() {
     let mut coverage_rows = Vec::new();
     let mut details = Vec::new();
     let started = Instant::now();
-    for (stratum, id) in plan.ids.iter().take(limit.unwrap_or(usize::MAX)) {
+    for (stratum, id) in &selection.ids {
         let (stratum, id) = (stratum.as_str(), id.as_str());
         let e = by_id
             .get(id)
@@ -1061,6 +1194,9 @@ async fn live_longmemeval_baseline() {
         let mut cfg = config(dir.path(), PromptLanguage::En, core_clock);
         // 実際の使い方に合わせ、入力が止まったときの処理 (05 §4.5) を済ませてから送る。
         cfg.precompute = typing;
+        if !learning {
+            learning_off(&mut cfg);
+        }
         let (core, mut rx, _) = Core::start(cfg, chat.clone())
             .await
             .expect("the core starts against the live llama-server");
@@ -1120,10 +1256,7 @@ async fn live_longmemeval_baseline() {
         file.push('-');
         file.push_str(&plan.name);
     }
-    if let Some(t) = &tag {
-        file.push('-');
-        file.push_str(t);
-    }
+    file.push_str(&suffix);
     file.push_str(".json");
     if ingest_only {
         println!(
@@ -1184,7 +1317,11 @@ async fn live_longmemeval_baseline() {
         "source": subset.source,
         "source_sha256": subset.source_sha256,
         "license": subset.license,
-        "partial": limit.is_some_and(|l| l < plan.ids.len()),
+        "partial": partial,
+        "selected_by": selection.by,
+        "selected_ids": selection.by.map(|_| selection.ids.iter().map(|(_, i)| i.as_str()).collect::<Vec<_>>()),
+        "set_size": plan.ids.len(),
+        "learning": if learning { "on" } else { "off" },
         "typing": typing,
         "tuning": tuning.map(|t| format!("{t:?}")),
         "setup": servers.setup(),
@@ -1210,18 +1347,14 @@ async fn live_longmemeval_baseline() {
         &PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(file.replace(".json", ".details.json")),
         &serde_json::json!({ "id": "EVAL-longmemeval", "set": plan.name, "details": details }),
     );
-    // 根拠のターンの被覆率 (09 §5.3、記録だけ)。保留の切片 (タグなし・全問) は `EVAL-coverage.json` に切片ごとに
-    // 並べて、開けた切片の累積にする。ほかの組・タグ付き・一部だけの流しは `EVAL-coverage-<組>[-<タグ>].json`。
-    let partial = limit.is_some_and(|l| l < plan.ids.len());
-    let cumulative = plan.name.starts_with("holdout-") && tag.is_none() && !partial;
+    // 根拠のターンの被覆率 (09 §5.3、記録だけ)。保留の切片 (タグなし・全問・学習を入れた構成) は `EVAL-coverage.json`
+    // に切片ごとに並べて、開けた切片の累積にする。ほかの組・タグ付き・一部だけ・学習を切った構成の流しは
+    // `EVAL-coverage-<組><結果のファイルと同じ足し>.json`。
+    let cumulative = plan.name.starts_with("holdout-") && suffix.is_empty() && !partial;
     let cov_name = if cumulative {
         "EVAL-coverage.json".to_owned()
     } else {
-        format!(
-            "EVAL-coverage-{}{}.json",
-            plan.name,
-            tag.as_ref().map_or_else(String::new, |t| format!("-{t}"))
-        )
+        format!("EVAL-coverage-{}{suffix}.json", plan.name)
     };
     let cov_path = eval::out_dir().join(&cov_name);
     let prev: Option<serde_json::Value> = if cumulative {
@@ -1743,4 +1876,157 @@ async fn ingest_on_a_v05_root_counts_the_covered_evidence_turns() {
     assert_eq!(c["covered_user_turns"], 1, "{c}");
     assert_eq!(c["evidence_assistant_turns"], 1, "{c}");
     assert_eq!(c["dropped_evidence_turns"], 0, "{c}");
+}
+
+/// 問いの ID で絞ると、組の順のまま、その問いだけを流す。組に無い・重なった・空の ID の並びは断り、`--limit` は
+/// 絞った後の先頭から数える。
+///
+/// verifies: 09 §5.5 (保留の問いと S の一部を分けて流す道具)
+#[test]
+fn questions_are_selected_by_id_in_the_set_order() {
+    let all: Vec<(String, String)> = [("a", "q1"), ("a", "q2"), ("b", "q3"), ("b", "q4")]
+        .iter()
+        .map(|(s, i)| ((*s).to_owned(), (*i).to_owned()))
+        .collect();
+    let ids = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let whole = select_questions(&all, None, None).expect("the whole set");
+    assert_eq!((whole.ids.len(), whole.by, whole.ids_sha8), (4, None, None));
+
+    let some = select_questions(&all, Some(&ids(&["q4", "q2"])), None).expect("two questions");
+    assert_eq!(
+        some.ids,
+        vec![
+            ("a".to_owned(), "q2".to_owned()),
+            ("b".to_owned(), "q4".to_owned())
+        ]
+    );
+    assert_eq!(some.by, Some("ids"));
+    let sha8 = some.ids_sha8.clone().expect("the id hash");
+    assert_eq!(sha8.len(), 8);
+    // 並びの順に依らず、組の順で同じ名前になる。
+    let again = select_questions(&all, Some(&ids(&["q2", "q4"])), None).expect("the same");
+    assert_eq!(again, some);
+
+    let limited = select_questions(&all, Some(&ids(&["q4", "q2", "q1"])), Some(2)).expect("limit");
+    assert_eq!(limited.ids.len(), 2);
+    assert_eq!(limited.by, Some("limit"));
+    assert_eq!(
+        select_questions(&all, None, Some(9))
+            .expect("a large limit")
+            .by,
+        None
+    );
+    // 組の全部の ID を並べたのは、組の全部と同じ。
+    let every = select_questions(&all, Some(&ids(&["q1", "q2", "q3", "q4"])), None).expect("all");
+    assert_eq!(every.by, None);
+
+    assert!(select_questions(&all, Some(&ids(&["q9"])), None).is_err());
+    assert!(select_questions(&all, Some(&ids(&["q1", "q1"])), None).is_err());
+    assert!(select_questions(&all, Some(&[]), None).is_err());
+}
+
+/// 結果のファイルの名前で、学習を切った構成と、ID で絞った流しを見分けられる。
+///
+/// verifies: 09 §5.5 の (7) (学習を切った構成の結果を、学習を入れた構成の結果と別に残す)
+#[test]
+fn result_names_tell_the_learning_configuration_and_the_selection() {
+    let all: Vec<(String, String)> = vec![("a".into(), "q1".into()), ("a".into(), "q2".into())];
+    let whole = select_questions(&all, None, None).expect("the whole set");
+    let one = select_questions(&all, Some(&["q2".to_owned()]), None).expect("one question");
+    let h = one.ids_sha8.clone().expect("the id hash");
+    assert_eq!(result_suffix(true, None, &whole), "");
+    assert_eq!(result_suffix(false, None, &whole), "-learning-off");
+    assert_eq!(result_suffix(true, None, &one), format!("-ids-{h}"));
+    assert_eq!(
+        result_suffix(false, None, &one),
+        format!("-learning-off-ids-{h}")
+    );
+    assert_eq!(result_suffix(false, Some("x"), &one), "-learning-off-x");
+}
+
+/// 学習を切った構成は、設定の `learning.enabled = false` と同じスイッチ (学習の輪の段をまとめて切り、
+/// `learning.pair_priority`・`learning.alias_keys` も切る。`memory.priority` は残す)。
+///
+/// verifies: 09 §5.5 の (7), 07 §4.2 (`learning.enabled = false` は `learning.*` をまとめて切る)
+#[test]
+fn learning_off_matches_the_learning_enabled_false_setting() {
+    let servers = Servers {
+        chat: "http://127.0.0.1:9".into(),
+        api_key: None,
+        aux: None,
+    };
+    let dir = TempDir::new("lme-learning-off");
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
+    let mut cfg = eval::config(dir.path(), PromptLanguage::En, &servers, clock);
+    assert!(cfg.memory.learning.enabled && cfg.memory.switches.alias_keys);
+    learning_off(&mut cfg);
+    assert!(!cfg.memory.learning.enabled);
+    assert_eq!(
+        cfg.memory.switches,
+        evorag_core::PrioritySwitches {
+            priority: true,
+            pair_priority: false,
+            alias_keys: false,
+        }
+    );
+}
+
+/// 列挙用のしきい値の較正の結果も、往復のしきい値と同じく、同じサーバなら次のデータ根に持ち越す (サーバなし。
+/// リランカーは記録の再生で置き換える): 次の根では、リランカーに較正の要求を出さず、持ち越した記録を使う。
+///
+/// verifies: 09 §5.2 (点検と較正の結果は、同じサーバなら次の事例のデータ根に持ち越してよい), 05 §3.7
+#[tokio::test(flavor = "multi_thread")]
+async fn the_enumeration_threshold_is_carried_to_the_next_data_root() {
+    let rerank = || {
+        Arc::new(
+            evorag_llm::replay::ReplayClient::from_json(
+                r#"{
+                  "props": {"build_info": "b1-test", "model_path": "/m/rr.gguf", "total_slots": 4,
+                            "default_generation_settings": {"n_ctx": 8192}},
+                  "models": {"data": [{"id": "rr", "meta": {"n_params": 5, "size": 6, "n_vocab": 7}}]},
+                  "rerank": true
+                }"#,
+            )
+            .expect("a reranker cassette"),
+        )
+    };
+    let fake = Arc::new(eval::FakeServer::new(
+        r#"{"keys": [], "units": [], "corrections": []}"#,
+        "ok",
+    ));
+    let chat: Arc<dyn evorag_llm::LlmClient> = fake;
+    let start = |root: &Path, rr: Arc<evorag_llm::replay::ReplayClient>| {
+        let clock: Arc<dyn Clock> =
+            Arc::new(ManualClock::new(Timestamp::from_millis(1_762_650_000_000)));
+        let mut cfg = eval::FakeServer::config(root, PromptLanguage::En, clock);
+        cfg.rerank = Some(rr as Arc<dyn evorag_llm::LlmClient>);
+        cfg.probe_models = true;
+        Core::start(cfg, chat.clone())
+    };
+    let mut checks = Checks::default();
+    checks.add_probe(eval::FakeServer::probe());
+
+    let first = TempDir::new("lme-carry-1");
+    checks.seed(first.path());
+    let rr = rerank();
+    let (core, _rx, _) = start(first.path(), rr.clone()).await.expect("starts");
+    core.settle_calibration().await;
+    checks.capture(&core);
+    core.shutdown().await;
+    assert!(rr.aux_calls().1 > 0, "the first root is calibrated");
+    let carried = checks
+        .enum_threshold()
+        .cloned()
+        .expect("the enumeration threshold is captured");
+    assert_eq!(carried.target, evorag_memory::TARGET_UNIT);
+
+    let second = TempDir::new("lme-carry-2");
+    checks.seed(second.path());
+    let again = rerank();
+    let (core, _rx, _) = start(second.path(), again.clone()).await.expect("starts");
+    core.settle_calibration().await;
+    assert_eq!(again.aux_calls().1, 0, "no calibration on the next root");
+    assert_eq!(core.enum_threshold(), Some(carried));
+    assert!(core.threshold().is_some());
+    core.shutdown().await;
 }

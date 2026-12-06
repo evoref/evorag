@@ -2,6 +2,11 @@
 //!
 //! 起点 (`--base`) と新しい版 (`--new`) の `EVAL-longmemeval*.json` を問いの ID で組にし、問いごとの正誤の
 //! 食い違いで McNemar の正確検定 (二項検定) を行う。保留の問いは、開けた切片の結果を並べて渡す (累積で判定する)。
+//!
+//! - 問いの ID で分けて流した結果 (`selected_by` が `ids`) は、同じ組 (`set`) のものが合わせて組の全部の問い
+//!   (`set_size`) をそろえたときだけ受け付ける (先頭だけの試しの流し `--limit` は受け付けない)。
+//! - 学習を切った構成 (`learning` が `off`、09 §5.5 の (7)) と入れた構成は、別の側に渡して比べる。同じ側に 2 つの
+//!   構成を混ぜたら断る。結果には、それぞれの側の構成を書く。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -21,18 +26,49 @@ struct Row {
 /// 照合で解ける見込みの問いの、正解の内容語の数の上限 (結果のファイルに書いた値が無いときの既定)。
 const SOLVABLE_WORDS: u64 = 5;
 
-fn read(paths: &[PathBuf]) -> Result<BTreeMap<String, Row>, String> {
+/// 片側 (`--base` か `--new`) の結果。
+#[derive(Debug)]
+struct Side {
+    rows: BTreeMap<String, Row>,
+    /// 学習の構成 (`on`・`off`。書いていない古い結果は `on`)。
+    learning: String,
+}
+
+fn read(paths: &[PathBuf]) -> Result<Side, String> {
     let mut out = BTreeMap::new();
+    let mut learning: Option<String> = None;
+    // ID で分けて流した組ごとの (組の問いの数, 読んだ問いの数)。
+    let mut shards: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     for p in paths {
         let text =
             std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
         let v: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+        let l = v["learning"].as_str().unwrap_or("on").to_owned();
+        match &learning {
+            Some(prev) if *prev != l => {
+                return Err(format!(
+                    "{}: learning {l} is mixed with learning {prev} on the same side",
+                    p.display()
+                ));
+            }
+            _ => learning = Some(l),
+        }
         if v["partial"] == true {
-            return Err(format!(
-                "{}: a partial run (--limit) cannot be compared",
-                p.display()
-            ));
+            let (Some("ids"), Some(size)) = (v["selected_by"].as_str(), v["set_size"].as_u64())
+            else {
+                return Err(format!(
+                    "{}: a partial run (--limit) cannot be compared",
+                    p.display()
+                ));
+            };
+            let set = v["set"].as_str().unwrap_or("?").to_owned();
+            let n = v["results"].as_array().map_or(0, Vec::len) as u64;
+            let e = shards.entry(set).or_insert((size, 0));
+            if e.0 != size {
+                return Err(format!("{}: the set size differs", p.display()));
+            }
+            e.1 += n;
         }
         let limit = v["solvable_words"].as_u64().unwrap_or(SOLVABLE_WORDS);
         let rows = v["results"]
@@ -57,7 +93,17 @@ fn read(paths: &[PathBuf]) -> Result<BTreeMap<String, Row>, String> {
             }
         }
     }
-    Ok(out)
+    for (set, (size, n)) in &shards {
+        if n != size {
+            return Err(format!(
+                "the runs of {set} selected by --ids cover {n} of its {size} questions; run the rest"
+            ));
+        }
+    }
+    Ok(Side {
+        rows: out,
+        learning: learning.unwrap_or_else(|| "on".into()),
+    })
 }
 
 /// 二項分布 Bin(n, 1/2) の下側の確率 P(X ≤ k)。
@@ -168,7 +214,8 @@ pub fn compare(args: &[String]) -> Result<(), String> {
     if base.is_empty() || new.is_empty() {
         return Err(USAGE.into());
     }
-    let (x, y) = (read(&base)?, read(&new)?);
+    let (xs, ys) = (read(&base)?, read(&new)?);
+    let (x, y) = (&xs.rows, &ys.rows);
     let missing: Vec<&String> = x.keys().filter(|k| !y.contains_key(*k)).collect();
     if !missing.is_empty() {
         return Err(format!(
@@ -182,7 +229,7 @@ pub fn compare(args: &[String]) -> Result<(), String> {
     let mut per: BTreeMap<String, Tally> = BTreeMap::new();
     let (mut abs_n, mut abs_base_fired, mut abs_new_fired) = (0u64, 0u64, 0u64);
     let (mut ttft_base, mut ttft_new) = (Vec::new(), Vec::new());
-    for (id, a) in &x {
+    for (id, a) in x {
         let b = &y[id];
         all.add(a, b);
         if a.solvable {
@@ -197,6 +244,7 @@ pub fn compare(args: &[String]) -> Result<(), String> {
         ttft_base.extend(a.ttft);
         ttft_new.extend(b.ttft);
     }
+    println!("learning: base {}, new {}", xs.learning, ys.learning);
     println!("{:26} {:>4} {:>4}   {:>4}", "", "n", "base", "new");
     println!("{}", all.line("all"));
     println!("{}", solvable.line("solvable"));
@@ -228,6 +276,7 @@ pub fn compare(args: &[String]) -> Result<(), String> {
             "test": "McNemar exact (binomial) on per-question correctness",
             "base": names(&base),
             "new": names(&new),
+            "learning": { "base": xs.learning, "new": ys.learning },
             "all": all.json(),
             "solvable": solvable.json(),
             "per_type": per.iter().map(|(k, t)| (k.clone(), t.json())).collect::<serde_json::Map<_, _>>(),
@@ -271,6 +320,97 @@ mod tests {
         assert_eq!(mcnemar(0, 0), (1.0, 1.0));
         // 同数なら両側は 1 を超えない。
         assert!(mcnemar(5, 5).0 <= 1.0);
+    }
+
+    /// 結果のファイルを書く (問いごとに (ID, 正誤))。
+    fn result(dir: &Path, name: &str, extra: serde_json::Value, rows: &[(&str, bool)]) -> PathBuf {
+        let mut v = serde_json::json!({
+            "id": "EVAL-longmemeval",
+            "set": "s",
+            "partial": false,
+            "results": rows.iter().map(|(id, ok)| serde_json::json!({
+                "id": id, "stratum": "multi-session", "correct": ok, "token_recall": 1.0,
+                "gold_content_words": 1,
+            })).collect::<Vec<_>>(),
+        });
+        for (k, x) in extra.as_object().expect("an object") {
+            v[k] = x.clone();
+        }
+        let p = dir.join(name);
+        std::fs::write(&p, v.to_string()).expect("write a result");
+        p
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("xtask-lme-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("a scratch folder");
+        d
+    }
+
+    /// 学習を切った構成 (起点) と入れた構成 (新しい版) を問いで組にして比べ、構成を結果に書く。新しい版を ID で
+    /// 分けて流した 2 つの結果は、合わせて組の全部をそろえれば 1 つの組として比べる。
+    ///
+    /// verifies: 09 §5.5 の (7) (学習を切った構成との問いごとの組の比べ), 09 §5.2 (判定の方法)
+    #[test]
+    fn learning_off_and_on_runs_are_paired_by_question() {
+        let d = scratch("pair");
+        let off = result(
+            &d,
+            "EVAL-longmemeval-s-learning-off.json",
+            serde_json::json!({"learning": "off", "set_size": 3}),
+            &[("q1", true), ("q2", false), ("q3", false)],
+        );
+        let shard = |name, rows: &[(&str, bool)]| {
+            result(
+                &d,
+                name,
+                serde_json::json!({"learning": "on", "partial": true, "selected_by": "ids", "set_size": 3}),
+                rows,
+            )
+        };
+        let on1 = shard(
+            "EVAL-longmemeval-s-ids-1.json",
+            &[("q1", true), ("q2", true)],
+        );
+        let on2 = shard("EVAL-longmemeval-s-ids-2.json", &[("q3", true)]);
+        let side = read(&[on1.clone(), on2.clone()]).expect("two shards cover the set");
+        assert_eq!((side.rows.len(), side.learning.as_str()), (3, "on"));
+        let out = d.join("compare.json");
+        let arg = |p: &Path| p.to_string_lossy().into_owned();
+        compare(&[
+            "--base".into(),
+            arg(&off),
+            "--new".into(),
+            arg(&on1),
+            arg(&on2),
+            "--out".into(),
+            arg(&out),
+        ])
+        .expect("compares");
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).expect("the comparison"))
+                .expect("json");
+        assert_eq!(
+            v["learning"],
+            serde_json::json!({"base": "off", "new": "on"})
+        );
+        assert_eq!(v["all"]["base_correct"], 1);
+        assert_eq!(v["all"]["new_correct"], 3);
+
+        // 1 つの shard だけでは組がそろわない。
+        assert!(read(std::slice::from_ref(&on1)).is_err());
+        // 先頭だけの試しの流しは比べない。
+        let limited = result(
+            &d,
+            "limited.json",
+            serde_json::json!({"partial": true, "selected_by": "limit", "set_size": 3}),
+            &[("q1", true)],
+        );
+        assert!(read(&[limited]).is_err());
+        // 同じ側に 2 つの構成を混ぜない。
+        assert!(read(&[off, on1]).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

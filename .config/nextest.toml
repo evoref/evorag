@@ -22,8 +22,8 @@ slow-timeout = { period = "60s", terminate-after = 60 }
 filter = 'test(=fi03_forget_stopped_midway)'
 slow-timeout = { period = "60s", terminate-after = 15 }
 
-# 評価 (09 §5.2) は実際の llama-server で事例・問いを 1 件ずつ流すので長い。事実の想起は 2 時間、
-# LongMemEval の一部は 4 時間を上限にする (`cargo xtask live-llm`・`cargo xtask longmemeval`)。
+# 評価 (09 §5.2) は実際の llama-server で事例・問いを 1 件ずつ流すので長い。事実の想起は 2 時間を上限にする
+# (`cargo xtask live-llm`)。
 [[profile.default.overrides]]
 filter = 'test(live_facts_are_recalled_in_a_new_session)'
 slow-timeout = { period = "60s", terminate-after = 120 }
@@ -34,9 +34,19 @@ slow-timeout = { period = "60s", terminate-after = 120 }
 filter = 'test(=live_japanese_recall_is_recorded)'
 slow-timeout = { period = "60s", terminate-after = 120 }
 
+# LongMemEval (`cargo xtask longmemeval`) は 1 回の流しで組の問いを 1 件ずつ取り込んで答えさせる。v0.6 の判定 (09 §5.5)
+# では、S の一部 30 問 (1 問の取り込みが約 32 分、約 16 時間) と保留の切片 A (100 問) を 1 回で流すので、4 時間では
+# 打ち切られる。取り込みを済ませた根を使い回さない流しでも収まるよう、上限を 48 時間にする。
 [[profile.default.overrides]]
 filter = 'test(live_longmemeval_baseline)'
-slow-timeout = { period = "60s", terminate-after = 240 }
+slow-timeout = { period = "60s", terminate-after = 2880 }
+
+# 実際の llama-server の応答の試験 (`live_llm.rs`、09 §3.4) は、同じ事例を 5 回流す。思考の型ごとのモデル (09 §5.5 の
+# (13)) で流すと、思考だけのモデル (思考を切れない。Inkling) では思考の分だけ長くなり、既定の 5 分 (300 秒) で打ち
+# 切られた (2026-12-07)。この試験の binary だけ上限を 60 分にする。
+[[profile.default.overrides]]
+filter = 'binary_id(evorag-core::live_llm)'
+slow-timeout = { period = "60s", terminate-after = 60 }
 
 # BM-108 (09 §5.1、裏の処理の生成トークンと捨てた呼び出しの率) は、実際の llama-server で、止めずに流す回と
 # 操作の注入の回を続けて流すので長い (v0.5 の起点では止めずに流す回だけで約 3 分、注入の回は 5 分の既定の
