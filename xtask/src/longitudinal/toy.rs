@@ -115,6 +115,13 @@ pub fn toy_b2_output(index: &TruthIndex, req: &ChatRequest) -> (String, usize) {
     (out.to_string(), n)
 }
 
+/// toy のサーバの `/tokenize` の代わり: コアの見積もり (06 §8 の「`/tokenize` が使えないとき」。全角 1 文字 = 1、
+/// ASCII 4 文字 = 1) で数える (09 §5.4)。文字数で数えると、英語の B2 のシステムのメッセージ (約 4,400 文字) だけで
+/// B2 の要求の上限 ([`evorag_memory::b2::REQUEST_TOKENS`]) を超え、英語の筋書きで B2 が 1 度も呼ばれない。
+fn toy_tokens(text: &str) -> usize {
+    evorag_core::estimate(text)
+}
+
 /// B2 の要求か (システムのメッセージが出力の型 `units` を説明している)。
 fn is_b2(req: &ChatRequest) -> bool {
     req.messages
@@ -245,7 +252,7 @@ impl LlmClient for ToyChat {
     fn count_tokens<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<usize, LlmError>> {
         Box::pin(async move {
             match &*self.b2 {
-                B2Source::Truth(_) => Ok(text.chars().count()),
+                B2Source::Truth(_) => Ok(toy_tokens(text)),
                 B2Source::Live(c) => c.count_tokens(text).await,
             }
         })
@@ -429,7 +436,7 @@ impl LlmClient for ToyReranker {
     }
 
     fn count_tokens<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<usize, LlmError>> {
-        Box::pin(async move { Ok(text.chars().count()) })
+        Box::pin(async move { Ok(toy_tokens(text)) })
     }
 
     fn chat(&self, _req: ChatRequest) -> BoxFuture<'_, Result<Box<dyn ChatStream>, LlmError>> {
@@ -495,6 +502,41 @@ mod tests {
         assert_eq!(v["units"][0]["old"], "仙台");
         assert_eq!(v["corrections"][0]["verdict"], "accept");
         assert!(!is_b2(&req("you are a helpful assistant", "hi")));
+    }
+
+    /// toy の数え方で、どの言語の B2 のシステムのメッセージも要求の上限に収まり、利用者のメッセージに予算が残る
+    /// (文字数で数えていたときは、英語の筋書きで B2 が 1 度も呼ばれなかった)。
+    #[test]
+    fn the_toy_token_count_leaves_a_b2_budget_in_every_language() {
+        use evorag_memory::b2::{Counting, Input, Layout, Pair, Text, user_budget};
+        use evorag_types::{Id, PromptLanguage};
+        for (language, text) in [
+            (PromptLanguage::Ja, "仙台から札幌に引っ越しました。"),
+            (PromptLanguage::En, "I moved from Leeds to York last month."),
+        ] {
+            let pairs = [Pair {
+                utterance: Text {
+                    turn: Id::from_bytes([1; 16]),
+                    rev: 0,
+                    text,
+                    hidden: &[],
+                },
+                reply: None,
+            }];
+            let layout = Layout::new(&Input {
+                language,
+                pairs: &pairs,
+                candidates: &[],
+                correction_version: 1,
+            })
+            .expect("a layout");
+            let system = toy_tokens(layout.system());
+            assert!(
+                user_budget(system, Counting::Exact) >= 1_000,
+                "{language:?}: the system message takes {system} of {} tokens",
+                evorag_memory::b2::REQUEST_TOKENS
+            );
+        }
     }
 
     #[test]

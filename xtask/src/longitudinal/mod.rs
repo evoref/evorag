@@ -418,17 +418,18 @@ mod tests {
             .to_path_buf()
     }
 
-    /// 短い日数 (3 日) を toy で、3 つの構成で最後まで流し、`EVAL-longitudinal.json` を書く。
-    #[test]
-    fn a_short_toy_run_writes_the_report() {
-        let dir = std::env::temp_dir().join(format!("evorag-longitudinal-{}", std::process::id()));
+    /// 筋書き `scenario` を `days` 日、toy で流し、`EVAL-longitudinal.json` の本文を返す。`configs` は `--configs`
+    /// (`None` なら既定の 3 つ)。
+    fn toy_run(name: &str, scenario: &str, days: &str, configs: Option<&str>) -> String {
+        let dir =
+            std::env::temp_dir().join(format!("evorag-longitudinal-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let gen_dir = dir.join("gen");
         let path = workspace()
             .join("tests")
             .join("longitudinal")
             .join("scenarios")
-            .join("ja-household.toml");
+            .join(format!("{scenario}.toml"));
         let args = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         main(
             &workspace(),
@@ -437,7 +438,7 @@ mod tests {
                 "--seed",
                 "5",
                 "--days",
-                "3",
+                days,
                 "--scenario",
                 path.to_str().expect("a path"),
                 "--out",
@@ -446,18 +447,40 @@ mod tests {
         )
         .expect("gen");
         let out = dir.join("out");
-        main(
-            &workspace(),
-            &args(&[
-                "run",
-                "--input",
-                gen_dir.to_str().expect("a path"),
-                "--out",
-                out.to_str().expect("a path"),
-            ]),
-        )
-        .expect("run");
+        let mut run = vec![
+            "run",
+            "--input",
+            gen_dir.to_str().expect("a path"),
+            "--out",
+            out.to_str().expect("a path"),
+        ];
+        if let Some(c) = configs {
+            run.extend(["--configs", c]);
+        }
+        main(&workspace(), &args(&run)).expect("run");
         let text = std::fs::read_to_string(out.join("EVAL-longitudinal.json")).expect("the report");
+        let _ = std::fs::remove_dir_all(&dir);
+        text
+    }
+
+    /// 英語の筋書きでも toy の B2 が呼ばれ、単位ができる (toy が `/tokenize` を文字数で数えていたときは、英語の
+    /// B2 のシステムのメッセージだけで要求の上限を超え、区切りがすべて `unsendable` になった)。
+    #[test]
+    fn a_short_english_toy_run_calls_b2() {
+        let text = toy_run("en", "en-household", "2", Some("learning"));
+        let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let r = &v["scenarios"][0]["configs"]["learning"];
+        assert!(r["calls"]["b2"].as_u64().is_some_and(|n| n > 0), "{r}");
+        assert!(
+            r["records"]["units"].as_u64().is_some_and(|n| n > 0),
+            "the toy B2 made units: {r}"
+        );
+    }
+
+    /// 短い日数 (3 日) を toy で、3 つの構成で最後まで流し、`EVAL-longitudinal.json` を書く。
+    #[test]
+    fn a_short_toy_run_writes_the_report() {
+        let text = toy_run("ja", "ja-household", "3", None);
         let v: serde_json::Value = serde_json::from_str(&text).expect("json");
         assert_eq!(v["b2"], "toy");
         let s = &v["scenarios"][0];
@@ -479,6 +502,5 @@ mod tests {
         assert!(s["stage1_width"].is_object());
         // 本文を書かない (応答の決まった文も、発話も)。
         assert!(!text.contains("覚えておきますね"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
