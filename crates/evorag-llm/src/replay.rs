@@ -149,6 +149,8 @@ struct State {
     /// `/v1/embeddings` と `/v1/rerank` を呼んだ回数。
     embed_calls: usize,
     rerank_calls: usize,
+    /// `/v1/rerank` の要求の問いと文書の数 (順に)。
+    reranks: Vec<(String, usize)>,
     /// 生成を 1 トークンに限った要求と、終わる前に落とされた数。
     warm: Vec<ChatRequest>,
     warm_dropped: usize,
@@ -219,6 +221,11 @@ impl ReplayClient {
         (st.embed_calls, st.rerank_calls)
     }
 
+    /// `/v1/rerank` の要求の問いと文書の数 (順に。失敗したものも)。
+    pub fn rerank_requests(&self) -> Vec<(String, usize)> {
+        self.lock().reranks.clone()
+    }
+
     /// キャッシュの消去 (`/slots/{id}?action=erase`) を求められたスロット (順に。断ったものも)。
     pub fn erased_slots(&self) -> Vec<u32> {
         self.lock().erased.clone()
@@ -283,7 +290,11 @@ impl LlmClient for ReplayClient {
             if !self.cassette.health {
                 return Err(LlmError::Connect("replay: server is down".into()));
             }
-            self.lock().rerank_calls += 1;
+            {
+                let mut st = self.lock();
+                st.rerank_calls += 1;
+                st.reranks.push((query.to_owned(), documents.len()));
+            }
             if self.cassette.rerank {
                 Ok(documents.iter().map(|d| toy_rerank(query, d)).collect())
             } else {

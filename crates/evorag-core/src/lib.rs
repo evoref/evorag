@@ -4444,6 +4444,21 @@ fn rephrased(inner: &Inner, session: Id, user_turn: Id, attached: &[Id]) -> Opti
     (!reps.is_empty() && reps.iter().all(|r| cands.iter().all(|c| c.id != *r))).then_some(prev_user)
 }
 
+/// その時刻 (ms) の UTC からのずれ (分。発話のターンの `tz_offset`、05 §3.6)。分からなければ `None`。
+fn tz_offset_minutes(ms: i64) -> Option<i32> {
+    localtime::offset(ms).map(|s| s / 60)
+}
+
+/// 今の時刻と UTC からのずれ。先読みの問いの日付の範囲を解く (発話のターンの `tz_offset` と同じ求め方、
+/// 05 §3.1 の 6 の「先読みでも求める」・§4.5)。
+pub(crate) fn spoken_now(inner: &Inner) -> evorag_memory::derive::dates::Spoken {
+    let at = inner.clock.now();
+    evorag_memory::derive::dates::Spoken {
+        at,
+        offset_minutes: tz_offset_minutes(at.as_millis()),
+    }
+}
+
 /// 発話のターンの観測値 (05 §3.6、v0.4): UTC からのずれ、同じセッションの前の発話からの時間、起動の後の最初の
 /// 発話なら起動したときに残っていた裏の処理の手順。
 fn user_obs(inner: &Inner, session: Id) -> evorag_memory::TurnObs {
@@ -4460,7 +4475,7 @@ fn user_obs(inner: &Inner, session: Id) -> evorag_memory::TurnObs {
                 .map(|t| t.envelope.created_at.as_millis())
         });
     evorag_memory::TurnObs {
-        tz_offset: localtime::offset(now).map(|s| s / 60),
+        tz_offset: tz_offset_minutes(now),
         idle: prev.and_then(|p| u64::try_from((now - p) / 1000).ok()),
         pending_at_start: inner
             .pending_at_start
@@ -4638,6 +4653,14 @@ async fn generate(
             (inner.unit_index.is_some() && inner.switches.alias_keys)
                 .then(|| ("alias".to_owned(), evorag_memory::ALIAS_VERSION.to_string())),
         )
+        // 問いの分析の語の一覧の版と、候補に使った単位の索引の世代の導出の指紋の頭 (05 §3.6、v0.6 の根)。
+        .chain(inner.unit_index.is_some().then(|| {
+            (
+                "query_words".to_owned(),
+                evorag_retrieval::window::QUERY_WORDS_VERSION.to_string(),
+            )
+        }))
+        .chain(recall_obs.derive.map(|head| ("derive".to_owned(), head)))
         // 使っている学習の採用の ID (13 §8.3)。
         .chain(
             recall_obs

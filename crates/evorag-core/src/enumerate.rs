@@ -25,7 +25,8 @@ use crate::recall::UnitGate;
 /// 集める単位の上限 (05 §3.9 の 2)。
 pub(crate) const POOL_MAX: usize = 200;
 /// 列挙の作りの版 (観測値の `versions` の `enumerate`、05 §3.9 の 13)。集め方・前順位・詰め方・表示を変えたら上げる。
-pub(crate) const ENUMERATE_VERSION: u32 = 2;
+/// 2: 決定論のつながりと話題の群を足した。3: 単位を件数・一覧の言い方を除いた問いでリランクする (§3.9 の 4)。
+pub(crate) const ENUMERATE_VERSION: u32 = 3;
 /// `self` だけが決まったときに、1. の単位から属性を取る数 (05 §3.9 の 2 の 3)。
 const SELF_ASPECTS_FROM: usize = 10;
 /// 決定論のつながりと話題の群を求める、1. の上位の件数 (05 §3.9 の 2 の 4・5)。

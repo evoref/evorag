@@ -723,6 +723,7 @@ dependencies = [
  "evorag-memory",
  "evorag-types",
  "serde",
+ "tokio",
  "toml",
  "unicode-normalization",
  "unicode-properties",

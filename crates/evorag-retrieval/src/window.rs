@@ -185,6 +185,10 @@ const EXPLICIT_JA: &[&str] = &[
     "前回",
 ];
 
+/// 問いの分析の語の一覧 (件数・日付・明示の語、05 §3.1 の 5) の版 (観測値の `versions` の `query_words`、§3.6)。
+/// 語を変えたら上げる。
+pub const QUERY_WORDS_VERSION: u32 = 1;
+
 /// 問いを分析する (決定論。ほぼ 0 ms)。
 #[must_use]
 pub fn analyze(query: &str) -> QueryIntent {
@@ -195,6 +199,74 @@ pub fn analyze(query: &str) -> QueryIntent {
         date: any(DATE_EN) || any(DATE_JA) || q.chars().any(|c| c.is_ascii_digit()),
         explicit: any(EXPLICIT_EN) || any(EXPLICIT_JA),
     }
+}
+
+/// 問いから件数・合計・一覧の言い方 ([`analyze`] の件数の語の一覧) を除く (05 §3.9 の 4 の「単位の問い」)。列挙の
+/// 単位のリランクと、列挙用のしきい値の較正 (§3.7) の採点に使う。除いた後に内容の単位 (§2.1) が残らなければ、
+/// 除く前の問いを返す。
+///
+/// 英語の語は大文字と小文字を区別せず、語の頭 (前が英数字でない位置) でだけ当てる (「checklist」の「list」を除かない
+/// ため)。長い語から先に除き、残った空白は 1 つにまとめる。
+#[must_use]
+pub fn without_count_words(query: &str) -> String {
+    let mut words: Vec<(&str, bool)> = COUNT_EN
+        .iter()
+        .map(|w| (*w, true))
+        .chain(COUNT_JA.iter().map(|w| (*w, false)))
+        .collect();
+    words.sort_by_key(|(w, _)| std::cmp::Reverse(w.len()));
+    let mut text = query.to_owned();
+    for (word, english) in words {
+        text = remove_word(&text, word, english);
+    }
+    let stripped = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if units(&stripped).iter().any(|u| u.content) {
+        stripped
+    } else {
+        query.to_owned()
+    }
+}
+
+/// `text` から `word` をすべて除く。`english` なら ASCII の大文字と小文字を区別せず、語の頭と終わりでだけ当て、
+/// 除いた所に空白を置く。一覧の語の末尾に空白があれば、本文の空白か終わりの前でだけ当てる。
+fn remove_word(text: &str, word: &str, english: bool) -> String {
+    // ASCII の小文字化はバイトの長さを変えないので、位置をそのまま元の本文に使える。
+    let hay = if english {
+        text.to_ascii_lowercase()
+    } else {
+        text.to_owned()
+    };
+    // 一覧の語の末尾の空白は、本文の終わりにも当てる (`analyze` は本文の前後に空白を足して当てる)。
+    let core = word.trim_end();
+    let needs_end = core.len() != word.len();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(found) = hay[at..].find(core) {
+        let start = at + found;
+        let end = start + core.len();
+        let head_ok = !english
+            || hay[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+        let next = hay[end..].chars().next();
+        let tail_ok = if needs_end {
+            next.is_none_or(char::is_whitespace)
+        } else {
+            !english || next.is_none_or(|c| !c.is_alphanumeric())
+        };
+        if head_ok && tail_ok {
+            out.push_str(&text[at..start]);
+            if english {
+                out.push(' ');
+            }
+        } else {
+            out.push_str(&text[at..end]);
+        }
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    out
 }
 
 #[cfg(test)]
@@ -256,5 +328,36 @@ mod tests {
         assert!(analyze("When did I buy the bike?").date);
         assert!(analyze("Do you remember my dog's name?").explicit);
         assert_eq!(analyze("hello"), QueryIntent::default());
+    }
+
+    #[test]
+    fn count_words_are_removed_from_the_unit_query() {
+        assert_eq!(
+            without_count_words("How many weddings did I attend this year?"),
+            "weddings did I attend this year?"
+        );
+        assert_eq!(
+            without_count_words("List all the books I read in total"),
+            "books I read"
+        );
+        assert_eq!(
+            without_count_words("先月、何回ジムに行った?"),
+            "先月、ジムに行った?"
+        );
+        assert_eq!(
+            without_count_words("映画を全部で何本観た？"),
+            "映画を観た？"
+        );
+        // 語の途中は除かない。
+        assert_eq!(
+            without_count_words("my checklist for every day"),
+            "my checklist for day"
+        );
+        assert_eq!(without_count_words("totally fine"), "totally fine");
+        // 内容の単位が残らなければ、除く前の問い。
+        assert_eq!(without_count_words("How many?"), "How many?");
+        assert_eq!(without_count_words("何回？"), "何回？");
+        // 件数の語が無ければそのまま。
+        assert_eq!(without_count_words("my dog's name"), "my dog's name");
     }
 }

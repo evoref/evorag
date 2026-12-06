@@ -6,7 +6,8 @@
 //!
 //! 1. 問いごとに、事例の単位を項目の本文の語彙 (BM25) で並べた上位 [`PRERANK`] 件を候補にする (正しい組の単位は
 //!    必ず含める)。
-//! 2. 候補をリランクし、単位ごとの値と、正しい組の単位かを残す。
+//! 2. 候補を、問いから件数・一覧の言い方を除いた問い ([`crate::window::without_count_words`]。応答の経路で単位を
+//!    リランクする問いと同じ、05 §3.9 の 4) でリランクし、単位ごとの値と、正しい組の単位かを残す。
 //! 3. しきい値の候補は、すべての値を昇順に並べた隣り合う異なる値の中点。「しきい値以上の単位の集合が正しい組と
 //!    一致する問いの数」が最大の点を採る (同じなら高い点)。関係の無い問いでは、しきい値以上が 0 件なら一致。
 //! 4. 合否は、一致が 6 割以上、かつ、しきい値以上で数えた単位のうち正しい組のものが 9 割以上。
@@ -20,8 +21,9 @@ use serde::Deserialize;
 
 use crate::normalize::units;
 
-/// 列挙の事例の版。事例を変えたら上げる (記録した列挙用のしきい値を求め直すため)。
-pub const ENUM_CASES_VERSION: u32 = 1;
+/// 列挙の事例の版。事例か採点の問いを変えたら上げる (記録した列挙用のしきい値を求め直すため)。
+/// 2: 問いから件数・一覧の言い方を除いて採点する (05 §3.7 の「件数の言い方を除いた問いで採点する」)。
+pub const ENUM_CASES_VERSION: u32 = 2;
 /// 列挙の前順位で残してリランクに回す単位の数 (05 §3.9 の 3)。
 pub const PRERANK: usize = 30;
 
@@ -91,6 +93,13 @@ struct Case {
     /// 正しく数える単位の番号。
     gold: HashSet<usize>,
     query: String,
+}
+
+impl Case {
+    /// 採点する問い (件数・一覧の言い方を除いたもの、05 §3.7)。
+    fn unit_query(&self) -> String {
+        crate::window::without_count_words(&self.query)
+    }
 }
 
 /// 列挙の事例を読んだもの。
@@ -210,7 +219,7 @@ impl EnumBundled {
             let mut scores: Vec<(bool, f32)> = Vec::new();
             if !cand.is_empty() {
                 let docs: Vec<String> = cand.iter().map(|&u| self.texts[u].clone()).collect();
-                let s = rerank.rerank(&case.query, &docs).await?;
+                let s = rerank.rerank(&case.unit_query(), &docs).await?;
                 if s.len() != docs.len() {
                     return Err(LlmError::Protocol(format!(
                         "rerank returned {} scores for {} documents",
@@ -360,6 +369,59 @@ mod tests {
                 assert!(c.gold.iter().all(|g| cand.contains(g)), "{}", c.query);
             }
         }
+    }
+
+    /// 同梱の事例の問いは、件数・一覧の言い方を除いてから採点する。事例の版は 2。
+    ///
+    /// verifies: 05 §3.7 (件数の言い方を除いた問いで採点する・事例の版を上げる)
+    #[tokio::test]
+    async fn the_bundled_cases_are_scored_without_count_words() {
+        assert_eq!(enum_cases_id("ja"), "enum-ja-2");
+        assert_eq!(enum_cases_id("en"), "enum-en-2");
+        let en = EnumBundled::load("en");
+        let ja = EnumBundled::load("ja");
+        let query = |b: &EnumBundled, q: &str| {
+            b.cases
+                .iter()
+                .find(|c| c.query == q)
+                .unwrap_or_else(|| panic!("{q}"))
+                .unit_query()
+        };
+        assert_eq!(
+            query(&en, "How many films did I watch?"),
+            "films did I watch?"
+        );
+        assert_eq!(query(&en, "List all the books I read"), "books I read");
+        assert_eq!(query(&ja, "映画を観たのは何回？"), "映画を観たのは？");
+        assert_eq!(query(&ja, "読んだ本を全部教えて"), "読んだ本を教えて");
+        for b in [&en, &ja] {
+            for c in &b.cases {
+                let q = c.unit_query();
+                assert!(!q.is_empty(), "{}", c.query);
+                // 件数の語で見分けた問いは、除いた後に件数の語が残らない。
+                if crate::window::analyze(&c.query).count {
+                    assert_ne!(q, c.query);
+                    assert!(!crate::window::analyze(&q).count, "{} -> {q}", c.query);
+                }
+            }
+        }
+
+        // リランカーへは、除いた後の問いを送る。
+        let rr = evorag_llm::replay::ReplayClient::from_json(
+            r#"{"props": {}, "models": {}, "rerank": true}"#,
+        )
+        .expect("a reranker");
+        let results = en.run(&rr, &mut |_, _| {}).await.expect("results");
+        assert_eq!(results.len(), en.len());
+        let sent: Vec<String> = rr.rerank_requests().into_iter().map(|(q, _)| q).collect();
+        let expected: Vec<String> = en
+            .cases
+            .iter()
+            .filter(|c| !en.candidates(c).is_empty())
+            .map(Case::unit_query)
+            .collect();
+        assert_eq!(sent, expected);
+        assert!(sent.iter().any(|q| q == "films did I watch?"));
     }
 
     fn r(kind: EnumKind, scores: &[(bool, f32)]) -> EnumCaseResult {

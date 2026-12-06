@@ -8,7 +8,7 @@ use evorag_core::rebind::DataRootModels;
 use evorag_core::{Core, CoreConfig, PromptLanguage};
 use evorag_llm::replay::ReplayClient;
 use evorag_llm::{Generation, LlmClient};
-use evorag_memory::{ModelOrigin, TARGET_CONVERSATION, TARGET_UNIT};
+use evorag_memory::{METHOD_BUNDLED, ModelOrigin, TARGET_CONVERSATION, TARGET_UNIT, ThresholdBody};
 use evorag_store::testutil::TempDir;
 use evorag_types::api::{Event, RecallState};
 use evorag_types::{ManualClock, Timestamp, UuidV7Gen};
@@ -134,7 +134,7 @@ async fn a_new_reranker_is_calibrated_in_the_background_once() {
     let e = core.enum_threshold().expect("the enumeration threshold");
     assert_eq!(
         (e.target.as_str(), e.cases.as_str()),
-        (TARGET_UNIT, "enum-ja-1")
+        (TARGET_UNIT, "enum-ja-2")
     );
     let expected = if t.passed {
         RecallState::Standard
@@ -197,5 +197,62 @@ async fn switching_rerankers_keeps_each_threshold() {
     let (core, _, _) = start(dir.path(), 6, back.clone()).await;
     assert_eq!(core.threshold().unwrap(), first);
     assert_eq!(back.aux_calls().1, 0);
+    core.shutdown().await;
+}
+
+/// 列挙の事例の版を上げた (`enum-ja-2`、件数の言い方を除いた問いで採点する) ので、前の版の事例で落ちた列挙用のしきい値の
+/// 記録は使わず、次の起動で求め直す。往復のしきい値は求め直さない。
+///
+/// verifies: 05 §3.7 (件数の言い方を除いた問いで採点する・事例の版を上げる。事例の名前が変わったら求め直す)
+#[tokio::test(flavor = "multi_thread")]
+async fn an_enumeration_threshold_of_older_cases_is_calibrated_again() {
+    let dir = TempDir::new("calibration-enum-cases");
+    let (core, _, _) = start(dir.path(), 1, reranker(2)).await;
+    let threshold = core.threshold().expect("calibrated");
+    let first = core.enum_threshold().expect("the enumeration threshold");
+    assert_eq!(first.cases, "enum-ja-2");
+    core.shutdown().await;
+
+    // 前の版の事例で求めて落ちた記録 (v0.6.0 の根に残るもの) を、新しい版として書いておく。
+    {
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_762_650_100_000)));
+        let m = DataRootModels::open(
+            dir.path(),
+            "0.0.6",
+            clock.clone(),
+            Arc::new(UuidV7Gen::with_seed(clock, 3)),
+        )
+        .unwrap();
+        m.save_threshold(&ThresholdBody {
+            reranker_key: key(2),
+            target: TARGET_UNIT.into(),
+            version: first.version + 1,
+            method: METHOD_BUNDLED.into(),
+            cases: "enum-ja-1".into(),
+            passed: false,
+            threshold: Some(1.0),
+            band_low: None,
+            stats: Default::default(),
+        })
+        .unwrap();
+    }
+
+    let again = reranker(2);
+    let (core, _, _) = start(dir.path(), 4, again.clone()).await;
+    // 列挙の事例の 30 問いだけを流す (往復のしきい値と点検は済んでいる)。
+    assert_eq!(again.aux_calls().1, 30);
+    assert_eq!(core.threshold().as_ref(), Some(&threshold));
+    let e = core.enum_threshold().expect("calibrated again");
+    assert_eq!(
+        (e.target.as_str(), e.cases.as_str(), e.version),
+        (TARGET_UNIT, "enum-ja-2", first.version + 2)
+    );
+    // 単位の本文は、件数の言い方を除いた問いでリランクした。
+    let sent = again.rerank_requests();
+    assert!(
+        sent.iter().any(|(q, _)| q == "映画を観たのは？"),
+        "{sent:?}"
+    );
+    assert!(sent.iter().all(|(q, _)| !q.contains("何回")), "{sent:?}");
     core.shutdown().await;
 }
