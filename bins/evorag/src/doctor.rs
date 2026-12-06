@@ -122,12 +122,19 @@ pub fn run(
         DbState::Missing if unfinished_import_in_journal(data_root) => {
             println!("{}", crate::import::unfinished_import_text(c, data_root));
         }
-        // DB を失った根: 「まだありません」とは言わない。
-        DbState::Missing if report.journal.pending > 0 => say(
-            c,
-            MessageKey::DoctorDbLost,
-            &[("lines", &report.journal.pending.to_string())],
-        ),
+        // DB を失った根: 「まだありません」とは言わない。この根の退避があれば、次の起動は戻すかを尋ねる (03 §8 の
+        // 「DB のファイルが無いとき」、v0.6)。
+        DbState::Missing if report.journal.pending > 0 => {
+            let lines = report.journal.pending.to_string();
+            match crate::lost_database_backup(data_root, backup_dir) {
+                Some(b) => say(
+                    c,
+                    MessageKey::DoctorDbLostBackup,
+                    &[("lines", &lines), ("path", &b.display().to_string())],
+                ),
+                None => say(c, MessageKey::DoctorDbLost, &[("lines", &lines)]),
+            }
+        }
         DbState::Missing => say(c, MessageKey::DoctorDbMissing, &[]),
         DbState::NeedsRepair(d) => say(c, MessageKey::DoctorDbRepair, &[("detail", d)]),
         DbState::Unreadable(d) => say(c, MessageKey::DoctorDbBad, &[("detail", d)]),

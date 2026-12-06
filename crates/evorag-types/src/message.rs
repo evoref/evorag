@@ -945,8 +945,11 @@ message_keys! {
     /// 引数: `path`。
     DoctorRoot => "doctor.root",
     DoctorDbMissing => "doctor.db_missing",
-    /// DB のファイルが無いが、ジャーナルに行がある (DB を失った)。引数: `lines`。
+    /// DB のファイルが無いが、ジャーナルに行がある (DB を失った)。この根の退避は無い。引数: `lines`。
     DoctorDbLost => "doctor.db_lost",
+    /// DB のファイルが無いが、ジャーナルに行があり、この根の退避がある (03 §8 の「DB のファイルが無いとき」)。
+    /// 引数: `lines`, `path`。
+    DoctorDbLostBackup => "doctor.db_lost_backup",
     /// 引数: `format`, `writer`。
     DoctorDbOk => "doctor.db_ok",
     /// 引数: `detail`。

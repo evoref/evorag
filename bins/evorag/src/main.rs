@@ -1023,7 +1023,7 @@ fn lost_database_backup(
         .map(|b| b.dir)
 }
 
-/// DB のファイルを失った根で、尋ねられない書くコマンド (`repair`・`rebuild`) は、この根の退避があれば作り直さずに、
+/// DB のファイルを失った根で、尋ねられない書くコマンド (`repair`・`rebuild`・`setup` のモデルの記録) は、この根の退避があれば作り直さずに、
 /// 退避から戻せることと `evorag restore` を示して 2 で終わる (03 §8 の「DB のファイルが無いとき」、v0.6)。
 fn refuse_lost_database(
     catalog: &Catalog,
