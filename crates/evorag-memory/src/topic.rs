@@ -368,7 +368,7 @@ mod build_tests {
 
     /// 近い点は 2 つのセッションにまたがれば群になり、1 つのセッションだけの集まりは群にしない。
     ///
-    /// verifies: 04 §5.7 (話題の群の作り方の「辺」「群」)
+    /// verifies: AC-FR-321-2 (1 つのセッションだけの集まりは群にしない), 04 §5.7 (話題の群の作り方の「辺」「群」)
     #[test]
     fn close_points_across_sessions_make_a_topic() {
         let points = vec![
@@ -457,6 +457,74 @@ mod build_tests {
         let b = build_topics(&rev, &BTreeMap::new(), TOPIC_THRESHOLD_DEFAULT, "e");
         assert_eq!(a, b);
         assert_eq!(rounded_cos(&[1.0, 0.0], &[0.6, 0.8]), 6_000);
+    }
+
+    /// 同じ点と単位から、点を渡す順 (区切りの到着の順) をどう乱しても、同じ群が同じ ID で導かれる。群が 1 つだけ
+    /// でない形 (余弦でつながる組・entity でつながる組・群にならない点) で確かめる。
+    ///
+    /// verifies: AC-FR-321-1, 04 §5.7 (話題の群の作り方の決定論、核と ID)
+    #[test]
+    fn the_same_points_in_any_order_give_the_same_topics_and_ids() {
+        let points = vec![
+            point(1, 1, &[11, 12], &[], &[1.0, 0.0, 0.0]),
+            point(2, 2, &[13], &[], &[0.99, 0.1, 0.0]),
+            point(3, 3, &[21], &["汐見坂"], &[0.0, 1.0, 0.0]),
+            point(4, 4, &[22], &["汐見坂"], &[0.0, 0.0, 1.0]),
+            point(5, 5, &[31], &[], &[0.0, 0.7, 0.7]),
+            point(6, 6, &[32], &[], &[0.0, 0.71, 0.69]),
+            // どの点とも近くなく、entity も無い (群にならない)。
+            point(7, 7, &[41], &[], &[0.6, -0.8, 0.0]),
+        ];
+        let mut units = BTreeMap::new();
+        for (u, mentions, date) in [
+            (12u8, 4u32, Some("2026-02-01")),
+            (11, 4, None),
+            (13, 1, Some("2026-01-15")),
+            (22, 2, Some("2026-05-05")),
+        ] {
+            units.insert(
+                id(u),
+                TopicUnitInfo {
+                    mentions,
+                    date: date.map(str::to_owned),
+                },
+            );
+        }
+        let base = build_topics(&points, &units, TOPIC_THRESHOLD_DEFAULT, "emb");
+        assert_eq!(base.len(), 3, "{base:?}");
+        for (tid, t) in &base {
+            assert_eq!(*tid, topic_id(&t.core));
+        }
+        // 逆順・回した順と、決まった種の xorshift で混ぜた順。
+        let mut orders: Vec<Vec<TopicPoint>> = Vec::new();
+        let mut rev = points.clone();
+        rev.reverse();
+        orders.push(rev);
+        for k in 1..points.len() {
+            let mut r = points.clone();
+            r.rotate_left(k);
+            orders.push(r);
+        }
+        for seed in 1..=20u64 {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut p = points.clone();
+            for i in (1..p.len()).rev() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let j = usize::try_from(x % (i as u64 + 1)).expect("small");
+                p.swap(i, j);
+            }
+            orders.push(p);
+        }
+        for p in orders {
+            assert_eq!(
+                build_topics(&p, &units, TOPIC_THRESHOLD_DEFAULT, "emb"),
+                base,
+                "order {:?}",
+                p.iter().map(|x| x.segment).collect::<Vec<_>>()
+            );
+        }
     }
 
     /// 64 点を超える群は、平均に近い 64 点に絞る。

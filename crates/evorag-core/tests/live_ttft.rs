@@ -8,6 +8,8 @@
 //!   本文を送る。添えるものは同じ)、`c` (別の話題の下書きの後に送る)。各 `ROUNDS` 回。
 //! - 記録: 種類ごとの TTFT (応答の経路を始めてから最初の本文まで) の p50・p95、llama-server が処理した
 //!   トークン数、添えた引用のトークン数。結果は `BM-107.json` (`EVORAG_BENCH_OUT`)。
+//! - NFR-110 (v0.6): 学習を切った構成・入れた構成・切った構成の順に同じ手順を流し、TTFT の中央値の差を測りの揺れの
+//!   幅と比べる (09 §5.1 の「NFR-110 の流し方」)。結果は `BM-107-learning.json`。
 
 mod eval;
 
@@ -15,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eval::{Servers, Session, Speaker};
-use evorag_core::{Core, PromptLanguage};
+use evorag_core::{Core, LearningSwitches, PromptLanguage};
 use evorag_memory::TurnBody;
 use evorag_store::testutil::TempDir;
 use evorag_types::api::{Command, Event};
@@ -127,16 +129,20 @@ async fn until(
     eval::until(rx, ANSWER, pred).await
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs chat, embedding and reranking llama-servers (cargo xtask live-llm)"]
-async fn bm_107_ttft_by_prefetch_kind() {
-    let Some(servers) = Servers::from_env().filter(|s| s.aux.is_some()) else {
-        eprintln!(
-            "BM-107: set EVORAG_LIVE_LLM_URL, EVORAG_LIVE_EMBED_URL and EVORAG_LIVE_RERANK_URL (skipped)"
-        );
-        return;
-    };
-    eval::init_log();
+/// 1 つの構成で BM-107 を流した結果。
+struct Measured {
+    /// 種類ごとの集計 (`BM-107.json` の `by_kind`)。
+    by_kind: serde_json::Map<String, serde_json::Value>,
+    /// 問いごとの行。
+    rows: Vec<serde_json::Value>,
+    /// 種類ごとの TTFT の中央値 (秒。記録が無ければ `None`)。
+    p50: std::collections::BTreeMap<String, Option<f64>>,
+}
+
+/// 新しいデータ根に会話を書き、BM-107 の手順を流す。`learning` が偽なら、設定の `learning.enabled = false` と
+/// 同じく、学習のスイッチ (`learning.*`。`learning.pair_priority`・`learning.alias_keys` を含む) をまとめて切る
+/// (07 §4.2)。
+async fn run_bm107(servers: &Servers, learning: bool) -> Measured {
     let dir = TempDir::new("bm-107");
     let day_ago = SystemClock.now().as_millis() - 24 * 3_600_000;
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(day_ago)));
@@ -146,9 +152,20 @@ async fn bm_107_ttft_by_prefetch_kind() {
         &sessions(Timestamp::from_millis(day_ago)),
     );
     let system: Arc<dyn Clock> = Arc::new(SystemClock);
-    let mut cfg = eval::config(dir.path(), PromptLanguage::En, &servers, system);
+    let mut cfg = eval::config(dir.path(), PromptLanguage::En, servers, system);
     cfg.precompute = true;
     cfg.generation.max_tokens = Some(48);
+    if !learning {
+        cfg.memory.learning = LearningSwitches {
+            enabled: false,
+            recall: false,
+            variant: false,
+            dictionary: false,
+            query_words: false,
+        };
+        cfg.memory.switches.pair_priority = false;
+        cfg.memory.switches.alias_keys = false;
+    }
     let chat = servers.chat_client();
     let (core, mut rx, _) = Core::start(cfg, chat.clone())
         .await
@@ -171,7 +188,7 @@ async fn bm_107_ttft_by_prefetch_kind() {
 
     let mut rows = Vec::new();
     for round in 0..ROUNDS {
-        for kind in ["none", "a", "b", "c"] {
+        for kind in KINDS {
             let (_, _, _, question) = TOPICS[(round + rows.len()) % TOPICS.len()];
             let other = TOPICS[(round + rows.len() + 3) % TOPICS.len()].3;
             match kind {
@@ -202,9 +219,10 @@ async fn bm_107_ttft_by_prefetch_kind() {
     core.shutdown().await;
 
     let body = |id| -> TurnBody { eval::turn_body(dir.path(), id) };
-    let mut out = serde_json::Map::new();
+    let mut by_kind = serde_json::Map::new();
     let mut per_row = Vec::new();
-    for kind in ["none", "a", "b", "c"] {
+    let mut p50 = std::collections::BTreeMap::new();
+    for kind in KINDS {
         let mut ttft = Vec::new();
         let mut processed = Vec::new();
         let mut quoted = Vec::new();
@@ -232,7 +250,8 @@ async fn bm_107_ttft_by_prefetch_kind() {
             quantile(processed.clone(), 0.5),
             quoted.iter().sum::<f64>() / quoted.len().max(1) as f64
         );
-        out.insert(
+        p50.insert(kind.to_owned(), quantile(ttft.clone(), 0.5));
+        by_kind.insert(
             kind.to_owned(),
             serde_json::json!({
                 "rounds": ttft.len(),
@@ -244,15 +263,140 @@ async fn bm_107_ttft_by_prefetch_kind() {
             }),
         );
     }
+    Measured {
+        by_kind,
+        rows: per_row,
+        p50,
+    }
+}
+
+/// 先読みの種類 (09 §5.1 の BM-107)。
+const KINDS: [&str; 4] = ["none", "a", "b", "c"];
+
+const METHOD: &str = "synthetic English history of about 2k tokens; each kind asked ROUNDS times in the same session; TTFT from the start of the response path to the first content token (obs.prefetch.ttft_ms)";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs chat, embedding and reranking llama-servers (cargo xtask live-llm)"]
+async fn bm_107_ttft_by_prefetch_kind() {
+    let Some(servers) = Servers::from_env().filter(|s| s.aux.is_some()) else {
+        eprintln!(
+            "BM-107: set EVORAG_LIVE_LLM_URL, EVORAG_LIVE_EMBED_URL and EVORAG_LIVE_RERANK_URL (skipped)"
+        );
+        return;
+    };
+    eval::init_log();
+    let m = run_bm107(&servers, true).await;
     let v = serde_json::json!({
         "id": "BM-107",
         "evorag": env!("CARGO_PKG_VERSION"),
         "date": eval::today(),
         "setup": servers.setup(),
         "models": eval::models(&servers).await,
-        "method": "synthetic English history of about 2k tokens; each kind asked ROUNDS times in the same session; TTFT from the start of the response path to the first content token (obs.prefetch.ttft_ms)",
-        "by_kind": out,
-        "rows": per_row,
+        "method": METHOD,
+        "by_kind": m.by_kind,
+        "rows": m.rows,
     });
     eval::write_json(&eval::out_dir().join("BM-107.json"), &v);
+}
+
+/// 測りの揺れの幅の下限 (秒、09 §5.1 の「NFR-110 の流し方」)。
+const JITTER_FLOOR_S: f64 = 0.05;
+
+/// NFR-110 の判定 (09 §5.1 の「NFR-110 の流し方」、AC-NFR-110-1)。`off_1`・`on`・`off_2` は、学習を切った構成・
+/// 入れた構成・切った構成の順に流した、種類ごとの TTFT の中央値 (秒)。種類ごとに、揺れの幅を切った構成の 2 回の
+/// 中央値の差の絶対値 (下限 [`JITTER_FLOOR_S`]) とし、入れた構成の中央値と切った構成の 2 回の平均との差の絶対値が
+/// 揺れの幅以下なら通る。どれかの値が無い種類は `not_measured` で、通らない。
+fn nfr_110_judgement(
+    off_1: &std::collections::BTreeMap<String, Option<f64>>,
+    on: &std::collections::BTreeMap<String, Option<f64>>,
+    off_2: &std::collections::BTreeMap<String, Option<f64>>,
+) -> serde_json::Value {
+    let mut by_kind = serde_json::Map::new();
+    let mut pass = true;
+    for kind in KINDS {
+        let get =
+            |m: &std::collections::BTreeMap<String, Option<f64>>| m.get(kind).copied().flatten();
+        let row = match (get(off_1), get(on), get(off_2)) {
+            (Some(a), Some(x), Some(b)) => {
+                let jitter = (a - b).abs().max(JITTER_FLOOR_S);
+                let diff = (x - (a + b) / 2.0).abs();
+                let ok = diff <= jitter;
+                pass &= ok;
+                serde_json::json!({
+                    "off_1_p50_s": a, "on_p50_s": x, "off_2_p50_s": b,
+                    "jitter_s": jitter, "diff_s": diff, "pass": ok,
+                })
+            }
+            _ => {
+                pass = false;
+                serde_json::json!({ "not_measured": true, "pass": false })
+            }
+        };
+        by_kind.insert(kind.to_owned(), row);
+    }
+    serde_json::json!({ "pass": pass, "jitter_floor_s": JITTER_FLOOR_S, "by_kind": by_kind })
+}
+
+/// NFR-110 (09 §5.1 の「NFR-110 の流し方」): 学習を切った構成・入れた構成・切った構成の順に BM-107 を流し、種類ごとの
+/// TTFT の中央値の差を、切った構成の 2 回の差 (測りの揺れの幅) と比べる。結果は `BM-107-learning.json`。
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs chat, embedding and reranking llama-servers (cargo xtask live-llm)"]
+async fn bm_107_ttft_with_and_without_learning() {
+    let Some(servers) = Servers::from_env().filter(|s| s.aux.is_some()) else {
+        eprintln!(
+            "BM-107 (NFR-110): set EVORAG_LIVE_LLM_URL, EVORAG_LIVE_EMBED_URL and EVORAG_LIVE_RERANK_URL (skipped)"
+        );
+        return;
+    };
+    eval::init_log();
+    let off_1 = run_bm107(&servers, false).await;
+    let on = run_bm107(&servers, true).await;
+    let off_2 = run_bm107(&servers, false).await;
+    let judgement = nfr_110_judgement(&off_1.p50, &on.p50, &off_2.p50);
+    println!("BM-107 (NFR-110): {judgement}");
+    let v = serde_json::json!({
+        "id": "BM-107-learning",
+        "requirement": "NFR-110",
+        "evorag": env!("CARGO_PKG_VERSION"),
+        "date": eval::today(),
+        "setup": servers.setup(),
+        "models": eval::models(&servers).await,
+        "method": format!("{METHOD}; run in the order learning off, learning on (default), learning off, each from a new data root"),
+        "runs": [
+            {"learning": "off", "by_kind": off_1.by_kind, "rows": off_1.rows},
+            {"learning": "on", "by_kind": on.by_kind, "rows": on.rows},
+            {"learning": "off", "by_kind": off_2.by_kind, "rows": off_2.rows},
+        ],
+        "judgement": judgement,
+    });
+    eval::write_json(&eval::out_dir().join("BM-107-learning.json"), &v);
+}
+
+/// NFR-110 の判定: 揺れの幅は切った構成の 2 回の差 (下限 0.05 秒) で、入れた構成と切った構成の平均の差がその中なら
+/// 通る。値の無い種類は測れていないとして通らない。
+///
+/// verifies: 09 §5.1 (NFR-110 の流し方の判定)
+#[test]
+fn nfr_110_compares_the_difference_with_the_jitter_of_the_two_runs_without_learning() {
+    let m = |v: [Option<f64>; 4]| -> std::collections::BTreeMap<String, Option<f64>> {
+        KINDS.iter().map(|k| (*k).to_owned()).zip(v).collect()
+    };
+    let off_1 = m([Some(1.80), Some(0.34), Some(0.38), Some(2.00)]);
+    let off_2 = m([Some(1.90), Some(0.35), Some(0.40), Some(2.10)]);
+    // none: 揺れ 0.10、差 |1.93 − 1.85| = 0.08 で通る。a: 揺れは下限 0.05、差 0.045 で通る。
+    let on = m([Some(1.93), Some(0.39), Some(0.39), Some(2.05)]);
+    let j = nfr_110_judgement(&off_1, &on, &off_2);
+    assert_eq!(j["pass"], true, "{j}");
+    assert_eq!(j["by_kind"]["a"]["jitter_s"], JITTER_FLOOR_S);
+    // c: 差 |2.30 − 2.05| = 0.25 が揺れ 0.10 を超える。
+    let slow = m([Some(1.95), Some(0.39), Some(0.39), Some(2.30)]);
+    let j = nfr_110_judgement(&off_1, &slow, &off_2);
+    assert_eq!(j["pass"], false, "{j}");
+    assert_eq!(j["by_kind"]["c"]["pass"], false);
+    assert_eq!(j["by_kind"]["none"]["pass"], true);
+    // 記録の無い種類は測れていない。
+    let missing = m([Some(1.95), None, Some(0.39), Some(2.05)]);
+    let j = nfr_110_judgement(&off_1, &missing, &off_2);
+    assert_eq!(j["pass"], false, "{j}");
+    assert_eq!(j["by_kind"]["a"]["not_measured"], true);
 }

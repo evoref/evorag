@@ -618,7 +618,7 @@ fn payload_dictionary() -> LearnedPayload {
 /// 上流 (段 3) の採用を戻すと、その後に採った下流 (段 1) の採用も一緒に戻る。利用者のまとめるは、学習の巻き戻しで
 /// 消えない。まとめるは `/learned unmerge` で外せる。
 ///
-/// verifies: AC-FR-605-2, AC-FR-605-3
+/// verifies: AC-FR-605-2, AC-FR-605-3, AC-FR-913-1 (下流の採用も戻り、「まとめる」は残る)
 #[tokio::test(flavor = "multi_thread")]
 async fn rolling_back_upstream_drags_downstream_but_keeps_merges() {
     let dir = TempDir::new("dictionary-rollback");
@@ -962,7 +962,7 @@ async fn an_adopted_mapping_hit_by_a_forget_is_not_used() {
 
 /// 利用者の `pin` は、学習の巻き戻しで消えない (指示はそのまま残り、戻した後も単位に当たる)。
 ///
-/// verifies: AC-FR-605-3
+/// verifies: AC-FR-605-3, AC-FR-913-1 (採用の前の値で動き、`pin` は残る)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pin_survives_rolling_back_the_mapping() {
     let dir = TempDir::new("dictionary-pin");

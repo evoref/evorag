@@ -1151,3 +1151,69 @@ pub(crate) fn topic_units(r: &ReadTxn<'_>, seeds: &[Id]) -> Vec<Id> {
     out.truncate(TOPIC_UNITS_MAX);
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(layer: &str, entity: &str, aspect: &str, from: Option<&str>) -> UnitBody {
+        serde_json::from_value(serde_json::json!({
+            "layer": layer, "entity": entity, "aspect": aspect, "free": true, "value": "v",
+            "vk": "00", "norm": 1,
+            "when": from.map(|f| serde_json::json!({"from": f, "to": f, "basis": "stated"})),
+            "tense": "past", "state": if layer == "world" { Some("live") } else { None },
+            "against": null, "by": null, "state_at": null, "private": false, "anchors": []
+        }))
+        .expect("a unit body")
+    }
+
+    /// 時系列の並び (並びの日付, 層, entity, 属性, 単位の ID) は全順序なので、単位を読む順 (到着の順) をどう乱しても
+    /// 同じ並びになる。同じ日付は `episode` が先、次に entity・属性・ID の順。
+    ///
+    /// verifies: AC-FR-321-1, 04 §5.7 (時系列の並び)
+    #[test]
+    fn the_timeline_order_does_not_depend_on_the_arrival_order() {
+        let id = |n: u8| Id::from_bytes([n; 16]);
+        let bodies = [
+            (id(9), unit("episode", "self", "旅", Some("2026-03"))),
+            (id(1), unit("world", "self", "住まい", Some("2026-03-01"))),
+            (id(5), unit("episode", "太郎", "登山", Some("2026-03-01"))),
+            (id(4), unit("episode", "self", "登山", Some("2026-03-01"))),
+            (id(3), unit("episode", "self", "登山", Some("2026-03-01"))),
+            (id(7), unit("episode", "self", "買い物", Some("2026-03-01"))),
+            (id(2), unit("episode", "self", "旅", Some("2026"))),
+            (id(8), unit("episode", "花子", "料理", Some("2026-04-10"))),
+        ];
+        let rows = |order: &[usize]| -> Vec<Id> {
+            let mut v: Vec<(String, Id, &UnitBody)> = order
+                .iter()
+                .map(|i| {
+                    let (id, b) = &bodies[*i];
+                    (order_of(b).expect("dated"), *id, b)
+                })
+                .collect();
+            v.sort_by(timeline_order);
+            v.into_iter().map(|(_, id, _)| id).collect()
+        };
+        let base: Vec<usize> = (0..bodies.len()).collect();
+        let want = rows(&base);
+        // 2026 (年だけ) は 2026-01-01、2026-03 は 2026-03-01 として並ぶ。同じ日付では episode が world より先、
+        // entity は「self」が「太郎」より先、属性 (旅・登山・買い物) はバイト列の順、最後に ID の順。
+        assert_eq!(
+            want,
+            [id(2), id(9), id(3), id(4), id(7), id(5), id(1), id(8)]
+        );
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        for _ in 0..50 {
+            let mut order = base.clone();
+            for i in (1..order.len()).rev() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let j = usize::try_from(x % (i as u64 + 1)).expect("small");
+                order.swap(i, j);
+            }
+            assert_eq!(rows(&order), want, "{order:?}");
+        }
+    }
+}

@@ -478,8 +478,8 @@ const BBQ: &str = "昨日、海辺の公園でバーベキューをしました�
 /// 当たった単位と順位・時間・版が観測値に残る。導き終える前 (世代が無い) は `no_unit_index` で、単位の索引を
 /// 使わない。起動し直しても、導出の指紋が同じなら作り直さない。
 ///
-/// verifies: 05 §2.5 (入れる単位・作り直しと入れ替え・作りの細目), 05 §3.2 (単位の索引の候補), 05 §3.3 (v0.6 で足す
-/// 並び), 05 §3.5 (`no_unit_index`), 05 §3.6 (v0.6 の観測値の `units`・`candidates` の `unit_lex`・`timing`・`versions`)
+/// verifies: AC-FR-320-1 (自由記述の属性と出来事を単位の索引で引く), 05 §2.5 (入れる単位・作り直しと入れ替え・作りの
+/// 細目), 05 §3.2 (単位の索引の候補), 05 §3.3 (v0.6 で足す並び), 05 §3.5 (`no_unit_index`), 05 §3.6 (v0.6 の観測値の `units`・`candidates` の `unit_lex`・`timing`・`versions`)
 #[tokio::test(flavor = "multi_thread")]
 async fn free_and_episode_units_are_indexed_and_found() {
     let dir = TempDir::new("unit-index-basic");
@@ -563,10 +563,114 @@ async fn free_and_episode_units_are_indexed_and_found() {
     assert!(closed.units.is_empty());
 }
 
+/// 自由記述の属性と出来事の単位にだけある語 (発話と応答の本文に無い属性の名前) で問うと、その単位の根拠の往復が、
+/// 単位の索引の並びから候補に入る (会話の本文の語彙の並びには無い)。`self` でない entity の単位も単位の索引に入って
+/// 引ける。その単位を private にすると、候補にも当たった単位にも入らない。
+///
+/// verifies: AC-FR-423-1, AC-FR-320-1 (自由記述の属性・出来事・`self` でない entity の単位を単位の索引で引く),
+/// 05 §3.2 (単位の索引の候補)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_only_in_a_unit_brings_its_exchange_until_the_unit_is_private() {
+    const CAFE: &str = "週末はいつも喫茶ミモザで過ごします。";
+    const TRIP: &str = "先月、家族で湖へ出かけました。";
+    const UNCLE: &str = "叔父は函館に住んでいます。";
+    // 「行きつけの店」と「紅葉狩り」は、会話の本文に無く、単位の属性の名前にだけある。
+    const QUERY: &str = "行きつけの店と紅葉狩りについて覚えてる？";
+    let dir = TempDir::new("unit-index-only-in-unit");
+    let root = dir.path().to_path_buf();
+    let (cafe_turn, trip_turn, uncle_turn) = {
+        let seed = Seed::open(&root, NOW - 30 * MIN, 1);
+        seed.ready();
+        let s = seed.session("近況");
+        (
+            seed.pair(s, CAFE, "いいですね。"),
+            seed.pair(s, TRIP, "楽しそうですね。"),
+            seed.pair(s, UNCLE, "いい街ですね。"),
+        )
+    };
+    let llm = chat(&[
+        units_only(&[
+            unit(1, "行きつけの店", "喫茶ミモザ"),
+            episode(2, "紅葉狩り", "湖", "先月"),
+            unit_of(3, "叔父", "residence", "函館"),
+        ]),
+        out("はい"),
+        out("はい"),
+        out("はい"),
+    ]);
+    let (core, mut rx) = start(&root, NOW, &llm, true).await;
+    run_background(&core).await;
+    let cafe = unit_id(&core, "喫茶ミモザ");
+    let trip = unit_id(&core, "湖");
+    let uncle = unit_id(&core, "函館");
+    assert_eq!(
+        core.unit_index_units(),
+        Some(BTreeSet::from([cafe, trip, uncle])),
+        "a free attribute, an episode and another entity's unit"
+    );
+
+    new_session(&core, &mut rx).await;
+    let obs = ask(&core, &mut rx, QUERY).await;
+    for (turn, u) in [(cafe_turn, cafe), (trip_turn, trip)] {
+        let c = obs
+            .candidates
+            .iter()
+            .find(|c| c.id == turn)
+            .unwrap_or_else(|| panic!("the exchange of {u} is a candidate: {obs:?}"));
+        assert!(c.unit_lex.is_some() && c.lex.is_none(), "{c:?}");
+        assert!(obs.units.iter().any(|h| h.id == u), "{obs:?}");
+    }
+    let obs = ask(&core, &mut rx, "叔父の話を覚えてる？").await;
+    assert!(
+        obs.units.iter().any(|h| h.id == uncle && h.lex.is_some()),
+        "{obs:?}"
+    );
+    assert!(
+        obs.candidates
+            .iter()
+            .any(|c| c.id == uncle_turn && c.unit_lex.is_some()),
+        "{obs:?}"
+    );
+
+    // 2 つの単位を private にすると、同じ問いで候補に入らない。
+    for aspect in ["行きつけの店", "紅葉狩り"] {
+        core.command(Command::ShowUnits);
+        let Event::UnitsInfo { list } =
+            until(&mut rx, |e| matches!(e, Event::UnitsInfo { .. })).await
+        else {
+            unreachable!()
+        };
+        core.command(Command::SetUnitPrivate {
+            target: value_row(&list, aspect),
+            scope: PrivateScope::ValueOnly,
+        });
+        let ev = until(&mut rx, |e| {
+            matches!(e, Event::UnitsUpdated { .. } | Event::UnitOpRejected { .. })
+        })
+        .await;
+        assert!(matches!(ev, Event::UnitsUpdated { .. }), "{ev:?}");
+        core.settle().await;
+    }
+    new_session(&core, &mut rx).await;
+    let obs = ask(&core, &mut rx, QUERY).await;
+    core.shutdown().await;
+    assert!(
+        obs.candidates
+            .iter()
+            .all(|c| c.id != cafe_turn && c.id != trip_turn),
+        "{obs:?}"
+    );
+    assert!(
+        obs.units.iter().all(|h| h.id != cafe && h.id != trip),
+        "{obs:?}"
+    );
+}
+
 /// private の単位は、単位の索引にも、索引のファイルにも、観測値にも入らない。リランカーの無い構成では、単位の索引を
 /// 使わず縮退の理由も足さない (v0.5 と同じ経路)。
 ///
-/// verifies: 05 §2.5 (入れる単位・private), 05 §3.5 (リランクの無い縮退での扱い), 05 §3.6 (private で除いた単位)
+/// verifies: AC-FR-320-1 (private の単位は単位の索引で引けない), 05 §2.5 (入れる単位・private), 05 §3.5 (リランクの
+/// 無い縮退での扱い), 05 §3.6 (private で除いた単位)
 #[tokio::test(flavor = "multi_thread")]
 async fn private_units_stay_out_of_the_index_and_the_observations() {
     let dir = TempDir::new("unit-index-private");
@@ -754,7 +858,8 @@ fn answer_text(llm: &ReplayClient, text: &str) -> String {
 
 /// 当たった単位の根拠の文を窓の中心にし、窓の見出しに根拠の日付を付ける。決め方と単位と日付の有無が観測値に残る。
 ///
-/// verifies: 05 §3.8 (2 の単位の根拠の文・7 の窓の日付), 05 §3.6 (`packed` の `center`・`unit`・`when`)
+/// verifies: AC-FR-424-2 (`stated` の単位の窓の日付), 05 §3.8 (2 の単位の根拠の文・7 の窓の日付), 05 §3.6 (`packed` の
+/// `center`・`unit`・`when`)
 #[tokio::test(flavor = "multi_thread")]
 async fn the_window_is_centred_on_the_anchor_and_dated() {
     const ASKED: &str = "2026年3月14日に海辺の公園でバーベキューをしました。";
@@ -795,6 +900,65 @@ async fn the_window_is_centred_on_the_anchor_and_dated() {
     assert_eq!(reply.unit, None);
     let sent = answer_text(&llm, QUERY);
     assert!(sent.contains("[日付: 2026-03-14]"), "{sent}");
+}
+
+/// 単位の根拠の文が、長い利用者の発話の 600 文字目より後にあっても、添えた窓がその文を含む (窓の中心を根拠の文にする)。
+/// 発話の頭は窓に入らない (頭から切った窓では届かない位置であることを確かめる)。問いは単位の属性 (発話に無い語) に
+/// だけ当たり、発話のどの文とも語が重ならないので、窓が根拠の文に届くのは、問いに当たった文ではなく単位の根拠による。
+///
+/// verifies: AC-FR-424-1, 05 §3.8 (2 の単位の根拠の文)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_reaches_an_anchor_after_the_600th_character() {
+    const ANCHOR: &str = "2026年3月14日に海辺の公園でバーベキューをしました。";
+    // 単位の属性 (`週末の行事`) にだけある語で問う。
+    const QUERY: &str = "週末の行事は？";
+    // 頭の雑談は、長い文 3 つで 600 文字を超える (再生のサーバは文字の数をトークンの数とするので、区切りの呼び出しの
+    // 予算に収まる長さにする。予算を超えた後ろの文は呼び出しに入らない、04 §5.2.1)。
+    let filler: String = (1..=3)
+        .map(|n| {
+            format!(
+                "Part {n} was small talk{}. ",
+                " and more small talk".repeat(9)
+            )
+        })
+        .collect();
+    assert!(filler.chars().count() > 600, "{}", filler.chars().count());
+    let long = format!("{filler}{ANCHOR}");
+    let dir = TempDir::new("unit-index-long");
+    let root = dir.path().to_path_buf();
+    let asked = {
+        let seed = Seed::open(&root, NOW - 30 * MIN, 1);
+        seed.ready();
+        let s = seed.session("長い話");
+        seed.pair(s, &long, "楽しそうですね。")
+    };
+    let llm = chat(&[
+        units_only(&[episode(4, "週末の行事", "バーベキュー", "2026年3月14日")]),
+        out("3月14日です"),
+    ]);
+    let (core, mut rx) = start(&root, NOW, &llm, true).await;
+    run_background(&core).await;
+    let bbq = unit_id(&core, "バーベキュー");
+    new_session(&core, &mut rx).await;
+    let obs = ask(&core, &mut rx, QUERY).await;
+    core.shutdown().await;
+    let packed = obs.packed.expect("packed windows");
+    let w = packed
+        .windows
+        .iter()
+        .find(|w| w.turn == asked)
+        .unwrap_or_else(|| panic!("the utterance is quoted: {packed:?}"));
+    assert_eq!(w.center.as_deref(), Some("unit"), "{packed:?}");
+    assert_eq!(w.unit, Some(bbq));
+    let at = u32::try_from(long.find(ANCHOR).expect("the anchor")).expect("small");
+    let end = at + u32::try_from(ANCHOR.len()).expect("small");
+    assert!(w.start <= at && end <= w.end, "{w:?} for {at}..{end}");
+    let sent = answer_text(&llm, QUERY);
+    assert!(sent.contains(ANCHOR), "{sent}");
+    assert!(
+        !sent.contains("Part 1 was"),
+        "the head of the utterance is not in the window: {sent}"
+    );
 }
 
 /// 問いの分析の足し: 問いに単位の entity の名前があれば `named`、無く主語を明示する語があれば `self`。private の単位の

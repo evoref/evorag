@@ -105,7 +105,7 @@ fn when(from: &str, to: &str, basis: WhenBasis) -> UnitWhen {
 /// 見出しの日付は `from` だけ (同じ日) なら 1 つ、違えば範囲。発話の日・解けていない日付には付けない。置き換わった値・
 /// 食い違う値・予定は印を添える。前置きはプロンプトの言語で決まる。
 ///
-/// verifies: 05 §3.8 (7 の窓の日付)
+/// verifies: AC-FR-424-2, 05 §3.8 (7 の窓の日付)
 #[test]
 fn the_heading_shows_the_stated_date_and_the_state() {
     let b = body(UnitLayer::Episode, "旅行", true, "函館", &[1]);

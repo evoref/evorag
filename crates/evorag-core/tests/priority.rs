@@ -458,8 +458,8 @@ const ON: PrioritySwitches = PrioritySwitches {
 /// 固定するとジャーナルと DB に `pin` の指示が入り、単位の印と一覧の印が付く。2 度目は何もしない。固定を解くと
 /// `pin_off` が入り、印が外れる。固定していない行を解くのも何もしない。
 ///
-/// verifies: AC-FR-323-1, 04 §5.8 (`pin`・`pin_off`、照合は private と同じ), 04 §7.5 (`pin`・`pin_off` の指示),
-/// 07 §3 (`/memory pin`)
+/// verifies: AC-FR-323-1, AC-FR-912-1, 04 §5.8 (`pin`・`pin_off`、照合は private と同じ), 04 §7.5 (`pin`・`pin_off` の
+/// 指示), 07 §3 (`/memory pin`)
 #[tokio::test(flavor = "multi_thread")]
 async fn pin_is_recorded_in_both_places_and_can_be_released() {
     let dir = TempDir::new("priority-pin");
@@ -547,6 +547,99 @@ async fn a_pinned_exchange_is_packed_first_within_its_group() {
     let first = packed.windows.first().expect("a window").turn;
     assert_ne!(first, s.fruit, "the pinned exchange goes first: {packed:?}");
     let _ = s.asked;
+}
+
+/// 固定の前後で、添える往復 (詰めた窓の往復の集合)・帯・リランクの値と、引用の枠のトークン数は変わらず、組の中の
+/// 詰める順だけが変わる。`memory.priority = false` では、固定しても詰める順も変わらない (固定しない構成と同じ)。同じ
+/// 種で書いた別々の根で比べる (会話の ID がそろう)。
+///
+/// verifies: AC-FR-912-1, 05 §3.8 (4: 優先度は関係の判定を覆さない), 07 §4.2 (`memory.priority`)
+#[tokio::test(flavor = "multi_thread")]
+async fn pinning_changes_only_the_order_within_a_group() {
+    async fn asked(label: &str, switches: PrioritySwitches, pin: bool) -> (Seeded, TurnObs) {
+        let dir = TempDir::new(label);
+        let (core, mut rx, s) = seeded(dir.path(), switches, false).await;
+        if pin {
+            let l = list(&core, &mut rx).await;
+            let (key, _, _) = rows(&l, "青").into_iter().next().expect("a row");
+            core.command(Command::PinUnit { target: key });
+            op_result(&mut rx).await.expect("pinned");
+        }
+        let obs = ask(&core, &mut rx, QUERY).await;
+        core.shutdown().await;
+        (s, obs)
+    }
+    let (s, before) = asked("priority-same-before", ON, false).await;
+    let (s_pinned, after) = asked("priority-same-after", ON, true).await;
+    let off = PrioritySwitches {
+        priority: false,
+        ..ON
+    };
+    let (s_off, switched_off) = asked("priority-same-off", off, true).await;
+    let (s_off_plain, off_plain) = asked("priority-same-off-plain", off, false).await;
+    for other in [&s_pinned, &s_off, &s_off_plain] {
+        assert_eq!(
+            (other.fruit, other.color),
+            (s.fruit, s.color),
+            "the same ids"
+        );
+    }
+    let turns = |o: &TurnObs| -> Vec<Id> {
+        o.packed
+            .as_ref()
+            .expect("packed")
+            .windows
+            .iter()
+            .map(|w| w.turn)
+            .collect()
+    };
+    let sorted = |o: &TurnObs| {
+        let mut t = turns(o);
+        t.sort();
+        t.dedup();
+        t
+    };
+    let reranked = |o: &TurnObs| -> Vec<(Id, u32)> {
+        o.reranked
+            .iter()
+            .map(|r| (r.id, r.score.to_bits()))
+            .collect()
+    };
+    let tokens = |o: &TurnObs| o.packed.as_ref().map(|p| p.tokens);
+    assert!(
+        turns(&before).contains(&s.fruit) && turns(&before).contains(&s.color),
+        "both exchanges are attached: {before:?}"
+    );
+    for (name, o) in [
+        ("pinned", &after),
+        ("priority off", &switched_off),
+        ("priority off, not pinned", &off_plain),
+    ] {
+        assert_eq!(sorted(o), sorted(&before), "{name}: the attached exchanges");
+        assert_eq!(o.band, before.band, "{name}: the band");
+        assert_eq!(reranked(o), reranked(&before), "{name}: the rerank scores");
+        assert_eq!(tokens(o), tokens(&before), "{name}: the quote tokens");
+        assert_eq!(o.recall_position, before.recall_position, "{name}");
+    }
+    assert_eq!(turns(&before).first(), Some(&s.fruit), "{before:?}");
+    assert_ne!(
+        turns(&after),
+        turns(&before),
+        "the order changes when pinned"
+    );
+    assert_ne!(turns(&after).first(), Some(&s.fruit), "{after:?}");
+    assert_eq!(
+        turns(&switched_off),
+        turns(&off_plain),
+        "pinning has no effect with memory.priority = false"
+    );
+    assert!(
+        switched_off
+            .packed
+            .as_ref()
+            .is_some_and(|p| p.reordered.is_empty()),
+        "{switched_off:?}"
+    );
 }
 
 /// `memory.priority` と `learning.pair_priority` を切ると、固定していても値の順のまま詰め、観測値に優先度を

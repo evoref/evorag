@@ -400,8 +400,9 @@ fn an_imported_root_is_restored_from_its_backup() {
 /// DB のファイルを失った根に、この根の退避があれば、尋ねられない書くコマンド (`repair`・`rebuild`・`sleep`) は作り直さず
 /// に、退避から戻せることと `evorag restore` を示して 2 で終わる (何も変えない)。示したとおりに戻すと、退避の後の会話も
 /// ジャーナルから戻る。退避が無ければ、今までどおり作り直す (上の `an_imported_root_without_its_database_is_rebuilt_by_the_commands`)。
+/// 読むだけの `doctor` も DB を作らず、退避から戻す手順 (`evorag restore`) を示す。
 ///
-/// verifies: 03 §8 (DB のファイルが無いとき: TUI のほかの書くコマンドは退避から戻せることを示して 2)
+/// verifies: AC-FR-224-1, 03 §8 (DB のファイルが無いとき: TUI のほかの書くコマンドは退避から戻せることを示して 2)
 #[test]
 fn a_root_that_lost_its_database_points_at_its_backup_instead_of_rebuilding() {
     let tmp = TempDir::new("cli-lost-backup");
@@ -430,6 +431,13 @@ fn a_root_that_lost_its_database_points_at_its_backup_instead_of_rebuilding() {
         );
         assert_eq!(contents(&data), lost, "{args:?}: nothing changed");
     }
+    let out = evorag(tmp.path(), &["doctor"], "");
+    let shown = text(&out);
+    assert!(
+        shown.contains("ファイルがありません") && shown.contains("evorag restore"),
+        "doctor: {shown}"
+    );
+    assert_eq!(contents(&data), lost, "doctor: nothing changed");
     let out = evorag(
         tmp.path(),
         &["restore", &backup.display().to_string()],
@@ -439,12 +447,148 @@ fn a_root_that_lost_its_database_points_at_its_backup_instead_of_rebuilding() {
     assert_eq!(journaled(&open_store(&data).expect("open").0), before);
 }
 
+/// TUI の起動 (下位のコマンドなし) を、標準入力に `answer` を渡して動かす。戻すかの問いの後は llama-server に繋がらない
+/// (設定の接続先 `127.0.0.1:9` は閉じている) ので、画面を出す前に終わる。終わらなければ `LIMIT` で止めて、それまでの
+/// 出力を返す。
+fn evorag_start(dir: &Path, answer: &str) -> Output {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+    let cfg = dir.join("config.toml");
+    std::fs::write(&cfg, CONFIG).expect("write the config");
+    let mut child = common::evorag_command(dir)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("--data-root")
+        .arg(dir.join("data"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start evorag");
+    let _ = child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(answer.as_bytes());
+    let started = std::time::Instant::now();
+    while child.try_wait().expect("wait").is_none() {
+        if started.elapsed() > LIMIT {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    child.wait_with_output().expect("wait")
+}
+
+/// DB のファイルを失った根に、この根の退避があれば、TUI の起動は作り直す前に、退避があることを示して、最新の退避と
+/// ジャーナルから戻すかを尋ねる。y なら示した退避から戻し、退避の後の会話もジャーナルから戻る。y 以外なら、退避を使わずに
+/// ジャーナルだけから作り直すと示し、退避は残す。
+///
+/// verifies: AC-FR-224-1, 03 §8 (DB のファイルが無いとき: TUI は戻すかを尋ねる)
+#[test]
+fn the_tui_start_asks_to_restore_a_root_that_lost_its_database() {
+    for answer in ["y\n", "n\n"] {
+        let tmp = TempDir::new("cli-lost-ask");
+        let data = imported_with_later_work(tmp.path());
+        let (before, backup) = {
+            let (s, _) = open_store(&data).expect("open");
+            let b = s.daily_backup(None).expect("a backup").expect("made");
+            (journaled(&s), b)
+        };
+        lose_database(&data, false);
+        let out = evorag_start(tmp.path(), answer);
+        let shown = text(&out);
+        // 示す退避は、いま作った日次か、同じ時に作った週次 (最新のもの)。
+        assert!(backup.starts_with(data.join("backups")));
+        let place = data.join("backups").display().to_string();
+        assert!(
+            shown.contains("データベースのファイルがありません。ジャーナルに記録があり")
+                && shown.contains(&format!("このデータ根の退避 ({place}"))
+                && shown.contains("最新の退避とジャーナルから会話を戻しますか?"),
+            "{answer:?}: {shown}"
+        );
+        if answer == "y\n" {
+            assert!(
+                shown.contains(&format!("退避 {place}")) && shown.contains("から戻しました"),
+                "{shown}"
+            );
+        } else {
+            assert!(
+                shown.contains("退避を使わずに、ジャーナルだけから会話を作り直します")
+                    && !shown.contains("から戻しました"),
+                "{shown}"
+            );
+            assert!(backup.join(DB_FILE).is_file(), "the backup stays");
+        }
+        // どちらでも、会話と利用者の操作は残らず戻る。
+        assert_eq!(
+            journaled(&open_store(&data).expect("open").0),
+            before,
+            "{answer:?}"
+        );
+    }
+}
+
+/// 退避の置き場所 (`storage.backup_dir`) を変えた後も、`doctor` と `reset` が前の置き場所のこの根の退避を見つける。
+/// DB を消しても (ジャーナルの行で)、ジャーナルから DB を作り直した後も見つける。
+///
+/// verifies: AC-FR-221-1, 03 §3.1.1 (`backups.dirs`), 03 §7.1 (前の置き場所)
+#[test]
+fn doctor_and_reset_find_the_backups_in_a_previous_place() {
+    let tmp = TempDir::new("cli-previous-place");
+    let data = imported_with_later_work(tmp.path());
+    let first = tmp.path().join("place-a");
+    let second = tmp.path().join("place-b");
+    let backup = {
+        let (s, _) = open_store(&data).expect("open");
+        s.daily_backup(Some(&first))
+            .expect("a backup")
+            .expect("made")
+    };
+    assert!(backup.starts_with(&first));
+    // 取り込みの前の退避 (データ根の中) を除き、前の置き場所の退避だけにする。
+    std::fs::remove_dir_all(data.join("backups")).expect("remove the inside backups");
+    let config = format!(
+        "{CONFIG}[storage]\nbackup_dir = \"{}\"\n",
+        second.to_string_lossy().replace('\\', "/")
+    );
+    let doctor = |when: &str| {
+        let out = evorag_with(tmp.path(), &config, &["doctor"], "");
+        let shown = text(&out);
+        // 日次と週次の 2 個で、最新は前の置き場所にある。
+        assert!(
+            shown.contains(&format!("退避: 2 個 (最新 {}", first.display())),
+            "{when}: {shown}"
+        );
+    };
+    doctor("the database is there");
+    lose_database(&data, false);
+    doctor("the database is lost");
+    // ジャーナルから作り直す (退避の置き場所の一覧も、ジャーナルの行から戻る)。
+    drop(open_store(&data).expect("rebuild from the journal"));
+    doctor("rebuilt from the journal");
+
+    let out = evorag_with(tmp.path(), &config, &["reset", "--yes"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(!data.exists(), "the root is removed");
+    assert!(!backup.exists(), "the daily backup in the previous place");
+    for kind in ["daily", "weekly"] {
+        let left: Vec<_> = std::fs::read_dir(first.join(kind))
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        assert!(
+            left.is_empty(),
+            "the {kind} backups in the previous place: {left:?}"
+        );
+    }
+}
+
 /// DB のページを 1 つずつ 0 で埋めて壊しても、読むだけのコマンド (`doctor`・`doctor --deep`・`backups list`・`export`) と
 /// 書き込みで開くコマンド (`repair`・`restore`) は redb の panic で落ちない (終了コード 101 と panic の文を出さない)。
 /// 読むだけのコマンドは DB に触れない。panic を受け止めた読むだけのコマンドは、壊れていることと次の起動で戻すかを
 /// 尋ねることを示して 1 で終わる。
 ///
-/// verifies: 03 §8 (読む途中の redb の panic)
+/// verifies: AC-FR-224-2, 03 §8 (読む途中の redb の panic)
 #[test]
 fn damaged_database_pages_do_not_crash_the_commands() {
     let tmp = TempDir::new("cli-damaged-pages");
