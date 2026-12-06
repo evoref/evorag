@@ -397,6 +397,7 @@ impl Run {
                 key: &KEY,
             },
             dates: dates::date_rules(),
+            maps: crate::LearnedMaps::none(),
         };
         super::derive(&inputs, &mut GateCache::new())
     }

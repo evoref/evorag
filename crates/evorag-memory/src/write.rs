@@ -604,8 +604,12 @@ pub fn delete_session_keyed(
 }
 
 /// セッションの削除で消える単位の鍵: 今の単位の鍵のうち、根拠がすべて消すターン `turns` にある単位だけが持つもの
-/// (ほかのターンに根拠を持つ単位が同じ鍵を持てば残る)。読めない単位は数えない。
-fn session_vanished_keys(
+/// (ほかのターンに根拠を持つ単位が同じ鍵を持てば残る)。読めない単位は数えない。段 3 の候補の波及 (`evorag-learn`
+/// の `purge`、13 §12) も同じ鍵で判定する。
+///
+/// # Errors
+/// 読み取りに失敗したとき。
+pub fn session_vanished_keys(
     tx: &evorag_store::ReadTxn<'_>,
     turns: &std::collections::BTreeSet<Id>,
     key: Option<&crate::value_key::ForgetKey>,

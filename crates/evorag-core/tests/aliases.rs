@@ -773,15 +773,17 @@ fn plant_learning(seed: &Seed, target: Id, other: Id) -> [(&'static str, Id); 5]
         LearnedSupport, SrcRev, case_id, case_ops, learned_id, learned_ops,
     };
     let now = Timestamp::from_millis(NOW - MIN);
+    // 段 1 (`recall`) の事例は、起動の後の短い待機の突き合わせ (想起への操作から導き直す) が、操作の無い事例を
+    // 消すので、突き合わせの対象でない段の名で植える (忘れる・削除の波及は段を問わない)。
     let case = |turn: Id| {
         let src = vec![SrcRev { turn, rev: 0 }];
         let target = CaseTarget {
             pair: Some(turn),
             units: Vec::new(),
         };
-        let id = case_id("recall", &src, &target);
+        let id = case_id("analysis", &src, &target);
         let body = CaseBody {
-            stage: "recall".into(),
+            stage: "analysis".into(),
             src,
             input: CaseInput::default(),
             target,
@@ -829,7 +831,7 @@ fn has(core: &Core, (kind, id): (&str, Id)) -> bool {
 /// 忘れると、対象のターンを出典か目当てに持つ学習の事例と、支えがすべて消える候補を、同じ依頼で消す。ほかの往復の
 /// 事例と、ほかの支えが残る候補と、支えの無い候補は残す。
 ///
-/// verifies: 04 §7.9 (学習の事例・学習の結果と候補の行), 04 §5.10
+/// verifies: AC-FR-612-1, 04 §7.9 (学習の事例・学習の結果と候補の行), 04 §5.10
 #[tokio::test(flavor = "multi_thread")]
 async fn forgetting_a_value_deletes_the_learning_records_built_on_it() {
     let dir = TempDir::new("learning-forget");
@@ -884,7 +886,7 @@ async fn forgetting_a_value_deletes_the_learning_records_built_on_it() {
 
 /// セッションを消すと、そのターンを出典か目当てに持つ学習の事例と、支えがすべて消える候補を消す。
 ///
-/// verifies: 04 §7.9 (学習の事例・学習の結果と候補の行), 04 §7.1 (セッションの削除)
+/// verifies: AC-FR-612-3, 04 §7.9 (学習の事例・学習の結果と候補の行), 04 §7.1 (セッションの削除)
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_a_session_deletes_the_learning_records_built_on_it() {
     let dir = TempDir::new("learning-delete");
@@ -905,6 +907,112 @@ async fn deleting_a_session_deletes_the_learning_records_built_on_it() {
     let left: Vec<bool> = planted.iter().map(|&p| has(&core, p)).collect();
     core.shutdown().await;
     assert_eq!(left, [false, true, false, true, true]);
+}
+
+/// 想起への操作の事例のうち、入力の候補に `pair` を持つものの数。
+fn cases_with_candidate(core: &Core, pair: Id) -> usize {
+    core.records(evorag_memory::KIND_CASE)
+        .iter()
+        .filter(|e| {
+            e.body_as::<evorag_memory::CaseBody>()
+                .is_ok_and(|b| b.input.candidates.iter().any(|c| c.pair == pair))
+        })
+        .count()
+}
+
+/// 入力の候補に忘れた往復を持つ段 1 の事例 (本物の想起への操作から作ったもの) は、忘れると消え、次の短い待機
+/// (ここでは起動の後の突き合わせ) でも作り直されない。
+///
+/// verifies: AC-FR-612-1, AC-FR-612-3
+#[tokio::test(flavor = "multi_thread")]
+async fn a_case_with_a_forgotten_candidate_is_not_rebuilt() {
+    let dir = TempDir::new("learning-candidate-forget");
+    let s = seed(dir.path(), true, false);
+    {
+        let seed = Seed::open(dir.path(), NOW - MIN, 11);
+        let session = seed.session("植物の話");
+        // 想起の候補に色の往復を持ち、目当ては前の問いの往復にした応答への「無関係」の印。
+        let (_, a) = seed.pair(
+            session,
+            "観葉植物の水やりの頻度は？",
+            "週に一度です。",
+            Some(TurnObs {
+                reranked: vec![
+                    evorag_memory::Reranked {
+                        id: s.color,
+                        score: 5.0,
+                    },
+                    evorag_memory::Reranked {
+                        id: s.earlier,
+                        score: 1.0,
+                    },
+                ],
+                reranker: Some(rr_key()),
+                threshold_version: Some(1),
+                ..TurnObs::default()
+            }),
+            Vec::new(),
+        );
+        let (_, ops) = seed
+            .writes()
+            .recall_feedback(&evorag_memory::RecallFeedbackBody {
+                op: "irrelevant".into(),
+                answer: a,
+                target: s.earlier,
+                score: None,
+                reranker: Some(rr_key()),
+            })
+            .expect("feedback");
+        seed.write(ops);
+    }
+    let ledgers = vec![
+        units_only(&[world(1, "好きな色", "青")]),
+        units_only(&[]),
+        units_only(&[]),
+        units_only(&[]),
+    ];
+    let (core, mut rx) = start_with(dir.path(), ON, ledgers, 0).await;
+    assert_eq!(cases_with_candidate(&core, s.color), 1, "the case is built");
+    let l = list(&core, &mut rx).await;
+    let target = rows(&l, "青").into_iter().next().expect("a row").0;
+    let options = evorag_types::api::ForgetOptions {
+        redact: true,
+        history: false,
+        echo: true,
+        others: false,
+    };
+    core.command(Command::PreviewUnitForget {
+        target: target.clone(),
+        options,
+    });
+    let Event::UnitForgetPreviewInfo { preview } = until(&mut rx, |e| {
+        matches!(e, Event::UnitForgetPreviewInfo { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    core.command(Command::ForgetUnit {
+        target,
+        options,
+        plan: preview.plan.expect("a plan"),
+    });
+    let ev = until(&mut rx, |e| {
+        matches!(
+            e,
+            Event::UnitForgotten { .. } | Event::UnitForgetRejected { .. }
+        )
+    })
+    .await;
+    assert!(matches!(ev, Event::UnitForgotten { .. }), "{ev:?}");
+    background(&core).await;
+    assert_eq!(cases_with_candidate(&core, s.color), 0, "deleted on forget");
+    core.shutdown().await;
+    // 起動の後の突き合わせ (想起への操作の全件から導き直す) でも戻らない。
+    let (core, _rx) = start(dir.path(), ON, 0).await;
+    let left = cases_with_candidate(&core, s.color);
+    core.shutdown().await;
+    assert_eq!(left, 0, "not rebuilt");
 }
 
 /// 別名の形 (語の鍵は根の鍵の HMAC なので根ごとに違う。数だけを比べる)。

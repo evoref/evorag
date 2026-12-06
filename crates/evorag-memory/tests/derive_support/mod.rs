@@ -362,6 +362,7 @@ impl World {
                 key: &k,
             },
             dates: dates::date_rules(),
+            maps: evorag_memory::LearnedMaps::none(),
         };
         derive::derive(&inputs, cache)
     }

@@ -156,11 +156,17 @@ pub(crate) enum Step {
     /// 別名の鍵を全件で求め直す (04 §5.9 の「導出として作り直す」、v0.6 の根)。`memory.alias_state` が今の版と
     /// 違う・無いときは短い待機で、確定していないきっかけがあるときは長い待機の始めに動かす。LLM を使わない。
     Aliases,
+    /// 学習の事例を突き合わせ、採用の後の見張りを確かめる (13 §3.3・§5.5、v0.6 の根)。想起への操作・応答・信号が
+    /// 増えたときの短い待機。LLM もリランカーも呼ばない。
+    Learning,
+    /// 学習の評価か確かめ直しを 1 回 (13 §4・§8.3、04 §4 の長い待機の手順 3、v0.6 の根)。同梱の較正の事例を
+    /// リランカーで流し直す。1 日の評価の回数の上限 (13 §5.2) に達したら要らない。
+    LearningEval,
 }
 
 impl Step {
     /// すべての手順。
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 17] = [
         Self::Probe,
         Self::Calibrate,
         Self::Embed,
@@ -176,6 +182,8 @@ impl Step {
         Self::Profile,
         Self::Titles,
         Self::Aliases,
+        Self::Learning,
+        Self::LearningEval,
     ];
 
     /// [`Self::ALL`] での位置 (手順を足したときに `ALL` へ入れ忘れないよう、試験が突き合わせる)。
@@ -197,6 +205,8 @@ impl Step {
             Self::Profile => 12,
             Self::Titles => 13,
             Self::Aliases => 14,
+            Self::Learning => 15,
+            Self::LearningEval => 16,
         }
     }
 }
@@ -274,11 +284,18 @@ fn next_sleep(inner: &Inner, skip: &HashMap<Step, Instant>) -> Option<Step> {
     if !waiting(Step::Profile) && crate::profile::needed(inner) {
         return Some(Step::Profile);
     }
+    if !waiting(Step::Learning) && crate::learning::needed(inner) {
+        return Some(Step::Learning);
+    }
     if !waiting(Step::Titles) && crate::ledgers::titles::needed(inner) && long_idle_ready(inner) {
         return Some(Step::Titles);
     }
     if !waiting(Step::Aliases) && crate::aliases::pending(inner) && long_idle_ready(inner) {
         return Some(Step::Aliases);
+    }
+    if !waiting(Step::LearningEval) && crate::learning::eval_needed(inner) && long_idle_ready(inner)
+    {
+        return Some(Step::LearningEval);
     }
     if !waiting(Step::Cleanup)
         && inner.startup_done.load(Ordering::SeqCst)
@@ -299,7 +316,9 @@ fn next_sleep(inner: &Inner, skip: &HashMap<Step, Instant>) -> Option<Step> {
 /// `memory.long_idle_seconds` を超え、AC 電源で動いている (電池・分からないときは始めない)。前景の実行
 /// (`evorag sleep`) では、電源と無操作の時間を見ない。
 fn long_idle_ready(inner: &Inner) -> bool {
-    let short_done = needed_steps(inner).into_iter().all(|s| s == Step::Titles);
+    let short_done = needed_steps(inner)
+        .into_iter()
+        .all(|s| matches!(s, Step::Titles | Step::LearningEval));
     if !short_done {
         return false;
     }
@@ -410,6 +429,8 @@ fn needed_steps(inner: &Inner) -> Vec<Step> {
         (Step::Profile, crate::profile::needed(inner)),
         (Step::Titles, crate::ledgers::titles::needed(inner)),
         (Step::Aliases, crate::aliases::needed(inner)),
+        (Step::Learning, crate::learning::needed(inner)),
+        (Step::LearningEval, crate::learning::eval_needed(inner)),
     ]
     .into_iter()
     .filter(|(_, needed)| *needed)
@@ -622,6 +643,7 @@ fn step_name(step: Step) -> SleepStep {
         Step::Profile => SleepStep::Profile,
         Step::Cleanup => SleepStep::Cleanup,
         Step::Backup => SleepStep::Backup,
+        Step::Learning | Step::LearningEval => SleepStep::Learning,
     }
 }
 
@@ -893,6 +915,8 @@ async fn run_step(inner: &Arc<Inner>, step: Step, generation: u64) -> Option<Ran
             Step::UnitIndex => crate::ledgers::unit_index::sync(inner).await,
             Step::Organize => crate::organize::run_step(inner).await,
             Step::Aliases => crate::aliases::run_step(inner, long_idle_ready(inner)).await,
+            Step::Learning => crate::learning::run_short(inner).await,
+            Step::LearningEval => crate::learning::run_eval(inner).await,
             Step::Profile => crate::profile::run(inner).await,
             Step::Backup => {
                 // ファイルの写しは落とせないので、待つ (LLM の要求は出さない)。

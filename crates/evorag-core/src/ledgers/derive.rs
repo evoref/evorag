@@ -88,6 +88,13 @@ fn state(inner: &Inner) -> std::sync::MutexGuard<'_, State> {
     inner.derive.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 本筋の導出の関門の結果の覚えの写し (段 3 の縮むかの確かめ・見張りの比べ・別名の呼び名の導き直しが使う)。覚えの
+/// 鍵には版と鍵の由来と辞書の要約が入るので、ほかの対応付けで導いても誤らない (04 §5.3)。写しを使い、本筋の覚えは
+/// 書き換えない (ほかの対応付けで導くと、その回に使わなかった鍵が除かれるため)。本筋の導出が取り出している間は空。
+fn cache_copy(inner: &Inner) -> GateCache {
+    state(inner).cache.clone()
+}
+
 /// 導出の入力 (台帳・指示・選択) が変わったかもしれない。
 pub(crate) fn touch(inner: &Inner) {
     state(inner).version += 1;
@@ -191,12 +198,15 @@ fn recorded(r: &ReadTxn<'_>) -> Option<Recorded> {
         .filter(|x| x.v == RECORD_V)
 }
 
-fn versions(rules: &Rules<'_>) -> Versions {
+/// 導出の版 (規則・辞書・プロファイルと、選択 `choice` の採った対応付け (段 3・まとめる、04 §5.10。無ければ成分に
+/// 入れない))。
+fn versions(rules: &Rules<'_>, choice: &Choice) -> Versions {
     Versions::new(
         Dictionary::bundled(),
         rules,
         evorag_memory::profile::PROFILE_VERSION,
     )
+    .with_learned(choice.maps.digest())
 }
 
 fn directive_stamp(r: &ReadTxn<'_>) -> Option<DirectiveStamp> {
@@ -231,7 +241,7 @@ pub(super) fn recorded_matches(r: &ReadTxn<'_>, choice: &Choice) -> bool {
         return false;
     };
     let rules = Rules::bundled();
-    let versions = versions(&rules);
+    let versions = versions(&rules, choice);
     components(choice, &versions, directives, &[]).stamp_counted(count, max) == rec.stamp
 }
 
@@ -470,7 +480,7 @@ fn fingerprint_hex(
     digests: &[LedgerDigest],
 ) -> String {
     let rules = Rules::bundled();
-    let versions = versions(&rules);
+    let versions = versions(&rules, choice);
     derive::fingerprint(&components(choice, &versions, directives, digests)).to_hex()
 }
 
@@ -493,7 +503,11 @@ fn offline_choice(
     use crate::deep::SelectionBasis;
     let rec = recorded(r);
     let (choice, basis) = match rec.as_ref().map(|x| x.selection.as_ref()) {
-        Some(Some(sel)) => (Choice::from_recorded(sel), SelectionBasis::Recorded),
+        Some(Some(sel)) => {
+            let mut c = Choice::from_recorded(sel);
+            c.maps = Arc::new(crate::learning::maps_read(r, c.dictionary));
+            (c, SelectionBasis::Recorded)
+        }
         Some(None) => (
             Choice::fallback(r, memory_configured),
             SelectionBasis::NoSelection,
@@ -876,9 +890,141 @@ pub(super) fn derive_from(
                 key,
             },
             dates: derive::dates::date_rules(),
+            maps: &basis.choice.maps,
         },
         cache,
     )
+}
+
+/// 指示の `aliases` (04 §7.5、13 §6.5 の作りの細目 (M6.8)): 導出が使っている entity の別名で `entity` へ写した、写す
+/// 前の呼び名 (辞書順。`entity` 自身は除く)。
+pub(crate) fn aliases_of(
+    renamed: &BTreeMap<String, BTreeSet<String>>,
+    entity: Option<&str>,
+) -> Vec<String> {
+    entity
+        .and_then(|e| renamed.get(e))
+        .map(|set| {
+            set.iter()
+                .filter(|n| Some(n.as_str()) != entity)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 今の入力で導いたときの、entity の別名で写した呼び名 ([`evorag_memory::derive::Derived::renamed`])。使う対応付けに
+/// entity の別名が無ければ導かずに空を返す。記録を読めない・鍵が無いときは `None`。
+pub(crate) fn renamed_now(inner: &Inner) -> Option<BTreeMap<String, BTreeSet<String>>> {
+    let choice = Choice::of(inner);
+    if choice.maps.names.is_empty() {
+        return Some(BTreeMap::new());
+    }
+    let key = inner.facts_key.key()?.clone();
+    let snap = read_all(&inner.store)?;
+    let revs = revs_of(&snap.turns);
+    let long = long_inputs_of(&snap.turns);
+    let turns = turn_inputs(&snap.turns, &snap.chains, &long);
+    let basis = Basis {
+        key: &key,
+        lang: inner.language,
+        choice: &choice,
+    };
+    Some(
+        derive_from(
+            &basis,
+            &snap.ledgers,
+            &turns,
+            &snap.directives,
+            &revs,
+            &mut cache_copy(inner),
+        )
+        .renamed,
+    )
+}
+
+/// 区切り `segments` の台帳だけを、対応付けを `with` と `without` にして 2 回導き、関門で捨てた候補の数の組を返す
+/// (段 3 の見張りの関門で捨てた数、13 §5.5 の作りの細目 (M6.8))。記録を読めない・鍵が無いときは `None`。
+pub(crate) fn gate_discards(
+    inner: &Inner,
+    with: &evorag_memory::LearnedMaps,
+    without: &evorag_memory::LearnedMaps,
+    segments: &BTreeSet<Id>,
+) -> Option<(usize, usize)> {
+    let key = inner.facts_key.key()?.clone();
+    let snap = read_all(&inner.store)?;
+    let ledgers: HashMap<Id, Vec<(Id, LedgerBody)>> = snap
+        .ledgers
+        .iter()
+        .filter(|(seg, _)| segments.contains(seg))
+        .map(|(seg, l)| (*seg, l.clone()))
+        .collect();
+    let revs = revs_of(&snap.turns);
+    let long = long_inputs_of(&snap.turns);
+    let turns = turn_inputs(&snap.turns, &snap.chains, &long);
+    let mut cache = cache_copy(inner);
+    let mut count = |maps: &evorag_memory::LearnedMaps| {
+        let mut choice = Choice::of(inner);
+        choice.maps = Arc::new(maps.clone());
+        let basis = Basis {
+            key: &key,
+            lang: inner.language,
+            choice: &choice,
+        };
+        derive_from(
+            &basis,
+            &ledgers,
+            &turns,
+            &snap.directives,
+            &revs,
+            &mut cache,
+        )
+        .counts
+        .gates
+        .values()
+        .sum::<usize>()
+    };
+    Some((count(with), count(without)))
+}
+
+/// 採った対応付けに `extra` を足す前後で導き、指示 (忘れる・private・`end`・`pin`) が当たる単位の集合 (根拠の
+/// (ターン, 値の範囲) で比べる) が縮む指示を返す (13 §6.5)。記録を読めない・鍵が無いときは `None` (採らない側に
+/// 倒す)。指示が 1 つも単位に当たっていなければ、足した後を導かずに空を返す。
+pub(crate) fn shrinking(inner: &Inner, extra: &evorag_memory::LearnedMaps) -> Option<Vec<Id>> {
+    let key = inner.facts_key.key()?.clone();
+    let snap = read_all(&inner.store)?;
+    let choice = Choice::of(inner);
+    let revs = revs_of(&snap.turns);
+    let long = long_inputs_of(&snap.turns);
+    let turns = turn_inputs(&snap.turns, &snap.chains, &long);
+    // 前の導出は本筋と同じ対応付けなので、本筋の覚えの写しでほぼすべて当たる。後の導出も、同じ写しを使い回す。
+    let mut cache = cache_copy(inner);
+    let mut derive_with = |choice: &Choice| {
+        let basis = Basis {
+            key: &key,
+            lang: inner.language,
+            choice,
+        };
+        derive_from(
+            &basis,
+            &snap.ledgers,
+            &turns,
+            &snap.directives,
+            &revs,
+            &mut cache,
+        )
+    };
+    let before = derive_with(&choice);
+    if before.reach.by.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut merged = (*choice.maps).clone();
+    merged.aspects.extend(extra.aspects.iter().cloned());
+    merged.names.extend(extra.names.iter().cloned());
+    let mut after_choice = Choice::of(inner);
+    after_choice.maps = Arc::new(merged.sorted());
+    let after = derive_with(&after_choice);
+    Some(after.reach.shrunk_from(&before.reach))
 }
 
 /// 発話のターンの長い一度の入力の範囲 (観測値 `obs.long_inputs` を記録したまま、04 §5.3 の「導出の細目」)。範囲の
@@ -1002,7 +1148,7 @@ fn prepare(
         return (Prepared::Unready(Unready::Closed), 0);
     };
     let rules = Rules::bundled();
-    let versions = versions(&rules);
+    let versions = versions(&rules, choice);
     let same = |digests: &[LedgerDigest], directives: DirectiveStamp, rec: Option<&Recorded>| {
         let now = derive::fingerprint(&components(choice, &versions, directives, digests));
         rec.is_some_and(|r| r.fingerprint == now.to_hex())
@@ -1044,6 +1190,7 @@ fn prepare(
                     key,
                 },
                 dates: derive::dates::date_rules(),
+                maps: &choice.maps,
             },
             cache,
         )

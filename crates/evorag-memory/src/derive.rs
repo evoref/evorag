@@ -54,11 +54,12 @@ pub use import::{NewEnd, import_ends, unmatched_imported_privates};
 
 use crate::apply::{DirectiveSet, PrivateHit, UnitProbe};
 use crate::b3::{self, Aspect, CacheKey, Env, Evidence, Note, Outcome, Passed, Reason, Utterance};
+use crate::learnmap::LearnedMaps;
 use crate::ledger_select::Selected;
 use crate::prefilter::Prefiltered;
 use crate::rules::Cardinality;
 use crate::unit::{Anchor, AnchorKind, UnitBody, UnitLayer, UnitState, UnitWhen};
-use crate::value_key::NORM_V1;
+use crate::value_key::{NORM_V1, name_key};
 use dates::{DateRules, Spoken};
 
 /// ターンの話し手。
@@ -105,6 +106,9 @@ pub struct Inputs<'a> {
     pub env: Env<'a>,
     /// 日付の規則。
     pub dates: &'a DateRules,
+    /// 採った対応付け (学習の段 3 の辞書の写しと entity の別名・利用者の「まとめる」、v0.6)。無ければ
+    /// [`LearnedMaps::none`]。忘れるの `vks` に出典が当たるものは使わない (13 §12)。
+    pub maps: &'a LearnedMaps,
 }
 
 /// 関門 1〜7 の結果の覚え (04 §5.3)。作り直せる派生の値で、呼び手がプロセスの中で持つ (ディスクには置かない)。
@@ -260,6 +264,38 @@ pub struct Adopted {
     pub unit: Id,
 }
 
+/// 根拠の位置 (ターン, 値の始まり, 値の終わり)。
+pub type Spot = (Id, u32, u32);
+
+/// 指示 (忘れる・private・`end`・`pin`) ごとの、当たった単位 (と忘れるで捨てた候補) の根拠の位置 (13 §6.5 の「指示が
+/// 当たる単位の集合が縮まないことの確かめ」。単位の ID は対応付けで変わるので、根拠で比べる)。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reach {
+    pub by: BTreeMap<Id, BTreeSet<Spot>>,
+}
+
+impl Reach {
+    fn add(&mut self, directive: Id, spot: Spot) {
+        self.by.entry(directive).or_default().insert(spot);
+    }
+
+    /// `before` のどの指示についても、当たる根拠の位置が減っていないか (縮まない)。縮んだ指示の ID を返す
+    /// (縮まなければ空)。
+    #[must_use]
+    pub fn shrunk_from(&self, before: &Reach) -> Vec<Id> {
+        before
+            .by
+            .iter()
+            .filter(|(d, spots)| {
+                self.by
+                    .get(d)
+                    .is_none_or(|now| !spots.iter().all(|s| now.contains(s)))
+            })
+            .map(|(d, _)| *d)
+            .collect()
+    }
+}
+
 /// 導出の結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Derived {
@@ -270,6 +306,11 @@ pub struct Derived {
     /// 採る・戻すの指示が当たった単位 (指示の ID の順)。メモリの上の結果だけに持ち、単位の本体と導出の指紋には
     /// 入れない (記録の形を変えない)。
     pub adopted: Vec<Adopted>,
+    /// 指示ごとの当たった根拠の位置 (13 §6.5)。メモリの上の結果だけに持つ。
+    pub reach: Reach,
+    /// 採った entity の別名で写した呼び名: 写した先の呼び名 → 写す前の呼び名 (候補の entity の書き方)。指示の
+    /// `aliases` を埋めるのに使う (13 §6.5 の作りの細目 (M6.8)、04 §7.5)。メモリの上の結果だけに持つ。
+    pub renamed: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Derived {
@@ -302,6 +343,8 @@ struct Cand {
     pub when: Option<UnitWhen>,
     /// 単位の ID。
     pub id: Id,
+    /// 出来事の単位の ID の日付 (entity を写して ID を作り直すときに使う)。
+    pub date: Option<String>,
     pub group: GroupKey,
     /// 辞書の属性の `world` なら、単値か多値か。
     pub card: Option<Cardinality>,
@@ -404,6 +447,7 @@ fn cand_of(inputs: &Inputs<'_>, passed: Passed) -> Cand {
         long,
         when,
         id,
+        date,
         group,
         card,
         was_free,
@@ -460,6 +504,28 @@ fn correction_context(
 /// (3) 候補・訂正・採る・戻す・`end` を入力の順に畳む。(4) private の印を付け、単位の本体を作って ID の順に並べる。
 #[must_use]
 pub fn derive(inputs: &Inputs<'_>, cache: &mut GateCache) -> Derived {
+    // 採った対応付け (忘れるの `vks` に出典が当たるものを除く、13 §12)。辞書の写しは辞書に足し (関門の結果の覚えの鍵に
+    // 要約が入る)、entity の別名は畳みの前に候補の entity を写す (04 §5.10)。
+    let maps = inputs.maps.usable(inputs.directives);
+    let learned_dictionary;
+    let local;
+    let inputs = if maps.aspects.is_empty() {
+        inputs
+    } else {
+        learned_dictionary = inputs
+            .env
+            .dictionary
+            .with_learned(&maps.aspect_table(), maps.digest());
+        local = Inputs {
+            env: Env {
+                dictionary: &learned_dictionary,
+                ..inputs.env
+            },
+            ..*inputs
+        };
+        &local
+    };
+    let mut reach = Reach::default();
     let mut counts = Counts::default();
     let mut stats = CacheStats::default();
     let mut previous = std::mem::take(&mut cache.map);
@@ -515,10 +581,13 @@ pub fn derive(inputs: &Inputs<'_>, cache: &mut GateCache) -> Derived {
                 Outcome::Awaiting(p, reason) => {
                     // 訂正を待つ候補: 忘れた値なら、最初に外れた理由で数えて捨てる (訂正の新しい値の
                     // 照合のために、捨てた候補には入れる)。
-                    let forgotten = b3::forgotten(inputs.directives, &p).is_some();
+                    let forgotten = b3::forgotten(inputs.directives, &p);
+                    if let Some(d) = forgotten {
+                        reach.add(d, (p.turn, p.value.range.start, p.value.range.end));
+                    }
                     let mut c = cand_of(inputs, p);
                     c.awaiting = Some(reason);
-                    if forgotten {
+                    if forgotten.is_some() {
                         *counts.gates.entry(reason).or_default() += 1;
                         dropped.push(c);
                     } else {
@@ -529,7 +598,8 @@ pub fn derive(inputs: &Inputs<'_>, cache: &mut GateCache) -> Derived {
                     for n in p.notes() {
                         *counts.notes.entry(n).or_default() += 1;
                     }
-                    if b3::forgotten(inputs.directives, &p).is_some() {
+                    if let Some(d) = b3::forgotten(inputs.directives, &p) {
+                        reach.add(d, (p.turn, p.value.range.start, p.value.range.end));
                         *counts.gates.entry(Reason::Forgotten).or_default() += 1;
                         dropped.push(cand_of(inputs, p));
                     } else {
@@ -596,7 +666,14 @@ pub fn derive(inputs: &Inputs<'_>, cache: &mut GateCache) -> Derived {
     }
     cache.map = used;
 
-    let (folded, mut adopted) = fold::Folder::new(
+    let names = maps.name_table();
+    let renamed = if names.is_empty() {
+        BTreeMap::new()
+    } else {
+        rename_entities(&mut cands, &names, inputs.env.key)
+    };
+
+    let (folded, mut adopted, ended) = fold::Folder::new(
         &cands,
         &corrections,
         &texts,
@@ -605,23 +682,100 @@ pub fn derive(inputs: &Inputs<'_>, cache: &mut GateCache) -> Derived {
         &mut counts,
     )
     .run();
-    let mut units: Vec<DerivedUnit> = folded
-        .into_iter()
-        .map(|u| finish(inputs.directives, u))
-        .collect();
+    let mut units: Vec<DerivedUnit> = Vec::with_capacity(folded.len());
+    for u in folded {
+        let (unit, pin) = finish(inputs.directives, u);
+        let said = said_spots(&unit.body);
+        for d in unit.private_by.map(|(d, _)| d).into_iter().chain(pin) {
+            for s in &said {
+                reach.add(d, *s);
+            }
+        }
+        units.push(unit);
+    }
     units.sort_by_key(|u| u.id);
+    for e in &ended {
+        if let Ok(i) = units.binary_search_by_key(&e.unit, |u| u.id) {
+            for s in said_spots(&units[i].body) {
+                reach.add(e.directive, s);
+            }
+        }
+    }
     adopted.sort_unstable();
     Derived {
         units,
         counts,
         cache: stats,
         adopted,
+        reach,
+        renamed,
     }
+}
+
+/// 単位の、発言の根拠の位置。
+fn said_spots(b: &UnitBody) -> Vec<Spot> {
+    b.anchors
+        .iter()
+        .filter(|a| a.kind == AnchorKind::Said)
+        .map(|a| (a.turn, a.start, a.end))
+        .collect()
+}
+
+/// 採った entity の別名 (呼び名の鍵 → まとめた後の呼び名の鍵、`names`) で、候補の entity を写す (04 §5.10)。まとめた
+/// 後の呼び名は、その鍵に当たる候補の entity (正規化 v1 の後なので、同じ鍵の候補は同じ書き方) にし、当たる候補が
+/// 無ければ写さない。写した候補は組と単位の ID を作り直す。本人 (`self`) は写さない。写した先の呼び名ごとに、写す
+/// 前の呼び名を返す。
+fn rename_entities(
+    cands: &mut [Cand],
+    names: &BTreeMap<String, String>,
+    key: &crate::value_key::ForgetKey,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let keys: Vec<Option<String>> = cands
+        .iter()
+        .map(|c| (c.passed.entity != b3::SELF).then(|| name_key(key, &c.passed.entity).to_hex()))
+        .collect();
+    let mut present: BTreeMap<&str, String> = BTreeMap::new();
+    for (c, k) in cands.iter().zip(&keys) {
+        if let Some(k) = k {
+            present
+                .entry(k.as_str())
+                .or_insert_with(|| c.passed.entity.clone());
+        }
+    }
+    let renamed: Vec<Option<String>> = keys
+        .iter()
+        .map(|k| {
+            let canonical = names.get(k.as_deref()?)?;
+            present.get(canonical.as_str()).cloned()
+        })
+        .collect();
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (c, to) in cands.iter_mut().zip(renamed) {
+        let Some(to) = to else {
+            continue;
+        };
+        if c.passed.entity != to {
+            out.entry(to.clone())
+                .or_default()
+                .insert(c.passed.entity.clone());
+        }
+        c.passed.entity.clone_from(&to);
+        c.group.entity = to;
+        c.id = unit_id(
+            c.group.layer,
+            &c.group.entity,
+            &c.group.aspect,
+            c.group.free,
+            &c.passed.value.keys.vk.to_hex(),
+            c.date.as_deref(),
+        );
+    }
+    out
 }
 
 /// 畳んだ単位を本体の形にする: 根拠を (ターン, 値の始まり) の順に並べ、`when` を根拠の順で最初の解けた日付にし
 /// (どの根拠でも `from` が無ければ、最初の解いた形)、private の印と固定の印 (`pinned`) を付ける (04 §5.1・§5.8・§7.5)。
-fn finish(directives: &DirectiveSet, u: fold::FoldUnit) -> DerivedUnit {
+fn finish(directives: &DirectiveSet, u: fold::FoldUnit) -> (DerivedUnit, Option<Id>) {
     let (private_by, pinned) = {
         let spans = u.spans();
         let probes = u.probes();
@@ -630,10 +784,7 @@ fn finish(directives: &DirectiveSet, u: fold::FoldUnit) -> DerivedUnit {
             anchors: &spans,
         };
         // private の後に `pin` の印を付ける (04 §5.3 の流れの (3)、§5.8)。
-        (
-            directives.private_hit(&probe),
-            directives.pin_hit(&probe).is_some(),
-        )
+        (directives.private_hit(&probe), directives.pin_hit(&probe))
     };
     let mut anchors: Vec<Anchor> = u.anchors.into_iter().map(|a| a.anchor).collect();
     anchors.sort_by_key(|a| (a.turn, a.start, a.end, a.rev, kind_rank(a.kind)));
@@ -667,14 +818,17 @@ fn finish(directives: &DirectiveSet, u: fold::FoldUnit) -> DerivedUnit {
             .then_some(u.state_at)
             .flatten(),
         private: private_by.is_some(),
-        pinned,
+        pinned: pinned.is_some(),
         anchors,
     };
-    DerivedUnit {
-        id: u.id,
-        body,
-        private_by,
-    }
+    (
+        DerivedUnit {
+            id: u.id,
+            body,
+            private_by,
+        },
+        pinned,
+    )
 }
 
 fn kind_rank(k: AnchorKind) -> u8 {

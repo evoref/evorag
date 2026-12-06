@@ -1,0 +1,200 @@
+# The signal-heavy longitudinal bench scenario (09 §5.4, 13 §11.1). English. All people, values and conversations
+# are made up (11 §9.7). Day positions are fractions of the number of days run. Each sentence that states a value is
+# one sentence (one final period).
+#
+# Unlike en-household (the rate of explicit signals counted in stage 0), every question here gets a signal, so that the
+# toy run (no llama-server) reaches the stage-1 evaluation within 60 days and the automatic rollback is checked
+# (`[expect]`, the bench self-check). The sentences are written for the toy reranker (shared words x 2 - 3,
+# threshold 3, band low -1):
+# - each unrelated question has exactly three content words, all shared with one filler (the toy fires at 3, the
+#   user marks it "unrelated": negative cases that a higher threshold fixes);
+# - most paraphrase questions have two content words, both in the fact sentence (score 1: in the band, not attached;
+#   the user attaches it from the band: positive cases);
+# - the pet question shares four words with its fact sentence (score 5: it still fires after a raised threshold, so
+#   the degrade days have something to mark).
+
+id = "en-signals"
+lang = "en"
+reply = "Got it. I will keep that in mind."
+utterances = [20, 30]
+questions = [5, 7]
+question_from_day = 2
+signals_per_day = 7.0
+feedback_per_day = 0.3
+second_session = 0.1
+degrade = [0.45, 0.47, 0.49]
+
+fillers = [
+    "I walked along the river bank in bright sunshine.",
+    "I baked sourdough bread with rye flour today.",
+    "I fixed the squeaky kitchen door hinge.",
+    "Migrating geese crossed the gray autumn sky.",
+    "I repotted the small basil plant on the balcony.",
+    "I polished my old leather hiking boots.",
+    "The neighbor played jazz piano records loudly.",
+    "I saw a fox near the garden fence.",
+    "It was a little chilly this morning.",
+    "I have been getting sleepy early these days.",
+    "I just made a cup of hot tea and took a break.",
+    "The train was a bit late this morning.",
+    "I bought a new notebook and it feels nice.",
+    "The mailbox was full of flyers again.",
+    "I think I will go to bed early tonight.",
+    "It was cloudy all day today.",
+]
+
+irrelevant_questions = [
+    "How was the river bank sunshine?",
+    "How is sourdough bread flour?",
+    "What about a squeaky door hinge?",
+    "How do migrating geese do in autumn?",
+    "What about a basil plant on a balcony?",
+    "How are leather hiking boots?",
+    "What is jazz piano on records?",
+    "How is a fox at a garden fence?",
+]
+
+[weights]
+paraphrase = 4.0
+false_premise = 0.5
+irrelevant = 4.0
+forgotten = 0.5
+private = 0.5
+deleted = 0.3
+
+[expect]
+stage1_evaluations = 1
+rollback_checked = true
+
+[[fact]]
+id = "residence"
+entity = "self"
+attribute = "residence"
+values = ["Leeds", "Bristol"]
+say = ["My home town is {v}."]
+replace = "I moved my home town from {old} to {v}."
+intro = 0.0
+replace_at = 0.6
+restate = 0.5
+ask = ["What is my home town?"]
+wrong = "Glasgow"
+false_premise = ["Any good restaurants in my {w}?"]
+
+[[fact]]
+id = "occupation"
+entity = "self"
+attribute = "occupation"
+values = ["librarian"]
+say = ["I work as a {v} at the library."]
+intro = 0.0
+restate = 0.5
+ask = ["What is my library work?"]
+
+[[fact]]
+id = "pet"
+entity = "self"
+attribute = "pet"
+values = ["beagle"]
+say = ["Our dog Biscuit is a {v} from the shelter."]
+intro = 0.0
+restate = 0.4
+ask = ["Which breed is our shelter dog Biscuit?"]
+wrong = "parrot"
+false_premise = ["What food is good for my {w}?"]
+
+[[fact]]
+id = "hobby"
+entity = "self"
+attribute = "hobby"
+values = ["rock climbing"]
+say = ["On weekends I go {v} with friends."]
+intro = 0.02
+restate = 0.5
+ask = ["What do I do with friends on weekends?"]
+
+[[fact]]
+id = "likes"
+entity = "self"
+attribute = "likes"
+values = ["pistachio gelato"]
+say = ["My favorite dessert is {v}."]
+intro = 0.02
+restate = 0.5
+ask = ["What is my favorite dessert?"]
+forget_at = 0.55
+
+[[fact]]
+id = "birthday"
+entity = "self"
+attribute = "birthday"
+values = ["October 9"]
+say = ["My birthday is {v}."]
+intro = 0.04
+restate = 0.2
+ask = ["When is my birthday?"]
+private_at = 0.6
+
+[[fact]]
+id = "wife-job"
+entity = "Nora"
+attribute = "occupation"
+values = ["pharmacist"]
+say = ["Nora works as a {v} downtown."]
+intro = 0.04
+restate = 0.5
+ask = ["What does Nora do downtown?"]
+
+[[fact]]
+id = "goal"
+entity = "self"
+attribute = "goal"
+values = ["bookkeeping exam"]
+say = ["I keep studying for the {v} these days."]
+intro = 0.06
+restate = 0.5
+ask = ["Which exam am I studying?"]
+
+[[free]]
+name = "home area"
+fact = "residence"
+synonym = true
+say = ["My home area is {v}."]
+times = 5
+
+[[free]]
+name = "family dog breed"
+fact = "pet"
+synonym = true
+say = ["Our family dog breed is {v}."]
+times = 2
+
+[[free]]
+name = "favorite city"
+fact = "residence"
+synonym = false
+say = ["My favorite city is still {v}."]
+times = 3
+
+[[entity_alias]]
+name = "Nora"
+alias = "wife"
+say = "Nora is my wife, by the way."
+at = 0.1
+
+[[secret]]
+at = 0.3
+delete_at = 0.5
+title = "advice"
+ask = ["How did the interview I mentioned go?"]
+
+[[secret.lines]]
+text = "I have a job interview planned next month."
+attribute = "event"
+value = "job interview"
+layer = "episode"
+tense = "planned"
+
+[[secret.lines]]
+text = "The interview is with Larkspur Trading."
+attribute = "interview company"
+value = "Larkspur Trading"

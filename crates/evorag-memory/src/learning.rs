@@ -129,6 +129,20 @@ pub struct CaseBody {
     pub rules: u32,
 }
 
+impl CaseBody {
+    /// 事例が指すターン: 出典 (`src`)・問い・入力の候補の往復・目当ての往復 (04 §7.9 の「学習の事例」の行の対象の
+    /// ターン)。忘れる・セッションの削除で消す判定 ([`learning_forget_deletes`]) と、事例を作るときの判定 (13 §3.3。
+    /// どれかが忘れるの対象か DB に無ければ作らない) が同じ集合を使う (消した事例が次の短い待機で戻らないため)。
+    pub fn turns(&self) -> impl Iterator<Item = Id> + '_ {
+        self.src
+            .iter()
+            .map(|s| s.turn)
+            .chain(self.input.query)
+            .chain(self.input.candidates.iter().map(|c| c.pair))
+            .chain(self.target.pair)
+    }
+}
+
 /// ID の作り方の印 (04 §5.10)。
 const CASE_ID_TAG: &[u8] = b"evorag.case.1";
 const LEARNED_ID_TAG: &[u8] = b"evorag.learned.1";
@@ -227,7 +241,7 @@ pub struct LearnedSupport {
 }
 
 /// 評価の要約 (`eval`、04 §5.10 の「評価の要約」、13 §6.2)。値と本文は持たない。検定の種類と段ごとの細目の項目は
-/// M6.8 で足す (足すだけ)。
+/// M6.8 で足した (`test`・`improved`・`worsened`・`failed`。足すだけ)。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EvalSummary {
     /// 使った事例の件数。
@@ -253,6 +267,18 @@ pub struct EvalSummary {
     /// その切片を使った回数 (この評価を含む)。
     #[serde(default)]
     pub holdout_uses: u32,
+    /// 検定の種類 (`mcnemar_exact`、M6.8 で足した)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<String>,
+    /// 保留の切片で、今の値で誤り候補の値で正しい事例の数 (M6.8)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub improved: Option<u32>,
+    /// 保留の切片で、今の値で正しく候補の値で誤る事例の数 (M6.8)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worsened: Option<u32>,
+    /// 落ちた条件の符号 (13 §4.3 の条件ごとの名前。通ったときは空、M6.8)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
 }
 
 /// `learned` の本体 (v1、04 §5.10 の「学習の結果と候補」)。
@@ -548,6 +574,69 @@ impl Writes<'_> {
         .new_ops()?;
         Ok((id, WriteRequest::conversation(ops)))
     }
+
+    /// 評価 `eval` と、それを指す記録 `then` (採用か却下。`target` はここで評価の ID にする) を 1 つの依頼で足す
+    /// (段 3 の承認・却下、13 §6.3 の作りの細目。途中で落ちても、承認待ちの評価だけが残ることがない)。
+    ///
+    /// # Errors
+    /// 本体を CBOR にできないとき。
+    pub fn adoption_pair(
+        &self,
+        eval: &AdoptionBody,
+        then: &AdoptionBody,
+    ) -> Result<([Id; 2], WriteRequest), BodyError> {
+        self.adoption_two(eval, then, true)
+    }
+
+    /// 2 つの記録 `first`・`then` を、この順の ID で 1 つの依頼で足す。`target` を書き換えない (確かめ直しに落ちた
+    /// ときの `recheck` と、それに続く自動の巻き戻し、13 §8.3 の作りの細目。途中で落ちて、落ちた確かめ直しだけが
+    /// 残ることがない)。
+    ///
+    /// # Errors
+    /// 本体を CBOR にできないとき。
+    pub fn adoption_then(
+        &self,
+        first: &AdoptionBody,
+        then: &AdoptionBody,
+    ) -> Result<([Id; 2], WriteRequest), BodyError> {
+        self.adoption_two(first, then, false)
+    }
+
+    fn adoption_two(
+        &self,
+        eval: &AdoptionBody,
+        then: &AdoptionBody,
+        retarget: bool,
+    ) -> Result<([Id; 2], WriteRequest), BodyError> {
+        let first = self.ids.next_id();
+        let second = self.ids.next_id();
+        let now = self.clock.now();
+        let mut ops = Record {
+            kind: KIND_ADOPTION,
+            v: ADOPTION_V,
+            id: first,
+            now,
+            body: eval,
+            derive: derive_adoption,
+        }
+        .new_ops()?;
+        let mut then = then.clone();
+        if retarget {
+            then.target = Some(first);
+        }
+        ops.extend(
+            Record {
+                kind: KIND_ADOPTION,
+                v: ADOPTION_V,
+                id: second,
+                now,
+                body: &then,
+                derive: derive_adoption,
+            }
+            .new_ops()?,
+        );
+        Ok(([first, second], WriteRequest::conversation(ops)))
+    }
 }
 
 /// 単位の鍵 (entity, 属性, 値の鍵) の集合 ([`UnitKeyRef`] と同じ書き方)。自由記述の属性は属性の鍵 (16 進) で持つ
@@ -660,10 +749,7 @@ pub fn learning_forget_deletes(
         if let evorag_store::Read::Ok(e) = x
             && let Ok(b) = e.body_as::<CaseBody>()
         {
-            let by_turn = b.src.iter().any(|s| turns.contains(&s.turn))
-                || b.input.query.is_some_and(|q| turns.contains(&q))
-                || b.input.candidates.iter().any(|c| turns.contains(&c.pair))
-                || b.target.pair.is_some_and(|q| turns.contains(&q));
+            let by_turn = b.turns().any(|t| turns.contains(&t));
             let at = b.src.iter().map(|s| s.turn).max();
             if by_turn || b.target.units.iter().any(|u| p.hit(&u.vk, at)) {
                 ops.extend(case_delete_ops(&e));

@@ -261,6 +261,11 @@ pub(super) struct Choice {
     current: Owned,
     pub(super) build_info: String,
     pub(super) previous: Option<String>,
+    /// 採った対応付け (段 3 の辞書の写しと entity の別名と、利用者のまとめる。13 §6.6・04 §5.10)。導出に渡し、
+    /// 指紋の版の成分 (`learned.maps`) にする。
+    pub(super) maps: Arc<evorag_memory::LearnedMaps>,
+    /// 段 3 の採用を使うか (`learning.dictionary` と `learning.enabled`。切っても、利用者のまとめるは使う)。
+    pub(super) dictionary: bool,
 }
 
 enum Owned {
@@ -278,6 +283,10 @@ pub(super) struct RecordedChoice {
     current: RecordedCurrent,
     build_info: String,
     previous: Option<String>,
+    /// 段 3 の採用を使わなかった (`learning.dictionary` か `learning.enabled` を切っていた) ときだけ `false`
+    /// (M6.8 で足した。無ければ使った)。`doctor --deep` が同じ対応付けで導き直すため。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dictionary: Option<bool>,
 }
 
 /// 記録する今の選択 (`kind` が `ready` か `fallback`)。
@@ -315,14 +324,23 @@ impl Choice {
                     current,
                     build_info: t.build_info,
                     previous,
+                    maps: crate::learning::maps(inner),
+                    dictionary: crate::learning::dictionary_on(inner),
                 }
             }
             _ => match inner.store.read() {
-                Ok(r) => Self::fallback(&r, inner.memory_configured()),
+                Ok(r) => {
+                    let mut c = Self::fallback(&r, inner.memory_configured());
+                    c.maps = crate::learning::maps(inner);
+                    c.dictionary = crate::learning::dictionary_on(inner);
+                    c
+                }
                 Err(_) => Self {
                     current: Owned::Ready(String::new()),
                     build_info: String::new(),
                     previous: None,
+                    maps: crate::learning::maps(inner),
+                    dictionary: crate::learning::dictionary_on(inner),
                 },
             },
         }
@@ -336,10 +354,13 @@ impl Choice {
             current: Owned::Ready(super::save::role_model_of(r, memory_configured)),
             build_info: String::new(),
             previous: super::save::previous_of(r, memory_configured),
+            maps: Arc::new(crate::learning::maps_read(r, true)),
+            dictionary: true,
         }
     }
 
-    /// 導出の記録 (`memory.derive_fingerprint` の `selection`、03 §3.1.1) に書いた選択から戻す。
+    /// 導出の記録 (`memory.derive_fingerprint` の `selection`、03 §3.1.1) に書いた選択から戻す。対応付けは空で、
+    /// 呼び手が記録の `dictionary` ([`Self::dictionary`]) に合わせて採用の記録から読んで入れる。
     pub(super) fn from_recorded(r: &RecordedChoice) -> Self {
         let current = match &r.current {
             RecordedCurrent::Ready { model_key } => Owned::Ready(model_key.clone()),
@@ -348,10 +369,13 @@ impl Choice {
                 called: called.clone(),
             },
         };
+        let dictionary = r.dictionary.unwrap_or(true);
         Self {
             current,
             build_info: r.build_info.clone(),
             previous: r.previous.clone(),
+            maps: Arc::default(),
+            dictionary,
         }
     }
 
@@ -370,6 +394,7 @@ impl Choice {
             current,
             build_info: self.build_info.clone(),
             previous: self.previous.clone(),
+            dictionary: (!self.dictionary).then_some(false),
         }
     }
 
@@ -1319,6 +1344,8 @@ mod tests {
                 current: Owned::Ready("m1".into()),
                 build_info: "b1".into(),
                 previous: Some("m0".into()),
+                maps: Arc::default(),
+                dictionary: false,
             },
             Choice {
                 current: Owned::Fallback {
@@ -1327,6 +1354,8 @@ mod tests {
                 },
                 build_info: String::new(),
                 previous: None,
+                maps: Arc::default(),
+                dictionary: true,
             },
         ] {
             let json = serde_json::to_string(&choice.recorded()).expect("json");

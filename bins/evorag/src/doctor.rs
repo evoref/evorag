@@ -287,6 +287,7 @@ pub fn run(
     show_memory(c, cfg, &report, llm_state.as_ref().ok(), memory.as_ref());
     if v05_opened {
         show_v05(c, cfg, data_root, &report);
+        show_v06(c, cfg, data_root, &report, &servers, memory.is_some());
     }
     match report.backups.first() {
         Some(b) => say(
@@ -1372,6 +1373,269 @@ fn show_v05(
     }
 }
 
+/// v0.6 で足す行 (07 §5 の「`evorag doctor` の v0.6 で足す行」): 機能のスイッチ、学習、開発側の表の `meta` の一致。
+/// データ根を読むだけで開いて求め、記録の種類の名前と件数だけを示す (NFR-502)。`memory_configured` は `llm.memory`
+/// を設定したか (設定しなければ、memory の役割は chat のモデルで動く)。
+fn show_v06(
+    c: &Catalog,
+    cfg: &crate::config::Config,
+    data_root: &Path,
+    report: &evorag_store::inspect::Inspection,
+    servers: &Servers<'_>,
+    memory_configured: bool,
+) {
+    use evorag_core::switch_report;
+    let now = evorag_types::Clock::now(&evorag_types::SystemClock);
+    let read = evorag_store::inspect::with_read(data_root, |r| {
+        (
+            switch_report::feature_records(r),
+            switch_report::learning_report(r, now),
+        )
+    });
+    if let Ok(Some((records, learning))) = read {
+        let switches = SwitchState {
+            learning: cfg.learning_switches(),
+            priority: cfg.priority_switches(),
+            organize: cfg.sleep().organize,
+            titles: cfg.sleep().topic_titles,
+        };
+        for line in switch_lines(c, &switches, &records)
+            .into_iter()
+            .chain(learning_lines(c, learning.as_ref(), cfg.approval_ignored()))
+        {
+            println!("{line}");
+        }
+    }
+    let lang = report
+        .meta
+        .get(evorag_store::meta::PROMPT_LANGUAGE)
+        .and_then(|s| evorag_types::PromptLanguage::parse(s))
+        .unwrap_or_else(|| cfg.prompt_language());
+    let tables = switch_report::bundled_tables(lang.as_str());
+    // memory の役割は、設定しなければ chat のモデルで動く (06 §2.1)。
+    let memory = if memory_configured {
+        servers.memory
+    } else {
+        servers.chat
+    };
+    for (role, server) in [
+        (evorag_memory::ROLE_MEMORY, memory),
+        (evorag_memory::ROLE_CHAT, servers.chat),
+    ] {
+        if let Some(s) = server {
+            for line in table_lines(c, tables, role, s) {
+                println!("{line}");
+            }
+        }
+    }
+}
+
+/// 機能のスイッチ (設定から読んだもの。`priority` は `learning.enabled` を畳んだもの)。
+struct SwitchState {
+    learning: evorag_core::LearningSwitches,
+    priority: evorag_core::PrioritySwitches,
+    organize: bool,
+    titles: bool,
+}
+
+/// 機能のスイッチの行 (v0.6、07 §5 の「機能のスイッチ」、07 §4.2 の「機能ごとのスイッチの約束」): 切っている機能
+/// ごとに、その機能の残っている記録の種類と数を示す。どれも切っていなければ 1 行で示す。`learning.enabled = false`
+/// は段・別名の鍵・明示の対をまとめて 1 行にする。`memory.organize = false` なら見出しの行は出さない (効かない)。
+fn switch_lines(
+    c: &Catalog,
+    s: &SwitchState,
+    r: &evorag_core::switch_report::FeatureRecords,
+) -> Vec<String> {
+    use evorag_core::switch_report as st;
+    let mut out = Vec::new();
+    let mut row = |feature: MessageKey, key: &str, items: &[(MessageKey, usize)]| {
+        let items: Vec<String> = items
+            .iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(k, n)| c.with(*k, &[("count", &n.to_string())]))
+            .collect();
+        let feature = c.key(feature);
+        out.push(if items.is_empty() {
+            c.with(
+                MessageKey::DoctorSwitchOffNone,
+                &[("feature", &feature), ("key", key)],
+            )
+        } else {
+            c.with(
+                MessageKey::DoctorSwitchOff,
+                &[
+                    ("feature", &feature),
+                    ("key", key),
+                    ("items", &items.join(&c.key(MessageKey::UiSepComma))),
+                ],
+            )
+        });
+    };
+    let learning = |stages: &[&str]| {
+        let (cases, learned, adoptions) = r.learning(stages);
+        [
+            (MessageKey::DoctorRecordCases, cases),
+            (MessageKey::DoctorRecordLearned, learned),
+            (MessageKey::DoctorRecordAdoptions, adoptions),
+        ]
+    };
+    if s.learning.enabled {
+        for (on, feature, key, stages) in [
+            (
+                s.learning.recall,
+                MessageKey::DoctorFeatureRecall,
+                "learning.recall",
+                &[st::STAGE_RECALL][..],
+            ),
+            (
+                s.learning.variant,
+                MessageKey::DoctorFeatureVariant,
+                "learning.variant",
+                &[st::STAGE_VARIANT][..],
+            ),
+            (
+                s.learning.dictionary,
+                MessageKey::DoctorFeatureDictionary,
+                "learning.dictionary",
+                &[st::STAGE_DICTIONARY, st::STAGE_ENTITY_ALIAS][..],
+            ),
+            (
+                s.learning.query_words,
+                MessageKey::DoctorFeatureQueryWords,
+                "learning.query_words",
+                &[st::STAGE_QUERY_WORDS][..],
+            ),
+        ] {
+            if !on {
+                row(feature, key, &learning(stages));
+            }
+        }
+        if !s.priority.alias_keys {
+            row(
+                MessageKey::DoctorFeatureAliasKeys,
+                "learning.alias_keys",
+                &[(MessageKey::DoctorRecordAliases, r.aliases)],
+            );
+        }
+        if !s.priority.pair_priority {
+            row(
+                MessageKey::DoctorFeaturePairPriority,
+                "learning.pair_priority",
+                &[],
+            );
+        }
+    } else {
+        let mut items = learning(&[]).to_vec();
+        items.push((MessageKey::DoctorRecordAliases, r.aliases));
+        row(
+            MessageKey::DoctorFeatureLearning,
+            "learning.enabled",
+            &items,
+        );
+    }
+    if !s.organize {
+        row(
+            MessageKey::DoctorFeatureOrganize,
+            "memory.organize",
+            &[
+                (MessageKey::DoctorRecordTopics, r.topics),
+                (MessageKey::DoctorRecordTitles, r.titles),
+            ],
+        );
+    } else if !s.titles {
+        row(
+            MessageKey::DoctorFeatureTopicTitles,
+            "memory.topic_titles",
+            &[(MessageKey::DoctorRecordTitles, r.titles)],
+        );
+    }
+    if !s.priority.priority {
+        row(
+            MessageKey::DoctorFeaturePriority,
+            "memory.priority",
+            &[(MessageKey::DoctorRecordPins, r.pins)],
+        );
+    }
+    if out.is_empty() {
+        out.push(c.key(MessageKey::DoctorSwitchesOn));
+    }
+    out
+}
+
+/// 学習の行 (v0.6、07 §5 の「学習」): 確認待ちの候補の数、見張りの間の採用、最後の自動の巻き戻し。採用の記録を
+/// 読めなければ数えられないと示す。`approval_ignored` (`learning.require_approval = false` を書いた) なら、使えない
+/// ことを添える (起動の標準エラーの警告と同じ知らせ、07 §4.2)。
+fn learning_lines(
+    c: &Catalog,
+    report: Option<&evorag_core::switch_report::LearningReport>,
+    approval_ignored: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    match report {
+        None => out.push(c.key(MessageKey::DoctorLearningUnreadable)),
+        Some(r) => {
+            out.push(c.with(
+                MessageKey::DoctorLearning,
+                &[("pending", &r.pending.to_string())],
+            ));
+            for w in &r.watching {
+                out.push(c.with(
+                    MessageKey::DoctorLearningWatching,
+                    &[
+                        ("stage", &w.stage),
+                        ("fires", &w.fires.to_string()),
+                        ("need", &w.need.to_string()),
+                        (
+                            "until",
+                            &evorag_core::localtime::datetime(w.until.as_millis()),
+                        ),
+                    ],
+                ));
+            }
+            if let Some(b) = &r.last_auto_rollback {
+                out.push(c.with(
+                    MessageKey::DoctorLearningRolledBack,
+                    &[
+                        ("stage", &b.stage),
+                        ("at", &evorag_core::localtime::datetime(b.at.as_millis())),
+                        ("reason", b.reason.as_deref().unwrap_or("-")),
+                    ],
+                ));
+            }
+        }
+    }
+    if approval_ignored {
+        out.push(c.key(MessageKey::DoctorLearningApprovalIgnored));
+    }
+    out
+}
+
+/// 開発側の表の行 (v0.6、13 §10.3 の「(2) の一致は `doctor` に示す」、AC-FR-611-1): 役割 `role` のモデル (サーバ
+/// `server`) が、model_key ではなく `meta` の 3 値で表の行に当たったときだけ、表・役割・ファイル名・行の model_key の
+/// 先頭を示す。
+fn table_lines(
+    c: &Catalog,
+    tables: &evorag_core::switch_report::Tables,
+    role: &str,
+    server: &evorag_llm::ServerInfo,
+) -> Vec<String> {
+    let file = evorag_core::origin(server).file_name;
+    evorag_core::switch_report::table_meta_matches(tables, role, &server.model_key, &server.meta)
+        .into_iter()
+        .map(|m| {
+            c.with(
+                MessageKey::DoctorTableMeta,
+                &[
+                    ("table", m.table.name()),
+                    ("role", role),
+                    ("model", &file),
+                    ("row", &m.row),
+                ],
+            )
+        })
+        .collect()
+}
+
 /// 当てずに数えた指示の数 (v0.6、03 §10 の `doctor` の行、04 §7.5) を、理由ごとに利用者に見せる行にする。数だけを
 /// 示し、値は示さない。知らない `op` の指示があれば、後の版が書いた指示を当てていないことを添える。`counts` が
 /// `None` なら、読めない指示があって数えられないことを示す。
@@ -2084,6 +2348,212 @@ mod tests {
             lines[0].ends_with(&format!("{} 1", c.key(MessageKey::DirectiveSkipIncomplete))),
             "{}",
             lines[0]
+        );
+    }
+
+    fn all_on() -> SwitchState {
+        SwitchState {
+            learning: evorag_core::LearningSwitches::default(),
+            priority: evorag_core::PrioritySwitches::default(),
+            organize: true,
+            titles: true,
+        }
+    }
+
+    /// 機能のスイッチの行 (v0.6、07 §5): 切っている機能ごとに、残っている記録の種類と数を示す (0 件の種類は並べず、
+    /// 1 件も無ければ「ありません」)。`learning.enabled = false` は 1 行にまとめ、`memory.organize = false` なら見出しの
+    /// 行を出さない。どれも切っていなければ 1 行で示す。
+    ///
+    /// verifies: 07 §5 (`doctor` の v0.6 で足す行の「機能のスイッチ」), 07 §4.2 (切ったことと記録が残っていることを示す)
+    #[test]
+    fn switch_lines_show_switched_off_features_and_their_records() {
+        use evorag_core::switch_report::FeatureRecords;
+        let records = FeatureRecords {
+            cases: [("recall".to_owned(), 60)].into(),
+            adoptions: [("recall".to_owned(), 3)].into(),
+            aliases: 4,
+            topics: 2,
+            titles: 1,
+            ..FeatureRecords::default()
+        };
+        let c = Catalog::load("ja");
+        assert_eq!(
+            switch_lines(&c, &all_on(), &records),
+            [c.key(MessageKey::DoctorSwitchesOn)]
+        );
+        let mut s = all_on();
+        s.learning.recall = false;
+        s.learning.variant = false;
+        s.priority.pair_priority = false;
+        let lines = switch_lines(&c, &s, &records);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].contains("learning.recall")
+                && lines[0].contains("事例 60 件")
+                && lines[0].contains("採用の記録 3 件")
+                && !lines[0].contains("候補と結果"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("learning.variant") && lines[1].contains("ありません"),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[2].contains("learning.pair_priority"), "{}", lines[2]);
+        // 全体を切ると、段・別名の鍵・明示の対を 1 行にまとめる。
+        let mut s = all_on();
+        s.learning.enabled = false;
+        s.priority.alias_keys = false;
+        s.priority.pair_priority = false;
+        s.organize = false;
+        s.titles = false;
+        s.priority.priority = false;
+        let lines = switch_lines(&c, &s, &records);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].contains("learning.enabled") && lines[0].contains("別名の鍵 4 件"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("memory.organize")
+                && lines[1].contains("話題の群 2 件")
+                && lines[1].contains("見出しの台帳 1 件"),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[2].contains("memory.priority"), "{}", lines[2]);
+        let c = Catalog::load("en");
+        let mut s = all_on();
+        s.titles = false;
+        let lines = switch_lines(&c, &s, &records);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains("memory.topic_titles") && lines[0].contains("1 heading ledgers"),
+            "{}",
+            lines[0]
+        );
+    }
+
+    /// 学習の行 (v0.6、07 §5): 確認待ちの候補の数、見張りの間の採用、最後の自動の巻き戻しを示し、採用の記録を読めな
+    /// ければ数えられないと示す。`learning.require_approval = false` を書いたら、使えないことを添える。
+    ///
+    /// verifies: 07 §5 (`doctor` の v0.6 で足す行の「学習」), 07 §4.2 (`learning.require_approval` の知らせ)
+    #[test]
+    fn learning_lines_show_pending_watching_and_rollbacks() {
+        use evorag_core::switch_report::{AutoRollback, LearningReport, Watching};
+        use evorag_types::Timestamp;
+        for lang in ["ja", "en"] {
+            let c = Catalog::load(lang);
+            assert_eq!(
+                learning_lines(&c, None, false),
+                [c.key(MessageKey::DoctorLearningUnreadable)]
+            );
+            let empty = learning_lines(&c, Some(&LearningReport::default()), false);
+            assert_eq!(empty.len(), 1);
+            assert!(empty[0].contains('0'), "{}", empty[0]);
+            let report = LearningReport {
+                pending: 2,
+                watching: vec![Watching {
+                    stage: "recall".into(),
+                    fires: 40,
+                    need: 300,
+                    until: Timestamp::from_millis(1_795_000_000_000),
+                }],
+                last_auto_rollback: Some(AutoRollback {
+                    stage: "recall".into(),
+                    at: Timestamp::from_millis(1_794_000_000_000),
+                    reason: Some("irrelevant".into()),
+                }),
+            };
+            let lines = learning_lines(&c, Some(&report), true);
+            assert_eq!(lines.len(), 4, "{lines:?}");
+            assert!(lines[0].contains('2') && lines[0].contains("/learned"));
+            assert!(lines[1].contains("40/300") && lines[1].contains("recall"));
+            assert!(lines[2].contains("irrelevant"), "{}", lines[2]);
+            assert_eq!(lines[3], c.key(MessageKey::DoctorLearningApprovalIgnored));
+            assert!(lines[3].contains("learning.require_approval = false"));
+        }
+    }
+
+    /// 開発側の表の行 (13 §10.3): ファイル名だけが違う (model_key が違い、meta の 3 値が同じ) モデルが表の行に当たった
+    /// ときだけ、表・役割・ファイル名・行を示す。model_key で当たったとき、meta が違う・分からないとき、表に無いときは
+    /// 出さない。memory の役割は B2 と `keys` の表、chat の役割は予算と応答の指示の表を見る。
+    ///
+    /// verifies: AC-FR-611-1
+    #[test]
+    fn a_model_matched_by_meta_is_shown() {
+        use evorag_core::switch_report::Tables;
+        let row = |t: &str, value: &str| {
+            format!(
+                "[[{t}.row]]\nmodel_key = \"0123456789ab\"\nn_params = 7\nsize = 8\nn_vocab = 9\n{value}\n\
+                 commit = \"0123abc\"\ncases = \"ja-1:00ff\"\nmeasured = \"2026-12-20\"\n"
+            )
+        };
+        let text = format!(
+            "lang = \"ja\"\n\
+             [b2_variant]\nversion = 1\n[[b2_variant.row]]\ndefault = true\nvariant = \"sr2\"\n{}\
+             [keys_variant]\nversion = 1\n[[keys_variant.row]]\ndefault = true\nvariant = \"sr2\"\n\
+             [recall]\nversion = 1\n[[recall.row]]\ndefault = true\nfloor = 0.5\ntop = 6\ncount_top = 10\npriority_r = 0.25\n\
+             [enumerate]\nversion = 1\n[[enumerate.row]]\ndefault = true\n\
+             [budget]\nversion = 1\n[[budget.row]]\ndefault = true\nsmall = 800\nlarge = 800\n{}\
+             [instruction]\nversion = 1\n[[instruction.row]]\ndefault = true\nvariant = \"core1\"\n",
+            row("b2_variant", "variant = \"sr2\""),
+            row("budget", "small = 600\nlarge = 900"),
+        );
+        let tables = Tables::parse("ja", &text).expect("the tables");
+        let server =
+            |key: &str, meta: (Option<u64>, Option<u64>, Option<u64>)| evorag_llm::ServerInfo {
+                meta: evorag_llm::ModelMeta {
+                    n_params: meta.0,
+                    size: meta.1,
+                    n_vocab: meta.2,
+                    n_ctx_train: None,
+                },
+                model_key: key.into(),
+                model_path: "/m/renamed-model.gguf".into(),
+                ..server(8_192, 1)
+            };
+        let same = (Some(7), Some(8), Some(9));
+        for lang in ["ja", "en"] {
+            let c = Catalog::load(lang);
+            // ファイル名だけが違う: model_key は違い、meta が同じ。
+            let renamed = server("ffffffffffff0000", same);
+            let lines = table_lines(&c, &tables, evorag_memory::ROLE_MEMORY, &renamed);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].contains("b2_variant")
+                    && lines[0].contains("memory")
+                    && lines[0].contains("renamed-model.gguf")
+                    && lines[0].contains("0123456789ab"),
+                "{}",
+                lines[0]
+            );
+            let lines = table_lines(&c, &tables, evorag_memory::ROLE_CHAT, &renamed);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains("budget"), "{}", lines[0]);
+            // model_key で当たった・meta が違う・分からないときは出さない。
+            for s in [
+                server("0123456789abcdef", same),
+                server("ffffffffffff0000", (Some(7), Some(8), Some(10))),
+                server("ffffffffffff0000", (Some(7), None, Some(9))),
+            ] {
+                assert!(table_lines(&c, &tables, evorag_memory::ROLE_MEMORY, &s).is_empty());
+            }
+            // 埋め込み・リランカーの役割の行は、このモデルの表に無い。
+            assert!(table_lines(&c, &tables, evorag_memory::ROLE_EMBED, &renamed).is_empty());
+        }
+        // 同梱の表 (v0.6 の初版は既定の行だけ) では、どのモデルも meta で当たらない。
+        let bundled = evorag_core::switch_report::bundled_tables("ja");
+        assert!(
+            table_lines(
+                &Catalog::load("ja"),
+                bundled,
+                evorag_memory::ROLE_MEMORY,
+                &server("ffffffffffff0000", same)
+            )
+            .is_empty()
         );
     }
 }

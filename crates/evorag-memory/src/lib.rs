@@ -21,6 +21,7 @@ mod import_v04;
 mod index_note;
 mod kinds;
 mod learning;
+mod learnmap;
 mod ledger;
 mod ledger_select;
 mod lexical;
@@ -103,6 +104,7 @@ pub use learning::{
     UnitKeyRef, UnitKeys, case_delete_ops, case_id, case_ops, learned_delete_ops, learned_id,
     learned_ops, learning_forget_deletes, named_numbers,
 };
+pub use learnmap::{AspectMap, LearnedMaps, NameMap};
 pub use ledger::{
     ByteRange, CALL_SEGMENT, CALL_TOPIC_TITLE, CorrInput, KIND_PROPOSAL, LEDGER_SCHEMA,
     LOOKUP_LEDGER_SEGMENT, LOOKUP_LEDGER_SELECTION, LOOKUP_LEDGER_TOPIC, LedgerBody,
@@ -131,8 +133,8 @@ pub use read::{
 };
 pub use redo::{RedoJob, RedoPlan, RedoSegment, plan_calls, redo_ids, redo_jobs, redo_remove_ops};
 pub use rules::{
-    Attribute, Attributes, Cardinality, CommonRules, CorrectionRules, LanguageRules,
-    MAX_VALUE_CHARS, Prefilter, Quote, RULE_LANGUAGES, ReadingRules, SafetyRules,
+    Attribute, Attributes, Cardinality, CommonRules, CorrectionRules, EntityAliasRules,
+    LanguageRules, MAX_VALUE_CHARS, Prefilter, Quote, RULE_LANGUAGES, ReadingRules, SafetyRules,
     all_language_rules, attributes, common_rules, language_rules,
 };
 pub use segment::{
@@ -159,10 +161,11 @@ pub use unit::{
 };
 pub use value_key::{
     BlockMark, ForgetKey, NORM_V1, ValueKey, alias_term_key, aspect_key, block_mark, loose_key,
-    normalize_loose, normalize_v1, value_key,
+    name_key, normalize_loose, normalize_v1, value_key,
 };
 pub use write::{
     AssistantTurn, CleanupJob, Writes, delete_segment_or_ledger, delete_session,
     delete_session_keyed, deleted_ids, expect_record, expect_turn, index_job,
     ledger_embedding_deletes, pending_cleanup_jobs, pending_purge_jobs, purge_job,
+    session_vanished_keys,
 };

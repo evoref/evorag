@@ -514,6 +514,10 @@ pub struct RecallObs {
     /// 優先度で詰める順を決めたとき、前へ動かした往復と優先度の版 (05 §3.6 の `packed` の `reordered`・
     /// `priority_version`、v0.6)。詰めた窓 (`packed`) に写す。
     pub priority: Option<(Vec<Id>, u32)>,
+    /// 使った往復のしきい値と 2 件目の下限の出どころ (05 §3.6 の `recall_params`、v0.6)。段 1 の採用があるときだけ。
+    pub recall_params: Option<evorag_memory::RecallParams>,
+    /// 使っている段 1 の採用の記録 (`versions` の `adoption`、13 §8.3)。
+    pub adoption: Option<Id>,
 }
 
 /// 観測値に残す候補の数 (05 §3.6)。
@@ -796,6 +800,17 @@ pub struct RerankUse {
     pub enumeration: Enumeration,
     /// 列挙の候補に決定論のつながりと話題の群を足すか (05 §3.9 の 2 の 4・5。`memory.organize`、v0.6 の根)。
     pub organize: bool,
+    /// 学習の段 1 の値 (05 §3.10、v0.6)。採用が無い・学習を切っているときは `None`。
+    pub learned: Option<LearnedRecall>,
+}
+
+/// 応答の経路で読んだ学習の段 1 の値 (05 §3.10)。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LearnedRecall {
+    /// 使っている段 1 の採用の記録。
+    pub adoption: Id,
+    /// しきい値と 2 件目の下限。較正の版が採用の後に変わった・守りの外のときは `None` (較正の値で動く)。
+    pub values: Option<(f64, f64)>,
 }
 
 /// 列挙の使い方 (05 §3.9 の 1・13)。
@@ -1840,6 +1855,31 @@ async fn select_for(
         return none(RecallDecision::Abstain, obs);
     };
     obs.threshold_version = Some(version);
+    // 学習の段 1 の値 (05 §3.10)。較正の版が変わった・守りの外なら較正の値で動き、出どころを残す。
+    let calibrated_thr = thr;
+    let (thr, learned_floor) = match u.learned.and_then(|l| l.values) {
+        Some((lt, lf)) => (lt, Some(lf)),
+        None => (thr, None),
+    };
+    if let Some(l) = u.learned {
+        let use_of = |value: f64, adopted: bool| evorag_memory::ParamUse {
+            value,
+            source: if adopted {
+                evorag_memory::PARAM_ADOPTED
+            } else {
+                evorag_memory::PARAM_CALIBRATED
+            }
+            .to_owned(),
+            version: Some(version.to_string()),
+        };
+        let floor = learned_floor.unwrap_or(calibrated_thr - t.floor * (calibrated_thr - band_low));
+        obs.recall_params = Some(evorag_memory::RecallParams {
+            threshold: Some(use_of(thr, l.values.is_some())),
+            floor: Some(use_of(floor, l.values.is_some())),
+            ..evorag_memory::RecallParams::default()
+        });
+        obs.adoption = Some(l.adoption);
+    }
     let enumerated = attempt
         .as_ref()
         .map(|a| enumeration_result(store, a, unit_scores, session, lang, &mut obs))
@@ -1864,7 +1904,7 @@ async fn select_for(
     // 2 件目以降は、下限 (しきい値と帯の下限の間) 以上の往復も採る (v0.4、05 §3.4)。
     let mut chosen = vec![top];
     if fire && t.windows {
-        let floor = thr - t.floor * (thr - band_low);
+        let floor = learned_floor.unwrap_or(thr - t.floor * (thr - band_low));
         let max = if widen { t.count_max } else { t.max_exchanges };
         for &(i, s) in order.iter().skip(1) {
             if chosen.len() >= max {

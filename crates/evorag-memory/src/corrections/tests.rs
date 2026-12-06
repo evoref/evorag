@@ -492,3 +492,21 @@ fn candidates_feed_the_b2_layout() {
         (id(3), "Osaka", "Tokyo")
     );
 }
+
+/// verifies: 04 §5.10 (entity の別名の型 (`[entity_alias]`) を前のふるいの後の発話に当て、(A, B) の範囲を返す)
+#[test]
+fn entity_alias_patterns_find_both_names() {
+    use super::find_entity_alias;
+    let text = "タロって太郎のことね。";
+    let h = find_entity_alias(MODE_CHAT, text).expect("a match");
+    assert_eq!(&text[h.alias], "タロ");
+    assert_eq!(&text[h.target], "太郎");
+    let en = "By Bobby I mean Robert.";
+    let h = find_entity_alias(MODE_CHAT, en).expect("a match");
+    assert_eq!(&en[h.alias.clone()], "Bobby");
+    assert_eq!(&en[h.target.clone()], "Robert");
+    assert!(find_entity_alias(MODE_CHAT, "今日は晴れです。").is_none());
+    assert!(find_entity_alias("code", text).is_none());
+    // 引用の行の中は当てない。
+    assert!(find_entity_alias(MODE_CHAT, "> タロって太郎のことね").is_none());
+}

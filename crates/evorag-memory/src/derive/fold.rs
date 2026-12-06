@@ -347,6 +347,8 @@ pub(super) struct Folder<'f> {
     authorized: HashMap<usize, Authorized>,
     /// 採る・戻すの指示が今の値にした単位 (04 §7.4 の終える位置。単位の本体には入れない)。
     adopted: Vec<Adopted>,
+    /// `end` の指示が終えた単位 (指示が当たる単位の集合の確かめ、13 §6.5)。
+    ended: Vec<Adopted>,
     cands: &'f [Cand],
     corrections: &'f [Prepared],
     /// 訂正の関門 4 で古い値を探す本文 (ターン → 本文)。
@@ -374,6 +376,7 @@ impl<'f> Folder<'f> {
             by_turn: HashMap::new(),
             authorized: HashMap::new(),
             adopted: Vec::new(),
+            ended: Vec::new(),
             cands,
             corrections,
             context,
@@ -384,7 +387,7 @@ impl<'f> Folder<'f> {
     }
 
     /// 入力の順に並べて畳む。結果の単位 (並びは作った順) と、採る・戻すの指示が今の値にした単位 (当てた順)。
-    pub(super) fn run(mut self) -> (Vec<FoldUnit>, Vec<Adopted>) {
+    pub(super) fn run(mut self) -> (Vec<FoldUnit>, Vec<Adopted>, Vec<Adopted>) {
         let directives = self.directives;
         let timeline = directives.timeline();
         let mut events: Vec<(Order, Event<'_>)> =
@@ -457,7 +460,7 @@ impl<'f> Folder<'f> {
                 .entry(CorrectionReason::NoEffect)
                 .or_default() += unused;
         }
-        (self.units, self.adopted)
+        (self.units, self.adopted, self.ended)
     }
 
     fn note(&mut self, n: FoldNote) {
@@ -1207,6 +1210,10 @@ impl<'f> Folder<'f> {
         for i in hit {
             self.supersede(i, None, at);
             self.note(FoldNote::Ended);
+            self.ended.push(Adopted {
+                directive: e.id(),
+                unit: self.units[i].id,
+            });
         }
     }
 }

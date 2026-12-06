@@ -482,6 +482,8 @@ pub(crate) async fn run(inner: &Arc<Inner>) -> bool {
             }
             state(inner).clean = Some(version);
             crate::ledgers::title_keys::touch(inner);
+            // 見出しの台帳を消すと導出の指紋の成分 (台帳の件数、04 §5.3) が変わるので、導き直して指紋を書き直す。
+            crate::ledgers::derive::touch(inner);
             true
         }
         Planned::Ready {
@@ -505,6 +507,8 @@ pub(crate) async fn run(inner: &Arc<Inner>) -> bool {
             tracing::info!(topics = topics.len(), changed, complete, "topics rebuilt");
             crate::ledgers::titles::touch(inner);
             crate::ledgers::title_keys::touch(inner);
+            // 群の無くなった見出しの台帳を同じ依頼で消すことがある (上の `Orphans` と同じ理由)。
+            crate::ledgers::derive::touch(inner);
             true
         }
     }

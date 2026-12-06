@@ -1045,6 +1045,7 @@ impl Run {
                 key: &KEY,
             },
             dates: dates::date_rules(),
+            maps: crate::LearnedMaps::none(),
         };
         let d = super::derive(&inputs, &mut cache);
         // 指紋は記録した台帳の本体から作る (乱すのは読む順と、覚えと畳みに渡す候補の順だけ)。

@@ -25,6 +25,8 @@ const VK_TAG: &[u8] = b"evorag.vk.1\0";
 const MARK_TAG: &[u8] = b"evorag.mark.1\0";
 /// 自由記述の属性の鍵の入力の用途の印 (04 §5.6、v0.5)。
 const ASP_TAG: &[u8] = b"evorag.asp.1\0";
+/// entity の呼び名の鍵の入力の用途の印 (04 §5.6・§5.10、v0.6。学習の段 3 の entity の別名とまとめるの記録)。
+const NAME_TAG: &[u8] = b"evorag.name.1\0";
 
 /// 値の鍵の正規化 v1 (04 §5.6)。主語の呼び名にも同じものを当てる (04 §5.1)。
 pub fn normalize_v1(s: &str) -> String {
@@ -526,6 +528,18 @@ pub fn aspect_key(key: &ForgetKey, aspect: &str) -> ValueKey {
     let n = normalize_v1(aspect);
     let mut msg = Vec::with_capacity(ASP_TAG.len() + n.len());
     msg.extend_from_slice(ASP_TAG);
+    msg.extend_from_slice(n.as_bytes());
+    ValueKey(hmac_sha256(&key.0, &msg))
+}
+
+/// entity の呼び名の鍵 (v0.6、04 §5.6・§5.10): HMAC-SHA256(K, "evorag.name.1" ‖ 0x00 ‖ UTF-8 (正規化 v1 (呼び名)))。
+/// 学習の段 3 の entity の別名と利用者の「まとめる」の記録に、呼び名の文字列の代わりに 16 進で書く (13 §6.2)。値の
+/// 鍵と由来の文字列が違うので、忘れるの `vks` には当たらない (13 §12)。
+#[must_use]
+pub fn name_key(key: &ForgetKey, name: &str) -> ValueKey {
+    let n = normalize_v1(name);
+    let mut msg = Vec::with_capacity(NAME_TAG.len() + n.len());
+    msg.extend_from_slice(NAME_TAG);
     msg.extend_from_slice(n.as_bytes());
     ValueKey(hmac_sha256(&key.0, &msg))
 }

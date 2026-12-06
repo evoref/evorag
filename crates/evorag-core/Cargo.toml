@@ -15,6 +15,7 @@ evorag-llm = { workspace = true }
 evorag-index = { workspace = true }
 evorag-memory = { workspace = true }
 evorag-retrieval = { workspace = true }
+evorag-learn = { workspace = true }
 getrandom = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

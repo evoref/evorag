@@ -395,6 +395,7 @@ fn sample_eval() -> EvalSummary {
             to: t(60),
         }),
         holdout_uses: 2,
+        ..EvalSummary::default()
     }
 }
 
