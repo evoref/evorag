@@ -1550,10 +1550,7 @@ impl Core {
         use std::sync::atomic::Ordering;
         let rounds = (limit.as_millis() / 20).max(1);
         for _ in 0..rounds {
-            if self.inner.startup_done.load(Ordering::SeqCst)
-                && !sleep::pending(&self.inner)
-                && !self.inner.working.load(Ordering::SeqCst)
-            {
+            if self.inner.startup_done.load(Ordering::SeqCst) && sleep::settled(&self.inner) {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;

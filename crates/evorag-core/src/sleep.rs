@@ -470,6 +470,22 @@ pub(crate) fn pending(inner: &Inner) -> bool {
     !pending_steps(inner).is_empty()
 }
 
+/// 試験の待ち合わせ ([`crate::Core::settle_background`]): 手順を動かしておらず、要る手順も無いか。手順を動かす間は
+/// 手順の鍵を持つので、鍵を取ってから要る手順を求める。鍵を取らずに求めると、手順が要る印を取った後・次の手順の印
+/// (評価が要るなど) を立てる前に「要る手順が無い」と見て、その手順が終わった直後に返ることがあった。鍵を取った
+/// ために裏の回が手順を動かせなかったかもしれないので、まだ要るなら見直させる。
+pub(crate) fn settled(inner: &Inner) -> bool {
+    let Ok(steps) = inner.foreground.steps.try_lock() else {
+        return false;
+    };
+    let idle = !pending(inner) && !inner.working.load(Ordering::SeqCst);
+    drop(steps);
+    if !idle {
+        inner.activity.kick();
+    }
+    idle
+}
+
 /// 起動後の点検が止められていないか (電池で `stop`)。
 pub(crate) fn checks_allowed(inner: &Inner) -> bool {
     !((inner.probe.power)() == Power::Battery && inner.sleep.on_battery == OnBattery::Stop)

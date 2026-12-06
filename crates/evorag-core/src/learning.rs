@@ -185,16 +185,16 @@ pub(crate) fn needed(inner: &Inner) -> bool {
     if !any_stage_on(inner) || !inner.startup_done.load(std::sync::atomic::Ordering::SeqCst) {
         return false;
     }
-    // 単位・指示・対応付けが変わったら、段 3 の候補を導き直す (縮むかの確かめも変わるため、13 §6.5)。
+    // 単位・指示・対応付けが変わったら、段 3 の候補を導き直す (縮むかの確かめも変わるため、13 §6.5)。ここでは印を
+    // 比べるだけで、導き直しの印 (`stage3_due`) は立てない。この判定は裏の回のほかに状態の行・試験の待ち合わせからも
+    // 呼ばれ、手順が `stage3_due` を取ってから印を覚え直すまでの間に立てると、手順の後もまだ要ると見えて、進まずに
+    // 要る手順として 5 分待たされ、長い待機の手順 (評価・確かめ直し) がその間始まらなかった。比べ直しは手順が行う
+    // ([`run_short`])。
     let stamp = stage3::dictionary_on(inner)
         .then(|| stage3::stamp(inner))
         .flatten();
     let mut st = state(inner);
-    if let Some(stamp) = stamp
-        && st.stage3_stamp.as_ref() != Some(&stamp)
-    {
-        st.stage3_due = true;
-    }
+    let stamp_changed = stamp.is_some_and(|s| st.stage3_stamp.as_ref() != Some(&s));
     if !st.checked {
         st.checked = true;
         let any = inner.store.read().ok().is_some_and(|r| {
@@ -206,7 +206,7 @@ pub(crate) fn needed(inner: &Inner) -> bool {
         st.watch_due |= any;
         st.stage3_due = true;
     }
-    st.cases_dirty || st.watch_due || st.stage3_due
+    stamp_changed || st.cases_dirty || st.watch_due || st.stage3_due
 }
 
 /// 長い待機の評価の手順が要るか。
@@ -1024,7 +1024,15 @@ pub(crate) async fn run_short(inner: &Arc<Inner>) -> bool {
     if dirty && recall_on(inner) {
         write_locked(inner, reconcile_ops).await;
     }
-    let stage3_due = std::mem::take(&mut state(inner).stage3_due);
+    // 段 3 の印は、ここで今の値と比べ直す (要るかの判定は印を比べるだけ、[`needed`])。
+    let stamp = stage3::dictionary_on(inner)
+        .then(|| stage3::stamp(inner))
+        .flatten();
+    let stage3_due = {
+        let mut st = state(inner);
+        let changed = stamp.is_some() && st.stage3_stamp != stamp;
+        std::mem::take(&mut st.stage3_due) || changed
+    };
     let deferred = stage3_due && stage3::reconcile(inner).await;
     check_watch(inner).await;
     stage3::check_watch(inner).await;
