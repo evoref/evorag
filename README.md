@@ -4,7 +4,7 @@ English | [日本語](README.ja.md)
 
 A chat and long-term memory tool written in Rust. It runs against your own llama-server (llama.cpp) and nothing else, so conversations stay on your PC. It attaches related parts of your earlier conversations to its answers, with sources. It remembers facts about you, replaces them when you correct yourself, and forgets them when you ask. Later versions will improve from your ratings and corrections. It never trains model weights.
 
-> **The latest release is v0.5.0 (2026-12-05).** Downloads are on [GitHub Releases](https://github.com/evoref/evorag/releases): a zip for Windows 11 (x86_64) and a tar.gz for Linux (x86_64). Installation, setup, updating and rolling back, signature verification and known limitations are described in the bundled README ([dist/README.en.md](dist/README.en.md); the Japanese [dist/README.md](dist/README.md) is the original).
+> **The latest release is v0.6.0 (2026-12-07).** Downloads are on [GitHub Releases](https://github.com/evoref/evorag/releases): a zip for Windows 11 (x86_64) and a tar.gz for Linux (x86_64). Installation, setup, updating and rolling back, signature verification and known limitations are described in the bundled README ([dist/README.en.md](dist/README.en.md); the Japanese [dist/README.md](dist/README.md) is the original).
 
 ## Status
 
@@ -41,10 +41,17 @@ A chat and long-term memory tool written in Rust. It runs against your own llama
   - `evorag sleep` finishes the background work in one go. `evorag doctor --deep` checks for damaged records and for leftovers of forgotten values.
   - The storage format moved to 0.5. A v0.4 data root cannot be opened as it is; the first start imports it into a new data root. What it remembers is rebuilt from the imported conversations. The old data root is kept, and `evorag reset --old` deletes it.
   - llama-server needs a context of at least 5,632 tokens per slot. Read the bundled README and the CHANGELOG before you update.
+- **v0.6 (connected recall that improves with use)** was released as v0.6.0 on 2026-12-07.
+  - It uses the facts and events it remembers as clues to connect earlier conversations. For "how many times", "how many" and "list" questions, it gathers and counts the remembered facts and events and attaches them in date order (this works when a reranker is set up).
+  - It organizes what it remembers into a timeline, links and topic groups by fixed rules, and `/memory` shows a table of topics and upcoming plans. `/memory timeline` lists them by date, and `/memory pin` pins an important value.
+  - From how you use it, it makes candidate changes to the recall numbers and to how remembered things are merged, and shows only those that tested better in `/learned`. You decide whether to adopt them, and an adopted change that makes things worse is rolled back automatically.
+  - It keeps memory work running even with models that cannot turn thinking off (the thinking limit is `memory.reasoning_budget`).
+  - The storage format moved to 0.6. The first start backs up a v0.5 data root and then migrates it in place. If you go back to v0.5.0, it can still read and write the data root.
+- The next version, **v0.7 (freeze and polish)**, is planned to freeze the storage format as the starting point of data compatibility, make the first answer after a start faster, add nightly organizing, and become a 1.0 candidate.
 
 The plan for each version up to v0.7 is in [docs/08-roadmap.md](docs/08-roadmap.md) (in Japanese).
 
-The storage format may change until v0.6 and is frozen in v0.7. v0.5 imports a v0.4 data root into a new data root. Each version migrates data from the version just before it, so update one version at a time.
+The storage format may change until it is frozen in v0.7. v0.6 migrates a v0.5 data root in place, and imports a v0.4 data root into a new data root as v0.5 does. Each version migrates data from the version just before it, so update one version at a time.
 
 Changes are listed in [CHANGELOG.md](CHANGELOG.md) (in Japanese).
 

@@ -80,14 +80,25 @@ allow_unsafe_location = false
 [memory]
 # Whether to attach earlier conversations to replies by default (can be changed per session with /sources).
 enabled = true
-# Whether to run background work (embeddings, note search keys, automatic backups). Even when it is off,
-# conversations are saved and recall works.
+# Whether to run background work (embeddings, segment calls, derivation, search keys, automatic backups). Even
+# when it is off, conversations are saved and recall works.
 sleep_time = true
 # Seconds without any action before background work starts.
 idle_seconds = 60
 # On battery: "reduce" (stop the work done ahead when input pauses, and wait five times longer for
 # background work), "normal" (no change), "stop" (stop both the work done ahead and background work).
 on_battery = "reduce"
+# Whether to build and use the organizing of what it remembers (timeline, links, topic groups) (v0.6).
+# organize = true
+# Whether llama-server writes headings for topic groups (v0.6; no effect when organize = false).
+# topic_titles = true
+# Whether pins (/memory pin) and the number of mentions order what is attached and the profile (v0.6).
+# priority = true
+# Seconds without any action before topic headings and learning tests start (on AC power only, v0.6).
+# long_idle_seconds = 600
+# Thinking tokens allowed for segment calls and topic headings with a model that cannot turn thinking off
+# (0 to 16384, v0.6). With 0, segment calls stop for such a model (as in v0.5).
+# reasoning_budget = 2048
 
 [retrieval]
 # When input pauses for about 0.5 seconds, embed and rerank the question ahead of time (text you have not
@@ -97,3 +108,22 @@ on_battery = "reduce"
 [context]
 # Tokens kept for generation (default 25% of n_ctx, at least 1,024).
 # reserve_for_output = 2048
+
+# Learning (v0.6). From how you use it, it makes candidate changes to the recall numbers and to how remembered
+# things are merged, and asks in /learned whether to adopt them (nothing is adopted automatically). A feature
+# set to false does nothing, and adopted changes are not used.
+[learning]
+# false turns all learning off.
+enabled = true
+# Candidates for the recall numbers (the threshold for attaching and the floor for the second item).
+# recall = true
+# Reselecting the segment call variant (does not run in v0.6).
+# variant = true
+# Candidates that merge a free-form attribute into a fixed attribute, or two names into one.
+# dictionary = true
+# Candidates for the words of question analysis (planned for v0.7; does not run in v0.6).
+# query_words = true
+# Search keys added from rephrased questions and attached exchanges (alias keys).
+# alias_keys = true
+# Whether attaching from "possibly related records" and marking "not related" affect the order of what is attached.
+# pair_priority = true

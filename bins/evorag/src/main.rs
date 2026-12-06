@@ -42,7 +42,7 @@ db format: {}",
         env!("EVORAG_TARGET"),
         env!("EVORAG_RUSTC"),
         env!("EVORAG_CHANNEL"),
-        evorag_store::FORMAT_V05,
+        evorag_store::FORMAT_V06,
     )
 });
 
