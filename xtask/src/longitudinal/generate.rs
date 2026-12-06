@@ -591,7 +591,12 @@ mod tests {
     use super::*;
 
     fn root() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        // 実行時の値を先に使う (CI の no-network は、試験を写しの中から走らせ、ビルド時の場所を読めない)。
+        std::env::var_os("CARGO_MANIFEST_DIR")
+            .map_or_else(
+                || std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+                std::path::PathBuf::from,
+            )
             .parent()
             .expect("the workspace")
             .to_path_buf()
