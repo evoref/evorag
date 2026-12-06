@@ -84,7 +84,7 @@ fn the_bundled_tables_load() {
 /// verifies: AC-FR-611-2 (同梱に無い変種の名前は読み込みの誤り)
 #[test]
 fn a_variant_that_is_not_bundled_is_an_error() {
-    let text = bundled_text("ja").replacen("variant = \"sr2\"", "variant = \"sr9\"", 1);
+    let text = bundled_text("ja").replacen("variant = \"sr3\"", "variant = \"sr9\"", 1);
     let err = Tables::parse("ja", &text).unwrap_err();
     assert!(
         matches!(&err, TableError::UnknownVariant { name, at, .. } if name == "sr9" && at == "ja.b2_variant.row[1]"),

@@ -5,18 +5,18 @@
 lang = "en"
 
 [b2_variant]
-version = 1
+version = 2
 
 [[b2_variant.row]]
 default = true
-variant = "sr2"
+variant = "sr3"
 
 [keys_variant]
-version = 1
+version = 2
 
 [[keys_variant.row]]
 default = true
-variant = "sr2"
+variant = "sr3"
 
 [recall]
 version = 1

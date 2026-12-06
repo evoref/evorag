@@ -14,7 +14,7 @@
 #   `rules/dates.toml` から移した (04 §5.2 の「規則のファイルの移し」)。[instruction] は、2026-12-02 に [safety] の
 #   instruction_clause* を置き換えた (04 §5.2 の「指示の節の判定」)。
 
-version = 9
+version = 10
 language = "ja"
 
 [prefilter]
@@ -462,6 +462,9 @@ exclude = [
 address_shapes = [
   "{n}丁目", "{n}番{n}号", "{n}番地", "{n}号室", "{c}{n}-{n}-{n}", "{c}{n}-{n}", "〒{n3}-{n4}", "{n3}-{n4}",
 ]
+# 値の全体 (前後の空白と記号を除いたもの) がこの語と同じときだけ機微とする語 (規則の版 10、v0.6 の M6.9)。
+# 「うつ」は部分一致では「買うつもり」「うつわ」に広く当たるので、値の全体だけで当てる。
+whole = ["うつ"]
 
 [sensitive.words]
 health = [

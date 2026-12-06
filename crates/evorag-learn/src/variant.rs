@@ -1,9 +1,9 @@
 //! 段 2 (表に無いモデルの B2 の変種の選択、13 §7.2) の採点と採否 (13 §4.4・§4.3)。LLM と I/O を持たない。
 //!
 //! 同梱の事例を変種ごとに B2 で流すのは呼び手 (`evorag-core`) で、流した結果を [`CaseRun`] にして渡す
-//! ([`VariantRunner`] はその口)。v0.6 の M6.8 の時点では同梱の B2 の変種が 1 つ (`table::B2_VARIANTS`) で、段 2 の
-//! 同梱の事例も無いので、呼び手は段 2 を動かさない (`/learned` に止まっている理由を示す)。M6.9・M6.10 で変種と事例を
-//! 足したときに、この採点で動く。
+//! ([`VariantRunner`] はその口)。v0.6 の同梱の B2 の変種は 1 つ (`table::B2_VARIANTS`。M6.9 で `sr2` を `sr3` に
+//! 置き換えたので 1 つのまま) で、段 2 の同梱の事例も無いので、呼び手は段 2 を動かさない (`/learned` に止まっている
+//! 理由を示す)。同梱の変種が 2 つ以上になり、事例を足したときに、この採点で動く (13 §7.2)。
 //!
 //! 作りの細目 (M6.8、13 §4.4 に書いた):
 //! - 単位の一致は (根拠の文, 値の鍵, 層, 叙法, 時制, entity) と、辞書の属性なら属性の名前で比べる (自由記述の属性の
@@ -187,9 +187,9 @@ pub fn choose(runner: &mut dyn VariantRunner, current: &str) -> Option<(String, 
 pub enum Stop {
     /// memory の役割のモデルが開発側の表にある (表の変種を使う。AC-FR-609-1)。
     InTable,
-    /// 同梱の変種が 1 つだけ (選ぶものが無い。M6.9 で変種を足すまで)。
+    /// 同梱の変種が 1 つだけ (選ぶものが無い。v0.6 は `sr3` だけ。同梱の変種が 2 つ以上になるまで)。
     OnlyOne,
-    /// 同梱の段 2 の事例が無い (M6.10 で事例を足すまで)。
+    /// 同梱の段 2 の事例が無い (事例を足すまで)。
     NoCases,
 }
 
@@ -224,10 +224,10 @@ mod tests {
         use crate::table::{Meta, Tables, bundled_text};
         let key = "aaaaaaaaaaaa";
         let mut text = bundled_text("ja").to_owned();
-        let head = "[b2_variant]
-version = 1
-";
-        let at = text.find(head).expect("the section") + head.len();
+        // 節の見出しと `version` の行の後に足す (表の版に依らない)。
+        let section = text.find("[b2_variant]\n").expect("the section");
+        let version = section + text[section..].find("version = ").expect("the version");
+        let at = version + text[version..].find('\n').expect("the line end") + 1;
         text.insert_str(
             at,
             &format!(
@@ -237,7 +237,7 @@ model_key = \"{key}\"
 n_params = 1
 size = 2
 n_vocab = 3
-                 variant = \"sr2\"
+                 variant = \"sr3\"
 commit = \"0123abc\"
 cases = \"ja-1:00ff\"
 measured = \"2026-12-20\"

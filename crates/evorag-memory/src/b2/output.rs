@@ -85,6 +85,9 @@ pub struct SectionTally {
     pub mismatched: usize,
     /// 上限 (`maxItems`。区切りを分けてまとめたときの `keys` の重複を含む) を超えた。
     pub over_limit: usize,
+    /// 同じ呼び出しの前の要素とまったく同じ要素 (繰り返し。v0.6、04 §5.2.1 の「書くときの読み取り」)。上限より先に
+    /// 数え、上限の数に入れない。
+    pub duplicate: usize,
 }
 
 impl SectionTally {
@@ -92,6 +95,7 @@ impl SectionTally {
         self.kept += other.kept;
         self.mismatched += other.mismatched;
         self.over_limit += other.over_limit;
+        self.duplicate += other.duplicate;
     }
 }
 
@@ -333,6 +337,8 @@ impl Limits {
             };
             if !ok {
                 t.mismatched += 1;
+            } else if kept.contains(&v) {
+                t.duplicate += 1;
             } else if kept.len() >= max {
                 t.over_limit += 1;
             } else {

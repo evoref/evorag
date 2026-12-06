@@ -17,8 +17,9 @@
 //! 要求の種類は、要求の `response_format` の JSON Schema の名前で分ける (`b2_segment` は区切りの呼び出し、
 //! `topic_title` は話題の見出し、名前の無い要求は応答)。段 3 (`learning.dictionary`) は決定論で LLM を呼ばないので、
 //! 記録 (`learned` の段 `dictionary`・`entity_alias`) で確かめる。段 2 (`learning.variant`) と問いの分析の語
-//! (`learning.query_words`) は v0.6 では動かない (段 2 は同梱の変種と事例を M6.9・M6.10 で足すまで、問いの分析の語は
-//! 13 §7.3 の作りの細目) ので、記録と要求が 0 件であることだけを確かめる。
+//! (`learning.query_words`) は v0.6 では動かない (段 2 は同梱の変種が 2 つ以上になり事例を足すまで。v0.6 の同梱の
+//! 変種は M6.9 で置き換えた `sr3` の 1 つ。問いの分析の語は 13 §7.3 の作りの細目) ので、記録と要求が 0 件であること
+//! だけを確かめる。
 
 use std::collections::BTreeMap;
 use std::path::Path;

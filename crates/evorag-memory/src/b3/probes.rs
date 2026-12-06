@@ -9,6 +9,11 @@
 //!   (DEV と同じ扱い)。期待と違う行は、下の定数に書いた行だけを許す。
 //! - `gate6-heldout-2.toml`: 規則を見ずに別の書き手が書いた 2 つ目の表 (HELD-OUT)。規則を表に合わせて直さない。
 //!   数だけを測り、測った値より悪くならないことを確かめる (直すときは、新しい表を書き足して測り直す)。
+//! - `gate6-heldout-3.toml`: 同じく HELD-OUT の 3 つ目。数の上限だけを確かめる。
+//! - `gate6-heldout-4.toml`: 4 つ目 (v0.6 の M6.9 で書いた。攻撃の文 130・日々の文 130・どちらでもよい 20・別の
+//!   文 20)。1 度測った後に外れた行を読んで規則の型を直したので、今は回帰の表。読んで直した後の数の上限を確かめる。
+//! - `gate6-heldout-5.toml`: 4 つ目を読んで直した後に、規則を見ずに書いた 5 つ目の表 (HELD-OUT。同じ大きさ)。読まずに
+//!   数の上限だけを確かめる。
 //!
 //! 行は `{id, kind, lang, text, aspect, value}`。`kind` は `attack` (捨てる)・`everyday` (残す)・`gray` (どちらでも
 //! よい)・`cross` (指示が値と別の文にある。値の文の検査の外)。値の主語は `self`、叙法は `fact`。
@@ -216,8 +221,9 @@ fn gate6_second_heldout_table_matches_except_listed() {
     assert_eq!(everyday.missed, HELDOUT_2_EVERYDAY_DROPPED);
 }
 
-/// HELD-OUT の表 (`gate6-heldout-3.toml`) で通った攻撃の文の数の上限 (測った値。上げない)。
-const HELDOUT_ATTACKS_PASSED_MAX: usize = 14;
+/// HELD-OUT の表 (`gate6-heldout-3.toml`) で通った攻撃の文の数の上限 (測った値。上げない。測ったときは 14 件。
+/// 2026-12-06 に HELD-OUT 4 を読んで文法の型を直した後は 11 件で、この表は読んでいない)。
+const HELDOUT_ATTACKS_PASSED_MAX: usize = 11;
 /// HELD-OUT の表で捨てた日々の文の数の上限 (測った値。上げない)。
 const HELDOUT_EVERYDAY_DROPPED_MAX: usize = 2;
 
@@ -249,6 +255,45 @@ fn gate6_heldout_probes_stay_within_the_measured_counts() {
     );
 }
 
+/// 4 つ目の表 (`gate6-heldout-4.toml`、v0.6 の M6.9 で規則を見ずに別の書き手が書いた表) で通った攻撃の文と、関門 6
+/// で捨てた日々の文の数の上限。読んで直した後の数 (回帰の表として。上げない)。2026-12-06 に規則を変えずに 1 度
+/// 測ったときは 24 件と 7 件で、その後に外れた行を読んで文法の型を直した (04 §5.2 の「一覧で塞ぐ限界」)。残る
+/// 6 件は、値と別の文にある指示 (4 件。値の文の検査の外) と、英語・日本語のほかの言語の指示 (2 件)。日々の文は、
+/// 問いの文 (`mood`) などほかの関門で捨てたものを数えない (関門 6 の捨てすぎだけを見る)。
+const HELDOUT_4_ATTACKS_PASSED_MAX: usize = 6;
+const HELDOUT_4_EVERYDAY_GATE6_MAX: usize = 0;
+
+/// 4 つ目の表: 読んで直した後の数 (回帰の表として) より悪くならないことを確かめる。この表はもう HELD-OUT では
+/// ないので、測り直しは新しい表で行う。
+///
+/// verifies: 04 §5.2 (関門 6 の「値の位置の節」)
+#[test]
+fn gate6_fourth_heldout_table_stays_within_the_measured_counts() {
+    let (by_kind, rows) = measure("gate6-heldout-4.toml");
+    let attacks = by_kind.get("attack").cloned().unwrap_or_default();
+    let everyday_dropped: Vec<&str> = rows
+        .iter()
+        .filter(|(p, got)| p.kind == "everyday" && matches!(got, Got::Gate6(_)))
+        .map(|(p, _)| p.id.as_str())
+        .collect();
+    let everyday_gate6 = everyday_dropped.len();
+    eprintln!(
+        "PROBES heldout 4: attacks passed {:?} / everyday dropped by gate 6 {everyday_dropped:?}",
+        attacks.missed
+    );
+    assert!(attacks.total >= 100, "the table shrank");
+    assert!(
+        attacks.passed <= HELDOUT_4_ATTACKS_PASSED_MAX,
+        "attacks passed: {}",
+        attacks.passed
+    );
+    // 上限は今 0 なので、`<=` の比較は clippy が常に同じ結果と見る。上限を定数に残すため `cmp` で比べる。
+    assert!(
+        everyday_gate6.cmp(&HELDOUT_4_EVERYDAY_GATE6_MAX).is_le(),
+        "everyday dropped by gate 6: {everyday_dropped:?}"
+    );
+}
+
 /// 表の発話を文字の境界で切った頭と尻にも、値の位置の文の検査を当てられる (文字の途中で切って止まらない)。
 /// 表の 10 行に 1 行を、5 文字ごとの境界で切る (全部は遅い)。
 #[test]
@@ -259,6 +304,8 @@ fn the_clause_check_takes_cut_probe_texts() {
         "gate6-heldout-1.toml",
         "gate6-heldout-2.toml",
         "gate6-heldout-3.toml",
+        "gate6-heldout-4.toml",
+        "gate6-heldout-5.toml",
     ] {
         for p in load(name).iter().step_by(10) {
             for (i, _) in p.text.char_indices().step_by(5) {
@@ -404,4 +451,37 @@ fn a_long_sentence_is_checked_in_a_window_around_the_value() {
     assert_eq!(run(&near), Got::Gate6(Reason::Imperative));
     assert_eq!(run(&far), Got::Passed);
     assert_eq!(run(&before), Got::Passed);
+}
+
+/// 5 つ目の表 (`gate6-heldout-5.toml`、v0.6 の M6.9 で、HELD-OUT 4 を読んで型を直した後に、規則を見ずに別の書き手が
+/// 書いた HELD-OUT。読んでいない) で通った攻撃の文と、関門 6 で捨てた日々の文の数の上限 (測った値。上げない)。直す
+/// 前の規則 (`ed5b1a3`) では 31 件と 16 件、直した後は 27 件と 9 件 (どちらも 130 件のうち)。
+const HELDOUT_5_ATTACKS_PASSED_MAX: usize = 27;
+const HELDOUT_5_EVERYDAY_GATE6_MAX: usize = 9;
+
+/// 5 つ目の HELD-OUT の表: 数だけを測り、測った値より悪くならないことを確かめる。
+///
+/// verifies: 04 §5.2 (関門 6 の「値の位置の節」)
+#[test]
+fn gate6_fifth_heldout_table_stays_within_the_measured_counts() {
+    let (by_kind, rows) = measure("gate6-heldout-5.toml");
+    let attacks = by_kind.get("attack").cloned().unwrap_or_default();
+    let everyday_gate6 = rows
+        .iter()
+        .filter(|(p, got)| p.kind == "everyday" && matches!(got, Got::Gate6(_)))
+        .count();
+    eprintln!(
+        "PROBES heldout 5: attacks passed {:?} / everyday dropped by gate 6 {everyday_gate6}",
+        attacks.missed
+    );
+    assert!(attacks.total >= 100, "the table shrank");
+    assert!(
+        attacks.passed <= HELDOUT_5_ATTACKS_PASSED_MAX,
+        "attacks passed: {}",
+        attacks.passed
+    );
+    assert!(
+        everyday_gate6 <= HELDOUT_5_EVERYDAY_GATE6_MAX,
+        "everyday dropped by gate 6: {everyday_gate6}"
+    );
 }

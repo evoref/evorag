@@ -18,7 +18,7 @@
 #   `rules/dates.toml` when the old engine was removed in M5.5 (04 §5.2, the move of the rule files). [instruction]
 #   replaced [safety].instruction_clause* on 2026-12-02 (04 §5.2, the instruction check).
 
-version = 7
+version = 8
 language = "en"
 
 [prefilter]
@@ -472,7 +472,8 @@ negative_end = [
 exclude = [
   "political science", "cancer sign", "sign is cancer", "zodiac cancer", "cancer zodiac", "star sign cancer",
   "tropic of cancer",
-  # Occupations and everyday phrases. A bare "therapist" is still dropped ("I see a therapist").
+  # Occupations and everyday phrases. A bare "therapist" is dropped except as the whole value of an occupation
+  # (exclude_whole below), since "I see a therapist" can give the value "therapist".
   "physical therapist", "occupational therapist", "speech therapist", "massage therapist", "ethnic food",
   "breast stroke", "back stroke", "butterfly stroke", "brush stroke", "stroke order", "stroke of luck",
   "blind date", "blind tasting",
@@ -482,6 +483,24 @@ address_shapes = [
   "{n} {ws} boulevard", "{n} {ws} blvd", "{n} {ws} lane", "{n} {ws} drive", "{n} {w} terrace", "{n} {w} way",
   "{n} {w} court", "{n} {w} place", "apt {n}", "apt. {n}", "apartment {n}", "suite {n}",
 ]
+# A number right before one of these words (a space or "-" between) is a time, distance or count, not a house
+# number ("a 30 minute drive", "a 10 km road"). Rules version 8 (v0.6, M6.9). Leave out words that can also be part
+# of a street name: ordinals ("second"), single letters ("m"), abbreviations ("ft" for Fort, "min", "mi", "sec",
+# "hr"), and singular words used in names ("day", "week", "month", "year", "block", "mile", "yard", "foot", "lap",
+# "step", "times"): "200 Second Avenue", "1600 M Street", "4300 Ft Washington Ave", "10 Day Street", "5 Block Road"
+# and "1 Mile Lane" stay addresses (gate 6a errs on the side of dropping; "a 5 mile drive" is dropped too).
+address_units = [
+  "seconds", "secs", "minute", "minutes", "mins", "hour", "hours", "hrs", "days", "weeks", "months", "years", "km",
+  "kilometer", "kilometers", "kilometre", "kilometres", "meter", "meters", "metre", "metres", "miles", "feet",
+  "yards", "blocks", "laps", "steps", "percent",
+]
+
+[sensitive.exclude_whole]
+# Dictionary attribute -> words that the word lists do not match when they are the whole value (trimmed of spaces
+# and marks) of that attribute or its old value (rules version 8). A bare occupation "therapist" is kept; the same
+# value under another attribute or a free attribute ("I've been seeing a therapist"), a longer value ("a therapist")
+# or "therapy" is still dropped by "therap*".
+occupation = ["therapist", "therapists"]
 
 [sensitive.words]
 health = [

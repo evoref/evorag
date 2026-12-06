@@ -949,13 +949,14 @@ pub(super) fn in_use(
         && m.names.iter().all(|n| usable.names.contains(n))
 }
 
-/// 段 2 の止まっている理由 (13 §7.2。M6.9 で変種、M6.10 で事例を足すまで動かない)。
+/// 段 2 の止まっている理由 (13 §7.2。同梱の変種が 2 つ以上になり、事例を足すまで動かない。v0.6 の同梱の変種は M6.9 で
+/// 置き換えた `sr3` の 1 つ)。
 pub(super) fn variant_stop(inner: &Inner) -> LearningStop {
     if !inner.learning_switches.stage_on(&Stage::Variant) {
         return LearningStop::StageOff(LearnedStage::Variant);
     }
     // memory のモデルの meta はコアが持たないので、model_key で表と比べる (13 §7.2 の作りの細目)。段 2 の同梱の
-    // 事例は M6.10 で足すので、今は 0 件。
+    // 事例は、同梱の変種が 2 つ以上になるときに足すので、今は 0 件。
     let model = crate::ledgers::memory_model(inner);
     let tables = evorag_learn::table::bundled(inner.language.as_str());
     match evorag_learn::variant::stop(
