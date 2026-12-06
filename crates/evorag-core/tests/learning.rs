@@ -601,7 +601,7 @@ async fn stage_one_is_learned_adopted_restored_and_rechecked() {
         .into_iter()
         .filter(|(_, b)| b.action == "recheck")
         .collect::<Vec<_>>();
-    assert_eq!(recheck.len(), 1);
+    assert_eq!(recheck.len(), 1, "{}", core.cleanup_report());
     assert_eq!(
         recheck[0].1.eval.as_ref().and_then(|e| e.passed),
         Some(true)
@@ -1059,6 +1059,55 @@ async fn a_failed_recheck_and_its_rollback_are_one_write() {
         1,
         "the recheck and the rollback are one write: {points:?}"
     );
+}
+
+/// 学習の手順が動いている間に要る手順を繰り返し求めても (状態の行・試験の待ち合わせと同じ)、学習の手順は待たされず、
+/// 長い待機の確かめ直しが続けて動く。要るかの判定が段 3 の導き直しの印を立てていた間は、手順が印を取ってから覚え
+/// 直すまでの間に判定が挟まると、手順の後もまだ要ると見えて 5 分待たされ、その間は確かめ直しが始まらなかった。
+///
+/// verifies: AC-FR-607-1
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_what_is_pending_does_not_hold_back_the_recheck() {
+    let dir = TempDir::new("learning-recheck-pending");
+    let root = dir.path();
+    let adoption = {
+        let seed = Seed::open(root, NOW, 92);
+        seed.threshold(1);
+        let pool = memory_pairs(&seed);
+        seed_cases(&seed, &pool);
+        seed.clock.advance(1_000);
+        let (_, adoption) = seed_adoption(&seed, -10.0);
+        seed.clock.advance(1_000);
+        seed.threshold(2);
+        adoption
+    };
+    let (core, _rx, _) = Core::start(
+        config(root, NOW + HOUR, LearningSwitches::default()),
+        Arc::new(chat(0)),
+    )
+    .await
+    .expect("start");
+    let settled = std::sync::atomic::AtomicBool::new(false);
+    let ask_pending = async {
+        while !settled.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = core.cleanup_report();
+            tokio::task::yield_now().await;
+        }
+    };
+    let settle = async {
+        core.settle_background().await;
+        settled.store(true, std::sync::atomic::Ordering::SeqCst);
+    };
+    tokio::join!(ask_pending, settle);
+    let report = core.cleanup_report();
+    let recheck = live::<AdoptionBody>(&core, KIND_ADOPTION)
+        .into_iter()
+        .filter(|(_, b)| b.action == "recheck")
+        .collect::<Vec<_>>();
+    core.shutdown().await;
+    assert_eq!(recheck.len(), 1, "{report}");
+    assert_eq!(recheck[0].1.target, Some(adoption));
+    assert!(!report.contains("Learning for"), "{report}");
 }
 
 /// 本体を読めない事例 (新しい版・壊れた記録) は、事例の突き合わせで消さない (04 §7.9 の作りの細目 (M6.7)、13 §3.3)。
