@@ -72,6 +72,7 @@ This guide is bundled with the download (zip / tar.gz). The Japanese version is 
    - From v0.5, a segment call needs a context of 5,632 tokens per slot (the context of a slot is `-c` divided by `-np`). With `-np 2`, set `-c` to 11,264 or more. If it is too small, no segment calls are made (nothing new is learned), and the model check in `evorag doctor` says so.
    - Router mode (presets), where one llama-server runs all three roles, also works. When `evorag setup` finds one, it shows an example preset.
    - Segment calls can also go to a llama-server separate from the reply server (`[llm.memory]` in the configuration, [6.10](#610-if-you-are-updating-from-v04)). Without it, the reply server and model are used (the default).
+   - From v0.6, segment calls are also made with a model that cannot turn thinking off (a thinking-only model). It then needs 5,632 tokens per slot plus the thinking limit (`memory.reasoning_budget`, 2,048 by default), that is 7,680 tokens by default. It is slower by the time spent thinking, so a model that does not think, or one that can turn thinking off, is recommended ([6.11](#611-if-you-are-updating-from-v05)).
 
 2. Put the same string in an environment variable and run `evorag setup`.
 
@@ -123,12 +124,19 @@ Start it with `evorag`. If it cannot connect to the reply llama-server, it shows
 | `/retry` | Regenerate the last reply (the previous reply is kept) |
 | `/good`, `/bad [reason]` | Rate the last reply |
 | `/sources [on\|off]` | Whether to attach earlier conversations to replies in this session |
-| `/memory` | Earlier conversations attached to the last reply (source numbers), possibly related records, rerank scores and their difference from the threshold, reasons for degraded recall and what to do next, and the sources of this session. From v0.3, also the list of facts (numbered like `F1`). From v0.5, this is the list of facts and events made from what you said (the list of units), and it is shown even when no session is open ([6.10](#610-if-you-are-updating-from-v04)) |
+| `/memory` | Earlier conversations attached to the last reply (source numbers), possibly related records, rerank scores and their difference from the threshold, reasons for degraded recall and what to do next, and the sources of this session. From v0.3, also the list of facts (numbered like `F1`). From v0.5, this is the list of facts and events made from what you said (the list of units), and it is shown even when no session is open ([6.10](#610-if-you-are-updating-from-v04)). From v0.6, the top shows a table of topics (numbered like `T1`), upcoming plans and recent topics. Choose a topic in the table with ↑↓ and open it with Enter |
+| `/memory topic <T number>` | Open a topic group from the table and list its facts and events (v0.6) |
+| `/memory timeline [<name> \| <T number>]` | List the facts and events that have dates, oldest first. A name or a topic number narrows the list (v0.6) |
+| `/memory pin <number>`, `/memory pin off <number>` | Pin a fact or event, or unpin it. Pinned ones come first in your profile and in the order of what is attached (whether something is attached does not change). No confirmation (v0.6) |
 | `/memory accept <number>` | Make a `Contested` (conflicting) value in the list of facts the current value |
 | `/memory history <number>`, `/memory revert <history number>` | The replacement history of that fact, and making a value from the history the current value again |
 | `/memory forgotten`, `/memory unblock <number>` | The list of forgotten facts (values are not shown), and removing the mark that keeps a fact from being learned again |
-| `/forget <number>` | Forget a fact (asks first; you can also choose to redact the value in the source conversations) |
+| `/forget <number>` | Forget a fact (asks first; you can also choose to redact the value in the source conversations. From v0.6, you can also choose to redact the same value in other turns) |
 | `/private <number>`, `/private off <number>` | Keep a fact out of replies, or undo that (asks first; nothing is deleted) |
+| `/learned` | List the learning candidates (waiting for you), adopted changes, rolled-back changes and merges (v0.6, [4.4](#44-background-work-and-work-done-ahead)) |
+| `/learned approve <L number>`, `/learned reject <L number>` | Adopt a learning candidate (asks first), or discard it (v0.6) |
+| `/learned rollback [<A number>]` | Roll back an adopted change (asks first; without a number, the last one adopted) (v0.6) |
+| `/learned merge <F number> <F number>`, `/learned unmerge <M number>` | Merge the names of two rows (or a free-form attribute into a fixed attribute), or undo the merge (v0.6) |
 | `/style [item value]` | Default answer style (language, length, format). Without a value, opens a picker (applies to all sessions) |
 | `/model` | Show the recorded models and the connected models (switch with `evorag setup`) |
 | `/quit` | Quit |
@@ -140,7 +148,9 @@ To send text that starts with `/` as it is, start it with `//`.
 - evorag looks for earlier conversations (in other sessions) related to what you sent, and attaches the relevant exchanges (a message and its reply) to the reply. It attaches the sentences in the exchange that match your question, with the sentences around them (so it reaches answers near the end of a long reply). When several exchanges are relevant, it attaches them together within a fixed amount. What it attaches is shown in the reply with a number such as `[1]`.
 - How it searches: it gathers candidates both by shared characters (lexical) and by closeness of meaning (embeddings), measures relevance with the reranker, and attaches only what is at or above the threshold. Nothing is attached to unrelated questions.
 - Exchanges just below the threshold are shown faintly under the reply as "Possibly related records (not used for this reply)". Choose one with Tab and open the details with Enter; there, `a` attaches it and regenerates, and `x` marks it "irrelevant" (the arrow keys and Enter work too).
-- For each segment of a conversation, search keys are made in the background (from v0.5, from the results of segment calls; up to v0.4, notes). The keys are used only for searching; what is attached is the original conversation. The way earlier conversations are found and attached (this section) is the same in v0.5 as in v0.4.
+- For each segment of a conversation, search keys are made in the background (from v0.5, from the results of segment calls; up to v0.4, notes). The keys are used only for searching; what is attached is the original conversation.
+- **Using what it remembers as clues** (v0.6): it also searches an index of the facts and events it remembers (units), and adds the exchanges behind the units that match the question to the candidates. An attached excerpt is centered on the sentence behind the unit, and its heading shows the date. From a question that found an exchange after you rephrased it, and from an exchange you attached from "possibly related records", it adds the words of the question as search keys of that exchange (alias keys). All of these are used only when a reranker is set up. Private facts and events are not used.
+- **Count and list questions** (v0.6): when you ask "how many times", "how many" or for a list, it gathers and counts the matching facts and events and attaches them in date order. What does not fit is shown as "N more". This works only when a reranker is set up.
 - **What is attached is not always right.** Check the source for anything important (Tab → Enter). Earlier conversations are passed as "quoted references", and instructions written in them are not followed.
 - The "Recall:" field of the status line: `standard` (both embeddings and the reranker), `simple` (degraded; works on shared characters and the like), `candidates only` (no threshold; nothing is attached automatically), `rebuilding N%`. `/memory` and `/model` show the reason and what to do next.
 - You can turn it off per session with `/sources off`, and by default with `memory.enabled = false` in the configuration.
@@ -153,6 +163,9 @@ To send text that starts with `/` as it is, start it with `//`.
 - When the text in the input box has not changed for about 0.5 seconds, it searches earlier conversations with that text ahead of time and has llama-server process the quotes it would attach (prefetch). If you send that text as it is, the reply starts right away. If you change it before sending, it searches again. **Text you have not sent also goes to the configured llama-server** (it does not leave your PC, and it is not saved). To turn this off, write `retrieval.precompute = false` in the configuration. With `llm.allow_remote = true`, it is off unless you write it. Text you have not sent is never sent to a llama-server outside your PC (judged per role).
 - "Organizing (3 left)" in the status line is the number of background steps still to do. While segment calls remain, the number of remaining segments is added ("Organizing (3 left · 12 segment(s))"). If you close evorag right after talking, steps such as segment calls may not finish. When you close it with segment calls left, it shows how many segments remain and that `evorag sleep` can finish them ([6.10](#610-if-you-are-updating-from-v04)).
 - The state of segment calls is also shown in the status line. "memory: using chat" means that the llama-server written in `[llm.memory]` cannot be used, so the calls go to the reply server and model. "Segment calls: stopped" means that they cannot be made with the reply model either (it fails the model check), so they are stopped (chatting and recall keep working). `evorag doctor` shows why.
+- **Organizing** (v0.6): while you are idle, it builds a timeline, links and topic groups from the facts and events it remembers, by fixed rules (without calling the LLM). When you have been idle for a long time on AC power (600 seconds by default, `memory.long_idle_seconds`), it has llama-server write headings for the topic groups and tests learning candidates. To turn these off, write `memory.organize = false` and `memory.topic_titles = false`.
+- **Learning** (v0.6): from your ratings (`/good`, `/bad`), what you attached and how you rephrased, it makes candidate changes to the recall numbers (the threshold for attaching and the floor for the second item) and to how remembered things are merged (a free-form attribute into a fixed attribute, two names into one person or thing), and shows in `/learned` only those that tested better on held-back examples. You decide whether to adopt them (nothing is adopted automatically). After adoption it keeps watching for a while, and if things get worse it rolls back automatically and tells you. While candidates are waiting, the status line shows "Learning: 2 to review". To turn it off, write `learning.enabled = false` (the keys for each feature are in the bundled `config.example.en.toml`). A feature that is turned off does nothing, and adopted changes are not used.
+- **Thinking models** (v0.6): while the reply model is thinking, it shows "Thinking (12 s; Esc to stop)". The thinking itself is neither shown nor saved. A reply that used up the generation limit on thinking and ended with no text is marked as a failed turn with the reason (`/retry` sends it again). For segment calls with a model that cannot turn thinking off, the amount of thinking is limited by `memory.reasoning_budget`.
 - On battery, it follows `memory.on_battery` (`reduce`: stops the work when input pauses, and waits five times longer for background work / `normal` / `stop`: stops both). `memory.sleep_time = false` stops background work. Even then, conversations are saved and recall works.
 
 ### 4.5 Other subcommands
@@ -160,12 +173,12 @@ To send text that starts with `/` as it is, start it with `//`.
 | Command | Description |
 |---|---|
 | `evorag setup` | Find llama-server, write the configuration, record and check the models. Models are also switched here |
-| `evorag doctor [--deep]` | Check the configuration, connection, model records and check results, data, journal, indexes and backups, without changing anything. From v0.5, it also shows the state of the memory role, the import record and whether the old root has been disposed of, the numbers of ledgers and conversation segments, the number of segments still to call, whether the derivation matches the current ledgers, and the number of imported private directives that match no unit. `--deep` (v0.5) checks the integrity of all records, re-derives the units to compare them, and scans for leftovers of forgotten values, without writing anything to the data root (takes time; exit code 0: no problems, 1: mismatches or leftovers found, 2: another evorag is using it) |
+| `evorag doctor [--deep]` | Check the configuration, connection, model records and check results, data, journal, indexes and backups, without changing anything. From v0.5, it also shows the state of the memory role, the import record and whether the old root has been disposed of, the numbers of ledgers and conversation segments, the number of segments still to call, whether the derivation matches the current ledgers, and the number of imported private directives that match no unit. `--deep` (v0.5) checks the integrity of all records, re-derives the units to compare them, and scans for leftovers of forgotten values, without writing anything to the data root (takes time; exit code 0: no problems, 1: mismatches or leftovers found, 2: another evorag is using it). From v0.6, it also shows how thinking is handled, the `-c` value to use when the context is too small for segment calls, the number of segments no longer called by reason, the unit index, the features turned off, and the state of learning |
 | `evorag backups list` | List the backups |
 | `evorag backups purge [--yes]` | Delete all backups (asks first; `--yes` skips the question) |
 | `evorag restore <backup>` | Restore from a backup and add the later conversations from the journal. A backup known to be of another data root is refused; if it cannot be told whose it is, evorag asks first |
 | `evorag rebuild [--index \| --ledgers]` | Rebuild derived data (chunks, embeddings, indexes, check results) from the conversations. Backs up first. `--index` rebuilds only the indexes. `--ledgers` (v0.5) requests calling the ledgers again with the current model ([6.10](#610-if-you-are-updating-from-v04)). `--facts` of v0.4 and earlier is not accepted in v0.5 |
-| `evorag sleep [--yes]` | Run the background work in the foreground, without waiting for idle time, until nothing is left (v0.5, [6.10](#610-if-you-are-updating-from-v04)) |
+| `evorag sleep [--yes]` | Run the background work in the foreground, without waiting for idle time, until nothing is left (v0.5, [6.10](#610-if-you-are-updating-from-v04)). From v0.6, it also goes on to write topic headings and test learning candidates. Pressing Ctrl+C again while it is stopping ends it without waiting |
 | `evorag import-v04 [--from <old root>]` | Import a v0.4 data root into a new data root (v0.5, [6.10](#610-if-you-are-updating-from-v04)) |
 | `evorag reset [--old] [--yes]` | Delete the whole data root (asks first; `--yes` skips the question; the configuration is kept). `--old` deletes the old root left after the import, and its backups (v0.5, [6.10](#610-if-you-are-updating-from-v04), [9](#9-uninstalling)) |
 | `evorag repair` | Rebuild secondary indexes and relations from the records, restore records that are in the journal but not in the database, and re-apply forgets and deletions. Backs up first |
@@ -186,7 +199,7 @@ Common options: `--data-root <path>` (change where the data is kept), `--config 
 On Linux, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME` are used when set.
 
 - Conversations are written to two places: the database (`evorag.redb`) and a separate journal (`journal/`). Confirmed conversations are not lost even after a forced exit or a power failure. Chunks, embeddings, indexes and the units derived from what it remembers can be rebuilt from the conversations, so they are not written to the journal.
-- At most once a day, a copy of the database is made in `backups/daily/` (7 days, plus 4 weekly copies). A backup is also taken before migrations, rebuilds and restores (`backups/pre-op/`).
+- At most once a day, a copy of the database is made in `backups/daily/` (7 days, plus 4 weekly copies). A backup is also taken before migrations, rebuilds and restores (`backups/pre-op/`; the backup taken before a v0.5 data root is migrated to v0.6 is `<date-time>-migrate-v0.6.0`).
 - After a v0.4 data root has been imported into v0.5, the old data root is kept in the same parent folder under the name `<name>-v0.4-<time>` (with the defaults, `%LOCALAPPDATA%\evorag\data-v0.4-<time>` on Windows and `~/.local/share/evorag-v0.4-<time>` on Linux; [6.10](#610-if-you-are-updating-from-v04)).
 - **Do not put the data root in a sync folder (such as OneDrive) or on a network drive.** By default, evorag refuses to start there.
 - If the database is broken at start, the broken file is moved to `broken/` (not deleted), and you are asked whether to restore from the backups and the journal.
@@ -233,7 +246,7 @@ When you install or update by hand, check that the download is genuine (`evorag 
    - It downloads the signed `release.json` and verifies the signature with the key built into evorag, then downloads the package and checks its size and SHA-256. If anything does not match, it refuses without changing anything (exit code 5 when tampering is suspected).
    - After putting the new executable in place, it checks with `--version` that it runs. If it does not, the replacement is reverted.
    - The current executable is kept as `evorag.prev` (do not delete it; it is used to roll back).
-4. Start the new version. A version that changes the data format backs up automatically at its first start and then migrates. If the migration fails, it starts read-only on the original data and suggests `evorag update rollback`. v0.5, however, does not migrate in place; it imports the v0.4 data root into a new data root ([6.10](#610-if-you-are-updating-from-v04)).
+4. Start the new version. A version that changes the data format backs up automatically at its first start and then migrates. If the migration fails, it starts read-only on the original data and suggests `evorag update rollback`. v0.5, however, does not migrate in place; it imports the v0.4 data root into a new data root ([6.10](#610-if-you-are-updating-from-v04)). v0.6 migrates a v0.5 data root in place ([6.11](#611-if-you-are-updating-from-v05)).
 
 - `apply` cannot install the same or an older version. Going back to the previous version is done only with `rollback`.
 - For a version that cannot be updated to directly from the current one (`upgrade_from`), you are told which version to install first (run `evorag update apply <that version>` first).
@@ -257,6 +270,7 @@ When you install or update by hand, check that the download is genuine (`evorag 
    - If you do not restore, the data stays writable by the new version (go back to it with `evorag update apply`).
    - If the configuration file was migrated, the path of its copy (`config.toml.bak-v<old version>`) is shown as well.
    - When you go back from v0.5 to v0.4, it points you to the old data root from before the import instead of a backup taken before a migration ([6.10](#610-if-you-are-updating-from-v04)).
+   - When you go back from v0.6 to v0.5, the data root can be read and written as it is ([6.11](#611-if-you-are-updating-from-v05)).
 
 - A data root used by v0.2 can be opened by v0.1.2, and its sessions can be opened. However, **for sessions deleted in v0.1.2, what v0.2 made from them (chunks, notes, embeddings, indexes) and the backups that contain them remain until the data root is opened by v0.2 again** (because v0.1.2 does not know about them). When v0.2 opens it again, they are removed from the database, the index and the backups.
 
@@ -305,7 +319,7 @@ Use these steps when `evorag update` cannot be used (no network access, a proxy 
 1. On another PC, for example, download the package of the new version and `SHA256SUMS`, `SHA256SUMS.minisig`, `release.json` and `release.json.minisig` from [Releases](https://github.com/evoref/evorag/releases), and verify them (6.1).
 2. Quit evorag.
 3. Rename the current executable (`evorag.exe` / `evorag`) to `evorag.prev` and put the new one in its place (do not delete `evorag.prev`; it is used to roll back).
-4. Start the new version. A version that changes the data format backs up automatically at start and then migrates (the release notes say so). v0.5 imports the v0.4 data root into a new data root ([6.10](#610-if-you-are-updating-from-v04)).
+4. Start the new version. A version that changes the data format backs up automatically at start and then migrates (the release notes say so). v0.5 imports the v0.4 data root into a new data root ([6.10](#610-if-you-are-updating-from-v04)). v0.6 backs up a v0.5 data root and then migrates it in place ([6.11](#611-if-you-are-updating-from-v05)).
 
 To roll back by hand, quit evorag, delete the current executable and rename `evorag.prev` back to the original name. If the data has been migrated, restore the backup taken before the migration, as in 6.3.
 
@@ -418,7 +432,7 @@ v0.5 rebuilds how evorag remembers things ([4.4](#44-background-work-and-work-do
   ```
 
 - The model is recorded for the data root, matched against the record and checked, like the other roles. While it cannot be reached, differs from the record or fails the check, the reply server and model are used instead (the status line shows "memory: using chat"). `evorag setup` and `evorag doctor` show the state of the memory role.
-- For a model whose thinking cannot be turned off through the request (`chat_template_kwargs`), start llama-server with `--reasoning-budget 0` (evorag tells you when the check finds this).
+- For a model whose thinking cannot be turned off through the request (`chat_template_kwargs`), start llama-server with `--reasoning-budget 0` (evorag tells you when the check finds this). From v0.6, such a model can also be used as a thinking-only model ([6.11](#611-if-you-are-updating-from-v05)).
 - A separate server also needs a context of 5,632 tokens or more per slot ([3](#3-first-setup-evorag-setup)).
 
 **evorag sleep**
@@ -446,6 +460,36 @@ v0.5 rebuilds how evorag remembers things ([4.4](#44-background-work-and-work-do
 - An input that arrives in one go (usually a paste), contains a line break and is longer than 400 characters is recorded as a range together with the message. Statements inside that range do not replace a value already remembered (it is kept as a conflicting value, marked `[conflict]`). For an attribute with no current value, it may still be learned.
 - Text written in the external editor (Ctrl+E) and a draft restored at start are not treated this way. For a caveat on Windows terminals, see [8](#8-known-limitations).
 
+### 6.11 If you are updating from v0.5
+
+v0.6 uses the facts and events it remembers as clues to connect earlier conversations ([4.3](#43-recalling-earlier-conversations)), organizes what it remembers, and learns from how you use it ([4.4](#44-background-work-and-work-done-ahead)). The storage format moves to 0.6, but records are only added to, not rewritten, so a v0.5 data root is **migrated in place, without an import**.
+
+**How to update**
+
+- From v0.5.0, you can update with `evorag update apply` ([6.2](#62-updating-with-evorag-update)). From v0.4 or earlier, first update to v0.5.0 with `evorag update apply 0.5.0` (as in v0.5, the first start imports a v0.4 data root into a new data root; [6.10](#610-if-you-are-updating-from-v04)).
+- `evorag update check` and `apply` in v0.5.0 show "Note: this version upgrades the data format to 0.5. If you go back to the current version (0.5.0) after the migration, the current version can only read the data". This is wrong (v0.5.0 takes the format it writes for the format of an older version). v0.5.0 can read and write a data root migrated by v0.6 (see "Going back to v0.5" below).
+- The configuration format version stays at 2, and the file is not rewritten. v0.5 warns about the configuration keys added in v0.6 (`memory.*` and `[learning]`) and ignores them.
+
+**Migration**
+
+- The first time v0.6 opens the data root for writing (the screen, `evorag sleep` and so on), it backs up the database to `backups/pre-op/<date-time>-migrate-v0.6.0/` and then sets the format version to 0.6. Conversations, ledgers and records of your actions are not rewritten.
+- If the backup cannot be made (for example, not enough free disk space), it does not migrate; it opens the data read-only and shows the reason. Free some space and start it again.
+- After the migration, the background work derives the facts and events again and builds the search keys, the unit index, topic groups, alias keys and learning examples. Segment calls reuse the existing ledgers, so llama-server is not called again for them (topic headings are written during long idle times). Until this finishes, the topic table in `/memory` may look empty or short. `evorag sleep` finishes it in the foreground.
+- From v0.6, segment calls use a new prompt variant. Existing ledgers are kept, and new segments are called with the new variant. To redo earlier segments with the new variant, run `evorag rebuild --ledgers` ("evorag rebuild --ledgers" in [6.10](#610-if-you-are-updating-from-v04)).
+
+**Going back to v0.5 (evorag update rollback)**
+
+- v0.5.0 can read and write a data root migrated by v0.6 as it is (`format.min_write` stays at 0.5). v0.5 skips and keeps the records added in v0.6 (topic groups, headings, alias keys, learning records). Pins from `/memory pin` have no effect in v0.5.
+- If you use v0.5 and then come back to v0.6, v0.6 rebuilds the topic groups, alias keys and learning examples, and applies what you forgot while on v0.5 to the records added in v0.6 as well. Adopted learning (`/learned`) and pins are kept.
+- To return to the state before the migration, restore the backup taken before it, in v0.5 (`evorag restore "<data root>\backups\pre-op\<date-time>-migrate-v0.6.0"`; conversations after the backup are added from the journal).
+
+**Thinking-only models**
+
+- v0.5 stopped segment calls with a model that cannot turn thinking off. v0.6 reads the text after the thinking and keeps calling. The thinking limit is `memory.reasoning_budget` (2,048 tokens by default, 0 to 16,384); 0 stops the calls, as in v0.5.
+- A slot needs a context of 5,632 tokens plus the thinking limit ([3](#3-first-setup-evorag-setup)). If it is too small, `evorag doctor` shows the `-c` value to use.
+- A segment that used up the limit on thinking is recorded as failed, and after three in a row segment calls stop (shown in the status line and by `evorag doctor`). Raising `memory.reasoning_budget` calls them again.
+- Thinking makes calls slower, so putting a model that does not think in `[llm.memory]` makes segment calls faster ([6.10](#610-if-you-are-updating-from-v04)).
+
 ## 7. Troubleshooting
 
 - First, run `evorag doctor`. It shows the state of the configuration, connection, model records and check results, data root, journal, indexes and backups, without changing anything.
@@ -456,7 +500,7 @@ v0.5 rebuilds how evorag remembers things ([4.4](#44-background-work-and-work-do
 - **`evorag update` cannot connect**: if you use a proxy, set `HTTPS_PROXY` ([6.5](#65-network-access-and-proxies)). If it still cannot connect, update by hand ([6.6](#66-updating-by-hand)).
 - **An update stopped partway and `evorag.exe` is missing**: put it back as described in [6.4](#64-if-it-stops-partway).
 - **Facts do not appear in `/memory`**: if the status line shows "left", background work has not finished. Leave evorag idle for a while (longer on battery). In v0.5, you can also quit evorag and finish it with `evorag sleep` ([6.10](#610-if-you-are-updating-from-v04)). Right after importing from v0.4, every conversation segment is called, which takes a while.
-  - If the status line shows "Segment calls: stopped", the model fails the model check, so segment calls are stopped. See the reason in the model check of `evorag doctor`: the slot context is too small (`-c` divided by `-np` is less than 5,632, [3](#3-first-setup-evorag-setup)), thinking cannot be turned off (for a model that cannot turn it off through the request, start llama-server with `--reasoning-budget 0`), and so on. After fixing the llama-server arguments, run `evorag setup` to check the model again.
+  - If the status line shows "Segment calls: stopped", the model fails the model check, so segment calls are stopped. See the reason in the model check of `evorag doctor`: the slot context is too small (`-c` divided by `-np` is less than 5,632; for a thinking-only model, that plus the thinking limit; [3](#3-first-setup-evorag-setup)), segments that used up the limit on thinking kept failing ([6.11](#611-if-you-are-updating-from-v05)), and so on. After fixing the llama-server arguments, run `evorag setup` to check the model again.
   - From v0.4, the check tries the setting that turns thinking off by itself (for a thinking model, `evorag doctor` says it adds the setting).
 - **Replies take long to start**: a thinking model shows "Thinking" while it thinks. To turn thinking off, write the following in `config.toml` (from v0.4, the model check turns thinking off for helper calls by itself; to write it in the configuration, put the same under `[llm.chat.aux_request_extra]`).
 
@@ -474,7 +518,10 @@ v0.5 rebuilds how evorag remembers things ([4.4](#44-background-work-and-work-do
 - Japanese input has been tested with the combinations listed in 1. On the legacy Windows console (conhost), the display may be garbled.
 - Rewordings that share no characters at all become candidates through closeness of meaning, but often do not reach the reranker threshold and are not attached (they may appear as "possibly related records").
 - There is no automatic update. evorag updates only when you run `evorag update`, and proxy authentication other than Basic in the URL (such as NTLM) is not supported (see 6).
-- The data format may change until v0.8, and each version brings in the data of the version just before it. Do not skip versions when updating. v0.5 does not migrate a v0.4 data root in place; it imports it into a new data root ([6.10](#610-if-you-are-updating-from-v04)). The format is frozen, and compatibility of the data promised, from v0.8.
+- The data format may change until it is frozen in v0.7, and each version brings in the data of the version just before it. Do not skip versions when updating. v0.5 does not migrate a v0.4 data root in place; it imports it into a new data root ([6.10](#610-if-you-are-updating-from-v04)). v0.6 migrates a v0.5 data root in place ([6.11](#611-if-you-are-updating-from-v05)). The format is frozen, and compatibility of the data promised, from v0.7.
+- **Without a reranker**: recall that uses what it remembers as clues, listing for count and list questions, and alias keys work only when a reranker is set up ([4.3](#43-recalling-earlier-conversations)).
+- **Learning**: the stage that learns and reselects the segment call variant does not run in v0.6. Learning the words for question analysis is planned for v0.7.
+- **Corrections in English**: after a correction of the form "X, not <old value>", forgetting the old value may also remove the row of the new value (planned to be fixed in v0.7).
 - **Pasting in Windows terminals**: in Windows terminals, evorag cannot tell pasted text from typed text. So statements in a pasted document can be learned as if you had said them. A single input that contains a line break and is longer than 400 characters does not replace a current value ([6.10](#610-if-you-are-updating-from-v04)), but for an attribute with no current value it can still be learned. A document pasted inside the external editor, a paste left in a draft restored at start, and a paste of 400 characters or less or of a single line are not treated that way either.
 - **Hearsay without brackets**: a value from a sentence about someone else without brackets or quotation marks (such as "my brother lives in Kobe") may be learned as your own value.
 - **What forgetting does not reach**: `/forget` does not reach exported files, OS backups and snapshots, or llama-server's logs and in-memory cache (which can remain until llama-server is restarted) (see "What is and is not promised" on the confirmation screen). The value also remains in the old root from before the import and its backups until they are disposed of ([6.10](#610-if-you-are-updating-from-v04)). Different spellings (such as "5 kg" and "5kg", or hiragana and katakana) and rewordings are not treated as the same value, so they are not redacted and may be learned again.

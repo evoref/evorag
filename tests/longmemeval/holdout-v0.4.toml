@@ -91,7 +91,7 @@ ids = ["gpt4_0a05b494", "2ebe6c90", "eac54add", "6e984302", "0bc8ad93", "gpt4_b4
 [[slice]]
 name = "C"
 size = 64
-opened = ""
+opened = "v0.6"
 
 [[slice.stratum]]
 name = "abstention"

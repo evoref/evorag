@@ -70,11 +70,12 @@ fn output(cmd: &mut Command) -> Result<String, String> {
 }
 
 /// `release.json` の移行の情報 (`db_format`, `db_min_write`、12 §5.3、03 §3.1.1・§12.4)。この版がデータ根に
-/// 書く形式と、移行した後の `format.min_write`。v0.5 からは新しい根の形式で、v0.4 までの形式の定数
+/// 書く形式と、移行した後の `format.min_write`。v0.5 からは新しい根の形式 (v0.6 は `0.6` で、`min_write` は `0.5` に
+/// 据え置く、03 §12.1) で、v0.4 までの形式の定数
 /// (`FORMAT_VERSION`・`FORMAT_MIN`) ではない。`db_format` は、実行ファイルの `--version` の `db format:` と
 /// 同じでなければならない ([`check_version_lines`])。
 fn db_formats() -> (String, String) {
-    let plan = evorag_store::migrate::FormatPlan::v05();
+    let plan = evorag_store::migrate::FormatPlan::v06();
     (plan.version, plan.min_write)
 }
 
@@ -882,8 +883,9 @@ mod tests {
         assert_eq!(release["date"], "2026-11-12");
         assert_eq!(release["upgrade_from"], "0.1.0");
         assert_eq!(release["notes"], "要点");
-        // この版が書く形式は、`--version` の `db format:` と同じ (v0.5 の根の形式、12 §5.3)。
-        assert_eq!(release["db_format"], evorag_store::FORMAT_V05);
+        // この版が書く形式は、`--version` の `db format:` と同じ (v0.6 の根の形式。移行した後の `min_write` は
+        // `0.5` に据え置く、03 §12.1・12 §5.3)。
+        assert_eq!(release["db_format"], evorag_store::FORMAT_V06);
         assert_eq!(release["db_min_write"], evorag_store::FORMAT_V05);
         let targets: Vec<&str> = release["artifacts"]
             .as_array()
