@@ -35,7 +35,7 @@ pub use ledgers::changed::{KeyFingerprints, KeyReads};
 pub use ledgers::{HaltReason, LedgerStats};
 mod masking;
 mod memory_role;
-pub use learning::{LearningSwitches, WATCH_PERIOD as LEARNING_WATCH_PERIOD};
+pub use learning::{LearningSwitches, TtftWatch, WATCH_PERIOD as LEARNING_WATCH_PERIOD};
 pub use memory_role::{MemoryCall, MemoryConfig, MemoryRoute, PrioritySwitches, VerifyError};
 mod organize;
 mod orphans;
@@ -287,6 +287,8 @@ struct Inner {
     pub(crate) switches: PrioritySwitches,
     /// 学習の輪のスイッチ (v0.6、07 §4.2・13 §9)。
     pub(crate) learning_switches: LearningSwitches,
+    /// 段 1 の見張りで TTFT を比べるか (13 §5.5、縦断の台だけが切る)。
+    pub(crate) ttft_watch: TtftWatch,
     /// 最後に知らせた memory の役割の状態 (変わったときだけ知らせる)。
     memory_shown: Mutex<Option<MemoryState>>,
     /// 繋がらない役割を試し直す task と、点検の task (終了のときに止める)。
@@ -776,6 +778,7 @@ impl Core {
             reasoning_budget: cfg.memory.reasoning_budget,
             switches: cfg.memory.switches,
             learning_switches: cfg.memory.learning,
+            ttft_watch: cfg.memory.ttft_watch,
             memory_shown: Mutex::new(None),
             aux_task: Mutex::new(None),
             sleep_task: Mutex::new(None),

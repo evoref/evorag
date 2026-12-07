@@ -1472,6 +1472,7 @@ fn main() -> ExitCode {
         reasoning_budget: cfg.reasoning_budget(),
         switches: cfg.priority_switches(),
         learning: cfg.learning_switches(),
+        ttft_watch: evorag_core::TtftWatch::Judge,
     };
     let model_name = cfg.llm.chat.model.clone().unwrap_or_else(|| url.clone());
     let make_cfg = || CoreConfig {

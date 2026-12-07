@@ -30,6 +30,9 @@ pub struct MemoryConfig {
     pub switches: PrioritySwitches,
     /// 学習の輪のスイッチ (v0.6、07 §4.2 の `learning.*`、13 §9)。
     pub learning: crate::LearningSwitches,
+    /// 段 1 の見張りで TTFT の中央値を比べるか (13 §5.5)。設定のキーは無く、既定は比べる。縦断の台 (09 §5.4 の
+    /// 「toy の TTFT」) だけが記録だけにする。
+    pub ttft_watch: crate::TtftWatch,
 }
 
 impl Default for MemoryConfig {
@@ -40,6 +43,7 @@ impl Default for MemoryConfig {
             reasoning_budget: crate::probe::DEFAULT_REASONING_BUDGET,
             switches: PrioritySwitches::default(),
             learning: crate::LearningSwitches::default(),
+            ttft_watch: crate::TtftWatch::default(),
         }
     }
 }
@@ -63,6 +67,20 @@ impl Default for PrioritySwitches {
             priority: true,
             pair_priority: true,
             alias_keys: true,
+        }
+    }
+}
+
+impl PrioritySwitches {
+    /// `learning.enabled = false` が `learning.*` をまとめて切る規則 (07 §4.2、13 §9) を当てる: 学習の輪を切ると
+    /// `learning.pair_priority`・`learning.alias_keys` も切る。`memory.priority` は `learning.*` ではないので残す。
+    /// 本物の設定と縦断の台 (09 §5.4 の学習を切った構成) が同じ規則を使うため、ここに置く。
+    #[must_use]
+    pub fn within(self, learning: &crate::LearningSwitches) -> Self {
+        Self {
+            pair_priority: self.pair_priority && learning.enabled,
+            alias_keys: self.alias_keys && learning.enabled,
+            ..self
         }
     }
 }
@@ -358,5 +376,32 @@ pub(crate) fn mark_unreachable(inner: &Arc<Inner>) {
     if changed {
         refresh(inner);
         crate::ensure_role_retry(inner);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn learning_off_turns_off_the_learning_priority_switches_only() {
+        let off = crate::LearningSwitches {
+            enabled: false,
+            ..crate::LearningSwitches::default()
+        };
+        let p = PrioritySwitches::default().within(&off);
+        assert_eq!(
+            p,
+            PrioritySwitches {
+                priority: true,
+                pair_priority: false,
+                alias_keys: false,
+            }
+        );
+        let on = PrioritySwitches {
+            alias_keys: false,
+            ..PrioritySwitches::default()
+        };
+        assert_eq!(on.within(&crate::LearningSwitches::default()), on);
     }
 }

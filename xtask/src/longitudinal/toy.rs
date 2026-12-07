@@ -162,7 +162,7 @@ pub struct ToyChat {
     reply: String,
     b2: Arc<B2Source>,
     cache: B2Cache,
-    log: Mutex<Log>,
+    log: Arc<Mutex<Log>>,
 }
 
 /// toy のサーバの能力 (`model_key` は記録の再生と同じ作り方)。
@@ -200,7 +200,7 @@ impl ToyChat {
             reply: reply.to_owned(),
             b2,
             cache,
-            log: Mutex::new(Log::default()),
+            log: Arc::new(Mutex::new(Log::default())),
         })
     }
 
@@ -209,7 +209,7 @@ impl ToyChat {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Log> {
-        self.log.lock().unwrap_or_else(|e| e.into_inner())
+        lock_log(&self.log)
     }
 
     /// 最後の応答の要求 (問いの文脈の漏れを見る)。
@@ -220,6 +220,22 @@ impl ToyChat {
     pub fn calls(&self) -> Calls {
         self.lock().calls
     }
+}
+
+fn lock_log(log: &Mutex<Log>) -> std::sync::MutexGuard<'_, Log> {
+    log.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// B2 の出力の本文の単位の数 (`units` の並びの長さ)。JSON の前後に別の文字があっても、最初の `{` から最後の `}`
+/// までを読む。読めなければ 0。
+fn output_units(text: &str) -> usize {
+    let (Some(from), Some(to)) = (text.find('{'), text.rfind('}')) else {
+        return 0;
+    };
+    text.get(from..=to)
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+        .and_then(|v| v.get("units").and_then(|u| u.as_array()).map(Vec::len))
+        .unwrap_or(0)
 }
 
 fn cache_key(req: &ChatRequest) -> String {
@@ -285,6 +301,7 @@ impl LlmClient for ToyChat {
                     if let Some(text) = cached {
                         let mut log = self.lock();
                         log.calls.b2_cached += 1;
+                        log.calls.b2_units += output_units(&text);
                         return Ok(one_shot(text));
                     }
                     self.lock().calls.b2 += 1;
@@ -294,6 +311,7 @@ impl LlmClient for ToyChat {
                         buf: String::new(),
                         key,
                         cache: self.cache.clone(),
+                        log: self.log.clone(),
                     }) as Box<dyn ChatStream>)
                 }
             }
@@ -330,12 +348,13 @@ impl ChatStream for OneShot {
     }
 }
 
-/// 実際の B2 の出力を、終わったら構成の間の使い回しに残す。
+/// 実際の B2 の出力を、終わったら構成の間の使い回しに残し、単位の数を数える。
 struct Recording {
     inner: Box<dyn ChatStream>,
     buf: String,
     key: String,
     cache: B2Cache,
+    log: Arc<Mutex<Log>>,
 }
 
 impl ChatStream for Recording {
@@ -347,6 +366,7 @@ impl ChatStream for Recording {
                 Some(Ok(ChatEvent::Done { finish_reason, .. }))
                     if finish_reason.as_deref() != Some("length") =>
                 {
+                    lock_log(&self.log).calls.b2_units += output_units(&self.buf);
                     self.cache
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -368,11 +388,18 @@ const STOP: &[&str] = &[
     "got", "will", "keep", "mind", "about", "like", "best", "remember",
 ];
 
-/// toy のリランカーの語: 英数字は 3 文字以上の語 (機能語を除く)、それ以外は平仮名と記号を除いた 1 文字ずつ。
-fn terms(s: &str) -> HashSet<String> {
+/// 漢字か (CJK 統合漢字・拡張 A・互換漢字と踊り字の「々」)。
+fn is_kanji(c: char) -> bool {
+    matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{F900}'..='\u{FAFF}' | '々')
+}
+
+/// toy のリランカーの語 (09 §5.4 の「実サーバなしの既定」): 英数字は 3 文字以上の語 (機能語を除く)。漢字は続いた
+/// 漢字の 2 文字の組 (続いた漢字が 1 文字だけならその 1 文字)。それ以外は平仮名と記号を除いた 1 文字ずつ。
+pub(super) fn terms(s: &str) -> HashSet<String> {
     let norm: String = s.nfkc().flat_map(char::to_lowercase).collect();
     let mut out = HashSet::new();
     let mut word = String::new();
+    let mut kanji: Vec<char> = Vec::new();
     let flush = |w: &mut String, out: &mut HashSet<String>| {
         if w.chars().count() >= 3 && !STOP.contains(&w.as_str()) {
             out.insert(std::mem::take(w));
@@ -380,7 +407,21 @@ fn terms(s: &str) -> HashSet<String> {
             w.clear();
         }
     };
+    let flush_kanji = |k: &mut Vec<char>, out: &mut HashSet<String>| {
+        if let [one] = k.as_slice() {
+            out.insert(one.to_string());
+        } else {
+            out.extend(k.windows(2).map(|p| p.iter().collect::<String>()));
+        }
+        k.clear();
+    };
     for c in norm.chars() {
+        if is_kanji(c) {
+            flush(&mut word, &mut out);
+            kanji.push(c);
+            continue;
+        }
+        flush_kanji(&mut kanji, &mut out);
         if c.is_ascii_alphanumeric() {
             word.push(c);
             continue;
@@ -392,6 +433,7 @@ fn terms(s: &str) -> HashSet<String> {
         }
     }
     flush(&mut word, &mut out);
+    flush_kanji(&mut kanji, &mut out);
     out
 }
 
@@ -537,6 +579,31 @@ mod tests {
                 evorag_memory::b2::REQUEST_TOKENS
             );
         }
+    }
+
+    /// 漢字は続いた 2 文字の組を語にし、1 文字ずつは語にしない (09 §5.4、OQ-64 の 5 の (e))。
+    #[test]
+    fn kanji_make_pairs_of_two_characters() {
+        let t = terms("図書館で司書。月");
+        for w in ["図書", "書館", "司書", "月"] {
+            assert!(t.contains(w), "{w}: {t:?}");
+        }
+        for w in ["図", "書", "館", "司"] {
+            assert!(!t.contains(w), "{w}: {t:?}");
+        }
+        // 片仮名は 1 文字ずつのまま、平仮名は語にしない。
+        let t = terms("ミカは");
+        assert_eq!(t, HashSet::from(["ミ".to_owned(), "カ".to_owned()]));
+        // 1 文字だけ重なる漢字の語では帯の下限 (語 1 つ) にとどまり、別の漢字の組は重ならない。
+        assert!((toy_score("私の仕事は何?", "仕事は司書です。") - -1.0).abs() < f32::EPSILON);
+        assert!((toy_score("図書館", "図面と書類") - -3.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn a_live_b2_output_counts_its_units() {
+        assert_eq!(output_units("{\"keys\": [], \"units\": [{}, {}]}"), 2);
+        assert_eq!(output_units("text {\"units\": [{}]} tail"), 1);
+        assert_eq!(output_units("no json"), 0);
     }
 
     #[test]

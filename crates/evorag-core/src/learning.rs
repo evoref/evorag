@@ -87,6 +87,17 @@ impl Default for LearningSwitches {
     }
 }
 
+/// 段 1 の見張りで TTFT の中央値を比べるか (13 §5.5)。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TtftWatch {
+    /// 比べ、20% を超えて増えたら悪化とする (既定、13 §5.5)。
+    #[default]
+    Judge,
+    /// 比べない (観測値の TTFT は記録する)。縦断の台の toy の応答は実時間で揺れ、筋書きと関係が無いため
+    /// (09 §5.4 の「toy の TTFT」)。
+    RecordOnly,
+}
+
 impl LearningSwitches {
     /// 段のスイッチ (全体のスイッチを含めて)。知らない段は切っているとみなす。
     #[must_use]
@@ -352,7 +363,15 @@ fn snapshot(inner: &Inner, r: &ReadTxn<'_>) -> Option<Snapshot> {
     let ledger = load_ledger(r)?;
     let cal = calibrated(inner);
     let samples = match &cal {
-        Some((_, key)) if !ledger.active().is_empty() => load_samples(r, key),
+        Some((_, key)) if !ledger.active().is_empty() => {
+            let mut samples = load_samples(r, key);
+            if inner.ttft_watch == TtftWatch::RecordOnly {
+                for s in &mut samples {
+                    s.ttft = None;
+                }
+            }
+            samples
+        }
         _ => Vec::new(),
     };
     let upstream = if Snapshot::needs_upstream(&ledger) {

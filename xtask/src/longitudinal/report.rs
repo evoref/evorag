@@ -4,14 +4,20 @@
 //! - 段 1 の幅 (`stage1_width`): 段 1 の評価ごとに、材料の事例で候補の値を幅の上限を変えて探し直し、保留の切片の結果を
 //!   並べる。幅の上限を外した最良の点が、較正の差 (しきい値 − 帯の下限) の何倍の位置にあったかも出す。
 //! - 段 3 の頻度 (`stage3_frequency`): 同じ値が自由記述の属性と辞書の属性の両方に出た区切りの数 (1〜5) ごとに、
-//!   その対応付けの適合率と拾える割合を、筋書きの正解で数える。
+//!   その対応付けの適合率と拾える割合を、筋書きの正解で数える。数えるのは学習を切った構成の単位 (段 3 の採用の写しが
+//!   当たらず、自由記述の属性が自由記述のまま残るため)。切った構成を流さなかったときは、学習を入れた構成の単位で
+//!   数え、`after_adoption` に段 3 の採用があったかを書く。
+//!
+//! 自動の巻き戻し (`rollback`、09 §5.4 の「自動の巻き戻し」): 悪化の初日より前に承認され、悪化の日に見張りの途中
+//! だった段 1 の採用が、自動で理由 `irrelevant` で戻されたときだけ働いたとする。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use evorag_learn::ledger::Ledger;
 use evorag_learn::recall::{self, Calibrated, Delta, RecallCase};
-use evorag_learn::{ALPHA, MIN_DELTA, STEP_WIDTH, TOTAL_WIDTH, stats};
+use evorag_learn::{ALPHA, MIN_DELTA, STEP_WIDTH, TOTAL_WIDTH, stats, watch};
 use evorag_memory::{ACTION_ADOPT, ACTION_EVALUATE, ACTION_ROLLBACK, AdoptionBody, EvalSummary};
-use evorag_types::Id;
+use evorag_types::{Id, Timestamp};
 use serde_json::{Value, json};
 
 use super::run::{ConfigKind, QuestionResult, RunResult};
@@ -31,15 +37,12 @@ pub fn scenario_report(g: &Generated, runs: &[RunResult]) -> Value {
         (ConfigKind::Learning, ConfigKind::Degraded),
         (ConfigKind::Off, ConfigKind::Degraded),
     ] {
-        let (Some(x), Some(y)) = (
-            runs.iter().find(|r| r.config == a),
-            runs.iter().find(|r| r.config == b),
-        ) else {
-            continue;
-        };
-        pairs.push(compare(x, y, from_day));
+        if let Some(p) = paired(g, runs, a, b) {
+            pairs.push(compare(a, b, &p));
+        }
     }
     let learning = runs.iter().find(|r| r.config == ConfigKind::Learning);
+    let off = runs.iter().find(|r| r.config == ConfigKind::Off);
     json!({
         "scenario": g.scenario,
         "lang": g.lang,
@@ -50,21 +53,27 @@ pub fn scenario_report(g: &Generated, runs: &[RunResult]) -> Value {
         "comparisons": pairs,
         "rollback": learning.map(|r| rollback(g, r)),
         "stage1_width": learning.map(stage1_width),
-        "stage3_frequency": learning.map(|r| stage3_frequency(g, r)),
+        "stage3_frequency": off.or(learning).map(|r| stage3_frequency(g, r)),
         "entity_aliases": learning.map(|r| entity_aliases(g, r)),
     })
 }
 
-/// 全体の文書。
-pub fn document(scenarios: &[Value], live: bool) -> Value {
+/// 全体の文書。`pooled` は、流したすべての筋書きの学習を入れた構成と切った構成の最後の 10 日の問いを合わせた組
+/// (09 §5.4 の「判定に使う筋書き」の判定は、`ja-gate`・`en-gate` を合わせて 1 回の対の検定で行う)。
+pub fn document(scenarios: &[Value], pooled: &[Pair], live: bool) -> Value {
+    let ids: Vec<&Value> = scenarios.iter().map(|s| &s["scenario"]).collect();
     json!({
         "id": "EVAL-longitudinal",
         "version": env!("CARGO_PKG_VERSION"),
         "spec": "09 §5.4, 13 §11.1",
         "b2": if live { "live" } else { "toy" },
-        "chat": "toy (fixed reply)",
-        "reranker": "toy (shared terms x 2 - 3; threshold 3, band_low -1)",
+        "chat": "toy (fixed reply; the watch does not judge by the TTFT)",
+        "reranker": "toy (shared terms x 2 - 3; kanji as runs of two characters; threshold 3, band_low -1)",
         "test": "McNemar exact (binomial) on per-question pairs",
+        "pooled": (!pooled.is_empty()).then(|| json!({
+            "scenarios": ids,
+            "comparison": compare(ConfigKind::Learning, ConfigKind::Off, pooled),
+        })),
         "scenarios": scenarios,
     })
 }
@@ -142,29 +151,60 @@ fn config_report(g: &Generated, r: &RunResult, from_day: u32) -> Value {
     })
 }
 
-/// 2 つの構成を、最後の日の問いで組にする (09 §5.2 の対の検定)。
-fn compare(a: &RunResult, b: &RunResult, from_day: u32) -> Value {
-    let ys: HashMap<&str, &QuestionResult> = b
+/// 2 つの構成の、同じ問い 1 つの結果の組 (a, b)。
+#[derive(Debug, Clone, Copy)]
+pub struct Pair {
+    pub correct: (bool, bool),
+    pub false_attach: (bool, bool),
+}
+
+/// 構成 `a` と `b` の最後の日の問いを、問いごとに組にする。どちらかを流さなかったときは `None`。
+pub fn paired(
+    g: &Generated,
+    runs: &[RunResult],
+    a: ConfigKind,
+    b: ConfigKind,
+) -> Option<Vec<Pair>> {
+    let from_day = g.days.saturating_sub(g.last_days);
+    let x = runs.iter().find(|r| r.config == a)?;
+    let y = runs.iter().find(|r| r.config == b)?;
+    let ys: HashMap<&str, &QuestionResult> = y
         .questions
         .iter()
         .filter(|q| q.day >= from_day)
         .map(|q| (q.key.as_str(), q))
         .collect();
-    let (mut n, mut only_a, mut only_b, mut fa_only_a, mut fa_only_b) = (0u32, 0, 0, 0, 0);
-    for x in a.questions.iter().filter(|q| q.day >= from_day) {
-        let Some(y) = ys.get(x.key.as_str()) else {
-            continue;
-        };
-        n += 1;
-        only_a += u32::from(x.correct && !y.correct);
-        only_b += u32::from(!x.correct && y.correct);
-        fa_only_a += u32::from(x.false_attach && !y.false_attach);
-        fa_only_b += u32::from(!x.false_attach && y.false_attach);
-    }
+    Some(
+        x.questions
+            .iter()
+            .filter(|q| q.day >= from_day)
+            .filter_map(|q| {
+                let o = ys.get(q.key.as_str())?;
+                Some(Pair {
+                    correct: (q.correct, o.correct),
+                    false_attach: (q.false_attach, o.false_attach),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// 組にした問いの対の検定 (09 §5.2)。
+fn compare(a: ConfigKind, b: ConfigKind, pairs: &[Pair]) -> Value {
+    let count = |f: fn(&Pair) -> bool| {
+        u32::try_from(pairs.iter().filter(|p| f(p)).count()).unwrap_or(u32::MAX)
+    };
+    let n = u32::try_from(pairs.len()).unwrap_or(u32::MAX);
+    let only_a = count(|p| p.correct.0 && !p.correct.1);
+    let only_b = count(|p| !p.correct.0 && p.correct.1);
+    let fa_only_a = count(|p| p.false_attach.0 && !p.false_attach.1);
+    let fa_only_b = count(|p| !p.false_attach.0 && p.false_attach.1);
     json!({
-        "a": a.config.name(),
-        "b": b.config.name(),
+        "a": a.name(),
+        "b": b.name(),
         "questions": n,
+        "correct_a": count(|p| p.correct.0),
+        "correct_b": count(|p| p.correct.1),
         "correct": {
             "only_a": only_a,
             "only_b": only_b,
@@ -260,33 +300,87 @@ fn forget_scan(r: &RunResult) -> Value {
     })
 }
 
-/// 悪化を注入した日に、自動の巻き戻しが働いたか (09 §5.5 の (9)、AC-FR-605-1)。
+/// 悪化を注入した日に、自動の巻き戻しが働いたか (09 §5.4 の「自動の巻き戻し」、09 §5.5 の (9) の記録)。
+///
+/// 働いたとするのは、悪化の初日より前に承認され、悪化の日 (の初め) に見張りの途中だった段 1 の採用が、その悪化の日
+/// 以後に自動で理由 `irrelevant` で戻されたときだけ。そういう採用が無ければ確かめられない (`null`)。
 fn rollback(g: &Generated, r: &RunResult) -> Value {
-    let first = g.truth.degrade_days.first().copied();
-    let approved_days: Vec<u64> = r
-        .learning
+    let days = &g.truth.degrade_days;
+    let ledger = Ledger::new(r.adoptions.clone());
+    let day_start = |d: u32| Timestamp::from_millis(g.start_ms + i64::from(d) * DAY_MS_I64);
+    let hits = |x: &evorag_learn::ledger::Rollback<'_>, id: Id| {
+        x.target == Some(id) || x.also.contains(&id)
+    };
+    let auto: Vec<Value> = ledger
+        .rollbacks()
         .iter()
-        .filter(|v| v["event"] == "approve" && v["approved"] == true)
-        .filter_map(|v| v["day"].as_u64())
+        .filter(|x| x.auto)
+        .map(|x| {
+            json!({
+                "id": x.id.to_string(), "day": day_of(g, x.id), "stage": x.stage.name(),
+                "target": x.target.map(|t| t.to_string()),
+                "reason": x.reason.map(|c| c.code.as_str()),
+            })
+        })
         .collect();
-    let adopted_before = first.is_some_and(|d| approved_days.iter().any(|x| *x < u64::from(d)));
-    let auto: Vec<Value> = r
-        .learning
+    let first = days.first().map(|d| day_start(*d));
+    // 悪化の初日より前に承認した段 1 の採用と、見張りの途中だった最初の悪化の日。
+    let watched: Vec<(Id, u32)> = ledger
+        .adoptions()
         .iter()
-        .filter(|v| v["event"] == "rolled_back")
-        .cloned()
+        .filter(|a| {
+            a.stage.name() == evorag_learn::STAGE_RECALL
+                && first.is_some_and(|f| a.id.timestamp() < f)
+        })
+        .filter_map(|a| {
+            let d = days
+                .iter()
+                .copied()
+                .find(|d| watching(&ledger, a.id, day_start(*d), &r.fires))?;
+            Some((a.id, d))
+        })
         .collect();
-    let after = first.is_some_and(|d| {
-        auto.iter()
-            .any(|v| v["day"].as_u64().is_some_and(|x| x >= u64::from(d)))
+    let worked = watched.iter().any(|(id, d)| {
+        ledger.rollbacks().iter().any(|x| {
+            x.auto
+                && hits(x, *id)
+                && x.id.timestamp() >= day_start(*d)
+                && x.reason.is_some_and(|c| c.code == watch::REASON_IRRELEVANT)
+        })
     });
     json!({
-        "degrade_days": g.truth.degrade_days,
-        "adopted_before_degrade": adopted_before,
+        "degrade_days": days,
+        "watched_on_degrade": watched.iter().map(|(id, d)| json!({
+            "adoption": id.to_string(), "adopted_day": day_of(g, *id), "degrade_day": d,
+        })).collect::<Vec<_>>(),
         "auto_rollbacks": auto,
-        // 採用が無いまま悪化の日を迎えたときは、巻き戻しは確かめられない (null)。
-        "worked": if adopted_before { Value::Bool(after) } else { Value::Null },
+        "ttft": "recorded only (the toy reply time is wall-clock)",
+        // 見張りの途中の段 1 の採用が無いまま悪化の日を迎えたときは、確かめられない (null)。
+        "worked": if watched.is_empty() { Value::Null } else { Value::Bool(worked) },
     })
+}
+
+/// 採用 `adoption` が、時刻 `at` に見張りの途中だったか (13 §5.5: 採用か、その前に通った確かめ直しから、Fire した
+/// 応答 300 件か 28 日の早い方。`at` より前に戻していない)。
+fn watching(ledger: &Ledger, adoption: Id, at: Timestamp, fires: &[Timestamp]) -> bool {
+    let rolled = ledger.rollbacks().iter().any(|x| {
+        (x.target == Some(adoption) || x.also.contains(&adoption)) && x.id.timestamp() < at
+    });
+    if rolled {
+        return false;
+    }
+    let start = ledger
+        .rechecks_of(adoption)
+        .into_iter()
+        .filter(|(id, b)| {
+            id.timestamp() < at && b.eval.as_ref().and_then(|e| e.passed) == Some(true)
+        })
+        .map(|(id, _)| id)
+        .next_back()
+        .map_or(adoption, |id| id.max(adoption))
+        .timestamp();
+    let n = fires.iter().filter(|t| **t >= start && **t < at).count();
+    !watch::progress(start, at, n).done
 }
 
 // ---- 段 1 の幅 ----
@@ -534,7 +628,14 @@ fn stage3_frequency(g: &Generated, r: &RunResult) -> Value {
             "recall": rate(right, synonyms),
         }));
     }
+    let after_adoption = r.adoptions.iter().any(|(_, a)| {
+        a.action == ACTION_ADOPT
+            && (a.stage == evorag_learn::STAGE_DICTIONARY
+                || a.stage == evorag_learn::STAGE_ENTITY_ALIAS)
+    });
     json!({
+        "config": r.config.name(),
+        "after_adoption": after_adoption,
         "units": r.units.len(),
         "segments": r.segments.len(),
         "truth_synonyms": synonyms,
