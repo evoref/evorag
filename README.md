@@ -4,7 +4,7 @@ English | [日本語](README.ja.md)
 
 A chat and long-term memory tool written in Rust. It runs against your own llama-server (llama.cpp) and nothing else, so conversations stay on your PC. It attaches related parts of your earlier conversations to its answers, with sources. It remembers facts about you, replaces them when you correct yourself, and forgets them when you ask. Later versions will improve from your ratings and corrections. It never trains model weights.
 
-> **The latest release is v0.6.0 (2026-12-07).** Downloads are on [GitHub Releases](https://github.com/evoref/evorag/releases): a zip for Windows 11 (x86_64) and a tar.gz for Linux (x86_64). Installation, setup, updating and rolling back, signature verification and known limitations are described in the bundled README ([dist/README.en.md](dist/README.en.md); the Japanese [dist/README.md](dist/README.md) is the original).
+> **The latest release is v0.6.0 (2026-12-09).** Downloads are on [GitHub Releases](https://github.com/evoref/evorag/releases): a zip for Windows 11 (x86_64) and a tar.gz for Linux (x86_64). Installation, setup, updating and rolling back, signature verification and known limitations are described in the bundled README ([dist/README.en.md](dist/README.en.md); the Japanese [dist/README.md](dist/README.md) is the original).
 
 ## Status
 
@@ -41,7 +41,7 @@ A chat and long-term memory tool written in Rust. It runs against your own llama
   - `evorag sleep` finishes the background work in one go. `evorag doctor --deep` checks for damaged records and for leftovers of forgotten values.
   - The storage format moved to 0.5. A v0.4 data root cannot be opened as it is; the first start imports it into a new data root. What it remembers is rebuilt from the imported conversations. The old data root is kept, and `evorag reset --old` deletes it.
   - llama-server needs a context of at least 5,632 tokens per slot. Read the bundled README and the CHANGELOG before you update.
-- **v0.6 (connected recall that improves with use)** was released as v0.6.0 on 2026-12-07.
+- **v0.6 (connected recall that improves with use)** was released as v0.6.0 on 2026-12-09.
   - It uses the facts and events it remembers as clues to connect earlier conversations. For "how many times", "how many" and "list" questions, it gathers and counts the remembered facts and events and attaches them in date order (this works when a reranker is set up).
   - It organizes what it remembers into a timeline, links and topic groups by fixed rules, and `/memory` shows a table of topics and upcoming plans. `/memory timeline` lists them by date, and `/memory pin` pins an important value.
   - From how you use it, it makes candidate changes to the recall numbers and to how remembered things are merged, and shows only those that tested better in `/learned`. You decide whether to adopt them, and an adopted change that makes things worse is rolled back automatically.
