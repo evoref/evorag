@@ -360,6 +360,77 @@ fn records_after_an_id_are_read_in_id_order() {
     assert!(matches!(first, Some(Read::Ok(e)) if e.id == samples[1]));
 }
 
+/// `for_each_since` は ID が基準以後のものを ID の順に、`for_each_before_rev` は基準より前のものを新しい順に読み、
+/// どちらもほかの種類を読まず、`false` で止まる。
+#[test]
+fn records_since_and_before_an_id_are_read_in_range() {
+    let dir = TempDir::new("store-range");
+    let store = open(dir.path());
+    let tok = store.take_write_token().unwrap();
+    let mut samples = Vec::new();
+    let mut appends = Vec::new();
+    for i in 0..4 {
+        let mut s = new_record(&store, &SAMPLE, &format!("s{i}"));
+        put(&store, &tok, &mut s);
+        samples.push(s.id);
+        let mut a = new_record(&store, &APPEND, &format!("a{i}"));
+        put(&store, &tok, &mut a);
+        appends.push(a.id);
+    }
+    let r = store.read().unwrap();
+    let since = |kind: &str, id: Id| {
+        let mut seen = Vec::new();
+        r.for_each_since(kind, id, |x| {
+            if let Read::Ok(e) = x {
+                assert_eq!(e.kind, kind);
+                seen.push(e.id);
+            }
+            true
+        })
+        .unwrap();
+        seen
+    };
+    let before = |kind: &str, id: Id| {
+        let mut seen = Vec::new();
+        r.for_each_before_rev(kind, id, |x| {
+            if let Read::Ok(e) = x {
+                assert_eq!(e.kind, kind);
+                seen.push(e.id);
+            }
+            true
+        })
+        .unwrap();
+        seen
+    };
+    assert_eq!(since("sample", samples[1]), samples[1..]);
+    assert_eq!(
+        since("append", samples[1]),
+        appends[1..],
+        "an id of another kind"
+    );
+    assert_eq!(since("sample", Id::from_bytes([0; 16])), samples);
+    assert_eq!(
+        since("sample", Id::from_bytes([0xff; 16])),
+        Vec::<Id>::new()
+    );
+    let rev = |v: &[Id]| v.iter().rev().copied().collect::<Vec<_>>();
+    assert_eq!(before("sample", samples[2]), rev(&samples[..2]));
+    assert_eq!(
+        before("append", samples[2]),
+        rev(&appends[..2]),
+        "an id of another kind"
+    );
+    assert_eq!(before("sample", Id::from_bytes([0xff; 16])), rev(&samples));
+    assert_eq!(before("sample", Id::from_bytes([0; 16])), Vec::<Id>::new());
+    let mut first = None;
+    r.for_each_before_rev("sample", samples[3], |x| {
+        first = Some(x);
+        false
+    })
+    .unwrap();
+    assert!(matches!(first, Some(Read::Ok(e)) if e.id == samples[2]));
+}
+
 #[test]
 fn records_of_unknown_kinds_are_counted_and_kept() {
     let dir = TempDir::new("store-unknown");
