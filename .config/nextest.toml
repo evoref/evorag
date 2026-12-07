@@ -73,3 +73,10 @@ slow-timeout = { period = "60s", terminate-after = 15 }
 [[profile.default.overrides]]
 filter = 'test(=bm_107_ttft_with_and_without_learning)'
 slow-timeout = { period = "60s", terminate-after = 60 }
+
+# 学習の見張りの標本の試験 (evorag-core の `learning::tests`) は、合成の根に往復を 1 件ずつ書く (書き込みのたびに
+# 同期する)。Windows の CI では書き込みが遅く、混んだ実行機で 5 分の上限を越えた (2026-12-07)。この試験だけ上限を
+# 15 分にする。
+[[profile.default.overrides]]
+filter = 'test(/^learning::tests::/)'
+slow-timeout = { period = "60s", terminate-after = 15 }

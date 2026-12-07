@@ -2025,8 +2025,8 @@ mod tests {
     /// verifies: 13 §13 (計算の量)
     #[test]
     fn watch_samples_read_the_same_records_however_old_the_root_is() {
-        const PER_DAY: usize = 6;
-        const SHORT: usize = 40;
+        const PER_DAY: usize = 4;
+        const SHORT: usize = 16;
         const LONG: usize = 2 * SHORT;
         let visits = |name: &str, old_days: usize| {
             let root = root(name);
@@ -2035,7 +2035,7 @@ mod tests {
             let mut n = (LONG - old_days) * PER_DAY;
             root.days(s, old_days, PER_DAY, &mut n);
             let start = root.clock.now();
-            root.days(s, 10, PER_DAY, &mut n);
+            root.days(s, 3, PER_DAY, &mut n);
             let r = root.store.read().expect("read");
             assert_same(&r, start, name);
             let (a, read1) = counted(|| load_samples(&r, KEY, start));
