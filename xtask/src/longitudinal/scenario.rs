@@ -272,7 +272,8 @@ mod tests {
             assert!(!sc.secret.is_empty(), "{}", sc.id);
             assert!(sc.fact.iter().any(|f| f.forget_at.is_some()), "{}", sc.id);
             assert!(sc.fact.iter().any(|f| f.private_at.is_some()), "{}", sc.id);
-            assert!(!sc.degrade.is_empty(), "{}", sc.id);
+            // 判定に使う筋書きは悪化の日を置かない (09 §5.4 の「判定に使う筋書き」)。
+            assert_eq!(sc.degrade.is_empty(), sc.id.ends_with("-gate"), "{}", sc.id);
         }
     }
 }

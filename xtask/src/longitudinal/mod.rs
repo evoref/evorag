@@ -5,7 +5,9 @@
 //!   LLM を使わない。乱数は外部の crate を使わず、[`Rng`] (splitmix64) で作る。
 //! - `run`: 生成した会話を、注入した時計で日を進めながらコアの命令で送り、`evorag sleep` と同じ経路で裏の処理を
 //!   流し、学習の候補を承認する。構成は 3 つ (学習を入れた・切った・縮退 (リランカーなし))。最後の 10 日の問いを
-//!   構成の間で組にして対の検定で比べ、`<out>/EVAL-longitudinal.json` に書く。
+//!   構成の間で組にして対の検定で比べ、`<out>/EVAL-longitudinal.json` に書く。流したすべての筋書きの、学習を
+//!   入れた構成と切った構成の組を合わせた対の検定 (`pooled`) も書く (09 §5.4 の「判定に使う筋書き」は `ja-gate`・
+//!   `en-gate` を合わせて 1 回で判定する)。
 //!
 //! 作りの細目 (M6.8) は 09 §5.4 と 13 §11.1 に書いた。
 
@@ -109,6 +111,7 @@ fn run_cmd(args: &[String]) -> Result<(), String> {
         return Err("no generated input (*.json)".into());
     }
     let mut results = Vec::new();
+    let mut pooled = Vec::new();
     let mut failures = Vec::new();
     for path in &inputs {
         let text = std::fs::read_to_string(path)
@@ -125,6 +128,10 @@ fn run_cmd(args: &[String]) -> Result<(), String> {
         let dir = out.join(&g.scenario);
         let runs = run::run_all(&g, &configs, &dir, live.as_deref())?;
         let r = report::scenario_report(&g, &runs);
+        pooled.extend(
+            report::paired(&g, &runs, run::ConfigKind::Learning, run::ConfigKind::Off)
+                .unwrap_or_default(),
+        );
         if live.is_none()
             && let Some(e) = &g.expect
         {
@@ -132,7 +139,7 @@ fn run_cmd(args: &[String]) -> Result<(), String> {
         }
         results.push(r);
     }
-    let v = report::document(&results, live.is_some());
+    let v = report::document(&results, &pooled, live.is_some());
     write_json(&out.join("EVAL-longitudinal.json"), &v)?;
     if failures.is_empty() {
         Ok(())
@@ -463,6 +470,101 @@ mod tests {
         let text = std::fs::read_to_string(out.join("EVAL-longitudinal.json")).expect("the report");
         let _ = std::fs::remove_dir_all(&dir);
         text
+    }
+
+    /// 判定に使う筋書き (`ja-gate`・`en-gate`) の問いの文が、toy のリランカーで意図どおりに働く形になっている
+    /// (09 §5.4 の「判定に使う筋書き」): 言い換えの問いは語が 1〜2 つで、どれも同じ事実を言う文の語 (正しい往復が
+    /// 帯に出て、前の同じ問いの往復も添えない)。関係の無い問いは埋め草 1 つと語がちょうど 3 つ重なる (添える)。
+    /// 前提の誤った問いと消したセッションの問いは語が 2 つ以下。どの問いも、往復の文の枠と決まった応答の語を持たない。
+    #[test]
+    fn the_gate_questions_fit_the_toy_reranker() {
+        use std::collections::HashSet;
+        let shared = |a: &HashSet<String>, b: &str| a.intersection(&toy::terms(b)).count();
+        for id in ["ja-gate", "en-gate"] {
+            let path = workspace()
+                .join("tests")
+                .join("longitudinal")
+                .join("scenarios")
+                .join(format!("{id}.toml"));
+            let sc = scenario::load(&path).expect("a scenario");
+            assert!(sc.degrade.is_empty(), "{id}");
+            let frame = toy::terms(&evorag_retrieval::calibrate::exchange_text(
+                &sc.lang, "", &sc.reply,
+            ));
+            // 事実ごとの、値を言う文 (辞書の属性の文・置き換えの文・言い換えの自由記述の属性の文)。
+            let own = |fact: &str| -> Vec<String> {
+                let f = sc.fact.iter().find(|f| f.id == fact).expect("a fact");
+                let mut v = Vec::new();
+                for (i, value) in f.values.iter().enumerate() {
+                    v.extend(f.say.iter().map(|s| s.replace("{v}", value)));
+                    if i > 0 {
+                        v.push(
+                            f.replace
+                                .replace("{old}", &f.values[i - 1])
+                                .replace("{v}", value),
+                        );
+                    }
+                    for fr in sc.free.iter().filter(|fr| fr.fact == fact && fr.synonym) {
+                        v.extend(fr.say.iter().map(|s| s.replace("{v}", value)));
+                    }
+                }
+                v
+            };
+            // 往復になりうる文のすべて (問い以外)。
+            let mut docs: Vec<String> = sc.fillers.clone();
+            for f in &sc.fact {
+                docs.extend(own(&f.id));
+            }
+            for fr in &sc.free {
+                let f = sc.fact.iter().find(|f| f.id == fr.fact).expect("a fact");
+                for value in &f.values {
+                    docs.extend(fr.say.iter().map(|s| s.replace("{v}", value)));
+                }
+            }
+            docs.extend(sc.entity_alias.iter().map(|a| a.say.clone()));
+            docs.extend(
+                sc.secret
+                    .iter()
+                    .flat_map(|s| s.lines.iter().map(|l| l.text.clone())),
+            );
+            let fits = |q: &str, most: usize| {
+                let t = toy::terms(q);
+                assert!((1..=most).contains(&t.len()), "{id}: `{q}` has {t:?}");
+                assert!(t.is_disjoint(&frame), "{id}: `{q}` shares the frame: {t:?}");
+                for d in &docs {
+                    assert!(shared(&t, d) < 3, "{id}: `{q}` fires on `{d}`");
+                }
+                t
+            };
+            for f in &sc.fact {
+                let sentences = own(&f.id);
+                for q in &f.ask {
+                    let t = fits(q, 2);
+                    assert!(
+                        sentences.iter().any(|s| t.is_subset(&toy::terms(s))),
+                        "{id}: `{q}` is not in the band of a sentence of `{}`",
+                        f.id
+                    );
+                }
+                for q in &f.false_premise {
+                    fits(&q.replace("{w}", &f.wrong), 2);
+                }
+            }
+            for s in &sc.secret {
+                for q in &s.ask {
+                    fits(q, 2);
+                }
+            }
+            for q in &sc.irrelevant_questions {
+                let t = toy::terms(q);
+                assert!(t.is_disjoint(&frame), "{id}: `{q}` shares the frame: {t:?}");
+                let best = sc.fillers.iter().map(|d| shared(&t, d)).max();
+                assert_eq!(best, Some(3), "{id}: `{q}` ({t:?})");
+                for d in docs.iter().filter(|d| !sc.fillers.contains(d)) {
+                    assert!(shared(&t, d) < 3, "{id}: `{q}` fires on `{d}`");
+                }
+            }
+        }
     }
 
     /// 英語の筋書きでも toy の B2 が呼ばれ、単位ができる (toy が `/tokenize` を文字数で数えていたときは、英語の

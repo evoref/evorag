@@ -659,7 +659,12 @@ mod tests {
                     .any(|f| !f.synonym && !f.days.is_empty())
             );
             assert!(!g.truth.entity_aliases.is_empty());
-            assert!(!g.truth.degrade_days.is_empty());
+            assert_eq!(
+                g.truth.degrade_days.is_empty(),
+                sc.id.ends_with("-gate"),
+                "{}",
+                sc.id
+            );
             let ops: BTreeSet<&str> = g
                 .schedule
                 .iter()

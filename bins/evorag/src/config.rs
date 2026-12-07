@@ -823,12 +823,12 @@ impl Config {
                 .and_then(|l| l.get(k))
                 .and_then(toml::Value::as_bool)
         };
-        let all = learning("enabled").unwrap_or(true);
         evorag_core::PrioritySwitches {
             priority: memory(PRIORITY).unwrap_or(true),
-            pair_priority: all && learning("pair_priority").unwrap_or(true),
-            alias_keys: all && learning("alias_keys").unwrap_or(true),
+            pair_priority: learning("pair_priority").unwrap_or(true),
+            alias_keys: learning("alias_keys").unwrap_or(true),
         }
+        .within(&self.learning_switches())
     }
 
     /// 学習の輪のスイッチ (v0.6 の M6.8、07 §4.2 の `learning.*`)。`learning.enabled = false` は段のスイッチを
@@ -1066,6 +1066,29 @@ fn fnv(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `learning.enabled = false` は `learning.pair_priority`・`learning.alias_keys` も切り、`memory.priority` は
+    /// 残す (07 §4.2、13 §9。縦断の台の学習を切った構成も同じ規則を使う、09 §5.4)。
+    #[test]
+    fn learning_off_also_turns_off_the_pair_priority_and_the_alias_keys() {
+        let l = parse(
+            r#"
+version = 2
+[learning]
+enabled = false
+pair_priority = true
+alias_keys = true
+"#,
+        )
+        .unwrap();
+        let p = l.config.priority_switches();
+        assert!(p.priority);
+        assert!(!p.pair_priority);
+        assert!(!p.alias_keys);
+        assert!(!l.config.learning_switches().enabled);
+        let on = parse("version = 2").unwrap().config.priority_switches();
+        assert_eq!(on, evorag_core::PrioritySwitches::default());
+    }
 
     #[test]
     fn an_empty_file_gives_the_defaults() {

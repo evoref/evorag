@@ -22,7 +22,11 @@ question_from_day = 2
 signals_per_day = 7.0
 feedback_per_day = 0.3
 second_session = 0.1
-degrade = [0.45, 0.47, 0.49]
+# The degrade days fall in the watch of a stage-1 adoption approved before them (the automatic rollback counts as
+# working only then, 09 §5.4). In the 60-day toy run with seed 1 (2026-12-07), the first stage-1 adoption came at the
+# end of day 27, the first of the earlier degrade days (0.45-0.49), and it and the next one (day 39) were rolled back
+# for `tokens`; the one on day 46 stays in its watch.
+degrade = [0.8, 0.82, 0.84]
 
 fillers = [
     "I walked along the river bank in bright sunshine.",

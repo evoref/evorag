@@ -9,7 +9,10 @@
 //!   流した後に承認待ちの候補を `ShowLearned` → `ApproveLearned` で承認し、もう一度流す。
 //! - 信号は問いの応答の直後に送る: 帯から添えた (添えるべき往復が帯にあり、添えていなければ `AttachBand`。無ければ、
 //!   誤って添えた往復に「無関係」)・「無関係」(誤って添えた往復)・`/good`・`/bad`・`/retry`。悪化を注入する日は、
-//!   Fire した問いの添えた往復のすべてに「無関係」を付ける。
+//!   その日の見張りの標本 (Fire したすべての応答。問いに限らない) の添えた往復のすべてに「無関係」を付ける。
+//! - 構成の学習のスイッチは本物の設定と同じ規則で決める (学習を切った構成は `learning.enabled = false` で、
+//!   `learning.pair_priority`・`learning.alias_keys` も切る、[`evorag_core::PrioritySwitches::within`])。
+//! - chat は toy なので、段 1 の見張りの TTFT の比べは記録だけにする (09 §5.4 の「toy の TTFT」)。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -17,12 +20,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use evorag_core::power::Power;
-use evorag_core::{Core, CoreConfig, LearningSwitches, MemoryConfig, PromptLanguage, SleepConfig};
+use evorag_core::{
+    Core, CoreConfig, LearningSwitches, MemoryConfig, PrioritySwitches, PromptLanguage,
+    SleepConfig, TtftWatch,
+};
 use evorag_llm::{Generation, LlmClient, Role};
 use evorag_memory::{
-    AdoptionBody, CaseBody, KIND_ADOPTION, KIND_CASE, KIND_LEARNED, KIND_UNIT, LearnedBody,
-    METHOD_BUNDLED, ModelProbeBody, RecallDecision, SegmentBody, TARGET_CONVERSATION,
-    ThresholdBody, UnitBody, Writes,
+    AdoptionBody, CaseBody, KIND_ADOPTION, KIND_CASE, KIND_LEARNED, KIND_TURN, KIND_UNIT,
+    LearnedBody, METHOD_BUNDLED, ModelProbeBody, RecallDecision, SegmentBody, TARGET_CONVERSATION,
+    ThresholdBody, TurnBody, TurnRole, UnitBody, Writes,
 };
 use evorag_store::{OpenOptions, Store, WriteRequest, Writer};
 use evorag_types::api::{
@@ -64,17 +70,19 @@ impl ConfigKind {
         Self::ALL.into_iter().find(|c| c.name() == s)
     }
 
-    fn switches(self) -> LearningSwitches {
-        let on = LearningSwitches {
+    /// 構成の memory の設定 (学習と優先度のスイッチ)。学習を切った構成は本物の設定の `learning.enabled = false`
+    /// と同じ (09 §5.4、13 §9)。toy の応答の TTFT は見張りで比べない (09 §5.4 の「toy の TTFT」)。
+    fn memory(self) -> MemoryConfig {
+        let learning = LearningSwitches {
+            enabled: self != Self::Off,
             variant: false,
             ..LearningSwitches::default()
         };
-        match self {
-            Self::Learning | Self::Degraded => on,
-            Self::Off => LearningSwitches {
-                enabled: false,
-                ..on
-            },
+        MemoryConfig {
+            learning,
+            switches: PrioritySwitches::default().within(&learning),
+            ttft_watch: TtftWatch::RecordOnly,
+            ..MemoryConfig::default()
         }
     }
 }
@@ -115,6 +123,8 @@ pub struct RunResult {
     pub units: Vec<(Id, UnitBody)>,
     pub segments: Vec<SegmentBody>,
     pub calls: Calls,
+    /// 見張りの標本の時刻 (リランカーで Fire した応答。時刻の順)。
+    pub fires: Vec<Timestamp>,
     /// 台が置いた較正の値 (リランカーのある構成)。
     pub calibration: Option<(f64, f64, u32)>,
     pub seconds: f64,
@@ -366,10 +376,7 @@ async fn run_one(
         ignored_config: Vec::new(),
         embed: None,
         rerank: reranker.clone().map(|r| r as Arc<dyn LlmClient>),
-        memory: MemoryConfig {
-            learning: kind.switches(),
-            ..MemoryConfig::default()
-        },
+        memory: kind.memory(),
         aux_request_extra: aux,
         probe_models: false,
         sleep: SleepConfig {
@@ -444,8 +451,14 @@ async fn run_one(
                 st.key_of_turn.insert(user, u.key.clone());
                 st.key_of_turn.insert(answer, u.key.clone());
                 st.user_of_key.insert(u.key.clone(), user);
-                if let Some(q) = &u.question {
-                    let r = judge(&core, &chat, &st, u, q, answer, day.day);
+                let judged = u
+                    .question
+                    .as_ref()
+                    .map(|q| (q, judge(&core, &chat, &st, u, q, answer, day.day)));
+                if day.degrade {
+                    degrade(&core, &mut ev, &mut st, answer).await?;
+                }
+                if let Some((q, r)) = judged {
                     signals(&core, &mut ev, &mut st, u, q, answer, &r, day.degrade).await?;
                     questions.push(r);
                 }
@@ -471,6 +484,7 @@ async fn run_one(
     let learned = bodies::<LearnedBody>(read(KIND_LEARNED));
     let units = bodies::<UnitBody>(read(KIND_UNIT));
     let segments = core.segment_bodies();
+    let fires = fired_answers(&core);
     let calls = chat.calls();
     core.shutdown().await;
     Ok(RunResult {
@@ -486,6 +500,7 @@ async fn run_one(
         units,
         segments,
         calls,
+        fires,
         calibration,
         seconds: 0.0,
     })
@@ -495,6 +510,42 @@ fn bodies<T: serde::de::DeserializeOwned>(v: Vec<evorag_store::Envelope>) -> Vec
     v.into_iter()
         .filter_map(|e| e.body_as::<T>().ok().map(|b| (e.id, b)))
         .collect()
+}
+
+/// 見張りの標本の時刻 (Fire した応答、13 §5.5 の作りの細目)。台のリランカーは 1 つなので、リランカーの鍵では絞らない。
+fn fired_answers(core: &Core) -> Vec<Timestamp> {
+    let mut out: Vec<Timestamp> = core
+        .records(KIND_TURN)
+        .into_iter()
+        .filter(|e| {
+            e.body_as::<TurnBody>().is_ok_and(|t| {
+                t.role == TurnRole::Assistant
+                    && t.recall
+                        .as_ref()
+                        .is_some_and(|r| r.decision == RecallDecision::Fire)
+            })
+        })
+        .map(|e| e.id.timestamp())
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// 悪化の日の注入 (13 §11.1): 応答 `answer` が Fire していれば、添えた往復のすべてに「無関係」を付ける (正しく
+/// 添えた往復にも付ける)。
+async fn degrade(core: &Core, ev: &mut Events, st: &mut State, answer: Id) -> Result<(), String> {
+    let (fired, keys) = attached_keys(core, st, answer);
+    if !fired {
+        return Ok(());
+    }
+    let targets: Vec<Id> = keys
+        .iter()
+        .filter_map(|k| st.user_of_key.get(k).copied())
+        .collect();
+    for t in targets {
+        mark_irrelevant(core, ev, st, answer, t, "degrade_irrelevant").await?;
+    }
+    Ok(())
 }
 
 /// 発話を送り、(発話のターン, 応答のターン) を返す。
@@ -597,7 +648,8 @@ fn judge(
     }
 }
 
-/// 問いの応答の後の信号。
+/// 問いの応答の後の信号。悪化の日 (`degrade`) は、信号で作り直した応答 (帯から添えた・`/retry`) にも悪化を注入する
+/// (どれも見張りの標本になるため)。
 #[allow(clippy::too_many_arguments)]
 async fn signals(
     core: &Core,
@@ -622,16 +674,6 @@ async fn signals(
         .filter_map(|k| st.user_of_key.get(k).copied())
         .collect();
     let mut answer = answer;
-    if degrade && r.fired {
-        let all: Vec<Id> = r
-            .attached
-            .iter()
-            .filter_map(|k| st.user_of_key.get(k).copied())
-            .collect();
-        for t in all {
-            mark_irrelevant(core, ev, st, answer, t, "degrade_irrelevant").await?;
-        }
-    }
     for s in &u.signals {
         match s.as_str() {
             "attach" => {
@@ -656,6 +698,9 @@ async fn signals(
                             answer = turn.id;
                             st.key_of_turn.insert(answer, u.key.clone());
                             st.bump("attach");
+                            if degrade {
+                                self::degrade(core, ev, st, answer).await?;
+                            }
                         }
                         _ => st.bump("attach_rejected"),
                     }
@@ -691,6 +736,9 @@ async fn signals(
                     answer = turn.id;
                     st.key_of_turn.insert(answer, u.key.clone());
                     st.bump("retry");
+                    if degrade {
+                        self::degrade(core, ev, st, answer).await?;
+                    }
                 } else {
                     st.bump("retry_rejected");
                 }
