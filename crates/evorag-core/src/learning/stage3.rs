@@ -20,10 +20,9 @@ use evorag_learn::{LEARN_RULES, STAGE_DICTIONARY, STAGE_ENTITY_ALIAS, Stage, WAT
 use evorag_memory::{
     ACTION_ADOPT, ACTION_EVALUATE, ACTION_MERGE, ACTION_REJECT, ACTION_UNMERGE, AdoptionBody,
     AspectMap, CandidateKey, DirectiveBody, DirectiveOp, EvalSummary, ForgetKey, KIND_DIRECTIVE,
-    KIND_LEARNED, KIND_SEGMENT, KIND_SESSION, KIND_SIGNAL, KIND_TURN, KIND_UNIT, LEARNED_CANDIDATE,
+    KIND_LEARNED, KIND_SEGMENT, KIND_SESSION, KIND_TURN, KIND_UNIT, LEARNED_CANDIDATE,
     LEARNED_REJECTED, LearnedBody, LearnedMaps, LearnedPayload, LearnedSupport, NameMap,
-    SegmentBody, SessionBody, SignalBody, SignalKind, SrcRev, TurnBody, TurnRole, UnitBody,
-    aspect_key, name_key,
+    SegmentBody, SessionBody, SrcRev, TurnBody, TurnRole, UnitBody, aspect_key, name_key,
 };
 use evorag_store::{Read, ReadTxn, WriteOp};
 use evorag_types::api::{
@@ -648,61 +647,93 @@ pub(super) async fn reconcile(inner: &Arc<Inner>) -> bool {
 // 見張り (13 §5.5 の段 3)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// 段 2・段 3 の見張りの標本: すべての応答 (時刻の順)。`governed` は、その応答から次の応答までに忘れるか
-/// `/memory revert` の指示を書いたこと。
-pub(super) fn load_upstream(r: &ReadTxn<'_>) -> Vec<UpstreamSample> {
-    let mut governed: Vec<Timestamp> = Vec::new();
-    let _ = r.for_each(KIND_DIRECTIVE, |x| {
-        if let Read::Ok(e) = x
-            && let Ok(b) = e.body_as::<DirectiveBody>()
-            && matches!(b.op(), DirectiveOp::Forget | DirectiveOp::Revert)
-        {
-            governed.push(e.id.timestamp());
-        }
-        true
-    });
-    governed.sort();
-    let mut bad = BTreeSet::new();
-    let _ = r.for_each(KIND_SIGNAL, |x| {
-        if let Read::Ok(e) = x
-            && let Ok(b) = e.body_as::<SignalBody>()
-            && matches!(b.kind, SignalKind::Bad | SignalKind::Retry)
-        {
-            bad.insert(b.target);
-        }
-        true
-    });
-    let mut answers: Vec<Id> = Vec::new();
-    let _ = r.for_each(KIND_TURN, |x| {
-        if let Read::Ok(e) = x
-            && let Ok(t) = e.body_as::<TurnBody>()
-            && t.role == TurnRole::Assistant
-        {
-            answers.push(e.id);
-        }
-        true
-    });
-    answers.sort();
-    let mut out = Vec::with_capacity(answers.len());
-    for (i, id) in answers.iter().enumerate() {
-        let at = id.timestamp();
-        let next = answers.get(i + 1).map(|n| n.timestamp());
-        let from = governed.partition_point(|g| *g < at);
-        let hit = governed
-            .get(from)
-            .is_some_and(|g| next.is_none_or(|n| *g < n));
-        out.push(UpstreamSample {
-            at,
-            governed: hit,
-            bad_or_retry: bad.contains(id),
-        });
+/// 応答のターンなら、その ID。
+fn is_answer(x: &Read) -> Option<Id> {
+    super::read_id(x);
+    match x {
+        Read::Ok(e) => e
+            .body_as::<TurnBody>()
+            .is_ok_and(|t| t.role == TurnRole::Assistant)
+            .then_some(e.id),
+        _ => None,
     }
-    out
+}
+
+/// 段 2・段 3 の見張りの標本 (応答、時刻の順): 時刻 `start` に始めた見張りの期間の標本 (`start` 以後の最初の
+/// [`WATCH_FIRES`] 件で、期間の終わりより前) と、比べる前の期間の標本 (`start` より前の、期間と同じ数の最も新しい
+/// もの)。`governed` は、その応答から次の応答までに忘れるか `/memory revert` の指示を書いたこと。
+///
+/// 全件を読まず、`start` から先へ期間の分 (と、期間の最後の応答の次の応答) と、`start` から前へ同じ数の応答と、最も
+/// 古い標本より後の指示だけを ID の範囲で読む。[`watch::upstream_in_period`] と [`watch::upstream_before`] が全件の
+/// 標本から選ぶものと同じ標本になる (`/bad`・`/retry` の印は、選んだ応答ごとに関係で引く)。
+pub(super) fn load_upstream(r: &ReadTxn<'_>, start: Timestamp) -> Vec<UpstreamSample> {
+    let until = super::watch_until(start);
+    let floor = super::id_floor(start);
+    // 期間の応答と、その次の応答 (期間の最後の `governed` を決めるのに要る。期間には入れない)。
+    let mut later: Vec<Id> = Vec::new();
+    let _ = r.for_each_since(KIND_TURN, floor, |x| {
+        let Some(id) = is_answer(&x) else {
+            return true;
+        };
+        later.push(id);
+        id.timestamp() < until && later.len() <= WATCH_FIRES
+    });
+    let period = later
+        .iter()
+        .take_while(|id| id.timestamp() < until)
+        .take(WATCH_FIRES)
+        .count();
+    if period == 0 {
+        return Vec::new();
+    }
+    let mut answers: Vec<Id> = Vec::new();
+    let _ = r.for_each_before_rev(KIND_TURN, floor, |x| {
+        if let Some(id) = is_answer(&x) {
+            answers.push(id);
+        }
+        answers.len() < period
+    });
+    answers.reverse();
+    let used = answers.len() + period;
+    answers.extend(later);
+    let mut governed: Vec<Timestamp> = Vec::new();
+    let _ = r.for_each_since(
+        KIND_DIRECTIVE,
+        super::id_floor(answers[0].timestamp()),
+        |x| {
+            super::read_id(&x);
+            if let Read::Ok(e) = x
+                && let Ok(b) = e.body_as::<DirectiveBody>()
+                && matches!(b.op(), DirectiveOp::Forget | DirectiveOp::Revert)
+            {
+                governed.push(e.id.timestamp());
+            }
+            true
+        },
+    );
+    governed.sort();
+    answers[..used]
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let at = id.timestamp();
+            let next = answers.get(i + 1).map(|n| n.timestamp());
+            let from = governed.partition_point(|g| *g < at);
+            let hit = governed
+                .get(from)
+                .is_some_and(|g| next.is_none_or(|n| *g < n));
+            UpstreamSample {
+                at,
+                governed: hit,
+                bad_or_retry: super::marked_bad(r, *id),
+            }
+        })
+        .collect()
 }
 
 impl Snapshot {
     /// 使っている段 3 の採用のうち最も新しいもの (スイッチを入れているときだけ)。
-    fn latest_stage3(&self) -> Option<Id> {
+    pub(super) fn latest_stage3(&self) -> Option<Id> {
         if !self.switches.stage_on(&Stage::Dictionary) {
             return None;
         }

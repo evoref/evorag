@@ -2186,6 +2186,45 @@ macro_rules! record_reads {
             self.for_each_from(kind, Bound::Excluded(record_key(kind, after)), f)
         }
 
+        /// 1 つの種類の記録のうち、ID が `from` 以後のものを ID の順に読む。`f` が `false` を返したら止める。表を
+        /// `from` のキーから引くので、前の記録は読まない。
+        pub fn for_each_since(
+            &self,
+            kind: &str,
+            from: Id,
+            f: impl FnMut(Read) -> bool,
+        ) -> Result<(), StoreError> {
+            self.for_each_from(kind, Bound::Included(record_key(kind, from)), f)
+        }
+
+        /// 1 つの種類の記録のうち、ID が `before` より前のものを ID の逆の順 (新しい順) に読む。`f` が `false` を
+        /// 返したら止める。表を `before` の前のキーから逆に引くので、後の記録は読まない。
+        pub fn for_each_before_rev(
+            &self,
+            kind: &str,
+            before: Id,
+            mut f: impl FnMut(Read) -> bool,
+        ) -> Result<(), StoreError> {
+            let table = self.tx.open_table(RECORDS).map_err(db)?;
+            let start = kind_prefix(kind);
+            let end = record_key(kind, before);
+            let range = table
+                .range::<&[u8]>(start.as_slice()..end.as_slice())
+                .map_err(db)?;
+            for item in range.rev() {
+                let (k, v) = item.map_err(db)?;
+                let Some((_, id)) = split_record_key(k.value()) else {
+                    continue;
+                };
+                let r = classify(kind, id, k.value(), v.value());
+                self.note_read(&r);
+                if !f(r) {
+                    break;
+                }
+            }
+            Ok(())
+        }
+
         /// `start` から、1 つの種類の記録の終わりまでを ID の順に読む。
         fn for_each_from(
             &self,
