@@ -1186,7 +1186,28 @@ async fn without_the_v06_read_features_recall_matches_the_unit_index_and_enumera
         (by_id, vec)
     };
     assert_eq!(ranks(&oa), ranks(&ob), "the candidates");
-    assert_eq!(oa.reranked, ob.reranked, "the rerank scores");
+    // リランクの結果も同じ理由で、ベクトルの並びだけで来た往復 (主の順位がベクトルの同点の順で決まる、05 §3.3) は
+    // 数と値だけを比べ、ほかの往復は ID まで比べる。
+    let reranked = |o: &TurnObs| {
+        let vec_only = |id: Id| {
+            o.candidates.iter().any(|c| {
+                c.id == id
+                    && c.lex.is_none()
+                    && c.unit_lex.is_none()
+                    && c.unit_vec.is_none()
+                    && c.alias.is_none()
+            })
+        };
+        let scores: Vec<_> = o.reranked.iter().map(|r| r.score).collect();
+        let ids: Vec<Id> = o
+            .reranked
+            .iter()
+            .map(|r| r.id)
+            .filter(|id| !vec_only(*id))
+            .collect();
+        (scores, ids)
+    };
+    assert_eq!(reranked(&oa), reranked(&ob), "the rerank scores");
     assert_eq!(oa.band, ob.band, "the band");
     // 単位の ID は根ごとの鍵で作る値の鍵から決まり、根の間でそろわないので、中心にした単位があるかだけを比べる。
     let same_roots = |p: &Option<evorag_memory::Packed>| {
