@@ -2185,6 +2185,7 @@ impl Inner {
             key: origin.model_key,
             threshold,
             top,
+            unit_extra: recall::unit_extra(top, ms),
             cache: self.rerank_cache.clone(),
             enumeration: self.enumeration(probe.as_ref()),
             organize: organize::enabled(self),

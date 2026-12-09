@@ -556,14 +556,51 @@ fn positions(ids: &[Id]) -> Vec<(Id, u32)> {
 }
 
 impl Lists {
-    fn all(&self) -> Vec<&[(Id, u32)]> {
-        let mut out: Vec<&[(Id, u32)]> = vec![&self.lex];
-        out.extend(self.vec.as_deref());
-        out.extend(self.unit_lex.as_deref());
-        out.extend(self.unit_vec.as_deref());
-        out.extend(self.alias.as_deref());
-        out
+    /// 主の順位: 語彙とベクトルの RRF (05 §3.3 の 1。v0.5 と同じ)。
+    fn main_order(&self) -> Vec<Id> {
+        let mut lists: Vec<&[(Id, u32)]> = vec![&self.lex];
+        lists.extend(self.vec.as_deref());
+        rrf(&lists)
     }
+
+    /// 単位の順位: 単位の索引の語彙・ベクトルと別名の鍵の RRF (05 §3.3 の 1、v0.6)。どれも無ければ空。
+    fn unit_order(&self) -> Vec<Id> {
+        let lists: Vec<&[(Id, u32)]> = [&self.unit_lex, &self.unit_vec, &self.alias]
+            .into_iter()
+            .filter_map(|l| l.as_deref())
+            .collect();
+        rrf(&lists)
+    }
+}
+
+/// 単位の足しの最大の数 (05 §3.3 の 2、OQ-65 の 1)。
+pub const UNIT_EXTRA: usize = 2;
+
+/// リランクに回す往復 (05 §3.3 の 2): 主の順位の上位 `top` 往復に、単位の順位から、まだ無い往復を最大 `extra` 件
+/// 後ろに足す。観測値の `candidates` の並び (主の順位の後に単位の順位、§3.6) も返す。
+fn fused_exchanges(
+    store: &Store,
+    lists: &Lists,
+    top: usize,
+    extra: usize,
+    lang: PromptLanguage,
+    check: Option<&crate::ledgers::derive::UnitsCheck>,
+) -> (Vec<Exchange>, Vec<Id>) {
+    let main = lists.main_order();
+    let units = lists.unit_order();
+    let mut ex = exchanges(store, &main, top, lang, check);
+    if extra > 0 && !units.is_empty() {
+        let more = exchanges(store, &units, ex.len() + extra, lang, check);
+        let added: Vec<Exchange> = more
+            .into_iter()
+            .filter(|x| !ex.iter().any(|e| e.rep == x.rep))
+            .take(extra)
+            .collect();
+        ex.extend(added);
+    }
+    let mut order = main;
+    order.extend(units);
+    (ex, order)
 }
 
 /// 融合の順 `ranked` の上位を、往復の代表のターンにまとめ、並びごとの順位を添える (05 §3.6、v0.4。v0.6 から単位の
@@ -800,6 +837,8 @@ pub struct RerankUse {
     pub threshold: Option<(f64, f64, u32)>,
     /// リランクする往復の数 (既定 6、点検の結果で減らす、§3.4)。
     pub top: usize,
+    /// 単位の足しの数 (05 §3.3 の 2。点検のリランクの時間の見積もりが締切を超えるときは 0)。
+    pub unit_extra: usize,
     /// リランクの結果のキャッシュ (05 §4.5)。
     pub cache: Arc<RerankCache>,
     /// 列挙の使い方 (05 §3.9、v0.6)。
@@ -847,6 +886,16 @@ pub(crate) fn enum_units(ms: Option<u32>) -> Option<usize> {
         Some(ms) if f64::from(ms) <= deadline => Some(full),
         Some(ms) if f64::from(ms) * 25.0 / 40.0 <= deadline => Some(full / 2),
         Some(_) => None,
+    }
+}
+
+/// 単位の足しの数 (05 §3.3 の 2、OQ-65 の 2)。点検で測った往復 6 件のリランクの時間を件数の比で延ばした、`top` 件に
+/// 足した後の見積もりが締切以下なら [`UNIT_EXTRA`]、超えるなら 0。測っていなければ足す。
+pub(crate) fn unit_extra(top: usize, rerank6_ms: Option<u32>) -> usize {
+    let deadline = RERANK_DEADLINE.as_millis() as f64;
+    match rerank6_ms {
+        Some(ms) if f64::from(ms) / 6.0 * (top + UNIT_EXTRA) as f64 > deadline => 0,
+        _ => UNIT_EXTRA,
     }
 }
 
@@ -1346,8 +1395,9 @@ pub(crate) async fn eval_exchanges(
         lists.unit_lex = Some(f.turns);
         lists.unit_vec = f.vec_turns;
     }
-    // ID だけを返すので、置き換えの言語はどちらでもよい。
-    exchanges(store, &rrf(&lists.all()), limit, PromptLanguage::Ja, check)
+    // ID だけを返すので、置き換えの言語はどちらでもよい。応答の経路と同じく単位の足しを加える (締切は見ない)。
+    fused_exchanges(store, &lists, limit, UNIT_EXTRA, PromptLanguage::Ja, check)
+        .0
         .into_iter()
         .map(|x| x.turns.iter().map(|t| t.envelope.id).collect())
         .collect()
@@ -1806,13 +1856,12 @@ async fn select_for(
         lists.alias = Some(found.turns);
         obs.alias_hits = found.ids;
     }
-    let ranked = rrf(&lists.all());
+    let top_n = if widen { t.count_top.max(u.top) } else { u.top };
+    let (ex, ranked) = fused_exchanges(store, &lists, top_n, u.unit_extra, lang, check);
     collect += units_started.elapsed();
     timing.collect = Some(millis(collect));
     obs.timing = Some(timing);
     obs.candidates = candidate_obs(store, &lists, &ranked);
-    let top_n = if widen { t.count_top.max(u.top) } else { u.top };
-    let ex = exchanges(store, &ranked, top_n, lang, check);
     // 列挙の単位を集めて絞る (05 §3.9 の 2・3。収集の時間に数える、§3.6 の `timing.collect`)。
     let enum_started = std::time::Instant::now();
     let attempt = enumeration_attempt(
@@ -3249,6 +3298,17 @@ mod tests {
         assert_eq!(enum_units(Some(641)), None, "enum_slow");
     }
 
+    /// verifies: 05 §3.3 (単位の足し), 10 OQ-65 の 2
+    #[test]
+    fn the_unit_extra_follows_the_probed_time() {
+        assert_eq!(unit_extra(6, None), UNIT_EXTRA, "not measured");
+        // 6 件 300 ms → 8 件 400 ms で締切に収まる。
+        assert_eq!(unit_extra(6, Some(300)), UNIT_EXTRA);
+        assert_eq!(unit_extra(6, Some(301)), 0);
+        // 点検で往復の数を減らしたとき (6 件で締切を超えた) は足さない。
+        assert_eq!(unit_extra(4, Some(600)), 0);
+    }
+
     /// verifies: AC-FR-402-1 (語彙とベクトルの順位を RRF で合わせる、05 §3.3)
     #[test]
     fn rrf_prefers_turns_found_by_both_and_breaks_ties_by_recency() {
@@ -3275,6 +3335,29 @@ mod tests {
         // 2 は両方の並び (語彙の 2 位と単位の 2 位)。5 と 6 は単位の 1 位を分け合い、語彙の 1 位の 1 と同点で、新しい
         // 順に並ぶ。
         assert_eq!(fused, [id(2), id(6), id(5), id(1)]);
+    }
+
+    /// 主の順位は語彙とベクトルだけで決め、単位の索引と別名の鍵は単位の順位として別に持つ (単位の当たりが語彙と
+    /// ベクトルの上位を押し出さない)。
+    ///
+    /// verifies: 05 §3.3 (v0.6 で足す並び), 10 OQ-65 の 1
+    #[test]
+    fn the_unit_lists_do_not_reorder_the_main_order() {
+        let id = |n: u8| Id::from_bytes([n; 16]);
+        let lists = Lists {
+            lex: positions(&[id(1), id(2), id(3)]),
+            vec: Some(positions(&[id(2), id(4)])),
+            unit_lex: Some(vec![(id(3), 1), (id(9), 2)]),
+            unit_vec: Some(vec![(id(9), 1), (id(3), 2)]),
+            alias: Some(vec![(id(8), 1)]),
+        };
+        let main = lists.main_order();
+        assert_eq!(main, rrf(&[&lists.lex, lists.vec.as_deref().unwrap()]));
+        assert!(!main.contains(&id(9)) && !main.contains(&id(8)));
+        // 単位の順位: 9 と 3 は単位の 2 つの並びの両方 (1 位と 2 位) で同点、新しい 9 が先。別名の鍵の 1 位の 8 は 1 つの
+        // 並びだけなので後。
+        assert_eq!(lists.unit_order(), [id(9), id(3), id(8)]);
+        assert!(Lists::default().unit_order().is_empty());
     }
 
     fn windows_of(text: &str, query: &str, t: &RecallTuning) -> String {
