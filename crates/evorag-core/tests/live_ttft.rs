@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eval::{Servers, Session, Speaker};
-use evorag_core::{Core, LearningSwitches, PromptLanguage};
+use evorag_core::{Core, LearningSwitches, PromptLanguage, SleepConfig};
 use evorag_memory::TurnBody;
 use evorag_store::testutil::TempDir;
 use evorag_types::api::{Command, Event};
@@ -151,23 +151,28 @@ async fn run_bm107(servers: &Servers, learning: bool) -> Measured {
         &clock,
         &sessions(Timestamp::from_millis(day_ago)),
     );
-    let system: Arc<dyn Clock> = Arc::new(SystemClock);
-    let mut cfg = eval::config(dir.path(), PromptLanguage::En, servers, system);
-    cfg.precompute = true;
-    cfg.generation.max_tokens = Some(48);
-    if !learning {
-        cfg.memory.learning = LearningSwitches {
-            enabled: false,
-            recall: false,
-            variant: false,
-            dictionary: false,
-            query_words: false,
-        };
-        cfg.memory.switches.pair_priority = false;
-        cfg.memory.switches.alias_keys = false;
-    }
+    let config = |sleep: SleepConfig| {
+        let system: Arc<dyn Clock> = Arc::new(SystemClock);
+        let mut cfg = eval::config(dir.path(), PromptLanguage::En, servers, system);
+        cfg.sleep = sleep;
+        cfg.precompute = true;
+        cfg.generation.max_tokens = Some(48);
+        if !learning {
+            cfg.memory.learning = LearningSwitches {
+                enabled: false,
+                recall: false,
+                variant: false,
+                dictionary: false,
+                query_words: false,
+            };
+            cfg.memory.switches.pair_priority = false;
+            cfg.memory.switches.alias_keys = false;
+        }
+        cfg
+    };
     let chat = servers.chat_client();
-    let (core, mut rx, _) = Core::start(cfg, chat.clone())
+    // 裏の処理 (点検・較正・埋め込み・台帳など) を、入力を待たずに動かして済ませる。
+    let (core, _rx, _) = Core::start(config(SleepConfig::immediate()), chat.clone())
         .await
         .expect("the core starts");
     core.settle().await;
@@ -175,6 +180,14 @@ async fn run_bm107(servers: &Servers, learning: bool) -> Measured {
         eval::settle(&core, SETTLE).await,
         "background steps did not settle"
     );
+    core.shutdown().await;
+    // 測る間は、画面と同じく、入力の無い時間が既定 (60 秒) 続くまで裏の処理を動かさない (04 §4)。待ちを 0 にした
+    // ままだと、発話のたびに裏の台帳の呼び出しが始まり、スロットが 1 つのサーバでは先読みの要求がその後ろで待たされる
+    // (台帳の呼び出しで長く生成するモデルで `settle_precompute` の 10 秒を超えた、2026-12-10)。
+    let (core, mut rx, _) = Core::start(config(SleepConfig::default()), chat.clone())
+        .await
+        .expect("the core starts again");
+    core.settle().await;
     // 今のセッション (最後に書いたもの) を開く。次のターンの分が先に処理される。
     let today = core
         .sessions(100)
@@ -182,6 +195,7 @@ async fn run_bm107(servers: &Servers, learning: bool) -> Measured {
         .find(|s| s.title == "today")
         .expect("the current session")
         .id;
+    core.touch();
     core.command(Command::OpenSession { id: today });
     until(&mut rx, |e| matches!(e, Event::SessionOpened { .. })).await;
     core.settle_precompute().await;
@@ -191,6 +205,8 @@ async fn run_bm107(servers: &Servers, learning: bool) -> Measured {
         for kind in KINDS {
             let (_, _, _, question) = TOPICS[(round + rows.len()) % TOPICS.len()];
             let other = TOPICS[(round + rows.len() + 3) % TOPICS.len()].3;
+            // 次の発話を打ち始めた (キー入力が裏の処理を止める、04 §4)。
+            core.touch();
             match kind {
                 "a" => core.command(Command::InputIdle {
                     text: question.into(),

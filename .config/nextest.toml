@@ -68,6 +68,12 @@ slow-timeout = { period = "60s", terminate-after = 60 }
 filter = 'test(=damaged_database_pages_do_not_crash_the_commands)'
 slow-timeout = { period = "60s", terminate-after = 15 }
 
+# BM-107 (09 §5.1) は、準備 (裏の処理) を済ませた後にコアを起動し直し、4 種類 × 5 回の発話を実際の llama-server で
+# 流す。12B 級の遅いモデル (Gemma 4 12B) では、既定の 5 分 (300 秒) で打ち切られた (2026-12-10)。上限を 30 分にする。
+[[profile.default.overrides]]
+filter = 'test(=bm_107_ttft_by_prefetch_kind)'
+slow-timeout = { period = "60s", terminate-after = 30 }
+
 # NFR-110 (09 §5.1 の「NFR-110 の流し方」) は、BM-107 の手順を学習を切った構成・入れた構成・切った構成の 3 回
 # 続けて流すので、BM-107 の約 3 倍かかる。この試験だけ上限を 60 分にする。
 [[profile.default.overrides]]
